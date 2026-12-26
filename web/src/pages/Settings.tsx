@@ -361,7 +361,7 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
           elevation={6}
           sx={{
             position: "fixed",
-            bottom: 24,
+            bottom: "calc(24px + var(--bottom-nav, 0px))",
             left: "50%",
             transform: { xs: "translateX(-50%)", md: "translateX(calc(-50% + 126px))" },
             maxWidth: "calc(100vw - 32px)",

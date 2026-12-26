@@ -4,7 +4,9 @@
 // later upstream changes carry over. Pyroshine's changes: the page passes `requestToken` (the
 // token request needs the web interface's session and CSRF token), modules load relative to this
 // file, `applicationId` may be null to resume the running session, and a Microphone button opens
-// the microphone (Pyroshine does not report when an application records).
+// the microphone (Pyroshine does not report when an application records). On a phone or tablet,
+// stream-touch.js adds a menu button and typing, a stream that fits the window is always
+// landscape, and a lost connection is taken up again (see `reconnect`).
 //
 // WebTransport carries the stream (see ui/src/stream.rs for the protocol): video and audio as
 // datagrams, control messages and input on one bidirectional stream. While an application in the
@@ -18,6 +20,7 @@
 
 import { FrameShards, parseVideoDatagram } from "./fec.js";
 import { OnScreenPad } from "./stream-pad.js";
+import { TouchControls } from "./stream-touch.js";
 import { gamepadMetadata, mappedButton } from "./stream-gamepad.js";
 
 const AUDIO_WORKLETS = new URL("./stream-audio.js", import.meta.url).href;
@@ -49,6 +52,14 @@ const FULLSCREEN_WAIT_MS = 2000;
 // ask again this often, for this long.
 const REFIT_RETRY_MS = 250;
 const REFIT_TIMEOUT_MS = 10000;
+// After a lost connection (a phone slept, or changed networks): ask again this often, for this long
+// while the page is visible.
+const RECONNECT_RETRY_MS = 1000;
+const RECONNECT_TIMEOUT_MS = 20000;
+// Back on the page after at least this long, without an answer to a ping within the second time:
+// the connection is gone, though the browser has not noticed yet.
+const AWAY_MS = 3000;
+const AWAY_ANSWER_MS = 2500;
 // The microphone: Opus packets of 10 ms, with in-band FEC against lost packets.
 const MICROPHONE_PACKET_S = 0.01;
 const MICROPHONE_BITRATE = 32000;
@@ -56,7 +67,7 @@ const MICROPHONE_BITRATE = 32000;
 // Moonlight input packet types.
 const INPUT = {
   keyDown: 0x03, keyUp: 0x04, mouseAbsolute: 0x05, mouseRelative: 0x07, buttonDown: 0x08, buttonUp: 0x09,
-  scroll: 0x0a, hscroll: 0x55000001, touch: 0x55000002, gamepadArrival: 0x55000004, gamepadUpdate: 0x0c,
+  text: 0x17, scroll: 0x0a, hscroll: 0x55000001, touch: 0x55000002, gamepadArrival: 0x55000004, gamepadUpdate: 0x0c,
 };
 const RUMBLE_DATA = 0x010b;
 
@@ -205,6 +216,16 @@ function keyPacket(down, vk, modifiers) {
   view.setUint16(5, vk, true);
   view.setUint8(7, modifiers);
   return buffer;
+}
+
+/// Text to type, as Moonlight sends a paste: one packet for each character, whatever the layout.
+function* textPackets(text) {
+  for (const character of text) {
+    const bytes = new TextEncoder().encode(character);
+    const { buffer } = packet(INPUT.text, bytes.length);
+    new Uint8Array(buffer).set(bytes, 4);
+    yield buffer;
+  }
 }
 
 function modifiersOf(e) {
@@ -419,6 +440,7 @@ class Player {
       <div class="stream-edge" aria-hidden="true"></div>
       <div class="stream-bar" role="toolbar" aria-label="Stream">
         <span class="stream-title"></span>
+        <button class="btn sm" data-act="keyboard" hidden>Keyboard</button>
         <button class="btn sm" data-act="fullscreen" title="Ctrl+Alt+Shift+X">Full screen</button>
         <button class="btn sm" data-act="touch" hidden></button>
         <button class="btn sm" data-act="pad" aria-pressed="false">Controller</button>
@@ -442,7 +464,21 @@ class Player {
     root.querySelector(".stream-edge").addEventListener("pointerdown", () => root.classList.add("bar-open"));
     this.view.addEventListener("pointerdown", () => root.classList.remove("bar-open"), true);
     root.querySelector(".stream-bar").addEventListener("click", e => {
-      const action = e.target.closest("button")?.dataset.act;
+      const button = e.target.closest("button");
+      const action = button?.dataset.act;
+      if (!action) return;
+      if (this.touch) {
+        // One tap must not end a game by accident.
+        if (action === "stop" && !button.dataset.armed) {
+          button.dataset.armed = "1";
+          button.textContent = "Tap again to stop";
+          setTimeout(() => { delete button.dataset.armed; button.textContent = "Stop session"; }, 3000);
+          return;
+        }
+        if (action === "keyboard") { this.touch.openKeyboard(); return; }
+        // The touch mode and the controller change in place, so the menu stays to show it.
+        if (action !== "touch" && action !== "pad") this.touch.setMenu(false);
+      }
       if (action === "fullscreen") this.toggleFullscreen();
       if (action === "stats") this.statsBox.hidden = !this.statsBox.hidden;
       if (action === "touch") this.setTouchMode(this.touchMode === "trackpad" ? "direct" : "trackpad");
@@ -459,6 +495,30 @@ class Player {
       if (entry) this.sendPadUpdate(entry.slot, flags, lt, rt, axes);
     });
     root.querySelector(".stream-edge").before(this.screenPad.root);
+    if (isTouchDevice()) this.addTouchControls(root);
+  }
+
+  /// The menu button, typing and Back on a phone or tablet.
+  addTouchControls(root) {
+    const bar = root.querySelector(".stream-bar");
+    const ready = () => this.params && !this.refitting;
+    this.touch = new TouchControls(root, bar, {
+      key: (down, code, modifiers) => { if (ready()) this.sendInput(keyPacket(down, code, modifiers)); },
+      text: text => { if (ready()) for (const buffer of textPackets(text)) this.sendInput(buffer); },
+      leave: () => this.close("You disconnected. The session keeps running for a while; join it again from the Play page."),
+      focus: () => { if (!this.closed) this.view.focus({ preventScroll: true }); },
+      hint: text => this.hint(text),
+    });
+    bar.querySelector('[data-act="keyboard"]').hidden = false;
+    // An iPhone has full screen only for its own video player; from the home screen, the app fills
+    // the screen anyway.
+    bar.querySelector('[data-act="fullscreen"]').hidden = !root.requestFullscreen;
+    // Safari stops the audio when another app plays, and starts it again only in a gesture.
+    this.on(root, "pointerdown", () => {
+      if (this.audioContext && this.audioContext.state !== "running") this.audioContext.resume().catch(() => {});
+    });
+    // While typing, a touch on the picture must not close the keyboard.
+    this.on(this.view, "mousedown", e => { if (this.touch.keyboardOpen) e.preventDefault(); });
   }
 
   /// Show or hide the on-screen controller. Shown, it is a gamepad in the first free slot, as a
@@ -467,6 +527,7 @@ class Player {
     const button = this.root.querySelector('[data-act="pad"]');
     if (!show) {
       this.screenPad.hide();
+      this.touch?.padShown(false);
       this.root.classList.remove("pad-on");
       const entry = this.pads.get("screen");
       if (entry) {
@@ -481,6 +542,7 @@ class Player {
     if (slot === null) { this.hint("Four gamepads are connected already. The on-screen controller cannot connect."); return; }
     this.pads.set("screen", { slot, state: "" });
     this.screenPad.show();
+    this.touch?.padShown(true);
     this.root.classList.add("pad-on");
     this.sendArrival(SCREEN_PAD, slot);
     button.setAttribute("aria-pressed", "true");
@@ -526,7 +588,7 @@ class Player {
   /// gesture. `quiet`: no hint when it fails (the automatic attempt when the stream opens).
   async enterFullscreen(quiet) {
     if (!this.root.requestFullscreen) {
-      if (!quiet) this.hint("This browser cannot show the stream in full screen. On an iPhone, you can try to add this page to the home screen and open it from there (not tested).");
+      if (!quiet) this.hint("This browser cannot show the stream in full screen. On an iPhone, add this page to the home screen and open it from there.");
       return;
     }
     try {
@@ -589,12 +651,15 @@ class Player {
   }
 
   /// The stream size: with `fit` ("This screen"), the window's device pixels, which are the
-  /// display's in full screen, made even (H.264 and HEVC 4:2:0 crop in 2-pixel units).
+  /// display's in full screen, made even (H.264 and HEVC 4:2:0 crop in 2-pixel units). On a phone
+  /// or tablet always landscape: games are, and the device may be turned at any time.
   fittedSize() {
     if (!this.options.fit) return { width: this.options.width, height: this.options.height };
     const ratio = window.devicePixelRatio || 1;
     const even = value => Math.max(2, Math.round(value / 2) * 2);
-    return { width: even(window.innerWidth * ratio), height: even(window.innerHeight * ratio) };
+    let width = window.innerWidth, height = window.innerHeight;
+    if (isTouchDevice() && height > width) [width, height] = [height, width];
+    return { width: even(width * ratio), height: even(height * ratio) };
   }
 
   /// Open a WebTransport connection and ask for the stream: launch `applicationId`, or with null
@@ -611,7 +676,9 @@ class Player {
     try {
       token = await this.options.requestToken();
     } catch (e) {
-      if (current()) this.fail(`Pyroshine refused the stream: ${e.message}`);
+      if (!current()) return;
+      if (this.refitting?.lost && e.kind !== "unauthenticated") this.reconnectLater(connection);
+      else this.fail(`Pyroshine refused the stream: ${e.message}`);
       return;
     }
     if (!current()) return;
@@ -632,6 +699,7 @@ class Player {
     } catch (e) {
       try { transport?.close(); } catch { /* Not open. */ }
       if (!current()) return;
+      if (this.refitting?.lost) return this.reconnectLater(connection);
       const message = e.message || String(e);
       if (e.name === "SecurityError" || /Content Security Policy/i.test(message)) {
         return this.fail(`The page cannot connect to ${host}:${token.port} (${message}).`);
@@ -641,8 +709,8 @@ class Player {
     if (!current()) { try { transport.close(); } catch { /* Closed already. */ } return; }
     this.transport = transport;
     transport.closed
-      .then(() => { if (current()) this.close("The connection closed."); })
-      .catch(() => { if (current()) this.close("The connection was lost."); });
+      .then(() => { if (current()) this.lost(connection, "The connection closed."); })
+      .catch(() => { if (current()) this.lost(connection, "The connection was lost."); });
 
     const control = await transport.createBidirectionalStream();
     connection.writer = control.writable.getWriter();
@@ -679,6 +747,63 @@ class Player {
     try { connection?.transport?.close(); } catch { /* Closed already. */ }
   }
 
+  /// The connection ended without a word from the host. On a phone or tablet that is ordinary (the
+  /// screen was locked, or another app was open), and the session still runs: take it up again.
+  lost(connection, message) {
+    if (this.refitting?.lost) this.reconnectLater(connection);
+    else if (this.touch && this.params) this.reconnect();
+    else this.close(message);
+  }
+
+  /// Resume the session on a new connection, as `fit` does, at the same size.
+  reconnect() {
+    if (this.closed) return;
+    this.releaseAll();
+    this.disconnect();
+    this.refitting = { size: { width: this.streamWidth, height: this.streamHeight }, until: null, lost: true };
+    this.awaitingFrame = true;
+    this.setStatus("Reconnecting…");
+    this.tryReconnect();
+  }
+
+  /// Wait for the page to be visible: a hidden page can neither connect nor show the stream.
+  tryReconnect() {
+    const refit = this.refitting;
+    if (this.closed || !refit?.lost || document.hidden) return;
+    refit.until ??= performance.now() + RECONNECT_TIMEOUT_MS;
+    this.connect(null, refit.size).catch(() => { if (this.refitting === refit) this.reconnectLater(this.connection); });
+  }
+
+  /// This attempt failed: ask again, until the time is up.
+  reconnectLater(connection) {
+    const refit = this.refitting;
+    if (this.closed || this.connection !== connection) return;
+    this.disconnect();
+    if (refit.until !== null && performance.now() > refit.until) {
+      this.fail(refit.message ?? "The connection to the PC was lost. The session keeps running for a while; join it again from the Play page.");
+      return;
+    }
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => { if (this.refitting === refit) this.tryReconnect(); }, RECONNECT_RETRY_MS);
+  }
+
+  /// The page is visible again after a time in the background.
+  onReturn(away) {
+    if (this.closed || !this.touch) return;
+    this.audioContext?.resume?.().catch(() => {});
+    if (this.refitting?.lost) {
+      this.refitting.until = null;
+      if (!this.connection) { clearTimeout(this.reconnectTimer); this.tryReconnect(); }
+      return;
+    }
+    if (away < AWAY_MS || !this.params || this.refitting) return;
+    const connection = this.connection, since = performance.now();
+    this.ping();
+    this.returnTimer = setTimeout(() => {
+      if (this.connection === connection && !this.refitting && !(this.lastPong > since) && !document.hidden) this.reconnect();
+    }, AWAY_ANSWER_MS);
+  }
+
   scheduleFit() {
     clearTimeout(this.fitTimer);
     this.fitTimer = setTimeout(() => this.fit(), FIT_SETTLE_MS);
@@ -705,6 +830,7 @@ class Player {
   /// connection or changes the stream: ask again for a while.
   refitRefused(message) {
     const refit = this.refitting;
+    if (refit.lost) { refit.message = message; this.reconnectLater(this.connection); return; }
     this.disconnect();
     if (performance.now() > refit.until) {
       this.fail(`The stream could not change to ${refit.size.width}×${refit.size.height}: ${message} Resume it from the Play page.`);
@@ -749,12 +875,13 @@ class Player {
       ];
       this.pollGamepads();
       if (this.options.controller) this.setScreenPad(true);
+      this.touch?.introduce();
       this.setStatus("Waiting for the first frame…");
     }
     this.refitting = null;
     this.awaitingFrame = true;
     this.send(CLIENT.start);
-    this.view.focus();
+    if (!this.touch?.keyboardOpen) this.view.focus();
     // A full screen change while it started, or a window that settled after the size was taken.
     if (this.fitPending || (first && this.options.fit)) {
       this.fitPending = false;
@@ -828,7 +955,8 @@ class Player {
     else if (kind === SERVER.ended) this.close(text());
     else if (kind === SERVER.pong) {
       const sent = new DataView(payload.buffer, payload.byteOffset).getFloat64(0, true);
-      this.stats.rtt = performance.now() - sent;
+      this.lastPong = performance.now();
+      this.stats.rtt = this.lastPong - sent;
     } else if (kind === SERVER.feedback) this.onFeedback(payload);
     else if (kind === SERVER.microphone) {
       if (payload[0] === 1) this.startMicrophone(new TextDecoder().decode(payload.subarray(1)));
@@ -1244,8 +1372,12 @@ class Player {
     this.on(document, "keyup", e => this.onKey(e, false), true);
     this.on(window, "blur", () => this.releaseAll());
     this.on(document, "visibilitychange", () => {
-      if (document.hidden) this.releaseAll();
-      else { this.keepAwake(); this.renderer?.play(); }
+      if (document.hidden) { this.hiddenAt = performance.now(); this.releaseAll(); }
+      else {
+        this.keepAwake();
+        this.renderer?.play();
+        this.onReturn(performance.now() - (this.hiddenAt ?? performance.now()));
+      }
     });
 
     this.on(element, "pointerdown", e => this.onPointer(e, "down"));
@@ -1260,6 +1392,7 @@ class Player {
   }
 
   onKey(e, down) {
+    if (this.touch?.ownsKey(e, down)) return;
     // Stream shortcuts, as in Moonlight.
     if (down && e.ctrlKey && e.altKey && e.shiftKey) {
       if (e.code === "KeyQ") { e.preventDefault(); this.close("You disconnected."); return; }
@@ -1285,6 +1418,7 @@ class Player {
     this.held.clear();
     this.releaseButtons();
     this.screenPad?.release();
+    this.touch?.releaseModifiers();
     this.stopVibration();
   }
 
@@ -1635,6 +1769,8 @@ class Player {
     for (const [target, type, handler, options] of this.listeners) target.removeEventListener(type, handler, options);
     for (const timer of this.timers || []) clearInterval(timer);
     clearTimeout(this.fitTimer);
+    clearTimeout(this.reconnectTimer);
+    clearTimeout(this.returnTimer);
     this.disconnect();
     try { this.decoder?.close(); } catch { /* Closed already. */ }
     try { this.renderer?.close(); } catch { /* Closed already. */ }
@@ -1646,6 +1782,7 @@ class Player {
     this.wakeLock?.release().catch(() => {});
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     try { screen.orientation?.unlock?.(); } catch { /* Not locked. */ }
+    this.touch?.close();
     this.root?.remove();
     document.documentElement.classList.remove("streaming");
     this.options.onClose?.(message, failed);
