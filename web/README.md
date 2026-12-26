@@ -114,8 +114,10 @@ desktop environment and client used.
    within seconds with the current state. Log out and in: the icon follows the
    session. On a host without a desktop, no tray process starts.
 7. **Browsers.** Repeat 1–5 briefly in Firefox and a Chromium-based browser, and
-   check the layout on a phone-sized window (navigation drawer, no sideways
-   scrolling).
+   check the layout on a phone-sized window (navigation at the bottom, no sideways
+   scrolling). On a real phone, add the page to the home screen, stream, and try
+   the **⋯** menu, typing, the on-screen controller, Back, and locking the phone
+   for a minute.
 8. **Applications.** With a Steam scanner, install or uninstall a small game:
    within about 15 seconds it appears in or leaves **Applications** and the
    client's list. Hide a game; restart: it stays hidden with the same ID.

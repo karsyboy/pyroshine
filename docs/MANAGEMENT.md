@@ -24,7 +24,8 @@ The page has six sections in its menu: **Home** (the stream and the host at a
 glance), **Play**, **Clients**, **Applications**, **Settings** (with
 **Updates** and **Maintenance** tabs) and **Logs** (with **Diagnostics** and
 **Session history** tabs). It follows the device's light or dark appearance;
-the button at the top chooses one.
+the button at the top chooses one. On a phone or tablet the menu is a bar at the
+bottom, and you can [add the page to the home screen](#add-it-to-a-phones-home-screen).
 
 ## Sign in
 
@@ -99,6 +100,19 @@ certificate, which browsers warn about until you accept it; set `certificate`
 and `private_key` to use one your devices trust. Allow TCP 47990 (and UDP
 47990 to [play in the browser](#play-in-the-browser)) only from your trusted
 network, and never forward them from the internet.
+
+### Add it to a phone's home screen
+
+Open the page on the phone or tablet as above, then:
+
+- **iPhone and iPad (Safari):** **Share → Add to Home Screen**.
+- **Android (Chrome):** menu **⋮ → Add to home screen** or **Install app**.
+
+It gets Pyroshine's icon and opens without the browser's address bar. Android
+does this only when the phone trusts the page's certificate; with the
+self-signed one the icon opens the page in the browser, where a stream can still
+use the full screen. If you added the page before an update of its icon, remove
+it from the home screen and add it again.
 
 ## Pair a client
 
@@ -218,7 +232,7 @@ installing a client: video, audio, keyboard, mouse, touch, gamepads, an
 on-screen controller and the microphone.
 
 **Browser requirements.** A recent Chrome, Edge or Firefox with WebTransport
-and WebCodecs. The page must be open as `localhost`/`127.0.0.1` (directly or
+and WebCodecs. Safari on iOS 26.4 or later has them too, but is not tested. The page must be open as `localhost`/`127.0.0.1` (directly or
 through an SSH tunnel) or over HTTPS. The codec is one that both the browser
 decodes and this GPU encodes: HEVC or H.264. AV1 is not offered yet, because
 Chromium refuses its key frames.
@@ -270,6 +284,24 @@ display on the host changes size with it.
 | Ctrl+Alt+Shift+Q | Disconnect |
 | Ctrl+Alt+Shift+Z | Release the mouse |
 | Ctrl+Alt+Shift+X | Toggle full screen |
+
+**On a phone or tablet.** The **⋯** button at the top of the stream opens a menu
+with everything in the stream bar, and:
+
+| Control | What it does |
+| --- | --- |
+| **Keyboard** | Opens the device's keyboard, with a row of the keys it lacks (Esc, Tab, Ctrl, Alt, arrows, F1 to F12; swipe for more). Ctrl, Alt, Shift and Win stay down for the next key. **Done** closes it. |
+| **Touch: trackpad** / **Touch: direct** | Moves the mouse like a touchpad (tap to click, two fingers to right-click or scroll), or sends touches where they are on the picture. |
+| **Controller** | Shows a gamepad on the screen, with sliders for its size and how visible it is. |
+| **Stop session** | Ends the game after a second tap. |
+
+The system's Back opens this menu, and Back again leaves the stream while the
+session keeps running. After you lock the device or use another app, the stream
+connects again when you return, as long as the session still runs. With **This
+screen**, the stream is always in landscape: turn the device for the full
+picture. Typing assumes that the PC uses a US keyboard layout; characters
+outside it, such as accents, reach only applications that accept Ctrl+Shift+U
+codes.
 
 **Sessions.** The browser is a client like Moonlight. A Nightjar or Moonlight
 client that resumes the session takes it over, and **Resume here** continues

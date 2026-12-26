@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Component, useState, type ReactNode } from "react";
 import Alert from "@mui/material/Alert";
 import Badge from "@mui/material/Badge";
 import Box from "@mui/material/Box";
@@ -6,8 +6,6 @@ import Button from "@mui/material/Button";
 import ButtonBase from "@mui/material/ButtonBase";
 import CircularProgress from "@mui/material/CircularProgress";
 import Divider from "@mui/material/Divider";
-import Drawer from "@mui/material/Drawer";
-import IconButton from "@mui/material/IconButton";
 import ListItemText from "@mui/material/ListItemText";
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
@@ -17,7 +15,12 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useColorScheme, useTheme } from "@mui/material/styles";
-import MenuIcon from "@mui/icons-material/Menu";
+import AppsIcon from "@mui/icons-material/Apps";
+import ArticleOutlined from "@mui/icons-material/ArticleOutlined";
+import DevicesOther from "@mui/icons-material/DevicesOther";
+import HomeOutlined from "@mui/icons-material/HomeOutlined";
+import SettingsOutlined from "@mui/icons-material/SettingsOutlined";
+import SportsEsportsOutlined from "@mui/icons-material/SportsEsportsOutlined";
 import NotificationsNone from "@mui/icons-material/NotificationsNone";
 import { useAuth } from "./state/auth";
 import { useDaemon, useNow } from "./state/daemon";
@@ -35,13 +38,13 @@ import { phaseLabels, phaseColors } from "./components/common";
 import { DISPLAY_FONT, MONO_FONT, NIGHT, PIXEL_CORNERS, PIXEL_CORNERS_SMALL, insetRing } from "./theme";
 import { relative, uptime } from "./util/format";
 
-const destinations: { page: Page; label: string }[] = [
-  { page: "dashboard", label: "Home" },
-  { page: "play", label: "Play" },
-  { page: "clients", label: "Clients" },
-  { page: "library", label: "Applications" },
-  { page: "settings", label: "Settings" },
-  { page: "logs", label: "Logs" },
+const destinations: { page: Page; label: string; short?: string; icon: typeof HomeOutlined }[] = [
+  { page: "dashboard", label: "Home", icon: HomeOutlined },
+  { page: "play", label: "Play", icon: SportsEsportsOutlined },
+  { page: "clients", label: "Clients", icon: DevicesOther },
+  { page: "library", label: "Applications", short: "Apps", icon: AppsIcon },
+  { page: "settings", label: "Settings", icon: SettingsOutlined },
+  { page: "logs", label: "Logs", icon: ArticleOutlined },
 ];
 
 const titles = Object.fromEntries(destinations.map(({ page, label }) => [page, label])) as Record<Page, string>;
@@ -54,7 +57,7 @@ interface NavigationProps {
 
 /// The page list, Moonshine style: a pixel dot by each name, a four-point star on the open page
 /// (like the stars in the banner) and a count where something waits.
-function Navigation({ page, navigate, badges, onNavigate }: NavigationProps & { onNavigate?: () => void }) {
+function Navigation({ page, navigate, badges }: NavigationProps) {
   const daemon = useDaemon();
   const now = useNow(60_000);
   return (
@@ -65,10 +68,7 @@ function Navigation({ page, navigate, badges, onNavigate }: NavigationProps & { 
         return (
           <ButtonBase
             key={target}
-            onClick={() => {
-              onNavigate?.();
-              navigate(target);
-            }}
+            onClick={() => navigate(target)}
             aria-current={selected ? "page" : undefined}
             sx={(theme) => ({
               position: "relative",
@@ -136,6 +136,86 @@ function Navigation({ page, navigate, badges, onNavigate }: NavigationProps & { 
   );
 }
 
+/// The page list on phones and tablets: a bar at the bottom, in reach of the thumb. It stays below
+/// the stream (z-index 100).
+function BottomNavigation({ page, navigate, badges }: NavigationProps) {
+  return (
+    <Box
+      component="nav"
+      aria-label="Pyroshine"
+      sx={{
+        position: "fixed",
+        left: 0,
+        right: 0,
+        bottom: 0,
+        zIndex: 50,
+        display: "flex",
+        height: "var(--bottom-nav)",
+        pb: "env(safe-area-inset-bottom)",
+        pl: "env(safe-area-inset-left)",
+        pr: "env(safe-area-inset-right)",
+        bgcolor: "background.paper",
+        borderTop: 1,
+        borderColor: "divider",
+      }}
+    >
+      {destinations.map(({ page: target, label, short, icon: Icon }) => {
+        const selected = target === page;
+        return (
+          <ButtonBase
+            key={target}
+            onClick={() => {
+              if (selected) window.scrollTo({ top: 0, behavior: "smooth" });
+              else navigate(target);
+            }}
+            aria-label={label}
+            aria-current={selected ? "page" : undefined}
+            sx={(theme) => ({
+              flex: "1 1 0",
+              minWidth: 0,
+              flexDirection: "column",
+              gap: 0.25,
+              fontSize: 11,
+              fontWeight: selected ? 600 : 500,
+              color: selected ? "primary.main" : "text.secondary",
+              "&.Mui-focusVisible": { boxShadow: insetRing(theme.vars!.palette.primary.main) },
+            })}
+          >
+            <Badge color="primary" badgeContent={badges[target] ?? 0} max={9}>
+              <Icon sx={{ fontSize: 24 }} />
+            </Badge>
+            {short ?? label}
+          </ButtonBase>
+        );
+      })}
+    </Box>
+  );
+}
+
+/// A page that fails shows this instead of taking the whole app down: from the home screen there may
+/// be no browser button to reload it.
+class PageBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  override state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  override render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <Alert
+        severity="error"
+        action={
+          <Button color="inherit" size="small" onClick={() => window.location.reload()}>
+            Reload
+          </Button>
+        }
+      >
+        This page stopped working: {this.state.error.message || "unknown error"}. Reload it, or open another page.
+      </Alert>
+    );
+  }
+}
+
 /// Auto, light or dark, like Moonshine's header toggle.
 function SchemeToggle() {
   const { mode, setMode } = useColorScheme();
@@ -161,8 +241,8 @@ const star = (color: string) =>
 
 /** The masthead sits on the night banner in both schemes, so its tools use fixed colors. */
 const headerButton = {
-  height: 34,
-  minWidth: 34,
+  height: { xs: 44, md: 34 },
+  minWidth: { xs: 44, md: 34 },
   px: 1.25,
   clipPath: PIXEL_CORNERS,
   fontFamily: DISPLAY_FONT,
@@ -224,21 +304,16 @@ function Notifications({ navigate }: { navigate: (to: string) => void }) {
 }
 
 /// The banner's text: the wordmark, the server's name and its state.
-function Masthead({ compact, onMenu, navigate }: { compact: boolean; onMenu?: () => void; navigate: (to: string) => void }) {
+function Masthead({ compact, navigate }: { compact: boolean; navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const phase = daemon.session?.phase ?? "idle";
   return (
     <>
-      <Stack direction="row" sx={{ position: "absolute", top: compact ? 12 : 16, right: 16, gap: 1 }}>
+      <Stack direction="row" sx={{ position: "absolute", top: compact ? "calc(12px + env(safe-area-inset-top))" : 16, right: "max(16px, env(safe-area-inset-right))", gap: 1 }}>
         <SchemeToggle />
         <Notifications navigate={navigate} />
       </Stack>
-      <Stack direction="row" sx={{ position: "absolute", left: { xs: 12, md: 28 }, bottom: compact ? 14 : 30, alignItems: "flex-end", gap: 1 }}>
-        {onMenu && (
-          <IconButton aria-label="Open navigation" onClick={onMenu} sx={{ ...headerButton, px: 0, mb: 0.5 }}>
-            <MenuIcon />
-          </IconButton>
-        )}
+      <Stack direction="row" sx={{ position: "absolute", left: { xs: "max(16px, env(safe-area-inset-left))", md: 28 }, bottom: compact ? 14 : 30, alignItems: "flex-end", gap: 1 }}>
         <Box>
           <Typography
             component="div"
@@ -314,7 +389,6 @@ export function App() {
   const daemon = useDaemon();
   const theme = useTheme();
   const wide = useMediaQuery(theme.breakpoints.up("md"));
-  const [drawer, setDrawer] = useState(false);
 
   if (!auth.state?.authenticated) return <SignInPage />;
 
@@ -329,18 +403,22 @@ export function App() {
 
   return (
     <>
-    <Box sx={{ minHeight: "100vh", bgcolor: "background.default" }}>
+    <Box
+      sx={{
+        minHeight: "100dvh",
+        bgcolor: "background.default",
+        // The height of the navigation at the bottom, which fixed elements keep clear of.
+        "--bottom-nav": wide ? "0px" : "calc(60px + env(safe-area-inset-bottom))",
+        pb: "var(--bottom-nav)",
+      }}
+    >
       <Banner live={live} compact={!wide}>
-        <Masthead compact={!wide} navigate={navigate} onMenu={wide ? undefined : () => setDrawer(true)} />
+        <Masthead compact={!wide} navigate={navigate} />
       </Banner>
       {!wide && (
-        <Drawer open={drawer} onClose={() => setDrawer(false)}>
-          <Box sx={{ width: 260, p: 2 }}>
-            <Navigation page={route.page} navigate={navigate} badges={badges} onNavigate={() => setDrawer(false)} />
-          </Box>
-        </Drawer>
+        <BottomNavigation page={route.page} navigate={navigate} badges={badges} />
       )}
-      <Box sx={{ display: "flex", gap: 4, maxWidth: 1480, mx: "auto", px: { xs: 2, md: 4 }, py: { xs: 2, md: 3 } }}>
+      <Box sx={{ display: "flex", gap: 4, maxWidth: 1480, mx: "auto", pl: { xs: "max(16px, env(safe-area-inset-left))", md: 4 }, pr: { xs: "max(16px, env(safe-area-inset-right))", md: 4 }, py: { xs: 2, md: 3 } }}>
         {wide && (
           <Box sx={{ width: 220, flexShrink: 0 }}>
             <Box sx={{ position: "sticky", top: 24 }}>
@@ -374,10 +452,12 @@ export function App() {
                 : `This page is version ${__APP_VERSION__} but the server is now ${daemon.server?.version}. Reload the page.`}
             </Alert>
           )}
-          <Content page={route.page} params={route.params} navigate={navigate} />
+          <PageBoundary key={route.page}>
+            <Content page={route.page} params={route.params} navigate={navigate} />
+          </PageBoundary>
         </Box>
       </Box>
-      <Stack sx={{ position: "fixed", bottom: 16, left: 16, right: { xs: 16, md: "auto" }, gap: 1, zIndex: 1400 }}>
+      <Stack sx={{ position: "fixed", bottom: "calc(16px + var(--bottom-nav))", left: 16, right: { xs: 16, md: "auto" }, gap: 1, zIndex: 1400 }}>
         {daemon.notices.map((notice) => (
           <Snackbar key={notice.id} open autoHideDuration={7000} onClose={() => daemon.dismiss(notice.id)} sx={{ position: "static" }}>
             <Alert severity={notice.severity} variant="filled" onClose={() => daemon.dismiss(notice.id)} sx={{ minWidth: { md: 320 }, width: "100%" }}>
