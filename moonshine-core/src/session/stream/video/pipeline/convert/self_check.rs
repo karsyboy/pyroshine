@@ -93,14 +93,34 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 	let pixels: Vec<u8> = (0..frame.1)
 		.flat_map(|y| (0..frame.0).flat_map(move |x| self_check_pixel(x, y)))
 		.collect();
-	let source = SelfCheckSource::new(&mut converter, frame, &pixels)?;
+	let source = SelfCheckSource::new(context, frame, &pixels)?;
+	let checked = check_conversion(&mut converter, &source, frame, extent);
+	if converter.stalled {
+		// The GPU may still use it (see `InputConverter::stalled`).
+		std::mem::forget(source);
+	}
+	checked
+}
+
+/// Convert `source` with every chroma position of the converter's format and
+/// compare each output with the reference.
+fn check_conversion(
+	converter: &mut InputConverter,
+	source: &SelfCheckSource,
+	frame: (u32, u32),
+	extent: (u32, u32),
+) -> Result<(), String> {
+	source
+		.upload(converter, frame)
+		.map_err(|error| format!("self-check {error}"))?;
+	let format = converter.layout().format;
 	let rgb = |x: u32, y: u32| {
 		let [r, g, b, _] = self_check_pixel(x, y);
 		[r, g, b].map(|c| f32::from(c) / 255.0)
 	};
 	// The encoder selects the chroma position by codec after creation;
 	// verify every position this format can use.
-	let sitings: &[ChromaSiting] = if subsampled {
+	let sitings: &[ChromaSiting] = if format.subsampled() {
 		&[ChromaSiting::Center, ChromaSiting::Left]
 	} else {
 		&[ChromaSiting::Center]
@@ -140,7 +160,8 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 }
 
 /// The self-check's source image (RGBA8, GENERAL layout) and view, freed on
-/// drop. Uploaded through the converter's own queue and command buffer.
+/// drop. Uploaded through the converter's own queue and command buffer, which
+/// must have finished with it before that.
 struct SelfCheckSource {
 	context: VideoContext,
 	image: vk::Image,
@@ -151,9 +172,9 @@ struct SelfCheckSource {
 }
 
 impl SelfCheckSource {
-	fn new(converter: &mut InputConverter, extent: (u32, u32), pixels: &[u8]) -> Result<Self, String> {
+	fn new(context: &VideoContext, extent: (u32, u32), pixels: &[u8]) -> Result<Self, String> {
 		let mut source = Self {
-			context: converter.context.clone(),
+			context: context.clone(),
 			image: vk::Image::null(),
 			memory: vk::DeviceMemory::null(),
 			view: vk::ImageView::null(),
@@ -162,7 +183,6 @@ impl SelfCheckSource {
 		};
 		source
 			.create(extent, pixels)
-			.and_then(|()| source.upload(converter, extent))
 			.map_err(|error| format!("self-check {error}"))?;
 		Ok(source)
 	}
@@ -263,8 +283,21 @@ impl SelfCheckSource {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	static SOURCES_DESTROYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Self-check sources this thread freed so far.
+#[cfg(test)]
+pub(in crate::session::stream::video::pipeline) fn self_check_sources_destroyed() -> usize {
+	SOURCES_DESTROYED.get()
+}
+
 impl Drop for SelfCheckSource {
 	fn drop(&mut self) {
+		#[cfg(test)]
+		SOURCES_DESTROYED.set(SOURCES_DESTROYED.get() + 1);
 		let device = self.context.device();
 		// SAFETY: every submission that used these objects was waited for (or
 		// its queue idled) before the converter returned. Destroying the null

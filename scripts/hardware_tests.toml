@@ -351,3 +351,15 @@ env = { MOONSHINE_TEST_GPU = "1" }
 name = "session::stream::video::pipeline::convert::tests::nvenc_loss_recovery_decodes_on_gpu"
 requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::stall_tests::a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 120
+
+[[test]]
+name = "session::stream::video::pipeline::stall_tests::a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60

@@ -1,0 +1,334 @@
+//! A GPU that stops in the middle of a conversion, on real hardware: nothing
+//! the pending work uses is freed, and the stream still ends with its cause.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use ash::vk::{self, TaggedStructure};
+use pixelforge::VideoContext;
+use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
+
+use super::convert::ConvertFormat;
+use super::dmabuf::imports_destroyed;
+use super::*;
+use crate::session::capture::admission::{CaptureSender, capture_channel};
+use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, FrameOverlay, OverlayContent};
+use crate::session::failure::StopCause;
+use crate::session::ids::AuthorizationGeneration;
+use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat};
+
+const SIZE: (u32, u32) = (1280, 720);
+
+fn context() -> VideoContext {
+	assert!(
+		std::env::var_os("MOONSHINE_TEST_GPU").is_some(),
+		"set MOONSHINE_TEST_GPU=1"
+	);
+	crate::gpu::capture_context(&render_node()).expect("a verified capture/encode GPU")
+}
+
+fn render_node() -> std::fs::File {
+	let path = std::env::var("MOONSHINE_TEST_RENDER_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+	std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
+}
+
+/// Work submitted to the conversion queues that waits for the host, so that
+/// everything submitted after it stays pending like on a GPU that stopped.
+struct Stall {
+	context: VideoContext,
+	gate: vk::Semaphore,
+}
+
+impl Stall {
+	fn begin(context: &VideoContext) -> Self {
+		let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+		let info = vk::SemaphoreCreateInfo::default().push(&mut kind);
+		// SAFETY: a test-owned semaphore on a live device, destroyed in `end`.
+		let gate = unsafe { context.device().create_semaphore(&info, None) }.unwrap();
+		let mut queues = vec![context.compute_queue(), context.graphics_queue()];
+		queues.dedup();
+		for queue in queues {
+			let (gates, values) = ([gate], [1]);
+			let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+			let submit = vk::SubmitInfo::default()
+				.wait_semaphores(&gates)
+				.wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+				.push(&mut timeline);
+			// SAFETY: a queue and semaphore of this context.
+			unsafe { context.submit(queue, &[submit], vk::Fence::null()) }.unwrap();
+		}
+		Self {
+			context: context.clone(),
+			gate,
+		}
+	}
+
+	/// Let the GPU finish everything that waited.
+	fn end(self) {
+		let device = self.context.device();
+		// SAFETY: the test's own semaphore; all queues are locked for the idle wait.
+		unsafe {
+			device
+				.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(self.gate).value(1))
+				.unwrap();
+			let _queues = self.context.lock_all_queues();
+			device.device_wait_idle().unwrap();
+			device.destroy_semaphore(self.gate, None);
+		}
+	}
+}
+
+fn dmabuf(size: (u32, u32)) -> Dmabuf {
+	let mut allocator = GbmAllocator::new(GbmDevice::new(render_node()).unwrap(), GbmBufferFlags::RENDERING);
+	let buffer = allocator
+		.create_buffer(size.0, size.1, Fourcc::Xrgb8888, &[Modifier::Linear])
+		.unwrap();
+	AsDmabuf::export(&buffer).unwrap()
+}
+
+/// What an ended encoding thread reports.
+struct Ended {
+	cause: Option<StopCause>,
+	/// DMA-BUF imports the thread freed.
+	freed: usize,
+}
+
+/// A stream's encoding thread fed by the test instead of a compositor.
+struct Stream {
+	frames: CaptureSender,
+	ended: std::sync::mpsc::Receiver<Ended>,
+	stop: ShutdownManager<SessionShutdownReason>,
+	_keep: Box<dyn std::any::Any>,
+}
+
+impl Stream {
+	fn start(context: &VideoContext, encoder: EncoderPreference) -> Self {
+		let generation = AuthorizationGeneration::new(1);
+		let (frames, receiver) = capture_channel();
+		frames.set_context(context.clone());
+		let (keys_tx, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
+		let peer = std::net::Ipv4Addr::LOCALHOST.into();
+		let (authorization_tx, authorization_rx) =
+			watch::channel(crate::session::authorization::StreamAuthorization::new(generation, peer).unwrap());
+		let (idr_tx, idr) = broadcast::channel(1);
+		let (reference_tx, references) = broadcast::channel(4);
+		let (reset_tx, reset) = std::sync::mpsc::channel();
+		let (reconfigure_tx, reconfigure) = std::sync::mpsc::channel();
+		let (rate_tx, rate) = crate::session::stream::video::rate::channel(generation);
+		let (packets, mut sent) = mpsc::channel(128);
+		let runtime = tokio::runtime::Handle::current();
+		// The network: every packet, and the credit it holds, is done at once.
+		runtime.spawn(async move { while sent.recv().await.is_some() {} });
+		let stop = ShutdownManager::new();
+		let stop_cause = StopCauseSlot::default();
+		let mut io = PipelineIo {
+			runtime,
+			frames: receiver,
+			commands: EncoderCommands {
+				idr,
+				idr_tx,
+				references,
+				reset,
+				reconfigure,
+				rate,
+				fec_feedback: watch::channel(Default::default()).1,
+				loss_reports: watch::channel(Default::default()).1,
+			},
+			packets,
+			hdr_metadata: watch::channel(HdrModeState::new(false)).0,
+			stats: broadcast::channel(4).0,
+			telemetry: Default::default(),
+			audio_repeats: Default::default(),
+			stop: stop.clone(),
+		};
+		let mut inner = VideoPipelineInner {
+			capture_context: context.clone(),
+			config: VideoStreamConfig {
+				encoder,
+				..Default::default()
+			},
+			encoder_table: EncoderTable::default(),
+			capture_sdr_only: true,
+			context: VideoStreamContext {
+				width: SIZE.0,
+				height: SIZE.1,
+				fps: 60,
+				bitrate: 10_000_000,
+				packet_size: 1024,
+				max_reference_frames: 1,
+				format: NegotiatedVideoFormat::sdr(
+					VideoCodec::Hevc,
+					ChromaFormat::Yuv420,
+					BitDepth::Eight,
+					ColorRange::Limited,
+				),
+				..Default::default()
+			},
+			keys_rx,
+			demand: DemandTracker::new(MediaDemand::new()),
+			fec_pool: None,
+			stop_cause: stop_cause.clone(),
+			authorization_rx,
+			handover: Handover::default(),
+			jumbo: Default::default(),
+		};
+		let (ended_tx, ended) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			inner.run_epochs(&mut io);
+			let _ = ended_tx.send(Ended {
+				cause: stop_cause.get(),
+				freed: imports_destroyed(),
+			});
+		});
+		Self {
+			frames,
+			ended,
+			stop,
+			_keep: Box::new((
+				keys_tx,
+				authorization_tx,
+				reference_tx,
+				reset_tx,
+				reconfigure_tx,
+				rate_tx,
+			)),
+		}
+	}
+
+	/// Hand over a capture with an overlay; returns its `consumed` flag.
+	fn send(&self) -> Arc<AtomicBool> {
+		let consumed = Arc::new(AtomicBool::new(false));
+		let mut frame = ExportedFrame::from_dmabuf(&dmabuf(SIZE), 0, consumed.clone(), FrameColorSpace::Srgb, None);
+		frame.overlays[0] = Some(FrameOverlay {
+			content: OverlayContent::Dmabuf {
+				dmabuf: dmabuf((64, 64)),
+				opaque: true,
+			},
+			x: 8,
+			y: 8,
+			opacity: 1.0,
+		});
+		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
+		self.frames.try_send(frame, credit).unwrap();
+		consumed
+	}
+}
+
+fn until<T>(limit: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+	let started = Instant::now();
+	loop {
+		match poll() {
+			None if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(1)),
+			result => return result,
+		}
+	}
+}
+
+fn read(consumed: &AtomicBool) -> bool {
+	until(Duration::from_secs(4), || {
+		consumed.load(Ordering::Acquire).then_some(())
+	})
+	.is_some()
+}
+
+/// The conversion never finishes: the imported frame, its overlay and the
+/// encoder's input stay alive, the compositor keeps its buffer reserved, the
+/// stream ends with the cause, and the next session streams on a new device.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core stalled_conversion_keeps -- --ignored --nocapture`,
+/// with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` for Vulkan's own check.
+#[test]
+#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
+fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
+	let runtime = tokio::runtime::Runtime::new().unwrap();
+	let _runtime = runtime.enter();
+	let mut streamed = 0;
+	for encoder in [
+		EncoderPreference::Vulkan,
+		EncoderPreference::Vaapi,
+		EncoderPreference::Nvenc,
+	] {
+		let context = context();
+		let probed = match encoder {
+			EncoderPreference::Vaapi => vaapi::probe(&context, VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight),
+			EncoderPreference::Nvenc => nvenc::probe(&context, VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight),
+			_ => crate::healthcheck::probe_vulkan_capabilities(
+				&context,
+				pixelforge::Codec::H265,
+				ChromaFormat::Yuv420,
+				BitDepth::Eight,
+			),
+		};
+		if let Err(reason) = probed {
+			eprintln!("{encoder:?}: skipped ({reason})");
+			continue;
+		}
+		streamed += 1;
+		let stream = Stream::start(&context, encoder);
+		assert!(read(&stream.send()), "{encoder:?}: a frame is converted");
+		assert!(read(&stream.send()), "{encoder:?}: a second frame is converted");
+
+		let stall = Stall::begin(&context);
+		let started = Instant::now();
+		let consumed = stream.send();
+		// Past the converter's bound, with time for the teardown.
+		let ended = stream.ended.recv_timeout(Duration::from_secs(12));
+		let elapsed = started.elapsed();
+		// What the GPU still had to do needs everything it was submitted with.
+		stall.end();
+		let ended = ended.unwrap_or_else(|_| panic!("{encoder:?}: the stream did not end while the GPU was stopped"));
+		eprintln!("{encoder:?}: ended after {elapsed:?}, {} imports freed", ended.freed);
+		assert_eq!(
+			ended.freed, 4,
+			"{encoder:?}: only the finished frames' imports are freed"
+		);
+		assert!(
+			!consumed.load(Ordering::Acquire),
+			"{encoder:?}: the GPU may still read the capture"
+		);
+		let cause = ended.cause.expect("the stream names its cause").detail;
+		assert!(cause.contains("did not finish within 5 s"), "{encoder:?}: {cause}");
+		drop((stream, context));
+
+		let next = Stream::start(&self::context(), encoder);
+		assert!(read(&next.send()), "{encoder:?}: a new session converts");
+		let _ = next.stop.trigger_shutdown(SessionShutdownReason::VideoEncoderStopped);
+		let ended = next.ended.recv_timeout(Duration::from_secs(12)).expect("a clean end");
+		assert_eq!((ended.freed, ended.cause.is_none()), (2, true));
+	}
+	assert!(streamed > 0, "no HEVC encoder on this GPU");
+}
+
+/// The same for the converter's self-check, whose source image is its own.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core stalled_self_check -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
+fn a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu() {
+	for queue in [ConversionQueueMode::Graphics, ConversionQueueMode::Auto] {
+		let context = context();
+		let stall = Stall::begin(&context);
+		let (result_tx, result) = std::sync::mpsc::channel();
+		let checked = context.clone();
+		std::thread::spawn(move || {
+			let failure = convert::self_check(&checked, queue, ConvertFormat::Nv12).err();
+			drop(checked);
+			let _ = result_tx.send((failure, convert::self_check_sources_destroyed()));
+		});
+		let result = result.recv_timeout(Duration::from_secs(12));
+		stall.end();
+		let (failure, freed) =
+			result.unwrap_or_else(|_| panic!("{queue:?}: the self-check did not return while the GPU was stopped"));
+		let failure = failure.expect("a stalled GPU fails the self-check").to_string();
+		assert!(
+			failure.contains("has not completed in the specified time"),
+			"{queue:?}: {failure}"
+		);
+		assert_eq!(freed, 0, "{queue:?}: the GPU may still use the source");
+		// A working GPU frees it.
+		let before = convert::self_check_sources_destroyed();
+		convert::self_check(&self::context(), queue, ConvertFormat::Nv12).unwrap();
+		assert_eq!(convert::self_check_sources_destroyed(), before + 1);
+	}
+}

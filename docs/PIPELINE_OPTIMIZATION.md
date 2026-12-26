@@ -290,7 +290,11 @@ DMA-BUF and
 transient imports immediately, keeping source buffer hold time unchanged. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work
-because its submission is still pending. VA-API and NVENC continue to wait for
+because its submission is still pending. Everything that submission uses is then
+kept until the process ends rather than freed: the source and layer imports, the
+converter, the encoder whose input it writes, the self-check's source, and with
+them their Vulkan device, since destroying a device waits for its queues. The
+next session opens a device of its own. VA-API and NVENC continue to wait for
 conversion completion before submitting. Pixelforge's readback thread recycles
 caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
@@ -663,6 +667,9 @@ device with `VK_DRIVER_FILES`), plus a decoded stream from a real client:
 MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core converter_matches_reference -- --ignored --nocapture
 MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core encode_decode_matches_reference -- --ignored --nocapture
 MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core static_recovery_decodes -- --ignored --nocapture
+# A GPU that stops during a conversion; the layer reports anything freed too early.
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation MOONSHINE_TEST_GPU=1 \
+  cargo test -p moonshine-core stalled_ -- --ignored --nocapture --test-threads=1
 MOONSHINE_TEST_GPU=1 cargo test --release -p moonshine-core converter_timing -- --ignored --nocapture
 ```
 

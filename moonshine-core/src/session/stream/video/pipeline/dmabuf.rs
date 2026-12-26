@@ -249,8 +249,21 @@ impl DmaBufImport {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	static IMPORTS_DESTROYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Imports this thread freed so far.
+#[cfg(test)]
+pub(super) fn imports_destroyed() -> usize {
+	IMPORTS_DESTROYED.get()
+}
+
 impl Drop for DmaBufImport {
 	fn drop(&mut self) {
+		#[cfg(test)]
+		IMPORTS_DESTROYED.set(IMPORTS_DESTROYED.get() + 1);
 		// SAFETY: the owner drops the import only after every GPU read of it.
 		unsafe {
 			let device = self.context.device();
