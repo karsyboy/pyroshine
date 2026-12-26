@@ -44,3 +44,5 @@ pub use self::stats::FrameStats;
 pub(crate) use self::stream::{VideoStream, VideoStreamIo};
 pub use self::transport::fec::FecMode;
 pub use self::transport::link_budget::PyroWavePacing;
+#[cfg(test)]
+pub(crate) use self::transport::packetizer::measurement_allocator;
