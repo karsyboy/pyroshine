@@ -589,6 +589,27 @@ reuse. Device or API loss is terminal; a recoverable failure that repeats for
 300 frames and 5 s without success is escalated. A terminal failure ends the
 pipeline, which stops the session.
 
+A conventional encoder can stop working while the GPU goes on, for example after
+the kernel reset its video engine: the driver then refuses every frame, each
+after a second. When three frames in a row failed in the encoder itself
+(submission or readback) over at least 2 s, the epoch ends and a new encoder of
+the same backend takes over for the same client. Failed imports and conversions
+do not count, and one good frame ends the streak.
+
+- The old encoder must first report every frame it was given as done. Otherwise,
+  and after device loss or a stalled conversion, nothing is replaced: the stream
+  ends as described above, and what the driver may still use is not freed.
+- Frame numbers, RTP clock, live bitrate and HDR state carry on (`Handover`), and
+  the first frame is a key frame, so the client sees only a gap in time. VA-API
+  opens a new display; the capture GPU's Vulkan device stays.
+- What broke the engine may last. The first replacement is immediate, the next
+  ones follow pauses of 1, 2 and then 4 s, which a reconnecting client ends. After
+  25 s of this the stream ends with its cause. An encoder that lasted 10 s and
+  sent 10 frames starts the count over (`Replacements` in `pipeline/failure.rs`).
+
+PyroWave has no such encoder state: it is compute work on the capture GPU, which
+works or loses its device.
+
 ## Transport ownership and outcomes
 
 Paths in this section are relative to

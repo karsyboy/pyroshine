@@ -14,7 +14,7 @@ use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
 use super::convert::ConvertFormat;
 use super::dmabuf::imports_destroyed;
 use super::*;
-use crate::session::capture::admission::{CaptureSender, capture_channel};
+use crate::session::capture::admission::{CaptureCredit, CaptureSender, capture_channel};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, FrameOverlay, OverlayContent};
 use crate::session::failure::StopCause;
 use crate::session::ids::AuthorizationGeneration;
@@ -22,7 +22,7 @@ use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, Negotiat
 
 const SIZE: (u32, u32) = (1280, 720);
 
-fn context() -> VideoContext {
+pub(super) fn context() -> VideoContext {
 	assert!(
 		std::env::var_os("MOONSHINE_TEST_GPU").is_some(),
 		"set MOONSHINE_TEST_GPU=1"
@@ -90,22 +90,35 @@ fn dmabuf(size: (u32, u32)) -> Dmabuf {
 }
 
 /// What an ended encoding thread reports.
-struct Ended {
-	cause: Option<StopCause>,
+pub(super) struct Ended {
+	pub(super) cause: Option<StopCause>,
 	/// DMA-BUF imports the thread freed.
-	freed: usize,
+	pub(super) freed: usize,
 }
 
 /// A stream's encoding thread fed by the test instead of a compositor.
-struct Stream {
+pub(super) struct Stream {
 	frames: CaptureSender,
-	ended: std::sync::mpsc::Receiver<Ended>,
-	stop: ShutdownManager<SessionShutdownReason>,
+	/// One for each frame that was sent.
+	pub(super) stats: broadcast::Receiver<FrameStats>,
+	reset: std::sync::mpsc::Sender<EpochActivation>,
+	demand: MediaDemand,
+	pub(super) ended: std::sync::mpsc::Receiver<Ended>,
+	pub(super) stop: ShutdownManager<SessionShutdownReason>,
 	_keep: Box<dyn std::any::Any>,
 }
 
 impl Stream {
 	fn start(context: &VideoContext, encoder: EncoderPreference) -> Self {
+		Self::start_with(context, encoder, || ())
+	}
+
+	/// `prepare` runs first on the encoding thread.
+	pub(super) fn start_with(
+		context: &VideoContext,
+		encoder: EncoderPreference,
+		prepare: impl FnOnce() + Send + 'static,
+	) -> Self {
 		let generation = AuthorizationGeneration::new(1);
 		let (frames, receiver) = capture_channel();
 		frames.set_context(context.clone());
@@ -121,7 +134,16 @@ impl Stream {
 		let (packets, mut sent) = mpsc::channel(128);
 		let runtime = tokio::runtime::Handle::current();
 		// The network: every packet, and the credit it holds, is done at once.
-		runtime.spawn(async move { while sent.recv().await.is_some() {} });
+		runtime.spawn(async move {
+			while let Some(message) = sent.recv().await {
+				match message {
+					VideoPacketMessage::Batch(mut batch) => batch.notify_sent(),
+					VideoPacketMessage::BeginEpoch { ready, .. } => drop(ready.send(())),
+					_ => {},
+				}
+			}
+		});
+		let (stats_tx, stats) = broadcast::channel(1024);
 		let stop = ShutdownManager::new();
 		let stop_cause = StopCauseSlot::default();
 		let mut io = PipelineIo {
@@ -139,11 +161,12 @@ impl Stream {
 			},
 			packets,
 			hdr_metadata: watch::channel(HdrModeState::new(false)).0,
-			stats: broadcast::channel(4).0,
+			stats: stats_tx,
 			telemetry: Default::default(),
 			audio_repeats: Default::default(),
 			stop: stop.clone(),
 		};
+		let demand = MediaDemand::new();
 		let mut inner = VideoPipelineInner {
 			capture_context: context.clone(),
 			config: VideoStreamConfig {
@@ -168,15 +191,18 @@ impl Stream {
 				..Default::default()
 			},
 			keys_rx,
-			demand: DemandTracker::new(MediaDemand::new()),
+			demand: DemandTracker::new(demand.clone()),
 			fec_pool: None,
 			stop_cause: stop_cause.clone(),
 			authorization_rx,
 			handover: Handover::default(),
+			replacements: Replacements::default(),
+			replacing_encoder: false,
 			jumbo: Default::default(),
 		};
 		let (ended_tx, ended) = std::sync::mpsc::channel();
 		std::thread::spawn(move || {
+			prepare();
 			inner.run_epochs(&mut io);
 			let _ = ended_tx.send(Ended {
 				cause: stop_cause.get(),
@@ -185,21 +211,38 @@ impl Stream {
 		});
 		Self {
 			frames,
+			stats,
+			reset: reset_tx,
+			demand,
 			ended,
 			stop,
-			_keep: Box::new((
-				keys_tx,
-				authorization_tx,
-				reference_tx,
-				reset_tx,
-				reconfigure_tx,
-				rate_tx,
-			)),
+			_keep: Box::new((keys_tx, authorization_tx, reference_tx, reconfigure_tx, rate_tx)),
 		}
 	}
 
 	/// Hand over a capture with an overlay; returns its `consumed` flag.
-	fn send(&self) -> Arc<AtomicBool> {
+	pub(super) fn send(&self) -> Arc<AtomicBool> {
+		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
+		self.send_with(credit)
+	}
+
+	/// The client resumes with the same settings, as the session manager passes it on.
+	pub(super) fn resume(&self) -> tokio::sync::oneshot::Receiver<Result<(), ()>> {
+		let (applied, waiting) = tokio::sync::oneshot::channel();
+		let generation = AuthorizationGeneration::new(1);
+		self.reset.send(EpochActivation { generation, applied }).unwrap();
+		self.demand.wake();
+		waiting
+	}
+
+	/// Hand over a capture if one is requested.
+	pub(super) fn offer(&self) {
+		if let Some(credit) = self.frames.try_acquire() {
+			self.send_with(credit);
+		}
+	}
+
+	fn send_with(&self, credit: CaptureCredit) -> Arc<AtomicBool> {
 		let consumed = Arc::new(AtomicBool::new(false));
 		let mut frame = ExportedFrame::from_dmabuf(&dmabuf(SIZE), 0, consumed.clone(), FrameColorSpace::Srgb, None);
 		frame.overlays[0] = Some(FrameOverlay {
@@ -211,13 +254,13 @@ impl Stream {
 			y: 8,
 			opacity: 1.0,
 		});
-		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
-		self.frames.try_send(frame, credit).unwrap();
+		// A new epoch may have dropped the request meanwhile.
+		let _ = self.frames.try_send(frame, credit);
 		consumed
 	}
 }
 
-fn until<T>(limit: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+pub(super) fn until<T>(limit: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
 	let started = Instant::now();
 	loop {
 		match poll() {

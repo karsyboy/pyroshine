@@ -165,6 +165,8 @@ impl VideoPipelineInner {
 				}
 			},
 		};
+		#[cfg(test)]
+		super::replacement_tests::encoder_created();
 		tracing::info!(
 			backend = backend.label(),
 			codec = %ctx.format.codec,

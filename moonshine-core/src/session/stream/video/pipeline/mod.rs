@@ -2,8 +2,8 @@
 //!
 //! One OS thread per stream turns captured frames into encoded packets. This
 //! module owns that thread and the order of encoder *epochs* on it: an epoch
-//! lasts from an encoder's first frame until a client needs a different one,
-//! nobody has watched for a while, or the session ends. What is common to every
+//! lasts from an encoder's first frame until a client needs a different one, the
+//! encoder stops working, nobody has watched for a while, or the session ends. What is common to every
 //! codec lives in its own module (`credits`, `demand`, `epoch`, `overlay`,
 //! `failure`, `error`); what an epoch does with a capture is the codec's:
 //! `conventional` for H.264, HEVC and AV1, `pyrowave` for PyroWave. Each has a
@@ -28,6 +28,8 @@ mod overlay;
 mod padding;
 mod pyrowave;
 mod recovery;
+#[cfg(test)]
+mod replacement_tests;
 mod setup;
 #[cfg(test)]
 mod stall_tests;
@@ -38,7 +40,7 @@ pub(crate) mod vaapi;
 mod worker;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pixelforge::VideoContext;
@@ -46,7 +48,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use self::demand::{DETACHED_ENCODER_RELEASE, DemandTracker, PAUSED_WAKE_BOUND};
 use self::epoch::{LoopExit, wait_for_epoch_activation};
-use self::error::{EncoderError, encoder_stop_cause};
+use self::error::{EncoderError, LoopError, encoder_stop_cause};
+use self::failure::Replacements;
 use self::io::{Handover, PipelineIo};
 use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
@@ -55,6 +58,7 @@ use crate::session::failure::StopCauseSlot;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
+use crate::session::stream::video::handle::VideoReconfigureCommand;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec_pool::fec_thread_pool;
 use crate::session::stream::video::transport::packet_size::JumboPath;
@@ -135,6 +139,8 @@ impl VideoPipeline {
 			stop_cause: self.stop_cause,
 			authorization_rx: self.authorization,
 			handover: Handover::default(),
+			replacements: Replacements::default(),
+			replacing_encoder: false,
 			jumbo: self.jumbo,
 		};
 		let io = PipelineIo {
@@ -165,6 +171,13 @@ impl VideoPipeline {
 	}
 }
 
+/// Tell the session manager that this epoch will not start.
+fn refuse(pending: &mut Option<EpochActivation>) {
+	if let Some(activation) = pending.take() {
+		let _ = activation.applied.send(Err(()));
+	}
+}
+
 struct VideoPipelineInner {
 	capture_context: VideoContext,
 	config: VideoStreamConfig,
@@ -181,6 +194,10 @@ struct VideoPipelineInner {
 	authorization_rx: AuthorizationReceiver,
 	/// From one encoder to the next while the client keeps playing.
 	handover: Handover,
+	replacements: Replacements,
+	/// The next encoder replaces one that stopped working in the middle of an
+	/// epoch, for the same client.
+	replacing_encoder: bool,
 	/// Whether jumbo packets reach the client.
 	jumbo: Arc<JumboPath>,
 }
@@ -237,9 +254,7 @@ impl VideoPipelineInner {
 		let mut previous: Option<VideoStreamContext> = None;
 		loop {
 			if io.stop.is_shutdown_triggered() {
-				if let Some(activation) = pending.take() {
-					let _ = activation.applied.send(Err(()));
-				}
+				refuse(&mut pending);
 				return;
 			}
 			io.frames.reset();
@@ -248,17 +263,14 @@ impl VideoPipelineInner {
 				io.telemetry.clock.stop();
 			}
 			self.demand.reset_attach_grace();
-			match self.run_epoch(io, &mut pending) {
-				Ok(LoopExit::Reconfigure(command)) => {
-					let old = std::mem::replace(&mut self.context, command.context);
-					previous = command.continues.then_some(old);
-					if !command.continues {
-						self.handover.take();
+			let ended = self.run_epoch(io, &mut pending);
+			self.replacing_encoder = false;
+			match ended {
+				Ok(LoopExit::Reconfigure(command)) => pending = Some(self.reconfigured(command, &mut previous)),
+				Ok(LoopExit::ReplaceEncoder(cause)) => {
+					if !self.replace_encoder(io, cause, &mut pending, &mut previous) {
+						return;
 					}
-					pending = Some(EpochActivation {
-						generation: command.generation,
-						applied: command.applied,
-					});
 				},
 				Ok(LoopExit::Release) => {
 					self.handover.take();
@@ -283,23 +295,101 @@ impl VideoPipelineInner {
 				Err(error) if pending.is_some() && previous.is_some() => {
 					tracing::warn!(%error, "No encoder for the client's new mode; keeping the old one");
 					self.context = previous.take().expect("checked above");
-					if let Some(activation) = pending.take() {
-						let _ = activation.applied.send(Err(()));
+					refuse(&mut pending);
+				},
+				// The driver may still be resetting the video engine.
+				Err(EncoderError::Setup(error)) if self.replacements.recent(Instant::now()) => {
+					if !self.replace_encoder(io, error.into(), &mut pending, &mut previous) {
+						return;
 					}
 				},
 				Err(error) => {
-					if let Some(activation) = pending.take() {
-						let _ = activation.applied.send(Err(()));
-					}
-					tracing::error!(%error, "Video encoding loop failed");
-					// Recorded before this thread's worker guard stops the session.
-					if !io.stop.is_shutdown_triggered() {
-						self.stop_cause
-							.record(encoder_stop_cause(self.context.format.codec, &error));
-					}
+					refuse(&mut pending);
+					self.fail(io, &error);
 					return;
 				},
 			}
+		}
+	}
+
+	/// Take over a reconfigured context; returns the epoch to activate for it.
+	fn reconfigured(
+		&mut self,
+		command: VideoReconfigureCommand,
+		previous: &mut Option<VideoStreamContext>,
+	) -> EpochActivation {
+		let old = std::mem::replace(&mut self.context, command.context);
+		*previous = command.continues.then_some(old);
+		if !command.continues {
+			self.handover.take();
+		}
+		EpochActivation {
+			generation: command.generation,
+			applied: command.applied,
+		}
+	}
+
+	/// Let the next epoch replace the encoder, which stopped working for
+	/// `cause`, after a pause if new ones failed before. A client's new epoch
+	/// ends the pause. False when the stream ends instead.
+	fn replace_encoder(
+		&mut self,
+		io: &PipelineIo,
+		cause: LoopError,
+		pending: &mut Option<EpochActivation>,
+		previous: &mut Option<VideoStreamContext>,
+	) -> bool {
+		let failed = Instant::now();
+		let Some(pause) = self
+			.replacements
+			.next(self.handover.frames().unwrap_or_default(), failed)
+		else {
+			refuse(pending);
+			self.fail(io, &EncoderError::Replaced(cause));
+			return false;
+		};
+		tracing::warn!(
+			error = %cause,
+			attempt = self.replacements.in_a_row(),
+			pause_ms = pause.as_millis() as u64,
+			"The video encoder stopped working; creating a new one"
+		);
+		// No capture waits meanwhile.
+		io.frames.reset();
+		loop {
+			let wakes = self.demand.wakes();
+			if io.stop.is_shutdown_triggered() {
+				refuse(pending);
+				return false;
+			}
+			if let Ok(command) = io.commands.reconfigure.try_recv() {
+				refuse(pending);
+				*pending = Some(self.reconfigured(command, previous));
+				return true;
+			}
+			if let Ok(activation) = io.commands.reset.try_recv() {
+				// This client starts at frame 1.
+				refuse(pending);
+				self.handover.take();
+				*pending = Some(activation);
+				return true;
+			}
+			let left = pause.saturating_sub(failed.elapsed());
+			if left.is_zero() {
+				self.replacing_encoder = pending.is_none();
+				return true;
+			}
+			self.demand.demand.wait_for_wake(wakes, left);
+		}
+	}
+
+	/// Report the failure that ends the stream, before this thread's worker
+	/// guard stops the session.
+	fn fail(&self, io: &PipelineIo, error: &EncoderError) {
+		tracing::error!(%error, "Video encoding loop failed");
+		if !io.stop.is_shutdown_triggered() {
+			self.stop_cause
+				.record(encoder_stop_cause(self.context.format.codec, error));
 		}
 	}
 
