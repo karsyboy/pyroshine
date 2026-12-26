@@ -302,7 +302,15 @@ impl PipelineWindow {
 		}
 	}
 
-	pub fn record(&mut self, stats: &FrameStats, in_flight: usize, packet_queue: usize, imports: Option<usize>) {
+	/// `retained_imports` counts the images PyroWave keeps after encodes whose
+	/// GPU work may not have finished; `None` for other codecs.
+	pub fn record(
+		&mut self,
+		stats: &FrameStats,
+		in_flight: usize,
+		packet_queue: usize,
+		retained_imports: Option<usize>,
+	) {
 		if !self.enabled {
 			return;
 		}
@@ -344,7 +352,9 @@ impl PipelineWindow {
 				fec_reduced_frames = self.fec_reduced,
 				credit_waits = self.credit_waits,
 				credit_wait_us = duration_micros_u64(self.credit_wait),
-				packet_queue, import_cache = ?imports,
+				packet_queue,
+				// The name of an earlier import cache, kept for readers of the log.
+				import_cache = ?retained_imports,
 				channel_wait_us = avg[0], max_channel_wait_us = self.maxima[0],
 				import_us = avg[1], max_import_us = self.maxima[1],
 				convert_us = avg[2], max_convert_us = self.maxima[2],
