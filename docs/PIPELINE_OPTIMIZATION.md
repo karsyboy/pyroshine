@@ -403,7 +403,8 @@ three lost frames within two seconds start a trial at one and a half times the s
 50 Mb/s, in groups of 250 µs. The slower pace is kept only if the client then loses fewer frames, judged
 against full speed when some are still lost, because on a lossy link it would only add delay. An answer
 holds for 30 seconds, and up to ten minutes when the same one is found again. A client that connects, or
-moves to another address, starts at full speed. PyroWave and browser streams are not affected.
+moves to another address, starts at full speed. PyroWave frames get a slower pace of their own from the same
+trials ([a slower hop on the way](PYROWAVE.md#a-slower-hop-on-the-way)); browser streams are not affected.
 
 Neither the conventional pipeline nor PyroWave caches DMA-BUF imports across
 frames: each imports the frame's source and overlay layers for one submission,

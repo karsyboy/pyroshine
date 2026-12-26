@@ -205,9 +205,9 @@ fn paced_frame(frame: u32, shards: usize, pacing: FramePacing, window: std::time
 	batch
 }
 
-/// Frames that the client loses slow down the sends that follow, but not PyroWave's.
+/// Frames that the client loses slow down the sends that follow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_frames_slow_down_conventional_sends() {
+async fn lost_frames_slow_down_the_sends_that_follow() {
 	use std::time::{Duration, Instant};
 	const SHARDS: usize = 1000;
 	/// The shortest of eight sends: a busy machine makes some longer.
@@ -226,7 +226,8 @@ async fn lost_frames_slow_down_conventional_sends() {
 		}
 		shortest
 	}
-	for (frame_interval, slows) in [(Duration::ZERO, true), (Duration::from_millis(100), false)] {
+	// H.264, HEVC and AV1, and PyroWave with its capture slot.
+	for frame_interval in [Duration::ZERO, Duration::from_millis(100)] {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval,
@@ -241,13 +242,16 @@ async fn lost_frames_slow_down_conventional_sends() {
 			handle.report_fec_status(super::transport::fec::FrameFecStatus {
 				frame_index,
 				total_data_packets: 100,
-				received_data_packets: 60,
+				received_data_packets: 40,
+				missing_packets_before_highest: 60,
+				highest_received_sequence_number: 99,
 				..Default::default()
 			});
 		}
 		let after = send_time(&tx, pacing, 9).await;
-		// 284 KB at 150 Mb/s take 15 ms, and at 400 Mb/s 6 ms.
-		assert_eq!(after >= Duration::from_millis(14), slows, "{before:?} {after:?}");
+		// 284 KB at 150 Mb/s take 15 ms, and at 400 Mb/s 6 ms. PyroWave goes at nine tenths of
+		// the 40% that arrived, which is 144 Mb/s.
+		assert!(after >= Duration::from_millis(14), "{before:?} {after:?}");
 		assert!(before < Duration::from_millis(14), "{before:?}");
 		let _ = stop.trigger_shutdown(SessionShutdownReason::VideoPacketHandlerStopped);
 	}

@@ -114,6 +114,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Session history shows every session after the clock was corrected.** When the PC's clock went back between sessions, **Show older sessions** left some out and repeated others.
 - **A session that ends is no longer shown as running** in a session history that was open meanwhile, also when the page lost its connection for a while. Until now it stayed so until you refreshed the page.
 - **Changing the release channel during an update check** no longer offers a prerelease to somebody who just chose stable releases, or the other way round.
+- **PyroWave slows down for a slower port on the way.** When a 1 Gb/s switch or adapter lies between a PC and a device that are both faster, it dropped a large part of every picture. The same happened after raising the bitrate above the one that Nightjar's pace calibration was made with. Pyroshine now finds out from the losses how fast the slower port is, and sends pictures just below that speed. Pictures then arrive a little later, but whole. Scattered loss, as on Wi-Fi, does not slow the stream. See [PyroWave behind a slower switch](TIPS.md#pyrowave-behind-a-slower-switch-or-adapter).
 
 ### Security
 
