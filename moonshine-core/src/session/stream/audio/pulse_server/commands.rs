@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use pulseaudio::protocol::{self as pulse, Command, PulseError};
 
 use super::Error;
-use super::client::Client;
+use super::client::{Client, ClientWriter};
 use super::dyn_buffer::DynPlaybackBuffer;
 use super::format::{
 	cvolume_to_linear, format_info, is_supported_format, linear_to_cvolume, sample_spec_from_format,
@@ -188,14 +188,21 @@ fn handle_playback_command(client: &mut Client, server: &ServerState, seq: u32, 
 			return reply_or_no_entity(client, seq, latency.as_ref());
 		},
 		Command::SetPlaybackStreamBufferAttr(params) => {
+			let mut started = false;
 			let reply = client.playback_streams.get_mut(&params.index).map(|stream| {
-				stream.set_buffer_attr(params.buffer_attr);
+				started = stream.set_buffer_attr(params.buffer_attr);
 				pulse::SetPlaybackStreamBufferAttrReply {
 					buffer_attr: stream.buffer_attr,
 					configured_sink_latency: SINK_LATENCY_US,
 				}
 			});
-			return reply_or_no_entity(client, seq, reply.as_ref());
+			reply_or_no_entity(client, seq, reply.as_ref())?;
+			if started {
+				let started = Command::Started(params.index);
+				let outgoing = &mut ClientWriter(&mut client.outgoing);
+				pulse::write_command_message(outgoing, u32::MAX, &started, client.protocol_version)?;
+			}
+			return Ok(());
 		},
 		Command::GetSinkInputInfo(index) => {
 			let info = client

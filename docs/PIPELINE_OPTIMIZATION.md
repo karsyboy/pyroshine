@@ -423,10 +423,9 @@ Measure real-game contention before drawing conclusions from cube benchmarks.
 Capture follows client demand. A pause (client detached or reconnecting)
 clears the stream's media demand until the next epoch is activated: the encoder
 then requests no captures and replays nothing, so capture, conversion, encoding
-and packetization stop once in-flight work drains, the encoders release their
-imports of the client's buffers (which otherwise expire only on later imports,
-pinning a swapchain the game replaced while nobody watched), and the audio encoder
-returns PCM to the Pulse server without encoding it. The compositor keeps
+and packetization stop once in-flight work drains, no import of the client's
+buffers remains, and the audio encoder returns PCM to the Pulse server without
+encoding it. The compositor keeps
 presenting to the application and Pulse keeps serving it. The encoding thread
 sleeps meanwhile (and before `StartB`): `MediaDemand` wakes it when demand
 changes and when a reconfiguration, reset, start or stop is queued for it, so a
@@ -653,7 +652,6 @@ Deferred work needs specific evidence before implementation:
 | Explicit EGL-to-Vulkan fence transport | Driver support, fd ownership on import failure, semaphore/buffer lifetime, reconfiguration and both encoder paths |
 | Direct scaling | Matching crop, origin, borders, sampling and color output |
 | RGB conversion/DWT fusion | Equivalent rounding/dithering/HDR output and lower GPU cost across representative devices; a previously measured candidate failed quality/performance checks |
-| PyroWave import-cache aliasing | Measured duplicate-fd churn plus preserved identity/layout checks |
 | Overlapping PyroWave encodes | Double-buffered PyroWave encoder resources (a codec patch) and a measured gain under GPU contention, where the synchronous encode limits the rate |
 
 Converter changes need the GPU fixtures on every available vendor (select a

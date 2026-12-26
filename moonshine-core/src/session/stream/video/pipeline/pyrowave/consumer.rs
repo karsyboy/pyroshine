@@ -61,7 +61,7 @@ pub(super) struct PyroWaveSource {
 	pub(super) outstanding: usize,
 	pub(super) epoch: u64,
 	pub(super) rate_generation: Option<u64>,
-	pub(super) import_cache_len: usize,
+	pub(super) retained_imports: usize,
 }
 
 /// Message from the PyroWave encoding thread to its packet consumer, in
@@ -206,7 +206,7 @@ impl PacketConsumer {
 			},
 			self.credits.outstanding(),
 			self.outputs.queued(),
-			Some(source.import_cache_len),
+			Some(source.retained_imports),
 		);
 		Ok(())
 	}
@@ -299,7 +299,7 @@ mod tests {
 			outstanding: 1,
 			epoch: 1,
 			rate_generation: Some(9),
-			import_cache_len: 0,
+			retained_imports: 0,
 		};
 		messages_tx
 			.send(PyroWaveConsumerMessage::Frame(frame, source))

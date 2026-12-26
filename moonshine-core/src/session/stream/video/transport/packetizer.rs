@@ -3,7 +3,7 @@
 
 mod encryption;
 #[cfg(test)]
-mod measurement_allocator;
+pub(crate) mod measurement_allocator;
 mod plan;
 mod pyrowave;
 #[cfg(test)]

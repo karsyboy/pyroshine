@@ -322,9 +322,8 @@ captures, including the zero-render direct path.
 Composited timer samples may cross a five-second reporting boundary; compare
 multiple windows. Unsupported or disjoint timer measurements are omitted.
 
-Import hit/miss/recreate/evict counters preserve the existing FD identity and
-complete import-layout checks. Direct rejection counters identify the first
-blocking condition per attempted capture, rather than every possible condition.
+Direct rejection counters identify the first blocking condition per attempted
+capture, rather than every possible condition.
 
 Pipeline summaries show encoded Mbps. Transport summaries distinguish logical
 attempts, successful kernel submissions, failures and discards, and report
