@@ -1,5 +1,6 @@
 //! Constant-space, five-second streaming diagnostics. No per-packet I/O.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -7,6 +8,7 @@ use tokio::sync::mpsc;
 
 use super::FrameStats;
 use super::transport::gso_socket::{SendStats, duration_micros_u64};
+use super::transport::qdisc_stats::{RootQdisc, root_qdisc};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::transport::VideoPacketMessage;
 
@@ -121,10 +123,33 @@ impl TransportWindow {
 /// without claiming every drop was video. One netlink dump per [`INTERVAL`].
 pub(super) struct EgressQueueDrops {
 	checked: Instant,
-	peer: Option<std::net::IpAddr>,
+	peer: Option<IpAddr>,
+	/// Name and index of the interface; `None` until it is found, and again
+	/// after a reading failed.
 	interface: Option<(String, u32)>,
-	last: Option<u32>,
+	last: Option<QueueReading>,
 	last_warning: Option<Instant>,
+}
+
+/// A drop counter and the queue it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueueReading {
+	interface: u32,
+	qdisc: RootQdisc,
+}
+
+impl QueueReading {
+	/// Packets dropped since `earlier`. A replaced queue counts from zero again,
+	/// so there is nothing to compare its first reading with. A queue that sums up
+	/// others (`mq`) also goes backwards, when one of those is replaced; only a
+	/// counter that passed its 32 bits is a small step ahead.
+	fn dropped_since(&self, earlier: &Self) -> u32 {
+		let same_queue = (self.interface, &self.qdisc.kind, self.qdisc.handle)
+			== (earlier.interface, &earlier.qdisc.kind, earlier.qdisc.handle);
+		let dropped = self.qdisc.drops.wrapping_sub(earlier.qdisc.drops);
+		let went_back = self.qdisc.drops < earlier.qdisc.drops && dropped > u32::MAX / 2;
+		if same_queue && !went_back { dropped } else { 0 }
+	}
 }
 
 impl EgressQueueDrops {
@@ -141,31 +166,37 @@ impl EgressQueueDrops {
 	}
 
 	/// Read the drop counter when it is due; returns the packets dropped since
-	/// the previous reading.
-	pub fn poll(&mut self, peer: std::net::IpAddr, usable_link_bps: u64) -> u64 {
+	/// the previous reading. Waits for the kernel's answer, so call it when no
+	/// frame does.
+	pub fn poll(&mut self, peer: IpAddr, usable_link_bps: u64) -> u64 {
+		self.poll_from(peer, usable_link_bps, route, root_qdisc)
+	}
+
+	fn poll_from(
+		&mut self,
+		peer: IpAddr,
+		usable_link_bps: u64,
+		route: impl Fn(IpAddr) -> Option<(String, u32)>,
+		read: impl Fn(u32) -> std::io::Result<Option<RootQdisc>>,
+	) -> u64 {
 		if self.peer != Some(peer) {
 			// A new client may route through another interface: resolve it
 			// and take a baseline now so the first window counts.
 			self.peer = Some(peer);
-			let unspecified = if peer.is_ipv4() {
-				std::net::IpAddr::from([0, 0, 0, 0])
-			} else {
-				std::net::IpAddr::from([0u16; 8])
-			};
-			self.interface = crate::webserver::routed_interface(unspecified, peer);
-			self.last = self.read().map(|(_, drops)| drops);
-			self.checked = Instant::now();
-			return 0;
-		}
-		if self.checked.elapsed() < INTERVAL {
+			self.interface = None;
+			self.last = None;
+		} else if self.checked.elapsed() < INTERVAL {
 			return 0;
 		}
 		self.checked = Instant::now();
-		let Some((kind, drops)) = self.read() else {
+		if self.interface.is_none() {
+			self.interface = route(peer);
+		}
+		let Some(reading) = self.read(read) else {
+			// Keeps the previous reading: the next one also covers this interval.
 			return 0;
 		};
-		let dropped = self.last.map_or(0, |last| drops.wrapping_sub(last));
-		self.last = Some(drops);
+		let dropped = self.last.as_ref().map_or(0, |last| reading.dropped_since(last));
 		if dropped > 0
 			&& self
 				.last_warning
@@ -175,7 +206,7 @@ impl EgressQueueDrops {
 			let interface = self.interface.as_ref().map_or("", |(name, _)| name.as_str());
 			tracing::warn!(
 				interface,
-				qdisc = kind,
+				qdisc = reading.qdisc.kind,
 				dropped_packets = dropped,
 				usable_link_bps,
 				"The host's network queue dropped outgoing packets while video streamed (all traffic on the \
@@ -183,22 +214,45 @@ impl EgressQueueDrops {
 				 fq qdisc (`tc qdisc replace dev {interface} root fq`; see the PyroWave bitrate tip in docs/TIPS.md)"
 			);
 		}
+		self.last = Some(reading);
 		u64::from(dropped)
 	}
 
-	/// Root qdisc kind and drop counter; `None` when the route has no
-	/// interface or the dump fails (logged once per interface at debug).
-	fn read(&mut self) -> Option<(String, u32)> {
-		let (name, index) = self.interface.as_ref()?;
-		match super::transport::qdisc_stats::root_qdisc(*index) {
-			Ok(qdisc) => qdisc.map(|qdisc| (qdisc.kind, qdisc.drops)),
+	/// When the last reading began.
+	#[cfg(test)]
+	pub fn checked(&self) -> Instant {
+		self.checked
+	}
+
+	/// The root qdisc now. When there is none to read, the interface is looked up
+	/// again for the next reading: it may have gone, or the route changed.
+	fn read(&mut self, read: impl Fn(u32) -> std::io::Result<Option<RootQdisc>>) -> Option<QueueReading> {
+		let (name, interface) = self.interface.take()?;
+		match read(interface) {
+			Ok(Some(qdisc)) => {
+				self.interface = Some((name, interface));
+				Some(QueueReading { interface, qdisc })
+			},
+			Ok(None) => None,
 			Err(error) => {
 				tracing::debug!(%error, interface = name, "Cannot read the egress qdisc statistics");
-				self.interface = None;
 				None
 			},
 		}
 	}
+}
+
+/// The interface that routes to `peer`.
+fn route(peer: IpAddr) -> Option<(String, u32)> {
+	// A socket for both protocols writes IPv4 addresses as IPv6 ones, which no
+	// interface has.
+	let peer = peer.to_canonical();
+	let unspecified = if peer.is_ipv4() {
+		IpAddr::from([0, 0, 0, 0])
+	} else {
+		IpAddr::from([0u16; 8])
+	};
+	crate::webserver::routed_interface(unspecified, peer)
 }
 
 pub(super) struct PipelineWindow {
@@ -463,6 +517,73 @@ mod tests {
 		assert_eq!(window.started, original_start);
 		assert_eq!(stats.encoded_bytes, 100);
 		assert_eq!(stats.total, Duration::from_micros(36));
+	}
+
+	/// Takes a reading right away from a queue on interface `interface`, or a
+	/// failed one, and returns the drops it added.
+	fn next_reading(drops: &mut EgressQueueDrops, interface: u32, queue: Option<(&str, u32, u32)>) -> u64 {
+		drops.checked = Instant::now().checked_sub(INTERVAL).unwrap();
+		drops.poll_from(
+			IpAddr::from([192, 0, 2, 1]),
+			0,
+			|_| Some(("eth0".into(), interface)),
+			|asked| {
+				assert_eq!(asked, interface);
+				let (kind, handle, drops) = queue.ok_or(std::io::ErrorKind::TimedOut)?;
+				Ok(Some(RootQdisc {
+					kind: kind.into(),
+					handle,
+					drops,
+				}))
+			},
+		)
+	}
+
+	#[test]
+	fn a_replaced_queue_starts_counting_again() {
+		let mut drops = EgressQueueDrops::new();
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq_codel", 0, 10))), 0);
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq_codel", 0, 14))), 4);
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 0x8001_0000, 0))), 0);
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 0x8001_0000, 3))), 3);
+		// The same kind again, with more drops than the one before.
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 0x8002_0000, 50))), 0);
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 0x8002_0000, 51))), 1);
+	}
+
+	#[test]
+	fn a_queue_of_queues_may_count_backwards() {
+		let mut drops = EgressQueueDrops::new();
+		assert_eq!(next_reading(&mut drops, 2, Some(("mq", 0, 900))), 0);
+		assert_eq!(next_reading(&mut drops, 2, Some(("mq", 0, 100))), 0);
+		assert_eq!(next_reading(&mut drops, 2, Some(("mq", 0, 107))), 7);
+	}
+
+	#[test]
+	fn a_drop_counter_that_passes_32_bits_counts_on() {
+		let mut drops = EgressQueueDrops::new();
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 1, u32::MAX - 4))), 0);
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 1, 5))), 10);
+	}
+
+	#[test]
+	fn an_ipv4_client_of_a_dual_stack_socket_has_a_route() {
+		let (_, loopback) = route("127.0.0.1".parse().unwrap()).unwrap();
+		let (_, mapped) = route("::ffff:127.0.0.1".parse().unwrap()).unwrap();
+		assert_eq!(mapped, loopback);
+	}
+
+	#[test]
+	fn a_failed_reading_is_tried_again() {
+		let mut drops = EgressQueueDrops::new();
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 1, 10))), 0);
+		assert_eq!(next_reading(&mut drops, 2, None), 0);
+		// The drops meanwhile are not lost.
+		assert_eq!(next_reading(&mut drops, 2, Some(("fq", 1, 16))), 6);
+		// The route goes through another interface after a failure.
+		assert_eq!(next_reading(&mut drops, 2, None), 0);
+		assert_eq!(next_reading(&mut drops, 3, Some(("fq", 1, 40))), 0);
+		assert_eq!(next_reading(&mut drops, 3, Some(("fq", 1, 42))), 2);
 	}
 
 	#[test]
