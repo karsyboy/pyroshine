@@ -175,8 +175,10 @@ client streams is refused. While the generation is current:
 
 `management/web/stream.rs` carries the endpoint over WebTransport (QUIC, UDP
 on the web interface's address and port): upstream Moonshine's wire protocol,
-Reed-Solomon shards sized to the path's datagram limit, and a sender that waits
-while more than two frames are queued, holding the frame's credit. A stream
+Reed-Solomon shards sized to the path's datagram limit, and a sender that keeps
+one frame, with its credit, while more than two frames are queued. It drops the
+frame after 500 ms and then goes on with a key frame. Audio, microphone and
+control messages do not wait for that frame. A stream
 needs a single-use token from an authenticated administrator request, bound to
 the page's address and valid 30 s, and the WebTransport request must come from
 the interface's own origin and host name. Its self-signed certificate is

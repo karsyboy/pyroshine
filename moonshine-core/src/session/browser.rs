@@ -101,7 +101,7 @@ static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
 pub struct BrowserEndpoint {
 	id: u64,
 	video: mpsc::Sender<EncodedFrame>,
-	audio: mpsc::Sender<Vec<u8>>,
+	audio: mpsc::Sender<(Instant, Vec<u8>)>,
 	events: mpsc::Sender<BrowserEvent>,
 	/// Taken by the control loop when it adopts the generation.
 	commands: Mutex<Option<mpsc::Receiver<BrowserCommand>>>,
@@ -126,8 +126,8 @@ impl Eq for BrowserEndpoint {}
 /// The browser's side: what the WebTransport connection sends and receives.
 pub struct BrowserLink {
 	pub video: mpsc::Receiver<EncodedFrame>,
-	/// Opus packets.
-	pub audio: mpsc::Receiver<Vec<u8>>,
+	/// Opus packets, with the time at which each was queued.
+	pub audio: mpsc::Receiver<(Instant, Vec<u8>)>,
 	pub events: mpsc::Receiver<BrowserEvent>,
 	/// Dropping this sender detaches the browser from the session.
 	pub commands: mpsc::Sender<BrowserCommand>,
@@ -171,7 +171,7 @@ impl BrowserEndpoint {
 	/// Queue an Opus packet; a full queue drops it (the browser conceals a short gap) rather than
 	/// holding back the audio worker.
 	pub(crate) fn send_audio(&self, opus: Vec<u8>) {
-		let _ = self.audio.try_send(opus);
+		let _ = self.audio.try_send((Instant::now(), opus));
 	}
 
 	pub(crate) fn send_event(&self, event: BrowserEvent) {
@@ -311,6 +311,17 @@ mod tests {
 		assert!(endpoint.is_connected());
 		drop(link);
 		assert!(!endpoint.is_connected());
+	}
+
+	#[test]
+	fn audio_keeps_the_time_at_which_it_was_queued() {
+		let (endpoint, mut link) = BrowserEndpoint::new();
+		endpoint.send_audio(vec![1]);
+		let queued_before = Instant::now();
+		std::thread::sleep(std::time::Duration::from_millis(1));
+		let (at, packet) = link.audio.try_recv().unwrap();
+		assert!(at <= queued_before);
+		assert_eq!(packet, [1]);
 	}
 
 	#[test]

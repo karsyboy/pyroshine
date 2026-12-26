@@ -56,8 +56,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use wtransport::endpoint::IncomingSession;
 use wtransport::error::SendDatagramError;
@@ -661,6 +662,46 @@ enum ControlEvent {
 	Stop,
 }
 
+/// The connection's datagrams, as the stream uses them. A trait, so that tests can fill the queue.
+trait MediaConnection {
+	/// The largest datagram that fits the path.
+	fn max_datagram_size(&self) -> Option<usize>;
+	/// Room in the queue of datagrams that QUIC has not sent yet, out of [`DATAGRAM_SEND_BUFFER`].
+	fn queue_space(&self) -> usize;
+	fn send_datagram(&self, datagram: Vec<u8>) -> Result<(), SendDatagramError>;
+	/// The browser's next datagram, or `None` when the connection is gone.
+	fn receive_datagram(&self) -> impl Future<Output = Option<Bytes>> + Send;
+	fn closed(&self) -> impl Future<Output = ()> + Send;
+	/// Tell the congestion controller the stream's rate in bytes per second.
+	fn set_stream_rate(&self, rate: u64) -> bool;
+}
+
+impl MediaConnection for Connection {
+	fn max_datagram_size(&self) -> Option<usize> {
+		self.max_datagram_size()
+	}
+
+	fn queue_space(&self) -> usize {
+		self.quic_connection().datagram_send_buffer_space()
+	}
+
+	fn send_datagram(&self, datagram: Vec<u8>) -> Result<(), SendDatagramError> {
+		self.send_datagram(datagram)
+	}
+
+	async fn receive_datagram(&self) -> Option<Bytes> {
+		self.receive_datagram().await.ok().map(|datagram| datagram.payload())
+	}
+
+	async fn closed(&self) {
+		self.closed().await;
+	}
+
+	fn set_stream_rate(&self, rate: u64) -> bool {
+		congestion::set_stream_rate(self.quic_connection(), rate)
+	}
+}
+
 async fn run(
 	connection: Connection,
 	mut send: SendStream,
@@ -670,6 +711,35 @@ async fn run(
 	webtransport: &WebTransport,
 	management: &Arc<Management>,
 ) {
+	let ended = stream_media(
+		&connection,
+		&mut send,
+		recv,
+		&mut link,
+		&params,
+		webtransport,
+		management,
+	)
+	.await;
+	if let Some(reason) = ended {
+		let _ = write_message(&mut send, SERVER_ENDED, reason.as_bytes()).await;
+		let _ = send.finish().await;
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	connection.close(0u32.into(), b"");
+}
+
+/// Carry the stream until it ends. Returns the reason when the session ended it, and `None` when
+/// the browser or its connection is gone.
+async fn stream_media(
+	connection: &impl MediaConnection,
+	send: &mut (impl AsyncWrite + Unpin),
+	recv: impl AsyncRead + Unpin + Send + 'static,
+	link: &mut BrowserLink,
+	params: &StreamParams,
+	webtransport: &WebTransport,
+	management: &Arc<Management>,
+) -> Option<String> {
 	let (control_tx, mut control_rx) = mpsc::channel::<ControlEvent>(16);
 	let mut reader = tokio::spawn(read_commands(recv, link.commands.clone(), control_tx));
 
@@ -678,7 +748,7 @@ async fn run(
 		/ 100;
 	// The video with its parity; audio is small next to it.
 	let rate = u64::from(params.bitrate_kbps) * 1000 / 8 * (100 + u64::from(params.fec_percent)) / 100;
-	if !congestion::set_stream_rate(connection.quic_connection(), rate) {
+	if !connection.set_stream_rate(rate) {
 		tracing::warn!("The browser stream's connection has no stream congestion controller; high bitrates can stall.");
 	}
 	// Quinn can give the connection a new controller, without the rate, when the browser's address
@@ -686,36 +756,38 @@ async fn run(
 	let mut rate_set_at = Instant::now();
 	let mut audio_sequence = 0u32;
 	let mut audio_too_large = false;
-	let mut skip_until_key_frame = false;
-	let mut fec = Fec::new(params.fec_percent);
+	let mut video = VideoSender {
+		fec: Fec::new(params.fec_percent),
+		queue_limit: average_frame * MAX_QUEUED_FRAMES,
+		waiting: None,
+		skip_until_key_frame: false,
+		commands: link.commands.clone(),
+	};
 
-	loop {
+	let ended = loop {
 		tokio::select! {
-			frame = link.video.recv() => {
-				let Some(frame) = frame else { break };
+			frame = link.video.recv(), if video.waiting.is_none() => {
+				let Some(frame) = frame else { break None };
 				if rate_set_at.elapsed() >= RATE_REFRESH {
-					congestion::set_stream_rate(connection.quic_connection(), rate);
+					connection.set_stream_rate(rate);
 					rate_set_at = Instant::now();
 				}
-				if skip_until_key_frame && !frame.key_frame {
-					continue;
+				if video.send(connection, frame, webtransport).is_err() {
+					break None;
 				}
-				match send_frame(&connection, &frame, average_frame, webtransport, &mut fec).await {
-					Ok(true) => skip_until_key_frame = false,
-					Ok(false) => {
-						// The frame did not go out: everything after it is useless until a key frame.
-						skip_until_key_frame = true;
-						let _ = link.commands.try_send(BrowserCommand::RequestKeyFrame);
-					},
-					Err(ConnectionLost) => break,
+			},
+			// The other branches go on while a frame waits.
+			_ = tokio::time::sleep_until(video.retry_at()), if video.waiting.is_some() => {
+				if video.send_waiting(connection).is_err() {
+					break None;
 				}
 			},
 			packet = link.audio.recv() => {
-				let Some(packet) = packet else { break };
+				let Some((queued_at, packet)) = packet else { break None };
 				let mut datagram = Vec::with_capacity(13 + packet.len());
 				datagram.push(DATAGRAM_AUDIO);
 				datagram.extend_from_slice(&audio_sequence.to_le_bytes());
-				datagram.extend_from_slice(&webtransport.micros(Instant::now()).to_le_bytes());
+				datagram.extend_from_slice(&webtransport.micros(queued_at).to_le_bytes());
 				datagram.extend_from_slice(&packet);
 				audio_sequence = audio_sequence.wrapping_add(1);
 				match connection.send_datagram(datagram) {
@@ -731,35 +803,25 @@ async fn run(
 							);
 						}
 					},
-					Err(_) => break,
+					Err(_) => break None,
 				}
 			},
 			event = link.events.recv() => match event {
 				Some(BrowserEvent::Feedback(packet)) => {
-					if write_message(&mut send, SERVER_FEEDBACK, &packet).await.is_err() {
-						break;
+					if write_message(send, SERVER_FEEDBACK, &packet).await.is_err() {
+						break None;
 					}
 				},
-				Some(BrowserEvent::Ended(reason)) => {
-					let _ = write_message(&mut send, SERVER_ENDED, reason.as_bytes()).await;
-					let _ = send.finish().await;
-					tokio::time::sleep(Duration::from_millis(200)).await;
-					break;
-				},
-				None => {
-					let _ = write_message(&mut send, SERVER_ENDED, b"The session ended.").await;
-					let _ = send.finish().await;
-					tokio::time::sleep(Duration::from_millis(200)).await;
-					break;
-				},
+				Some(BrowserEvent::Ended(reason)) => break Some(reason),
+				None => break Some("The session ended.".into()),
 			},
 			Some(event) = control_rx.recv() => match event {
 				ControlEvent::Ping(sent_at) => {
 					let mut payload = Vec::with_capacity(16);
 					payload.extend_from_slice(&sent_at.to_le_bytes());
 					payload.extend_from_slice(&webtransport.micros(Instant::now()).to_le_bytes());
-					if write_message(&mut send, SERVER_PONG, &payload).await.is_err() {
-						break;
+					if write_message(send, SERVER_PONG, &payload).await.is_err() {
+						break None;
 					}
 				},
 				ControlEvent::Stop => {
@@ -768,82 +830,136 @@ async fn run(
 				},
 			},
 			datagram = connection.receive_datagram() => {
-				let Ok(datagram) = datagram else { break };
+				let Some(datagram) = datagram else { break None };
 				if let Some(packet) = microphone_packet(&datagram) {
 					// Never wait here: the video and audio go out in this loop.
 					let _ = link.microphone.try_send(packet);
 				}
 			},
-			_ = &mut reader => break,
-			_ = connection.closed() => break,
+			_ = &mut reader => break None,
+			_ = connection.closed() => break None,
 		}
-	}
+	};
 
 	reader.abort();
-	connection.close(0u32.into(), b"");
+	ended
 }
 
 /// The browser is gone, or its path cannot carry the stream.
 #[derive(Debug)]
 struct ConnectionLost;
 
-/// Send one frame as datagrams. Waits while the send queue is long; the frame keeps its encoder
-/// credit meanwhile, so capture admission drops captures instead. Returns false when the frame was
-/// dropped, and an error when the connection is gone.
-async fn send_frame(
-	connection: &Connection,
-	frame: &EncodedFrame,
-	average_frame: usize,
-	webtransport: &WebTransport,
-	fec: &mut Fec,
-) -> Result<bool, ConnectionLost> {
-	let max_datagram = connection.max_datagram_size().ok_or(ConnectionLost)?;
-	if max_datagram <= VIDEO_HEADER {
-		return Err(ConnectionLost);
-	}
-	let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
-	let timestamp = webtransport.micros(frame.captured_at);
-	let Some(datagrams) = fec.datagrams(
-		&frame.data,
-		frame.frame_number,
-		flags,
-		timestamp,
-		max_datagram - VIDEO_HEADER,
-	) else {
-		tracing::warn!("A frame of {} bytes is too large to send.", frame.data.len());
-		return Ok(false);
-	};
-	let bytes: usize = datagrams.iter().map(|datagram| datagram.0.len()).sum();
+/// Sends the frames, one at a time. While the connection's queue is long, a frame waits here and
+/// keeps its encoder credit, so capture admission drops captures instead.
+struct VideoSender {
+	fec: Fec,
+	/// A frame waits while more bytes than this are queued.
+	queue_limit: usize,
+	waiting: Option<WaitingFrame>,
+	/// A frame did not go out: everything after it is useless until a key frame.
+	skip_until_key_frame: bool,
+	commands: mpsc::Sender<BrowserCommand>,
+}
 
-	// Wait while the queue holds more than a few frames, or the frame does not fit.
-	let quic = connection.quic_connection();
-	let limit = average_frame * MAX_QUEUED_FRAMES;
-	let started = Instant::now();
-	loop {
-		let space = quic.datagram_send_buffer_space();
+/// A frame that is cut into datagrams.
+struct WaitingFrame {
+	datagrams: Vec<Datagram>,
+	bytes: usize,
+	since: tokio::time::Instant,
+	/// When to look for room again.
+	retry_at: tokio::time::Instant,
+	/// Holds the encoder credit.
+	frame: EncodedFrame,
+}
+
+impl VideoSender {
+	/// Send a frame, or let it wait for room. An error means that the connection is gone.
+	fn send(
+		&mut self,
+		connection: &impl MediaConnection,
+		frame: EncodedFrame,
+		webtransport: &WebTransport,
+	) -> Result<(), ConnectionLost> {
+		if self.skip_until_key_frame && !frame.key_frame {
+			return Ok(());
+		}
+		let max_datagram = connection.max_datagram_size().ok_or(ConnectionLost)?;
+		if max_datagram <= VIDEO_HEADER {
+			return Err(ConnectionLost);
+		}
+		let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
+		let timestamp = webtransport.micros(frame.captured_at);
+		let Some(datagrams) = self.fec.datagrams(
+			&frame.data,
+			frame.frame_number,
+			flags,
+			timestamp,
+			max_datagram - VIDEO_HEADER,
+		) else {
+			tracing::warn!("A frame of {} bytes is too large to send.", frame.data.len());
+			self.lose_frame();
+			return Ok(());
+		};
+		let now = tokio::time::Instant::now();
+		self.waiting = Some(WaitingFrame {
+			bytes: datagrams.iter().map(|datagram| datagram.0.len()).sum(),
+			datagrams,
+			since: now,
+			retry_at: now,
+			frame,
+		});
+		self.send_waiting(connection)
+	}
+
+	/// Send the waiting frame if there is room, or drop it when it waited too long.
+	fn send_waiting(&mut self, connection: &impl MediaConnection) -> Result<(), ConnectionLost> {
+		let Some(mut waiting) = self.waiting.take() else {
+			return Ok(());
+		};
+		// Wait while the queue holds more than a few frames, or the frame does not fit.
+		let space = connection.queue_space();
 		let queued = DATAGRAM_SEND_BUFFER.saturating_sub(space);
-		if space >= bytes && queued <= limit {
-			break;
+		if space < waiting.bytes || queued > self.queue_limit {
+			let now = tokio::time::Instant::now();
+			if now - waiting.since > MAX_FRAME_WAIT {
+				tracing::debug!(
+					"Dropped a frame of {} bytes: the network is too slow.",
+					waiting.frame.data.len()
+				);
+				self.lose_frame();
+			} else {
+				waiting.retry_at = now + Duration::from_millis(1);
+				self.waiting = Some(waiting);
+			}
+			return Ok(());
 		}
-		if started.elapsed() > MAX_FRAME_WAIT {
-			tracing::debug!(
-				"Dropped a frame of {} bytes: the network is too slow.",
-				frame.data.len()
-			);
-			return Ok(false);
+
+		for datagram in waiting.datagrams {
+			match connection.send_datagram(datagram.0) {
+				Ok(()) => {},
+				// The path's datagram size shrank since the shards were cut: the next frame fits.
+				Err(SendDatagramError::TooLarge) => {
+					self.lose_frame();
+					return Ok(());
+				},
+				Err(_) => return Err(ConnectionLost),
+			}
 		}
-		tokio::time::sleep(Duration::from_millis(1)).await;
+		self.skip_until_key_frame = false;
+		Ok(())
 	}
 
-	for datagram in datagrams {
-		match connection.send_datagram(datagram.0) {
-			Ok(()) => {},
-			// The path's datagram size shrank since the shards were cut: the next frame fits.
-			Err(SendDatagramError::TooLarge) => return Ok(false),
-			Err(_) => return Err(ConnectionLost),
-		}
+	/// When to look for room for the waiting frame again.
+	fn retry_at(&self) -> tokio::time::Instant {
+		self.waiting
+			.as_ref()
+			.map_or_else(tokio::time::Instant::now, |waiting| waiting.retry_at)
 	}
-	Ok(true)
+
+	fn lose_frame(&mut self) {
+		self.skip_until_key_frame = true;
+		let _ = self.commands.try_send(BrowserCommand::RequestKeyFrame);
+	}
 }
 
 /// Cuts frames into shards and adds Reed-Solomon parity shards.
@@ -967,7 +1083,7 @@ impl AsMut<[u8]> for Datagram {
 
 /// Read the browser's control messages until the stream closes.
 async fn read_commands(
-	mut recv: RecvStream,
+	mut recv: impl AsyncRead + Unpin,
 	commands: mpsc::Sender<BrowserCommand>,
 	control: mpsc::Sender<ControlEvent>,
 ) {
@@ -1019,7 +1135,7 @@ fn microphone_packet(datagram: &[u8]) -> Option<crate::session::browser::Microph
 	Some((u32::from_le_bytes(*sequence), data.to_vec()))
 }
 
-async fn read_message(recv: &mut RecvStream) -> Option<(u8, Vec<u8>)> {
+async fn read_message(recv: &mut (impl AsyncRead + Unpin)) -> Option<(u8, Vec<u8>)> {
 	let length = recv.read_u32_le().await.ok()? as usize;
 	if length == 0 || length > MAX_CONTROL_MESSAGE {
 		return None;
@@ -1030,7 +1146,7 @@ async fn read_message(recv: &mut RecvStream) -> Option<(u8, Vec<u8>)> {
 	Some((kind, message))
 }
 
-async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Result<(), ConnectionLost> {
+async fn write_message(send: &mut (impl AsyncWrite + Unpin), kind: u8, payload: &[u8]) -> Result<(), ConnectionLost> {
 	let mut message = Vec::with_capacity(5 + payload.len());
 	message.extend_from_slice(&(payload.len() as u32 + 1).to_le_bytes());
 	message.push(kind);
@@ -1040,8 +1156,11 @@ async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Resul
 
 #[cfg(test)]
 mod tests {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
 	use super::*;
 	use crate::management::HostCapabilities;
+	use crate::session::stream::video::transport::NetworkCredit;
 
 	fn webtransport() -> WebTransport {
 		WebTransport {
@@ -1311,6 +1430,283 @@ mod tests {
 			shutdown.clone(),
 		)
 		.into()
+	}
+
+	/// A connection whose queue the test fills and empties.
+	struct FakeConnection {
+		queued: AtomicUsize,
+		sent: Mutex<Vec<(tokio::time::Instant, Vec<u8>)>>,
+		incoming: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
+		closed: tokio::sync::Notify,
+	}
+
+	impl FakeConnection {
+		fn sent(&self, kind: u8) -> Vec<(tokio::time::Instant, Vec<u8>)> {
+			let sent = self.sent.lock().unwrap();
+			sent.iter()
+				.filter(|(_, datagram)| datagram[0] == kind)
+				.cloned()
+				.collect()
+		}
+
+		/// The numbers of the frames of which a datagram was sent, in order.
+		fn frames(&self) -> Vec<u32> {
+			let mut frames: Vec<u32> = self
+				.sent(DATAGRAM_VIDEO)
+				.iter()
+				.map(|(_, datagram)| u32::from_le_bytes(datagram[2..6].try_into().unwrap()))
+				.collect();
+			frames.dedup();
+			frames
+		}
+	}
+
+	impl MediaConnection for FakeConnection {
+		fn max_datagram_size(&self) -> Option<usize> {
+			Some(1200)
+		}
+
+		fn queue_space(&self) -> usize {
+			DATAGRAM_SEND_BUFFER - self.queued.load(Ordering::Relaxed)
+		}
+
+		fn send_datagram(&self, datagram: Vec<u8>) -> Result<(), SendDatagramError> {
+			let mut sent = self.sent.lock().unwrap();
+			sent.push((tokio::time::Instant::now(), datagram));
+			Ok(())
+		}
+
+		async fn receive_datagram(&self) -> Option<Bytes> {
+			self.incoming.lock().await.recv().await
+		}
+
+		async fn closed(&self) {
+			self.closed.notified().await;
+		}
+
+		fn set_stream_rate(&self, _rate: u64) -> bool {
+			true
+		}
+	}
+
+	/// A stream over a [`FakeConnection`]: 20 Mbit/s of video at 60 fps.
+	struct Stream {
+		connection: Arc<FakeConnection>,
+		endpoint: Arc<BrowserEndpoint>,
+		/// The browser's end of the control stream.
+		control: tokio::io::DuplexStream,
+		/// The browser's datagrams.
+		datagrams: mpsc::Sender<Bytes>,
+		commands: mpsc::Receiver<BrowserCommand>,
+		microphone: mpsc::Receiver<crate::session::browser::MicrophonePacket>,
+		task: tokio::task::JoinHandle<Option<String>>,
+		/// The encoder credits that frames hold.
+		credits: Arc<AtomicUsize>,
+		_directory: tempfile::TempDir,
+	}
+
+	/// More than two average frames.
+	const FULL: usize = 1024 * 1024;
+
+	impl Stream {
+		fn start() -> Self {
+			let directory = tempfile::tempdir().unwrap();
+			let shutdown = async_shutdown::ShutdownManager::new();
+			let management = management(directory.path(), Default::default(), &shutdown);
+			let (datagrams, incoming) = mpsc::channel(64);
+			let connection = Arc::new(FakeConnection {
+				queued: AtomicUsize::new(0),
+				sent: Mutex::new(Vec::new()),
+				incoming: incoming.into(),
+				closed: tokio::sync::Notify::new(),
+			});
+			let (endpoint, mut link) = BrowserEndpoint::new();
+			let commands = endpoint.take_commands().unwrap();
+			let microphone = endpoint.take_microphone().unwrap();
+			let (control, server) = tokio::io::duplex(64 * 1024);
+			let video = VideoStreamContext {
+				fps: 60,
+				bitrate: 20_000_000,
+				format: NegotiatedVideoFormat::sdr(
+					VideoCodec::H264,
+					ChromaFormat::Yuv420,
+					BitDepth::Eight,
+					ColorRange::Limited,
+				),
+				..Default::default()
+			};
+			let params = stream_params(&video, &AudioStreamContext::default(), 20);
+			let task = tokio::spawn({
+				let connection = connection.clone();
+				async move {
+					let (recv, mut send) = tokio::io::split(server);
+					let webtransport = webtransport();
+					stream_media(
+						&*connection,
+						&mut send,
+						recv,
+						&mut link,
+						&params,
+						&webtransport,
+						&management,
+					)
+					.await
+				}
+			});
+			Self {
+				connection,
+				endpoint,
+				control,
+				datagrams,
+				commands,
+				microphone,
+				task,
+				credits: Arc::default(),
+				_directory: directory,
+			}
+		}
+
+		fn fill_queue(&self, full: bool) {
+			let queued = if full { FULL } else { 0 };
+			self.connection.queued.store(queued, Ordering::Relaxed);
+		}
+
+		async fn send_frame(&self, number: u32, key_frame: bool) {
+			self.credits.fetch_add(1, Ordering::Relaxed);
+			let frame = EncodedFrame {
+				data: vec![number as u8; 40_000],
+				key_frame,
+				recovery: false,
+				frame_number: number,
+				captured_at: Instant::now(),
+				_credit: Some(NetworkCredit::new(self.credits.clone())),
+			};
+			self.endpoint.send_video(frame).await.unwrap();
+		}
+
+		fn credits(&self) -> usize {
+			self.credits.load(Ordering::Relaxed)
+		}
+	}
+
+	async fn wait(milliseconds: u64) {
+		tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn sound_microphone_and_control_go_on_while_a_frame_waits_for_room() {
+		let mut stream = Stream::start();
+		stream.fill_queue(true);
+		stream.send_frame(1, true).await;
+		let mut queued_at = Vec::new();
+		for packet in 0..40u8 {
+			queued_at.push(tokio::time::Instant::now());
+			stream.endpoint.send_audio(vec![packet; 100]);
+			if packet == 5 {
+				write_message(&mut stream.control, CLIENT_PING, &7f64.to_le_bytes())
+					.await
+					.unwrap();
+				let microphone = Bytes::from_static(&[DATAGRAM_MICROPHONE, 9, 0, 0, 0, 1]);
+				stream.datagrams.send(microphone).await.unwrap();
+			}
+			if packet == 6 {
+				assert_eq!(stream.microphone.try_recv().unwrap(), (9, vec![1]));
+				let pong = tokio::time::timeout(Duration::ZERO, read_message(&mut stream.control)).await;
+				let (kind, payload) = pong.expect("an answer to the ping").unwrap();
+				assert_eq!((kind, &payload[..8]), (SERVER_PONG, &7f64.to_le_bytes()[..]));
+			}
+			wait(10).await;
+		}
+		assert_eq!(stream.connection.sent(DATAGRAM_VIDEO).len(), 0);
+		assert_eq!(stream.credits(), 1, "the waiting frame keeps its credit");
+		let audio = stream.connection.sent(DATAGRAM_AUDIO);
+		assert_eq!(audio.len(), 40);
+		for (packet, ((sent_at, datagram), queued_at)) in audio.iter().zip(&queued_at).enumerate() {
+			assert_eq!(datagram[1..5], (packet as u32).to_le_bytes());
+			assert_eq!(datagram[13], packet as u8);
+			assert_eq!(sent_at, queued_at, "packet {packet} was sent late");
+		}
+
+		stream.fill_queue(false);
+		wait(2).await;
+		assert_eq!(stream.connection.frames(), [1]);
+		assert_eq!(stream.credits(), 0);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn frames_go_out_in_order_and_at_once_while_there_is_room() {
+		let stream = Stream::start();
+		for number in 1..=3 {
+			let started = tokio::time::Instant::now();
+			stream.send_frame(number, number == 1).await;
+			wait(1).await;
+			let sent = stream.connection.sent(DATAGRAM_VIDEO);
+			assert_eq!(stream.connection.frames().last(), Some(&number));
+			assert_eq!(sent.last().unwrap().0, started);
+		}
+		assert_eq!(stream.credits(), 0);
+		// The sender holds one frame, and its queue two more.
+		stream.fill_queue(true);
+		for number in 4..=6 {
+			stream.send_frame(number, false).await;
+			wait(1).await;
+		}
+		assert!(
+			tokio::time::timeout(Duration::from_millis(50), stream.send_frame(7, false))
+				.await
+				.is_err(),
+			"frames must not queue without a bound"
+		);
+		stream.fill_queue(false);
+		wait(10).await;
+		assert_eq!(stream.connection.frames(), [1, 2, 3, 4, 5, 6]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_frame_that_finds_no_room_is_dropped_up_to_the_next_key_frame() {
+		let mut stream = Stream::start();
+		stream.fill_queue(true);
+		stream.send_frame(1, true).await;
+		wait(490).await;
+		assert_eq!(stream.credits(), 1);
+		assert!(stream.commands.try_recv().is_err());
+		wait(20).await;
+		assert_eq!(stream.credits(), 0);
+		assert!(matches!(
+			stream.commands.try_recv(),
+			Ok(BrowserCommand::RequestKeyFrame)
+		));
+
+		stream.fill_queue(false);
+		stream.send_frame(2, false).await;
+		stream.send_frame(3, false).await;
+		stream.send_frame(4, true).await;
+		stream.send_frame(5, false).await;
+		wait(2).await;
+		assert_eq!(stream.connection.frames(), [4, 5]);
+		assert_eq!(stream.credits(), 0);
+		assert!(stream.commands.try_recv().is_err());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_waiting_frame_does_not_delay_the_end_of_the_stream() {
+		for browser_left in [false, true] {
+			let stream = Stream::start();
+			stream.fill_queue(true);
+			stream.send_frame(1, true).await;
+			wait(20).await;
+			assert_eq!(stream.credits(), 1);
+			let started = tokio::time::Instant::now();
+			if browser_left {
+				stream.connection.closed.notify_one();
+			} else {
+				stream.endpoint.send_event(BrowserEvent::Ended("Another device".into()));
+			}
+			let reason = stream.task.await.unwrap();
+			assert_eq!(reason.as_deref(), (!browser_left).then_some("Another device"));
+			assert!(started.elapsed() <= Duration::from_millis(1), "{:?}", started.elapsed());
+			assert_eq!(stream.credits.load(Ordering::Relaxed), 0);
+		}
 	}
 
 	/// The browser reports no losses, so automatic parity is a fixed share for it. Its bitrate is
