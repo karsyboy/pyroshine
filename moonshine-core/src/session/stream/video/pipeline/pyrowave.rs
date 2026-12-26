@@ -306,11 +306,12 @@ impl<'a> PyroWaveEpoch<'a> {
 		let config = &pipeline.config;
 		let quality_reference_bytes =
 			quality_reference_frame_bytes(ctx.width, ctx.height, ctx.format.chroma, ctx.format.bit_depth);
-		let mut fec = config.fec(ctx).controller(true);
+		let policy = config.fec(ctx);
+		let mut fec = policy.controller(true);
 		fec.limit_max(link_fec_ceiling(config, ctx, ctx.bitrate));
 		let link_bitrate = config.pyrowave_link_bitrate(ctx);
 		let parity = EncoderBudget::new(
-			config.fec_mode,
+			policy.mode,
 			fec.percentage(),
 			ctx.bitrate as u64,
 			io.audio_repeats.clone(),
@@ -329,7 +330,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			maximum_frame_bytes = encoder.maximum_frame_bytes(),
 			quality_reference_frame_bytes = quality_reference_bytes,
 			effective_packet_size = ctx.packet_size,
-			fec_mode = ?config.fec_mode,
+			fec_mode = ?policy.mode,
 			fec_min_percentage = config.fec_min_percentage,
 			fec_max_percentage = config.fec_max_percentage,
 			initial_fec_percentage = fec.percentage(),
@@ -693,7 +694,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			outstanding,
 			epoch: self.epoch,
 			rate_generation,
-			import_cache_len: self.encoder.import_cache_len(),
+			retained_imports: self.encoder.retained_imports(),
 		};
 		self.follow_hdr(frame.color_space, frame.hdr_metadata);
 		self.last_frame_time = Instant::now();
@@ -719,7 +720,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		}
 		let now = Instant::now();
 		let (credit, outstanding) = self.credits.take();
-		let import_cache_len = self.encoder.import_cache_len();
+		let retained_imports = self.encoder.retained_imports();
 		let Some(mapped) = self.encoder.last_mapped() else {
 			return Ok(None);
 		};
@@ -747,7 +748,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			outstanding,
 			epoch: self.epoch,
 			rate_generation: None,
-			import_cache_len,
+			retained_imports,
 		};
 		Ok(Some(PyroWaveConsumerMessage::Frame(encoded, source)))
 	}

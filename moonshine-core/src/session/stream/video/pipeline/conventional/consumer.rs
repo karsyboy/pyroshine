@@ -2,7 +2,7 @@
 //! packetization and hand-over to the sender.
 
 use crate::session::AuthorizationReceiver;
-use crate::session::browser::EncodedFrame;
+use crate::session::browser::{EncodedFrame, FrameReport};
 use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
@@ -327,8 +327,9 @@ impl PacketConsumer {
 				frame_number: self.frame_number,
 				captured_at: context.created_at,
 				_credit: Some(credit),
+				report: Some(FrameReport::new(stats, self.outputs.stats.clone(), context.created_at)),
 			};
-			return Ok(self.send_to_browser(frame, stats).await);
+			return Ok(self.send_to_browser(frame).await);
 		}
 		let frame = FrameInfo {
 			frame_type,
@@ -349,19 +350,11 @@ impl PacketConsumer {
 
 	/// A browser does its own framing over an encrypted connection: hand it the
 	/// frame. The packet handler delivers it only while its generation is
-	/// current, like a batch.
-	async fn send_to_browser(&mut self, frame: EncodedFrame, stats: FrameStats) -> ControlFlow<()> {
-		let total = frame.captured_at.elapsed();
+	/// current, like a batch. The frame's report publishes what became of it.
+	async fn send_to_browser(&mut self, frame: EncodedFrame) -> ControlFlow<()> {
 		let flow = self.forward(VideoPacketMessage::Encoded(frame)).await;
 		if flow.is_continue() {
 			self.failures.record_success();
-			let _ = self.outputs.stats.send(FrameStats {
-				total,
-				wire_bytes: stats.encoded_bytes,
-				packet_count: 1,
-				attempted_packet_count: 1,
-				..stats
-			});
 		}
 		flow
 	}
@@ -509,89 +502,4 @@ impl PacketConsumer {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::session::authorization::StreamAuthorization;
-	use crate::session::browser::BrowserEndpoint;
-	use crate::session::ids::AuthorizationGeneration;
-
-	/// A frame waits for the encoder's input before it is converted, and readers of the
-	/// statistics expect that wait as a part of the conversion.
-	#[tokio::test]
-	async fn the_conversion_includes_the_wait_for_the_encoder() {
-		let ms = Duration::from_millis;
-		let (_keys, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
-		let (packets, mut sent) = mpsc::channel(4);
-		let (stats_tx, mut stats) = broadcast::channel(4);
-		let authorization =
-			StreamAuthorization::new(AuthorizationGeneration::new(1), std::net::Ipv4Addr::LOCALHOST.into())
-				.unwrap()
-				.with_browser(Some(BrowserEndpoint::new().0));
-		let credits = Arc::new(FrameCredits::new(3));
-		let (frames, messages) = mpsc::channel(4);
-		for (convert, slot_wait) in [(5, 0), (10, 4), (0, 0)] {
-			let now = Instant::now();
-			let context = FrameContext {
-				created_at: now,
-				source_time: now,
-				new_content: true,
-				vrr_capture: false,
-				capture_origin: CaptureOrigin::default(),
-				channel_wait: Duration::ZERO,
-				import: Duration::ZERO,
-				convert: ms(convert),
-				slot_wait: ms(slot_wait),
-				outstanding: 1,
-				submit: Duration::ZERO,
-				submitted_at: now,
-				inject_hdr: false,
-				recovers_invalidation: false,
-				hdr_metadata: None,
-				buffer_index: 0,
-			};
-			let (encoded, future) = tokio::sync::oneshot::channel();
-			let packet = Packet {
-				is_key_frame: true,
-				asks_acknowledgement: false,
-				data: vec![0; 64],
-			};
-			assert!(encoded.send(Ok(packet)).is_ok());
-			let message = ConsumerMessage::Frame(context, PacketFuture::Native(future), credits.take().0);
-			assert!(frames.send(message).await.is_ok());
-		}
-		drop(frames);
-		run_packet_consumer(
-			messages,
-			ConsumerOutputs {
-				packets,
-				stats: stats_tx,
-				telemetry: Default::default(),
-				context: crate::session::stream::video::VideoStreamContext {
-					fps: 60,
-					..Default::default()
-				},
-				config: Default::default(),
-				handover: Default::default(),
-				jumbo: Default::default(),
-			},
-			Packetizer::new(false, keys_rx),
-			EncoderLink {
-				credits,
-				key_frame: broadcast::channel(1).0,
-				parity_level: Default::default(),
-				packet_buffers: None,
-			},
-			watch::channel(Default::default()).1,
-			watch::channel(Default::default()).1,
-			watch::channel(authorization).1,
-		)
-		.await
-		.unwrap();
-		while sent.recv().await.is_some() {}
-		let mut seen = Vec::new();
-		while let Ok(frame) = stats.try_recv() {
-			seen.push((frame.convert, frame.slot_wait));
-		}
-		assert_eq!(seen, [(ms(5), ms(0)), (ms(14), ms(4)), (ms(0), ms(0))]);
-	}
-}
+mod tests;

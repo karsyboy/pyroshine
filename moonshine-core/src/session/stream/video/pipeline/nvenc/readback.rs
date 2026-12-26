@@ -4,7 +4,7 @@ use super::sys::*;
 use crate::session::stream::video::pipeline::backend::{EncodeError, Packet};
 use ash::vk;
 use std::ffi::{CStr, c_void};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::library::{CudaContext, LOCK_BITSTREAM_VER, status_name};
 
@@ -27,6 +27,10 @@ pub(super) struct Shared {
 	pub(in crate::session::stream::video::pipeline) lock: Mutex<()>,
 	pub(in crate::session::stream::video::pipeline) busy: Mutex<Vec<bool>>,
 	pub(in crate::session::stream::video::pipeline) freed: Condvar,
+	/// Why a submitted frame's buffers could not be taken back from NVENC. Its
+	/// slot stays busy, the encoder fails every later frame and none of its
+	/// objects is destroyed. Set while holding `busy`.
+	pub(super) lost: OnceLock<String>,
 }
 
 // SAFETY: NVENC sessions and CUDA contexts may be used from several threads
@@ -37,6 +41,34 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
+	/// Record that NVENC may still use a slot (see [`Self::lost`]); returns the
+	/// error that ends the stream.
+	pub(super) fn lose(&self, cause: &EncodeError) -> EncodeError {
+		let _busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+		let message = self
+			.lost
+			.get_or_init(|| format!("NVENC did not give a frame's buffers back: {cause}"));
+		self.freed.notify_all();
+		EncodeError::Native {
+			message: message.clone(),
+			device_lost: true,
+		}
+	}
+
+	/// Undo the mapping of a frame's input.
+	///
+	/// # Safety
+	///
+	/// `encode` mapped `mapped`, and NVENC finished with it or never took it.
+	pub(super) unsafe fn unmap_input(&self, mapped: NV_ENC_INPUT_PTR) -> Result<(), EncodeError> {
+		let unmap = self
+			.api
+			.nvEncUnmapInputResource
+			.ok_or(EncodeError::native("NVENC table"))?;
+		// SAFETY: guaranteed by the caller.
+		self.check(unsafe { unmap(self.session, mapped) }, "unmap input")
+	}
+
 	pub(super) fn check(&self, status: NVENCSTATUS, what: &str) -> Result<(), EncodeError> {
 		if status == NV_ENC_SUCCESS {
 			return Ok(());
@@ -70,10 +102,18 @@ pub(super) struct Job {
 // SAFETY: opaque NVENC handles of the shared session, which owns them.
 unsafe impl Send for Job {}
 
-/// Wait for each submitted frame, copy its bitstream out and free its buffer.
+/// Wait for each submitted frame, copy its bitstream out and free its buffer,
+/// unless NVENC may still use it.
 pub(super) fn readback(shared: Arc<Shared>, jobs: std::sync::mpsc::Receiver<Job>) {
 	for job in jobs {
-		let result = read_frame(&shared, job.bitstream, job.mapped);
+		let result = match read_frame(&shared, job.bitstream, job.mapped) {
+			Ok(result) => result,
+			Err(error) => {
+				// Before the reply, so that nobody takes the slot for free.
+				let _ = job.reply.send(Err(shared.lose(&error)));
+				continue;
+			},
+		};
 		let _ = job.reply.send(result);
 		shared.busy.lock().unwrap_or_else(|e| e.into_inner())[job.slot] = false;
 		shared.freed.notify_all();
@@ -81,8 +121,14 @@ pub(super) fn readback(shared: Arc<Shared>, jobs: std::sync::mpsc::Receiver<Job>
 }
 
 /// Lock a submitted frame's bitstream (waiting for the encode), copy it, then
-/// unlock it and unmap its input.
-fn read_frame(shared: &Shared, bitstream: NV_ENC_OUTPUT_PTR, mapped: NV_ENC_INPUT_PTR) -> Result<Packet, EncodeError> {
+/// unlock it and unmap its input. The outer error means that one of these steps
+/// failed, so NVENC may still use the frame's buffers; the inner one is a frame
+/// without a usable bitstream whose buffers are free again.
+fn read_frame(
+	shared: &Shared,
+	bitstream: NV_ENC_OUTPUT_PTR,
+	mapped: NV_ENC_INPUT_PTR,
+) -> Result<Result<Packet, EncodeError>, EncodeError> {
 	let api = shared.api;
 	let _current = shared.cuda.push()?;
 	let lock_bitstream = api.nvEncLockBitstream.ok_or(EncodeError::native("NVENC table"))?;
@@ -95,10 +141,11 @@ fn read_frame(shared: &Shared, bitstream: NV_ENC_OUTPUT_PTR, mapped: NV_ENC_INPU
 	// Waits for the encode; not serialized with submissions.
 	// SAFETY: valid session and a submitted bitstream buffer.
 	let status = unsafe { lock_bitstream(shared.session, &mut lock) };
-	let result = shared.check(status, "lock bitstream").and_then(|()| {
-		if lock.bitstreamBufferPtr.is_null() || lock.bitstreamSizeInBytes == 0 {
-			return Err(EncodeError::native("NVENC produced an empty frame"));
-		}
+	// NVENC allows unmapping the input only after a successful lock.
+	shared.check(status, "lock bitstream")?;
+	let packet = if lock.bitstreamBufferPtr.is_null() || lock.bitstreamSizeInBytes == 0 {
+		Err(EncodeError::native("NVENC produced an empty frame"))
+	} else {
 		// SAFETY: the locked buffer holds `bitstreamSizeInBytes` bytes until
 		// it is unlocked below.
 		let data = unsafe {
@@ -110,18 +157,16 @@ fn read_frame(shared: &Shared, bitstream: NV_ENC_OUTPUT_PTR, mapped: NV_ENC_INPU
 			is_key_frame: matches!(lock.pictureType, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I),
 			asks_acknowledgement: false,
 		})
-	});
+	};
 	let _session = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
-	// SAFETY: locked above (when successful) and mapped by `encode`.
-	unsafe {
-		if status == NV_ENC_SUCCESS
-			&& let Some(unlock) = api.nvEncUnlockBitstream
-		{
-			unlock(shared.session, bitstream);
-		}
-		if let Some(unmap) = api.nvEncUnmapInputResource {
-			unmap(shared.session, mapped);
-		}
-	}
-	result
+	let unlock = api.nvEncUnlockBitstream.ok_or(EncodeError::native("NVENC table"))?;
+	// SAFETY: locked above, and mapped by `encode`.
+	let (unlocked, unmapped) = unsafe {
+		(
+			shared.check(unlock(shared.session, bitstream), "unlock bitstream"),
+			shared.unmap_input(mapped),
+		)
+	};
+	unlocked.and(unmapped)?;
+	Ok(packet)
 }

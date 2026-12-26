@@ -412,6 +412,42 @@ impl IdentityStore {
 		self.dirty = true;
 	}
 
+	/// Make and save a change the user asked for, or leave everything as it was.
+	/// Returns whether it changed anything.
+	pub(crate) fn commit(&mut self, change: impl FnOnce(&mut Self)) -> Result<bool, String> {
+		let before = self.records.clone();
+		change(self);
+		if self.records == before {
+			return Ok(false);
+		}
+		let saved = if self.frozen {
+			Err("library.toml was written by a newer Pyroshine or could not be read, so it is not changed".to_string())
+		} else {
+			self.save()
+		};
+		let Err(error) = saved else {
+			return Ok(true);
+		};
+		if self.matches_file() {
+			// The new file is in place and only syncing its directory failed.
+			// The store stays dirty, so the next save syncs again.
+			tracing::warn!("{error}");
+			return Ok(true);
+		}
+		// Still dirty: should the file hold the change after all, the next save
+		// takes it back there too.
+		self.records = before;
+		Err(error)
+	}
+
+	/// Whether the file holds exactly the current records.
+	fn matches_file(&self) -> bool {
+		self.path
+			.as_ref()
+			.and_then(|path| std::fs::read_to_string(path).ok())
+			.is_some_and(|text| self.serialized().is_ok_and(|current| current == text))
+	}
+
 	/// Write the store if it changed. A failed write keeps the in-memory
 	/// state and retries on the next change.
 	pub(crate) fn save(&mut self) -> Result<(), String> {
@@ -422,6 +458,13 @@ impl IdentityStore {
 			self.dirty = false;
 			return Ok(());
 		};
+		crate::durable::replace(&path, self.serialized()?.as_bytes())
+			.map_err(|error| format!("Cannot save {}: {error}", path.display()))?;
+		self.dirty = false;
+		Ok(())
+	}
+
+	fn serialized(&self) -> Result<String, String> {
 		let file = StateFile {
 			version: FORMAT_VERSION,
 			entries: self
@@ -436,11 +479,7 @@ impl IdentityStore {
 				})
 				.collect(),
 		};
-		let text = toml::to_string(&file).map_err(|error| error.to_string())?;
-		crate::durable::replace(&path, text.as_bytes())
-			.map_err(|error| format!("Cannot save {}: {error}", path.display()))?;
-		self.dirty = false;
-		Ok(())
+		toml::to_string(&file).map_err(|error| error.to_string())
 	}
 
 	#[cfg(test)]

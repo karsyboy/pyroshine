@@ -444,7 +444,8 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	use std::time::Duration;
 
 	use crate::session::authorization::StreamAuthorization;
-	use crate::session::browser::{BrowserEndpoint, BrowserLink, EncodedFrame};
+	use crate::session::browser::{BrowserEndpoint, BrowserLink, EncodedFrame, FrameReport};
+	use crate::session::stream::video::FrameStats;
 
 	let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 	let stop = ShutdownManager::new();
@@ -475,6 +476,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	}
 	.spawn(start.waiter(), worker(&stop));
 	let credits = std::sync::Arc::new(AtomicUsize::new(0));
+	let (stats_tx, mut stats) = tokio::sync::broadcast::channel(16);
 	let frame = |number: u32| {
 		credits.fetch_add(1, Ordering::AcqRel);
 		EncodedFrame {
@@ -484,6 +486,14 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 			frame_number: number,
 			captured_at: std::time::Instant::now(),
 			_credit: Some(NetworkCredit::new(credits.clone())),
+			report: Some(FrameReport::new(
+				FrameStats {
+					frame_number: number,
+					..Default::default()
+				},
+				stats_tx.clone(),
+				std::time::Instant::now(),
+			)),
 		}
 	};
 	let nothing_arrives = |link: &mut BrowserLink| {
@@ -526,6 +536,15 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 		assert!(std::time::Instant::now() < deadline, "credits were not released");
 		tokio::time::sleep(Duration::from_millis(5)).await;
 	}
+	// And each was counted once. The browser's sender sent none of them.
+	for number in 1..=3 {
+		let stats = tokio::time::timeout(Duration::from_secs(1), stats.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!((stats.frame_number, stats.packet_count), (number, 0));
+	}
+	assert!(stats.try_recv().is_err());
 	stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 	stop.wait_shutdown_complete().await;
 }

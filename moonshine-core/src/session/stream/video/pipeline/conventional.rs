@@ -312,6 +312,22 @@ impl<'a> ConventionalEpoch<'a> {
 	}
 
 	fn run(mut self) -> Result<LoopExit, LoopError> {
+		match self.encode_until_exit() {
+			Ok(exit) => self.finish(exit),
+			Err(error) => {
+				if self.converter.stalled {
+					// The pending conversion writes this encoder's input, and a
+					// chained encode waits for it: the encoder cannot be freed,
+					// and its own teardown would wait for the stopped GPU.
+					crate::kept::keep(self.encoder);
+				}
+				Err(error)
+			},
+		}
+	}
+
+	/// Serve commands and captures until the epoch ends.
+	fn encode_until_exit(&mut self) -> Result<LoopExit, LoopError> {
 		while !self.stop.is_shutdown_triggered() {
 			let wakes = self.demand.wakes();
 			// Tells the compositor whether anyone watches (detached_frame_rate).
@@ -321,7 +337,7 @@ impl<'a> ConventionalEpoch<'a> {
 				self.frames.reset();
 				// The drain guarantees every packet from the old encoder epoch is
 				// consumed before the new one is activated.
-				return self.finish(LoopExit::Reconfigure(command));
+				return Ok(LoopExit::Reconfigure(command));
 			}
 			while let Ok(activation) = self.commands.reset.try_recv() {
 				self.restart_for_client(activation)?;
@@ -333,7 +349,7 @@ impl<'a> ConventionalEpoch<'a> {
 			// Release the encoder of a long-detached client once nothing is in
 			// flight, through the same drain as a reconfiguration.
 			if self.demand.release_due() && self.credits.outstanding() == 0 {
-				return self.finish(LoopExit::Release);
+				return Ok(LoopExit::Release);
 			}
 
 			match self.next_capture(wakes) {
@@ -350,7 +366,7 @@ impl<'a> ConventionalEpoch<'a> {
 				},
 			}
 		}
-		self.finish(LoopExit::Stop)
+		Ok(LoopExit::Stop)
 	}
 
 	/// Drain in-flight encodes (a barrier, so every packet reaches the
@@ -660,7 +676,7 @@ impl<'a> ConventionalEpoch<'a> {
 		);
 		if let Err(error) = conversion.converted {
 			self.last_output = false;
-			self.conversion_failed(&frame, &error, conversion.encode)?;
+			self.conversion_failed(&frame, input, &error, conversion.encode)?;
 			return Ok(NEXT);
 		}
 		if self.config.log_stats {
@@ -1055,10 +1071,12 @@ impl<'a> ConventionalEpoch<'a> {
 	}
 
 	/// Drop a capture whose conversion failed, after establishing that no GPU
-	/// work reads its source any more.
+	/// work reads its source any more. Where that is not possible, its imports
+	/// are never freed.
 	fn conversion_failed(
 		&mut self,
 		frame: &ExportedFrame,
+		input: EncodeInput,
 		error: &EncodeError,
 		chained: Option<Result<PacketFuture, EncodeError>>,
 	) -> Result<(), LoopError> {
@@ -1092,17 +1110,26 @@ impl<'a> ConventionalEpoch<'a> {
 					SourceAccess::Completed,
 					format!("GPU color conversion failed: {error}"),
 				),
-				Err(wait) => EncodeFailure::new(
-					EncodeStage::Wait,
-					Recovery::Terminal,
-					SourceAccess::Unknown,
-					format!(
-						"GPU color conversion failed ({error}) and its completion could not be established: {wait}"
-					),
-				)
-				.with_device_lost(wait == vk::Result::ERROR_DEVICE_LOST),
+				Err(wait) => {
+					// Nothing runs on a lost device any more.
+					let device_lost = wait == vk::Result::ERROR_DEVICE_LOST;
+					self.converter.stalled |= !device_lost;
+					EncodeFailure::new(
+						EncodeStage::Wait,
+						Recovery::Terminal,
+						SourceAccess::Unknown,
+						format!(
+							"GPU color conversion failed ({error}) and its completion could not be established: {wait}"
+						),
+					)
+					.with_device_lost(device_lost)
+				},
 			}
 		};
+		if self.converter.stalled {
+			// Each import holds the Vulkan context, so the device stays, too.
+			crate::kept::keep(input);
+		}
 		self.drop_capture(frame, &failure)?;
 		Ok(())
 	}

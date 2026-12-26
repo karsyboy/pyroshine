@@ -343,6 +343,7 @@ impl Delivery {
 	}
 
 	async fn send(&mut self, mut batch: ShardBatch) -> ControlFlow<()> {
+		let mut sent_to = None;
 		if let Some(address) = self.deliverable() {
 			if batch.shard_count() == 0 {
 				return ControlFlow::Continue(());
@@ -356,15 +357,30 @@ impl Delivery {
 				self.release(batch, CompletionDisposition::Discarded);
 				return ControlFlow::Continue(());
 			};
-			self.record(&batch, address, &stats);
+			self.record(&batch, &stats);
+			sent_to = Some(address);
 		}
 		// A client replaced while its last shards left is not credited with them.
 		if self.deliverable().is_some() {
 			batch.notify_sent();
+			drop(batch);
 		} else {
 			self.release(batch, CompletionDisposition::Discarded);
 		}
+		// Asks the kernel, and nothing needs to wait for that: the pipeline has the
+		// frame's credit and buffer back.
+		if let Some(address) = sent_to {
+			self.count_queue_drops(address);
+		}
 		ControlFlow::Continue(())
+	}
+
+	fn count_queue_drops(&mut self, address: SocketAddr) {
+		let sender = &self.sender;
+		let link_bps = sender.pacing.map_or(0, |pacing| pacing.link_bps);
+		sender
+			.counters
+			.record_host_queue_drops(self.queue_drops.poll(address.ip(), link_bps));
 	}
 
 	/// Send a batch, or `None` if a pause, a replaced authorization or the
@@ -431,16 +447,12 @@ impl Delivery {
 			.record(&SendStats::released(completion), self.sender.packets.len());
 	}
 
-	fn record(&mut self, batch: &ShardBatch, address: SocketAddr, stats: &SendStats) {
+	fn record(&mut self, batch: &ShardBatch, stats: &SendStats) {
 		let sender = &self.sender;
 		self.window.record(stats, sender.packets.len());
 		sender
 			.counters
 			.record_socket_waits(stats.would_block_events, stats.writable_wait);
-		let link_bps = sender.pacing.map_or(0, |pacing| pacing.link_bps);
-		sender
-			.counters
-			.record_host_queue_drops(self.queue_drops.poll(address.ip(), link_bps));
 		let failed = stats.fallback_chunks > 0 || stats.outcome.failed_datagrams > 0;
 		if failed
 			&& self
@@ -566,8 +578,50 @@ fn browser_deliverable(
 
 #[cfg(test)]
 mod tests {
-	use super::super::shard_batch::ShardBuf;
 	use super::*;
+	use crate::session::stream::video::transport::shard_batch::ShardBuf;
+
+	/// The next frame may wait for this one's credit, and the kernel may take a
+	/// while to answer.
+	#[tokio::test]
+	async fn a_sent_frame_is_released_before_the_queue_is_read() {
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let address = client.local_addr().unwrap();
+		let generation = AuthorizationGeneration::new(1);
+		let (_packets, packets) = mpsc::channel(1);
+		let (_pauses, pauses) = watch::channel(0);
+		let (_authorization, authorization) =
+			watch::channel(StreamAuthorization::new(generation, address.ip()).unwrap());
+		let mut delivery = Delivery::new(PacketSender {
+			packets,
+			pauses,
+			socket: UdpGsoSocket::new("127.0.0.1", 0).await.unwrap(),
+			authorization,
+			generation,
+			demand: MediaDemand::new(),
+			stop: ShutdownManager::new(),
+			pacing: None,
+			measured_pace_bps: 0,
+			loss_pace: Default::default(),
+			fps: 60,
+			log_stats: false,
+			counters: Default::default(),
+		});
+		delivery.started = true;
+		delivery.endpoint = Some(((generation, 0), address));
+		let created = delivery.queue_drops.checked();
+
+		let mut batch = ShardBuf::new(3, 64, 0).into_batch();
+		let (sent, completed) = std::sync::mpsc::sync_channel(1);
+		batch.set_send_completion(sent);
+		assert!(delivery.send(batch).await.is_continue());
+
+		let completion = completed.try_recv().unwrap();
+		assert_eq!(completion.disposition, CompletionDisposition::Submitted);
+		// The first frame to a client always takes a reading.
+		assert!(delivery.queue_drops.checked() > created);
+		assert!(delivery.queue_drops.checked() >= completion.finished_at);
+	}
 
 	/// A frame of 365 packets, 1474 bytes each with their headers: 6.62 ms at 650 Mb/s.
 	fn frame(origin: Instant) -> ShardBatch {

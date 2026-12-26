@@ -214,8 +214,14 @@ next capture slot (nine tenths of the frame interval after capture), never
 slower than the bitrate window. Restarting a full window there would add it to
 the delay and make every following frame wait behind it, for example while the
 GPU stays at idle clocks or a game contends for its queue. If socket
-backpressure consumes scheduled slots, the sender rebases the remaining
-schedule instead of emitting an unbounded catch-up burst. A frame the link
+backpressure consumes scheduled slots, the sender moves the rest of the frame
+back by the wait instead of emitting an unbounded catch-up burst. The rest keeps
+the pace that the frame had, also when a late frame goes faster than the bitrate:
+a wait means that the send buffer is full, and that buffer already holds the
+frame to the speed of this PC's link without losing packets. A slower rest
+measured 2 to 3 ms later at the 95th percentile on a 2.5 Gb/s link whose speed the
+host does not know. It lost fewer packets only when a slower port with less than
+about 512 KB of buffer followed a full link. A frame the link
 cannot carry within its slot takes the link's time and delays the next one,
 rather than overflowing the host's transmit queue.
 
@@ -231,6 +237,8 @@ counter (`UdpSndbufErrors` counts send-buffer waits the sender retries). The
 sender reads the drop counter of the root qdisc on the interface that routes to
 the client over rtnetlink every five seconds, and warns at most once a minute
 when it grew during a stream. The counter covers all of the interface's traffic.
+A queue replaced during a stream counts from zero, and a failed reading is repeated
+at the next interval.
 [Tips](TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host)
 covers the `fq` qdisc, which does not drop a single flow for queueing delay.
 
@@ -250,7 +258,8 @@ and wire bytes, data/parity shard counts, FEC blocks, GSO chunks, final partial
 chunk size, `WouldBlock`/fallback counts, pacing lateness, send duration, and
 effective wire bitrate. For a diagnostic A/B test only, setting
 `MOONSHINE_VIDEO_DISABLE_GSO=1` sends individual shards while retaining the
-same frame-aware pacing cadence. This is intentionally not a configuration
+same frame-aware pacing cadence, in the same groups of up to 16. So does a host
+without UDP GSO. This is intentionally not a configuration
 setting or a recommended production mode.
 
 ## FEC policy
@@ -304,6 +313,12 @@ also capped at the headroom the link leaves beside the video bitrate (never
 below `fec_min_percentage`): parity the link cannot carry is dropped together
 with the data it protects. A stream at the link's full bitrate therefore runs
 at the minimum parity.
+
+A browser stream has parity of its own, in the same share, and reports no
+losses. For it, `auto` is the clamped starting percentage as a fixed share,
+with every codec (`FecChoice::Unreported`): it comes off the bitrate at the
+start, and the encoder does not budget for it again. A native client that takes
+the session over gets automatic parity again.
 
 A client can choose the error correction of its own stream, except with PyroWave
 ([Error correction chosen by the client](CLIENT_INTEGRATION.md#error-correction-chosen-by-the-client)).
@@ -372,8 +387,8 @@ Late-composition layers (a Steam notification, then the cursor; see
 [late composition](COMPOSITOR.md#late-composition-cursor-and-steam-notifications))
 travel with the frame and are passed to
 `pyrowave_encoder_encode_gpu_scaled_layers`: CPU texels are uploaded
-only when their generation changes; DMA-BUF layers are imported through the same
-identity-checked cache as frame sources and read in place. Both are blended 1:1
+only when their generation changes; DMA-BUF layers are imported for the one
+encode, like frame sources, and read in place. Both are blended 1:1
 with their opacity before color conversion.
 
 There is no CPU framebuffer readback or CPU RGB/YUV conversion. The encoder
@@ -381,10 +396,12 @@ reads the compressed bitstream back into a persistently mapped host buffer,
 and the packetizer copies it once from there into the pooled network shards
 (`pyrowave_encoder_get_mapped_raw_bitstream`). Pyroshine writes the sequence
 header and block packets itself, in the layout `pyrowave_encoder_packetize`
-produces. Imported
-images are cached by DMA-BUF open-file description plus dimensions, modifier,
-format, offsets, and strides. File descriptors are duplicated because the C API
-takes ownership. The compositor buffer is released only after PyroWave's
+produces. Images are
+[imported for each frame, not cached](PIPELINE_OPTIMIZATION.md#encoding-caches-and-queue-selection).
+A DMA-BUF whose planes are in different buffers is refused: `kcmp(2)` compares
+the planes' file descriptors, or their inode numbers where it is unavailable.
+File descriptors are duplicated because the C API takes ownership. The compositor
+buffer is released only after PyroWave's
 packetization call has waited for the GPU encode.
 
 Failures keep the same rule ([encoder failure contract](ARCHITECTURE.md#video-path)).
@@ -408,8 +425,10 @@ to the C encoder and is reused until the frame budget outgrows it. A replay
 (static-scene resend after demand returns) packetizes the last completed frame
 from that buffer again; any later submission, or a budget increase that may
 reallocate the buffer, invalidates it. See
-[the pipeline contract](PIPELINE_OPTIMIZATION.md). Unused imports expire;
-keep identity/layout validation and child-before-parent cleanup intact.
+[the pipeline contract](PIPELINE_OPTIMIZATION.md). An import serves one encode
+and is dropped once its fence has signaled; one whose completion is unknown is
+kept until teardown. Keep the plane checks and child-before-parent cleanup
+intact.
 
 `pyrowave.rs` and `pyrowave/` own the PyroWave C API unsafe boundary. It loads a
 narrow handwritten set of symbols (`pyrowave/ffi.rs`), validates the exact ABI, owns device/encoder/image handles, and
@@ -452,7 +471,7 @@ supported driver/GPU:
 3. 4:4:4 SDR and HDR10.
 4. Full- and limited-range metadata and SDR/HDR mode changes.
 5. Packet loss, FEC recovery, and oversized keyframe delivery.
-6. Long-running bitrate, latency, VRAM, and imported-image cache stability.
+6. Long-running bitrate, latency, VRAM, and retained-import stability.
 7. A decoder built from the same vendored tree.
 
 `moonshine-bench` can exercise the format axes directly. Its

@@ -561,6 +561,111 @@ async fn sdl_prebuffer_shortfall_is_refilled_to_a_mix_buffer() {
 	assert!(server.stop().await);
 }
 
+/// A client that shrinks its buffer to what it has already written hears it:
+/// playback starts, and the client is told so once, after the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffer_shrunk_while_it_fills_starts_playing() {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	const WRITTEN: u32 = 3840;
+	let server = Server::spawn();
+	let stop = Arc::new(AtomicBool::new(false));
+	let listener = std::thread::spawn({
+		let (frames, stop) = (server.frames.clone(), stop.clone());
+		move || {
+			let mut heard = false;
+			while !stop.load(Ordering::Relaxed) {
+				if let Ok(frame) = frames.recv_timeout(Duration::from_millis(20)) {
+					heard |= frame.buf.iter().any(|sample| *sample > 0.4);
+				}
+			}
+			heard
+		}
+	});
+	let path = server.path.clone();
+	tokio::task::spawn_blocking(move || {
+		let mut client = UnixStream::connect(&path).unwrap();
+		client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+		let auth = pulse::Command::Auth(pulse::AuthParams {
+			version: pulse::MAX_VERSION,
+			..Default::default()
+		});
+		let mut name = pulse::Props::new();
+		name.set(pulse::Prop::ApplicationName, c"resize");
+		let create = pulse::Command::CreatePlaybackStream(pulse::PlaybackStreamParams {
+			sample_spec: pulse::SampleSpec {
+				format: pulse::SampleFormat::S16Le,
+				sample_rate: 48_000,
+				channels: 2,
+			},
+			channel_map: pulse::ChannelMap::stereo(),
+			buffer_attr: pulse::stream::BufferAttr {
+				max_length: u32::MAX,
+				target_length: u32::MAX,
+				pre_buffering: u32::MAX,
+				minimum_request_length: u32::MAX,
+				fragment_size: u32::MAX,
+			},
+			..Default::default()
+		});
+		let resize = pulse::Command::SetPlaybackStreamBufferAttr(pulse::SetPlaybackStreamBufferAttrParams {
+			index: 0,
+			buffer_attr: pulse::stream::BufferAttr {
+				max_length: WRITTEN,
+				target_length: WRITTEN,
+				pre_buffering: WRITTEN,
+				minimum_request_length: 960,
+				fragment_size: u32::MAX,
+			},
+			adjust_latency: false,
+			early_requests: false,
+		});
+		client
+			.write_all(
+				&[
+					command(0, &auth),
+					command(1, &pulse::Command::SetClientName(name)),
+					command(2, &create),
+					descriptor(WRITTEN, 0),
+					0x4000i16.to_le_bytes().repeat(WRITTEN as usize / 2),
+					command(3, &resize),
+				]
+				.concat(),
+			)
+			.unwrap();
+
+		// What the client is told, until the short buffer has run dry.
+		let mut events = Vec::new();
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !events.contains(&"underflow") {
+			assert!(Instant::now() < deadline, "{events:?}");
+			let mut message = vec![0u8; pulse::DESCRIPTOR_SIZE];
+			if let Err(error) = client.read_exact(&mut message) {
+				panic!("the stream never played ({error}): {events:?}");
+			}
+			let desc = pulse::read_descriptor(&mut std::io::Cursor::new(&message)).unwrap();
+			let start = message.len();
+			message.resize(start + desc.length as usize, 0);
+			client.read_exact(&mut message[start..]).unwrap();
+			match pulse::read_command_message(&mut std::io::Cursor::new(&message), pulse::MAX_VERSION).unwrap() {
+				(3, _) => events.push("reply"),
+				(_, pulse::Command::Started(0)) => events.push("started"),
+				(_, pulse::Command::Underflow(_)) => events.push("underflow"),
+				_ => {},
+			}
+		}
+		assert_eq!(events, ["reply", "started", "underflow"]);
+	})
+	.await
+	.unwrap();
+	// The underflow is sent in the tick after the last audible frame was queued.
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	stop.store(true, Ordering::Relaxed);
+	assert!(listener.join().unwrap(), "the buffered audio was played");
+	assert!(server.stop().await);
+}
+
 /// A drain is answered exactly once: at once when nothing is buffered, and
 /// after a tail shorter than one capture tick (and than the prebuffer) has
 /// played. The stream and its write credit survive the drain, and deleting
