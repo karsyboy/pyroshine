@@ -37,7 +37,7 @@ use super::init::{GO_FD, InitSpec, READY_FD};
 use super::layers::{LayerError, LayerMount, LayerReport, Layers};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
-use super::view::{OwnFolder, View};
+use super::view::{self, OwnFolder, View};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::application::PrepCommand;
 
@@ -603,6 +603,11 @@ async fn start_sandbox(
 		})
 		.collect();
 	let sight = Sight::new(spec, home);
+	let extra = sight
+		.short
+		.as_ref()
+		.map(|short| short.extra.clone())
+		.unwrap_or_default();
 	let (x11_socket, x11_covered) = x11_sockets(spec.x11_display);
 	let mut args = bwrap_args(&MountPlan {
 		short: sight.short,
@@ -700,6 +705,8 @@ async fn start_sandbox(
 	) {
 		return Err(LaunchError::Setup("The sandbox's init did not start.".into()));
 	}
+	// bwrap goes on without a folder that went away since it was listed.
+	view::existing(&extra);
 	if spec.profile_home.is_some() {
 		// Kept open, so that the namespace's number names no other one while it is compared.
 		match std::fs::File::open(format!("/proc/{init_pid}/ns/pid")) {
