@@ -36,8 +36,8 @@ const CHUNK: usize = 1 << 20;
 /// What tells whether a shared file is still the one that it was: its size, and when it was last
 /// written, in seconds and nanoseconds.
 pub(super) type Stamp = (u64, i64, i64);
-/// Files that a console has its own version of, by their path in the game's folder, with the
-/// shared file that each one replaces.
+/// Files that a console has its own version of, by their path in `common`, with the shared file
+/// that each one replaces. One game's folder may be in another's, so a file is no game's alone.
 pub(super) type Changes = BTreeMap<String, Original>;
 
 /// A shared file as it was when a console's version of it was recorded.
@@ -132,7 +132,10 @@ pub(super) fn stamp(folder: &Folder, path: &Path) -> Option<Stamp> {
 pub(super) fn changes(own: &Folder, shared: &Folder, game: &Path) -> io::Result<Changes> {
 	let mut changes = Changes::new();
 	if let (Some(own), Some(shared)) = (own.walk(game)?, shared.walk(game)?) {
-		changes_in(&own, &shared, "", DEEPEST, &mut changes)?;
+		// The record is text.
+		if let Some(game) = game.to_str() {
+			changes_in(&own, &shared, game, DEEPEST, &mut changes)?;
+		}
 	}
 	Ok(changes)
 }
@@ -165,11 +168,7 @@ fn changes_in(own: &Folder, shared: &Folder, inside: &str, depth: usize, changes
 }
 
 fn joined(folder: &str, name: &str) -> String {
-	if folder.is_empty() {
-		name.to_string()
-	} else {
-		format!("{folder}/{name}")
-	}
+	format!("{folder}/{name}")
 }
 
 /// Take back what the console changed in the game's folder in `own` over the one in `shared`:
@@ -181,7 +180,7 @@ fn joined(folder: &str, name: &str) -> String {
 ///
 /// Neither folder has to exist.
 pub(super) fn take_back(own: &Folder, shared: Option<&Folder>, game: &Path, keep: &Changes) -> io::Result<()> {
-	take_back_at(own, shared, game, Some(("", keep)))
+	take_back_at(own, shared, game, Some((&game.to_string_lossy(), keep)))
 }
 
 /// [`take_back`] for a tool, which keeps nothing of a person's: files that began as copies of
@@ -202,7 +201,7 @@ fn take_back_at(own: &Folder, shared: Option<&Folder>, path: &Path, game: Option
 	take_back_in(&own, shared.as_ref(), name, game, DEEPEST).map_err(named(path.as_os_str()))
 }
 
-/// `game` is the path in the game's folder and what to keep, or `None` in a tool.
+/// `game` is the path in `common` and what to keep, or `None` in a tool.
 fn take_back_in(
 	own: &Folder,
 	shared: Option<&Folder>,
@@ -263,6 +262,39 @@ pub(super) fn drop_copies(
 	let mut freed = 0;
 	let done = drop_copies_at(&own, &shared, name, cancelled, DEEPEST, &mut freed).map_err(named(game.as_os_str()))?;
 	Ok(done.then_some(freed))
+}
+
+/// Delete the file at `path` in `own` if it is the same as in `shared`, and the folders on its way
+/// that are empty then. Returns the bytes, or `None` once `cancelled`.
+pub(super) fn drop_copy(
+	own: &Folder,
+	shared: &Folder,
+	path: &Path,
+	cancelled: &dyn Fn() -> bool,
+) -> io::Result<Option<u64>> {
+	let (Some((folder, name)), Some((below, _))) = (own.parent_of(path)?, shared.parent_of(path)?) else {
+		return Ok(Some(0));
+	};
+	let (Some(mine), Some(theirs)) = (folder.find(name)?, below.find(name)?) else {
+		return Ok(Some(0));
+	};
+	match same_file((&folder, &mine), (&below, &theirs), name, cancelled) {
+		Ok(Some(true)) => {},
+		// The shared library may change at any time.
+		Ok(Some(false)) | Err(_) => return Ok(Some(0)),
+		Ok(None) => return Ok(None),
+	}
+	folder.make_writable()?;
+	folder.remove_file(name).map_err(named(name))?;
+	for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) {
+		let Some((parent, name)) = own.parent_of(folder)? else {
+			break;
+		};
+		if !parent.remove_empty(name)? {
+			break;
+		}
+	}
+	Ok(Some(mine.space()))
 }
 
 /// The folder `name` of [`drop_copies`]. Removed if it says nothing any more over the shared one.

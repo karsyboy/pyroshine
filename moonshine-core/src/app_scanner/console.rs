@@ -95,7 +95,11 @@ impl ConsoleFolders {
 	/// Whether the library that the console's Steam has at `path` is a shared one. The console's
 	/// list has it without links, and the configuration may have it by one.
 	fn is_shared(&self, path: &Path, shared: &[PathBuf]) -> bool {
-		let Some(layers) = &self.layers else {
+		let Some(layers) = self
+			.layers
+			.as_ref()
+			.filter(|layers| crate::consoles::linked_layers(layers).is_none())
+		else {
 			return false;
 		};
 		let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -180,7 +184,7 @@ impl ConsoleFolders {
 		let layers = self
 			.layers
 			.iter()
-			.filter(|layers| !layers.is_symlink())
+			.filter(|layers| crate::consoles::linked_layers(layers).is_none())
 			.filter_map(|layers| std::fs::read_dir(layers).ok())
 			.flatten()
 			.flatten();
