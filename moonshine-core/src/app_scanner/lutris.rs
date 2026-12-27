@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, MOST_IN_CONSOLE, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,9 +222,21 @@ fn open_copy(database: &Path) -> rusqlite::Result<Connection> {
 	Ok(connection)
 }
 
+/// What to select the games from. In a console it can be a view that makes up any number of them.
+pub(super) fn games_table(in_console: bool) -> String {
+	if in_console {
+		format!("(SELECT * FROM games WHERE installed = 1 LIMIT {MOST_IN_CONSOLE})")
+	} else {
+		"games".into()
+	}
+}
+
 fn read_games(db_path: &Path, in_console: bool) -> rusqlite::Result<Vec<(i64, String, String)>> {
 	let conn = open(db_path, in_console, Duration::from_secs(5))?;
-	let mut stmt = conn.prepare("SELECT id, name, slug FROM games WHERE installed = 1 ORDER BY name, id")?;
+	let games = games_table(in_console);
+	let mut stmt = conn.prepare(&format!(
+		"SELECT id, name, slug FROM {games} WHERE installed = 1 ORDER BY name, id"
+	))?;
 	let games = stmt
 		.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
 		.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -382,15 +394,18 @@ mod tests {
 	#[test]
 	fn a_database_that_never_ends_is_given_up() {
 		let directory = tempfile::tempdir().unwrap();
-		let db = directory.path().join("pga.db");
-		Connection::open(&db)
-			.unwrap()
-			.execute_batch(
+		// The view gives a game for every number that `which` lets through.
+		let view = |name: &str, which: &str| {
+			let db = directory.path().join(name);
+			let sql = format!(
 				"CREATE VIEW games AS WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n)
-				 SELECT id, 'Lantern' AS name, 'lantern' AS slug, 1 AS installed, 1 AS lastplayed, 1 AS playtime FROM n",
-			)
-			.unwrap();
-		assert!(matches!(titles(&in_console(db)), Err(UnitError::Corrupt(_))));
+				 SELECT id, 'Lantern ' || id AS name, 'lantern-' || id AS slug, 1 AS installed FROM n WHERE {which}",
+			);
+			Connection::open(&db).unwrap().execute_batch(&sql).unwrap();
+			in_console(db)
+		};
+		assert_eq!(titles(&view("many.db", "1")).unwrap().len(), MOST_IN_CONSOLE);
+		assert!(matches!(titles(&view("none.db", "id < 0")), Err(UnitError::Corrupt(_))));
 	}
 
 	fn database(path: &Path, games: &[(i64, &str, &str, bool)]) {

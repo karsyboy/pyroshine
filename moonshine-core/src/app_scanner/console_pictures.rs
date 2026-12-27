@@ -2,9 +2,9 @@
 //!
 //! A program in a console can put anything into the console's folders: a link to a picture of the
 //! host or of another console, or a launcher's file that names one. So a picture is taken from a
-//! console only if it is in the console's own folders or an icon of a program on this PC. That holds
-//! for the file that is opened, not for the path: a link can be changed between a scan and the
-//! picture's use.
+//! console only if it is in the console's own folders, an icon of a program on this PC, or in a
+//! folder that the console sees anyway. That holds for the file that is opened, not for the path: a
+//! link can be changed between a scan and the picture's use.
 
 use std::fs::File;
 use std::io;
@@ -12,10 +12,11 @@ use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 use super::service::ConsoleFiles;
-use super::{Discovered, ScannerKind, SourceScan};
+use super::{Discovered, SourceScan};
 
-/// The system's folders with programs, whose icons no console can change.
-const SYSTEM: [&str; 3] = ["/usr", "/opt", "/nix"];
+/// The system's folders with programs, whose icons no console can change. The icons that Flatpak
+/// exports are links into its programs' folders.
+const SYSTEM: [&str; 4] = ["/usr", "/opt", "/nix", "/var/lib/flatpak"];
 
 /// Open the regular file that `path` leads to, and tell where that is.
 fn open_real(path: &Path) -> io::Result<(File, PathBuf)> {
@@ -77,59 +78,78 @@ impl ConsolePlaces {
 	}
 }
 
-/// The entries of what was found, with the name of their unit.
-pub(super) fn entries(scan: &mut SourceScan) -> impl Iterator<Item = (&str, &mut Vec<Discovered>)> {
-	let units = scan.units.iter_mut();
-	units.filter_map(|unit| Some((unit.key.as_str(), unit.result.as_mut().ok()?)))
+/// The entries of what was found, by unit.
+pub(super) fn entries(scan: &mut SourceScan) -> impl Iterator<Item = &mut Vec<Discovered>> {
+	scan.units.iter_mut().filter_map(|unit| unit.result.as_mut().ok())
 }
 
-/// Whose pictures a scan found.
-pub(super) struct Owner<'a> {
-	/// The launcher that was scanned in the console.
-	pub kind: ScannerKind,
-	pub home: &'a Path,
-	pub layers: Option<&'a Path>,
+/// Whose pictures a scan found, and what that console sees of this PC.
+pub(super) struct Owner {
+	/// The home folder of the account that runs Pyroshine. No console sees it, but at its path the
+	/// console's own.
+	pub host_home: Option<PathBuf>,
+	pub home: PathBuf,
+	pub layers: Option<PathBuf>,
+	/// What it sees outside its home folder besides the system. `None`: everything.
+	pub visible: Option<Vec<PathBuf>>,
+	/// Where the configuration says that the launcher keeps its files. That may be on another disk.
+	pub data: Vec<PathBuf>,
 }
 
-/// Take the pictures out of `units` that are neither in the console's folders nor a program's icon
-/// on this PC.
-pub(super) fn keep_own<'a>(units: impl Iterator<Item = (&'a str, &'a mut Vec<Discovered>)>, owner: &Owner<'_>) {
-	keep_own_and(units, owner, || {
-		let system = SYSTEM.map(PathBuf::from).into_iter();
-		system.chain(super::icons::icon_search_roots()).collect()
-	});
+/// Go through the pictures in `units`. One in the console's folders stays as it is. Another one that
+/// the console sees too, such as an icon of a program or a cover on another disk, is kept by its path
+/// without links. The rest is taken out.
+pub(super) fn keep_own<'a>(units: impl Iterator<Item = &'a mut Vec<Discovered>>, owner: &Owner) {
+	let system = SYSTEM.map(PathBuf::from).into_iter();
+	let lutris = [dirs::data_dir(), dirs::cache_dir()].into_iter().flatten();
+	// Where Pyroshine itself looks for the cover of a game that the console has too.
+	let lutris = lutris.flat_map(|folder| ["lutris/coverart", "lutris/banners"].map(|art| folder.join(art)));
+	let icons = system.chain(super::icons::icon_search_roots()).chain(lutris).collect();
+	keep_own_and(units, owner, icons);
 }
 
-/// [`keep_own`] with the folders of the programs' icons.
-fn keep_own_and<'a>(
-	units: impl Iterator<Item = (&'a str, &'a mut Vec<Discovered>)>,
-	owner: &Owner<'_>,
-	icons: impl Fn() -> Vec<PathBuf>,
-) {
-	let Owner { kind, home, layers } = *owner;
-	let own = |path: &Path| path.starts_with(home) || layers.is_some_and(|layers| path.starts_with(layers));
-	let mut shared: Option<Vec<PathBuf>> = None;
-	// What no console sees: the host's home folder, and the ones of the other consoles.
-	let private: Vec<_> = [dirs::home_dir(), home.parent().map(Path::to_path_buf)]
-		.into_iter()
-		.flatten()
-		.filter_map(|folder| folder.canonicalize().ok())
-		.collect();
-	// The place of the icon that `path` leads to. `elsewhere`: it may be anywhere that a console with
-	// the whole disk sees.
-	let mut icon = |path: &Path, elsewhere: bool| {
-		let shared = shared.get_or_insert_with(|| {
-			let folders = icons().into_iter();
-			folders.filter_map(|folder| folder.canonicalize().ok()).collect()
-		});
-		let real = path.canonicalize().ok()?;
-		let is_in = |folders: &[PathBuf]| folders.iter().any(|folder| real.starts_with(folder));
-		(is_in(shared) || elsewhere && !is_in(&private)).then_some(real)
+/// [`keep_own`] with the folders of the pictures that this PC has for everybody.
+fn keep_own_and<'a>(units: impl Iterator<Item = &'a mut Vec<Discovered>>, owner: &Owner, shared: Vec<PathBuf>) {
+	let real = |folders: Vec<PathBuf>| -> Vec<PathBuf> {
+		let folders = folders.into_iter();
+		folders.filter_map(|folder| folder.canonicalize().ok()).collect()
 	};
-	for (unit, entries) in units {
-		// The desktop entries of a folder that is not the console's. A console with the whole disk may
-		// be able to write there too.
-		let elsewhere = kind == ScannerKind::Desktop && !own(Path::new(unit));
+	let shared = real(shared);
+	let own = real(
+		[Some(&owner.home), owner.layers.as_ref()]
+			.into_iter()
+			.flatten()
+			.cloned()
+			.collect(),
+	);
+	let homes = owner.home.parent().map(Path::to_path_buf);
+	let private = real(owner.host_home.clone().into_iter().chain(homes).collect());
+	let consoles = owner
+		.layers
+		.as_ref()
+		.and_then(|layers| layers.parent()?.parent()?.canonicalize().ok());
+	let seen = owner
+		.visible
+		.as_ref()
+		.map(|visible| real(visible.iter().chain(&owner.data).cloned().collect()));
+
+	let is_in = |path: &Path, folders: &[PathBuf]| folders.iter().any(|folder| path.starts_with(folder));
+	let of_another = |path: &Path| {
+		let inside = consoles.as_ref().and_then(|consoles| path.strip_prefix(consoles).ok());
+		inside.is_some_and(|inside| inside.iter().nth(1).is_some_and(|name| name == "layers"))
+	};
+	let place = |path: PathBuf| {
+		let real = path.canonicalize().ok()?;
+		if is_in(&real, &own)
+			&& (path.starts_with(&owner.home) || owner.layers.as_ref().is_some_and(|own| path.starts_with(own)))
+		{
+			return Some((path, false));
+		}
+		let sees =
+			|| seen.as_ref().is_none_or(|seen| is_in(&real, seen)) && !is_in(&real, &private) && !of_another(&real);
+		(is_in(&real, &own) || is_in(&real, &shared) || sees()).then_some((real, true))
+	};
+	for entries in units {
 		for entry in entries {
 			let Discovered {
 				application,
@@ -138,16 +158,15 @@ fn keep_own_and<'a>(
 				icons_in_place,
 				..
 			} = entry;
-			let pictures = application.boxart.take().into_iter().chain(artwork_fallbacks.drain(..));
 			icons_in_place.clear();
+			let pictures = application.boxart.take().into_iter().chain(artwork_fallbacks.drain(..));
 			let mut pictures: Vec<_> = pictures
-				.filter_map(|path| {
-					if own(&path) {
-						return Some(path);
+				.filter_map(&place)
+				.map(|(path, in_place)| {
+					if in_place {
+						icons_in_place.push(path.clone());
 					}
-					let icon = icon(&path, elsewhere)?;
-					icons_in_place.push(icon.clone());
-					Some(icon)
+					path
 				})
 				.collect();
 			if pictures.is_empty() {

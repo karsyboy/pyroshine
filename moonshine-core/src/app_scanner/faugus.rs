@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -220,6 +220,9 @@ pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
 	let (mut invalid, mut hidden, mut steam) = (0, 0, 0);
 
 	for (index, entry) in entries.iter().enumerate() {
+		if is_full(&config.profile, applications.len()) {
+			break;
+		}
 		let Some(game) = FaugusGame::from_json(entry) else {
 			invalid += 1;
 			continue;

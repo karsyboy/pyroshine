@@ -14,7 +14,7 @@ use super::super::console_pictures::{Owner, entries, keep_own};
 use super::super::play_data::PlayDataReader;
 use super::super::updates::GameUpdates;
 use super::super::watch::fingerprint;
-use super::super::{ApplicationScannerConfig, CatalogEntry, Discovered, ScannerKind};
+use super::super::{ApplicationScannerConfig, CatalogEntry, Discovered, ScannerKind, limit_console};
 use super::{Library, Request, UnitState, Worker, differs, merge, unix_millis, updates};
 use crate::session::application::ApplicationConfig;
 
@@ -129,10 +129,13 @@ impl Worker {
 			}
 			let mut result = state.folders.scan(config, &host_libraries);
 			let owner = Owner {
-				kind: ScannerKind::Steam,
-				home: &state.folders.home,
-				layers: state.folders.layers.as_deref(),
+				host_home: Some(state.folders.host_home.clone()),
+				home: state.folders.home.clone(),
+				layers: state.folders.layers.clone(),
+				visible: state.folders.visible.clone(),
+				data: Vec::new(),
 			};
+			limit_console(&mut result);
 			keep_own(entries(&mut result), &owner);
 			if let Some(error) = &result.failure {
 				tracing::warn!(console = state.folders.id, "{}", error.message());

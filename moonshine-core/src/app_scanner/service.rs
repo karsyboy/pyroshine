@@ -49,6 +49,7 @@ use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, SourceScan, UnitError};
 use crate::consoles::ConsolesConfig;
 use crate::session::application::ApplicationConfig;
+use moonshine_management::dto::ConsoleView;
 
 mod console;
 
@@ -622,6 +623,29 @@ fn console_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -
 	files?.of(config)
 }
 
+/// Whose pictures the scanner finds, if it reads a console's files.
+fn owner_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Option<Owner> {
+	let profile = config.profile()?;
+	let (home, layers, visible) = match files {
+		Some(files) => {
+			let console = crate::consoles::on_disk(&files.state, &files.config, profile);
+			let visible = (console.settings.view == ConsoleView::Short).then(|| {
+				let folders = files.config.extra_folders().unwrap_or_default();
+				folders.into_iter().map(|folder| folder.path).collect()
+			});
+			(console.home, Some(console.layers), visible)
+		},
+		None => (crate::sandbox::profiles::profile_dir(profile).ok()?, None, None),
+	};
+	Some(Owner {
+		host_home: dirs::home_dir(),
+		home,
+		layers,
+		visible,
+		data: config.folders(),
+	})
+}
+
 /// What a source reads.
 fn targets_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Vec<WatchTarget> {
 	let mut targets = match (config, console_of(config, files)) {
@@ -887,16 +911,9 @@ impl Worker {
 			_ => config.scan(&mut self.icons),
 		};
 		// A program in a console can have named any picture.
-		let place = config.profile().and_then(|profile| match console {
-			Some(console) => Some((console.home, console.layers)),
-			None => Some((crate::sandbox::profiles::profile_dir(profile).ok()?, None)),
-		});
-		let owner = place.as_ref().map(|(home, layers)| Owner {
-			kind: config.kind(),
-			home,
-			layers: layers.as_deref(),
-		});
+		let owner = owner_of(config, self.console_files.as_ref());
 		if let Some(owner) = &owner {
+			super::limit_console(&mut result);
 			keep_own(entries(&mut result), owner);
 		}
 		let duration = started.elapsed();
@@ -909,7 +926,7 @@ impl Worker {
 		if let (Some(owner), Some(retained)) = (&owner, &mut retained) {
 			// An earlier version may have kept them.
 			let units = retained.units.iter_mut();
-			keep_own(units.map(|unit| (unit.key.as_str(), &mut unit.entries)), owner);
+			keep_own(units.map(|unit| &mut unit.entries), owner);
 		}
 		let source = &mut self.sources[index];
 		let previous: Vec<UnitState> = if source.last_scan.is_some() {

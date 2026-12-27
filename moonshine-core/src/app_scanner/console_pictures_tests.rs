@@ -33,6 +33,17 @@ async fn shown(library: &Library, catalog: &CatalogSnapshot) -> Option<[u8; 3]> 
 	Some(image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(5, 5).0)
 }
 
+/// The console `alex`, whose home is in `root`, with the whole disk in sight.
+fn alex(root: &Path) -> Owner {
+	Owner {
+		host_home: Some(root.join("home")),
+		home: root.join("profiles/alex"),
+		layers: Some(root.join("consoles/alex/layers")),
+		visible: None,
+		data: Vec::new(),
+	}
+}
+
 fn link(target: &Path, at: &Path) {
 	let _ = std::fs::remove_file(at);
 	let _ = std::fs::remove_dir_all(at);
@@ -126,6 +137,8 @@ fn a_launcher_in_a_console_names_only_its_own_pictures() {
 	let root = directory.path().canonicalize().unwrap();
 	let (home, system) = (root.join("profiles/alex"), root.join("applications"));
 	let (secret, own) = (root.join("home/secret.png"), home.join("own.png"));
+	let disk = root.join("disk/installed.png");
+	picture(&disk, ALEX);
 	let sams = root.join("profiles/sam/secret.png");
 	picture(&secret, HOST);
 	picture(&sams, SAM);
@@ -134,7 +147,8 @@ fn a_launcher_in_a_console_names_only_its_own_pictures() {
 	for (place, name, icon) in [
 		(&folder, "secret", &secret),
 		(&folder, "own", &own),
-		(&system, "installed", &secret),
+		(&system, "installed", &disk),
+		(&system, "hosts", &secret),
 		(&system, "sams", &sams),
 	] {
 		std::fs::create_dir_all(place).unwrap();
@@ -148,12 +162,7 @@ fn a_launcher_in_a_console_names_only_its_own_pictures() {
 		toml::from_str(&format!("directories = [{folder:?}, {system:?}]")).unwrap();
 	let scanner = ApplicationScannerConfig::Desktop(config);
 	let mut scan = scanner.scan(&mut super::super::icons::IconIndex::with_roots(Vec::new()));
-	let owner = Owner {
-		kind: ScannerKind::Desktop,
-		home: &home,
-		layers: None,
-	};
-	keep_own(entries(&mut scan), &owner);
+	keep_own(entries(&mut scan), &alex(&root));
 	let mut found: Vec<(String, Option<PathBuf>)> = scan
 		.applications()
 		.into_iter()
@@ -163,8 +172,8 @@ fn a_launcher_in_a_console_names_only_its_own_pictures() {
 	assert_eq!(
 		found,
 		[
-			// Installed on this PC for everybody.
-			("installed".to_string(), Some(secret)),
+			("hosts".to_string(), None),
+			("installed".to_string(), Some(disk)),
 			("own".to_string(), Some(own)),
 			("sams".to_string(), None),
 			("secret".to_string(), None),
@@ -178,7 +187,7 @@ fn an_accepted_icon_is_no_way_to_another_picture() {
 	use super::super::artwork::ArtworkCache;
 	let directory = tempfile::tempdir().unwrap();
 	let root = directory.path().canonicalize().unwrap();
-	let (home, icons) = (root.join("profiles/alex"), root.join("icons"));
+	let icons = root.join("icons");
 	let (icon, secret, named) = (
 		icons.join("game.png"),
 		root.join("home/secret.png"),
@@ -192,14 +201,9 @@ fn an_accepted_icon_is_no_way_to_another_picture() {
 		..Default::default()
 	};
 	let mut found = vec![Discovered::new("game", application)];
-	let owner = Owner {
-		kind: ScannerKind::Heroic,
-		home: &home,
-		layers: None,
-	};
 	// Also when a scan's result is looked at again after a restart.
 	for _ in 0..2 {
-		keep_own_and(std::iter::once(("unit", &mut found)), &owner, || vec![icons.clone()]);
+		keep_own_and(std::iter::once(&mut found), &alex(&root), vec![icons.clone()]);
 	}
 	assert_eq!(found[0].application.boxart.as_ref(), Some(&icon));
 	assert_eq!(found[0].icons_in_place, std::slice::from_ref(&icon));
@@ -222,6 +226,115 @@ fn an_accepted_icon_is_no_way_to_another_picture() {
 	picture(&root.join("home/pictures/game.png"), HOST);
 	link(&root.join("home/pictures"), &icons);
 	assert_eq!(shown(&icon), None);
+}
+
+/// A profile can have its launchers' files on another disk, by the path in the configuration or by a
+/// link in its home.
+#[tokio::test]
+async fn covers_on_another_disk_are_shown() {
+	use sha2::Digest;
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().canonicalize().unwrap();
+	let cover = |steam: &Path| steam.join("appcache/librarycache/7001/library_600x900.jpg");
+	let (disk, linked) = (root.join("disk/Steam"), root.join("other/Steam"));
+	for (place, color) in [(&disk, ALEX), (&linked, SAM)] {
+		steam(place);
+		picture(&cover(place), color);
+	}
+	let in_home = root.join("profiles/alex/.local/share/Steam");
+	link(&linked, &in_home);
+
+	let heroic = root.join("disk/heroic");
+	let art = "https://example.com/lantern.jpg";
+	picture(
+		&heroic.join("images-cache").join(hex::encode(sha2::Sha256::digest(art))),
+		ALEX,
+	);
+	std::fs::create_dir_all(heroic.join("store_cache")).unwrap();
+	let game = serde_json::json!({
+		"app_name": "lantern", "title": "Lantern", "runner": "legendary", "is_installed": true, "art_square": art,
+	});
+	std::fs::write(
+		heroic.join("store_cache/legendary_library.json"),
+		serde_json::json!({ "library": [game] }).to_string(),
+	)
+	.unwrap();
+
+	let scanner = |kind: &str, folder: &str, path: &Path| -> ApplicationScannerConfig {
+		let text =
+			format!("type = '{kind}'\n{folder} = {path:?}\ncommand = ['{kind}', '{{game_id}}']\nprofile = 'alex'");
+		toml::from_str(&text).unwrap()
+	};
+	for (scanner, key, color) in [
+		(scanner("steam", "library", &disk), "steam:7001", ALEX),
+		(scanner("steam", "library", &in_home), "steam:7001", SAM),
+		(
+			scanner("heroic", "config_dir", &heroic),
+			"heroic:legendary/lantern",
+			ALEX,
+		),
+	] {
+		let paths = LibraryPaths {
+			consoles: Some(ConsoleFiles {
+				state: root.join("state.toml"),
+				config: Default::default(),
+			}),
+			..Default::default()
+		};
+		let library = Library::start(Vec::new(), vec![scanner.clone()], LibraryConfig::default(), paths);
+		assert!(library.ready(Duration::from_secs(10)).await);
+		let entry = library.catalog().find_key(key).unwrap().clone();
+		let png = library.render_artwork(entry.pictures()).await;
+		let png = png.unwrap_or_else(|error| panic!("{scanner:?}: {error}"));
+		let shown = image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(5, 5).0;
+		assert_eq!(shown, color, "{scanner:?}");
+	}
+}
+
+#[test]
+fn a_console_names_only_what_it_sees() {
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().canonicalize().unwrap();
+	let kept = |owner: &Owner, path: &str| {
+		let picture = root.join(path);
+		if !picture.is_symlink() {
+			self::picture(&picture, ALEX);
+		}
+		let application = crate::session::application::ApplicationConfig {
+			boxart: Some(picture),
+			..Default::default()
+		};
+		let mut found = vec![Discovered::new("game", application)];
+		keep_own_and(std::iter::once(&mut found), owner, vec![root.join("flatpak")]);
+		found[0].application.boxart.is_some()
+	};
+	let whole = alex(&root);
+	let short = Owner {
+		visible: Some(vec![root.join("extra")]),
+		data: vec![root.join("disk/data")],
+		..alex(&root)
+	};
+	// As Flatpak exports the icon of a program.
+	picture(&root.join("flatpak/app/game/files/icon.png"), ALEX);
+	link(
+		Path::new("../../app/game/files/icon.png"),
+		&root.join("flatpak/exports/icons/icon.png"),
+	);
+	for (path, by_whole, by_short) in [
+		("profiles/alex/a.png", true, true),
+		("consoles/alex/layers/a.png", true, true),
+		("flatpak/exports/icons/icon.png", true, true),
+		("extra/a.png", true, true),
+		("disk/data/a.png", true, true),
+		("disk/photos/a.png", true, false),
+		("home/a.png", false, false),
+		("profiles/sam/a.png", false, false),
+		("consoles/sam/layers/x/a.png", false, false),
+		// `layers_dir` may hold other things.
+		("consoles/covers/a.png", true, false),
+	] {
+		assert_eq!((kept(&whole, path), kept(&short, path)), (by_whole, by_short), "{path}");
+	}
 }
 
 #[test]

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_CONSOLE, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -244,7 +244,11 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 		},
 	};
 
-	let catalog = read_catalogs(&catalog_paths(&data_dir));
+	let mut catalogs = catalog_paths(&data_dir);
+	if config.profile.is_some() {
+		catalogs.truncate(MOST_FILES_IN_CONSOLE);
+	}
+	let catalog = read_catalogs(&catalogs);
 	let images = cache_images_dir(config)
 		.map(|directory| index_images(&directory))
 		.unwrap_or_default();
@@ -265,6 +269,9 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 	let mut releases = HashSet::new();
 	let mut ids = HashSet::new();
 	for installation in &installations {
+		if is_full(&config.profile, applications.len()) {
+			break;
+		}
 		let Some(game) = Game::of(installation, &catalog) else {
 			continue;
 		};
