@@ -1066,7 +1066,8 @@ impl<'a> ConventionalEpoch<'a> {
 	/// Chaining Vulkan Video encode onto the converter's timeline semaphore
 	/// starts VCN as soon as compute finishes on the GPU. The conversion's fence
 	/// is then awaited immediately, to release the source DMA-BUF and drop its
-	/// import without extra buffer hold time or implicit-sync stalls.
+	/// import. On RADV the encode's fence stays on the buffer nevertheless (see
+	/// PIPELINE_OPTIMIZATION.md).
 	fn convert(
 		&mut self,
 		source: &DmaBufImport,

@@ -288,7 +288,17 @@ so VCN starts as soon as compute finishes on the GPU without a CPU fence
 round-trip in between; `InputConverter::finish_convert` then waits directly on
 that timeline semaphore value (bounded at 5 s), samples GPU conversion timestamps 1-in-16, and releases the source
 DMA-BUF and
-transient imports immediately, keeping source buffer hold time unchanged. A GPU
+transient imports immediately. The encode is submitted while they are still
+imported, so RADV attaches its fence to the source buffer as a writer, although
+the encode never reads that buffer: an implicitly synchronized client that
+draws into it again waits for the encode too (3.5 ms for 4K HEVC on an
+RX 9070 XT). The compositor gives a client's buffer back at a later refresh
+tick, when the encode has usually ended, and clients held the 120 FPS of a 4K120
+stream; whether one that could draw faster loses frames was not measured.
+Submitting the encode only after the conversion leaves the buffer free at once.
+At 4K120 its delay was within the noise in three of four workloads, about 30 µs
+longer in the fourth, and it took about 3 % of a core less in three. Compare
+both orders again before releasing buffers sooner. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work
 because its submission is still pending. Everything that submission uses is then
