@@ -53,6 +53,13 @@ export function withHookMode(item: Item, path: string, mode: string): Item {
   return next;
 }
 
+/// An override that sets a choice cannot leave it open: that is what Inherit and Clear are for.
+function withoutUnset(field: FieldSpec): FieldSpec {
+  if (field.kind.type === "choice") return { ...field, kind: { ...field.kind, unset_label: null } };
+  if (field.path === "console" && field.kind.type === "text") return { ...field, kind: { ...field.kind, optional: false } };
+  return field;
+}
+
 /// The prep editor represents an unfilled single executable row as [""];
 /// normalize just that no-op, never remove real empty argv arguments.
 export function overrideForSave(item: Item): Item {
@@ -133,7 +140,7 @@ export function ApplicationOverrideDialog({ title, fields, initial, busy, error,
                         <MenuItem value="set">Set</MenuItem>
                         {CLEARABLE.has(path) && <MenuItem value="clear">Clear inherited value</MenuItem>}
                       </TextField>
-                      {policy === "set" && <FieldControl spec={field.kind.type === "choice" ? { ...field, kind: { ...field.kind, unset_label: null } } : field} value={item[path] ?? null} disabled={busy}
+                      {policy === "set" && <FieldControl spec={withoutUnset(field)} value={item[path] ?? null} disabled={busy}
                         error={tried && invalid.includes(field) ? "Enter an explicit value or select Inherit" : undefined}
                         onChange={(value) => set(path, value)} />}
                     </>
