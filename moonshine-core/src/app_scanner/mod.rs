@@ -417,6 +417,43 @@ impl SourceScan {
 	}
 }
 
+/// The most games of one launcher in a console, whose files can name any number.
+pub(crate) const MOST_IN_CONSOLE: usize = 5_000;
+/// The most files of one kind that are read of a launcher in a console.
+const MOST_FILES_IN_CONSOLE: usize = 64;
+
+/// Whether a scanner with this `profile` has found enough.
+fn is_full(profile: &Option<String>, found: usize) -> bool {
+	profile.is_some() && found >= MOST_IN_CONSOLE
+}
+
+/// Keep what is found in a console within limits, because it goes to clients and stays in memory.
+pub(crate) fn limit_console(scan: &mut SourceScan) {
+	/// In bytes; no launcher has longer ones.
+	const LONGEST_NAME: usize = 1 << 10;
+	const LONGEST_COMMAND: usize = 32 << 10;
+	let mut left = MOST_IN_CONSOLE;
+	let mut dropped = 0;
+	for entries in scan.units.iter_mut().filter_map(|unit| unit.result.as_mut().ok()) {
+		let found = entries.len();
+		entries.retain(|entry| {
+			let names = [&entry.native_id, &entry.application.title].into_iter();
+			let mut names = names.chain(&entry.aliases).chain(&entry.launches);
+			let command: usize = entry.application.command.iter().map(String::len).sum();
+			names.all(|name| name.len() <= LONGEST_NAME) && command <= LONGEST_COMMAND
+		});
+		entries.truncate(left);
+		left -= entries.len();
+		dropped += found - entries.len();
+	}
+	if dropped > 0 {
+		tracing::warn!(
+			dropped,
+			"Ignoring games of a console with too many of them or too long names"
+		);
+	}
+}
+
 /// Expand `~` and environment variables in a configured path.
 pub(crate) fn expand_path(path: &std::path::Path) -> Option<PathBuf> {
 	let path = path.to_string_lossy();
@@ -557,6 +594,58 @@ mod tests {
 	}
 
 	use super::*;
+
+	/// A program in a console can write any launcher's files.
+	#[test]
+	fn a_launcher_in_a_console_has_a_limited_number_of_games() {
+		let directory = tempfile::tempdir().unwrap();
+		let root = directory.path();
+		let games = MOST_IN_CONSOLE + 100;
+		let heroic: Vec<_> = (0..games)
+			.map(|index| serde_json::json!({ "app_name": format!("g{index}"), "title": "G", "runner": "legendary", "is_installed": true }))
+			.collect();
+		std::fs::create_dir_all(root.join("store_cache")).unwrap();
+		for store in ["legendary", "nile"] {
+			std::fs::write(
+				root.join(format!("store_cache/{store}_library.json")),
+				serde_json::json!({ "library": heroic }).to_string(),
+			)
+			.unwrap();
+		}
+		let faugus: Vec<_> = (0..games)
+			.map(|index| serde_json::json!({ "gameid": format!("g{index}"), "title": "G" }))
+			.collect();
+		std::fs::write(root.join("games.json"), serde_json::Value::from(faugus).to_string()).unwrap();
+		for (kind, folder) in [("heroic", "config_dir"), ("faugus", "data_dir")] {
+			let found = |console: &str| {
+				let text = format!("type = '{kind}'\n{folder} = {root:?}\ncommand = ['x']\n{console}");
+				let scanner: ApplicationScannerConfig = toml::from_str(&text).unwrap();
+				let mut scan = scanner.scan(&mut icons::IconIndex::with_roots(Vec::new()));
+				if scanner.profile().is_some() {
+					limit_console(&mut scan);
+				}
+				scan.applications().len()
+			};
+			assert_eq!(found("console = 'alex'"), MOST_IN_CONSOLE, "{kind}");
+			assert!(found("") >= games, "{kind}: no limit for this PC's own");
+		}
+
+		let game = |title: String| {
+			Discovered::new(
+				"g",
+				ApplicationConfig {
+					title,
+					..Default::default()
+				},
+			)
+		};
+		let mut scan = SourceScan {
+			units: vec![Unit::ok("unit", vec![game("G".repeat(2_000)), game("G".into())])],
+			failure: None,
+		};
+		limit_console(&mut scan);
+		assert_eq!(scan.applications().len(), 1);
+	}
 
 	#[test]
 	fn recognizes_launcher_shortcuts() {

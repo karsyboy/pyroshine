@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_CONSOLE, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -237,7 +237,11 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 	// Manifests are read once per store, the first time one of its games is seen.
 	let mut installed_manifests: HashMap<String, Result<HashMap<String, bool>, UnitError>> = HashMap::new();
 
-	for library_path in find_libraries(&config_dir) {
+	let mut libraries = find_libraries(&config_dir);
+	if config.profile.is_some() {
+		libraries.truncate(MOST_FILES_IN_CONSOLE);
+	}
+	for library_path in libraries {
 		let key = library_path
 			.strip_prefix(&config_dir)
 			.unwrap_or(&library_path)
@@ -257,6 +261,14 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 			// Sideloaded entries have no runner of their own.
 			let runner = game.runner.as_deref().unwrap_or("sideload");
 
+			let stores = installed_manifests.len();
+			if is_full(&config.profile, applications.len())
+				|| config.profile.is_some()
+					&& stores >= MOST_FILES_IN_CONSOLE
+					&& !installed_manifests.contains_key(runner)
+			{
+				break;
+			}
 			let manifest = installed_manifests
 				.entry(runner.to_string())
 				.or_insert_with(|| read_installed(&installed_manifest(&config_dir, runner)));

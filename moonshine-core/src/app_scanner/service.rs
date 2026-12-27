@@ -913,6 +913,7 @@ impl Worker {
 		// A program in a console can have named any picture.
 		let owner = owner_of(config, self.console_files.as_ref());
 		if let Some(owner) = &owner {
+			super::limit_console(&mut result);
 			keep_own(entries(&mut result), owner);
 		}
 		let duration = started.elapsed();

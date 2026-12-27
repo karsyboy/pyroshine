@@ -175,6 +175,10 @@ The play times of its Steam are read only from the console's own files. The name
 its Steam has them. A console's Lutris database is read from a copy in memory, because SQLite would also
 open the journals beside it.
 
+Such files can also name any number of games. A scan of a console takes at most 5,000 games of a launcher
+and leaves out ones with unusually long names. Of the recorded IDs, those of games that only consoles
+have go first when there are too many.
+
 A Steam scanner that the configuration runs in a console with shared games or the short view
 reads the same folders (`ConsoleFiles`), so it finds the games that the console has. In a console
 without either it reads the home folder as a profile's.

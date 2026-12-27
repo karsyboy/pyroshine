@@ -379,8 +379,10 @@ fn steam_collections(text: &str, records: &mut PlayRecords) {
 /// `lastplayed` (seconds) and `playtime` (hours) in Lutris' database.
 fn lutris_play_times(database: &Path, in_console: bool, records: &mut PlayRecords) -> rusqlite::Result<()> {
 	let connection = super::lutris::open(database, in_console, std::time::Duration::from_secs(1))?;
-	let mut statement = connection
-		.prepare("SELECT slug, MAX(lastplayed), SUM(playtime) FROM games WHERE installed = 1 GROUP BY slug")?;
+	let mut statement = connection.prepare(&format!(
+		"SELECT slug, MAX(lastplayed), SUM(playtime) FROM {} WHERE installed = 1 GROUP BY slug",
+		super::lutris::games_table(in_console)
+	))?;
 	let games = statement.query_map([], |row| {
 		Ok((
 			row.get::<_, String>(0)?,

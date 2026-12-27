@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -256,6 +256,9 @@ pub(crate) fn scan(config: &BottlesApplicationScannerConfig) -> SourceScan {
 	let mut skipped = 0;
 
 	for (uuid, entry) in entries {
+		if is_full(&config.profile, applications.len()) {
+			break;
+		}
 		match discover(config, &data_dir, &entry) {
 			Some(mut discovered) => {
 				// A program listed twice in the Library keeps one identity per entry.
