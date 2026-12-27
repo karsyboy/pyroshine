@@ -5,7 +5,6 @@ use crate::session::ResumeRequest;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::authorization::{ClientMover, StreamAuthorization};
-use crate::session::capture::CapturePacing;
 use crate::session::dynamic_hdr::AcceptedAnnounce;
 use crate::session::error::{SessionError, StreamError};
 use crate::session::lifecycle::StartLatch;
@@ -123,11 +122,13 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 
 		let PendingStreams { video, audio, .. } = self.pending.take().expect("checked above");
 		let resume_request = self.resume_request.take();
-		let capture_pacing = if grant.options().vrr_requested {
-			CapturePacing::Vrr
-		} else {
-			CapturePacing::Fixed
-		};
+		let capture_pacing = grant.capture_pacing();
+		tracing::debug!(
+			%generation,
+			vrr_requested = grant.options().vrr_requested,
+			capture_pacing = capture_pacing.as_str(),
+			"Selected capture pacing for PLAY"
+		);
 		let (mode_requests_tx, mode_requests) = watch::channel(None);
 		let live = self.live().expect("checked above");
 		let work = match live.state.take().expect("checked above") {

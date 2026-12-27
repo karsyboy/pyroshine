@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use moonshine_management::dto::{
-	ClientFamilyPreference, ClientFamilySource, ClientProfile, DisplayLuminance, DisplayLuminanceValues,
-	EffectiveClientProfile, LuminanceSource, ResolvedLuminance,
+	ClientCompatibility, ClientFamilyPreference, ClientFamilySource, ClientProfile, DisplayLuminance,
+	DisplayLuminanceValues, EffectiveClientProfile, LuminanceSource, ResolvedLuminance,
 };
 
 use super::display_luminance::DisplayLuminance as DisplayReport;
@@ -263,6 +263,17 @@ impl ClientObservation {
 			describe: None,
 			announce: None,
 		}
+	}
+
+	/// Foundation Sunshine lets the operator enable variable pacing for V+
+	/// without a client request. Apply that behavior only to the authorized
+	/// compatibility profile and leave explicit client requests in charge.
+	pub(crate) fn uses_foundation_vrr(&self) -> bool {
+		self.http.vrr == Field::Absent
+			&& self.profile.as_ref().is_some_and(|profile| {
+				profile.effective.family == Some(ClientFamilyPreference::QtVPlus)
+					&& profile.effective.compatibility == ClientCompatibility::Foundation
+			})
 	}
 
 	pub(crate) fn luminance(&self) -> ResolvedLuminance {

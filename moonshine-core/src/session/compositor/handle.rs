@@ -265,11 +265,11 @@ impl LaunchedCompositor {
 	}
 	/// Apply `mode` to the live output and return the effective HDR state.
 	///
-	/// An unchanged mode is not sent to the compositor: resetting the output,
-	/// its damage tracking or the clients' advertised wl_output state for a
-	/// media-only reconnect (codec, bitrate, chroma, FEC, ...) has no purpose.
+	/// An unchanged fixed mode can keep its clock. Variable pacing is
+	/// reapplied at PLAY so a new client generation starts with fresh flip
+	/// state even when the output size, rate and HDR mode stay the same.
 	pub async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, StreamError> {
-		if mode == self.mode {
+		if mode == self.mode && mode.capture_pacing == CapturePacing::Fixed {
 			tracing::debug!(?mode, "Reconnect keeps the live compositor output mode");
 			return Ok(self.mode.hdr);
 		}
@@ -310,7 +310,7 @@ mod reconfigure_tests {
 	use super::{CapturePacing, CompositorReady, LaunchedCompositor, OutputMode};
 
 	#[tokio::test]
-	async fn only_output_mode_changes_reach_the_live_compositor() {
+	async fn identical_variable_mode_reaches_the_compositor_to_reset_pacing() {
 		let (reconfigure_tx, requests) = calloop::channel::channel();
 		let mode = OutputMode {
 			output_luminance: None,
@@ -371,10 +371,11 @@ mod reconfigure_tests {
 		];
 		for change in changes {
 			assert_eq!(compositor.reconfigure(change).await, Ok(change.hdr));
-			// Repeating the now-applied mode is again a no-op.
 			assert_eq!(compositor.reconfigure(change).await, Ok(change.hdr));
 		}
 		drop(compositor);
-		assert_eq!(responder.join().unwrap(), changes);
+		let mut expected = changes.to_vec();
+		expected.push(changes[3]);
+		assert_eq!(responder.join().unwrap(), expected);
 	}
 }

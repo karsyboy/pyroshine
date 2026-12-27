@@ -551,11 +551,11 @@
         "applies_when": [],
         "caution": null,
         "heading": "Capture and encoding",
-        "help": "Presentation-driven capture for clients that request VRR presentation, such as Nightjar.",
+        "help": "Presentation-driven capture on request, including host-controlled pacing for Qt V+ in Foundation compatibility.",
         "kind": {
           "options": [
             {
-              "description": "Capture each new frame as it is presented when the client requests VRR presentation.",
+              "description": "Allow presentation-driven capture on request and for Qt V+ in Foundation compatibility.",
               "label": "Automatic",
               "value": "auto"
             },

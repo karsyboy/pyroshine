@@ -378,9 +378,13 @@ struct Harness {
 
 impl Harness {
 	fn new() -> Self {
+		Self::with_vrr_capture(Default::default())
+	}
+
+	fn with_vrr_capture(vrr_capture: crate::session::compositor::VrrCapture) -> Self {
 		let shutdown = ShutdownManager::new();
 		Self {
-			core: SessionCore::new(FakeBackend::new(), shutdown.clone()).unwrap(),
+			core: SessionCore::new(FakeBackend::new(), shutdown.clone(), vrr_capture).unwrap(),
 			shutdown,
 			client: "127.0.0.1".parse().unwrap(),
 		}
@@ -997,6 +1001,183 @@ async fn capture_pacing_follows_each_generations_vrr_request() {
 		assert_eq!(plan.capture_pacing, expected);
 		assert!(!plan.video_recreated);
 		assert_eq!(plan.generation, grant.generation());
+	}
+}
+
+#[tokio::test]
+async fn global_vrr_policy_holds_at_launch_resume_and_live_resize() {
+	use crate::session::compositor::VrrCapture;
+
+	for (global, requested_pacing) in [
+		(VrrCapture::Auto, CapturePacing::Vrr),
+		(VrrCapture::Off, CapturePacing::Fixed),
+	] {
+		let h = Harness::with_vrr_capture(global);
+		let mut launch = context();
+		launch.refresh_rate = 120;
+		launch.options.vrr_requested = true;
+		h.core.initialize_session(launch).await.unwrap();
+		h.core.launch_session().await.unwrap();
+		let first = h.grant().await;
+		assert!(first.options().vrr_requested);
+		h.announce(&first).await.unwrap();
+		h.core.start_session(&first).await.unwrap();
+		assert_eq!(*h.backend().start_pacing.lock().unwrap(), [requested_pacing]);
+
+		assert_eq!(
+			h.core
+				.change_mode(
+					first.generation(),
+					ModeRequest {
+						width: 1280,
+						height: 720,
+						fps: 90,
+					}
+				)
+				.await,
+			Ok(true)
+		);
+		assert_eq!(
+			h.backend().modes.lock().unwrap().last().unwrap().capture_pacing,
+			requested_pacing
+		);
+
+		// First resume to the original output mode, then keep it on later resumes.
+		for (requested, recreate) in [(true, true), (false, false), (true, false)] {
+			h.core
+				.resume_session(
+					keys(),
+					ResumeRequest {
+						options: crate::session::ClientOptions::with_vrr(requested),
+						..Default::default()
+					},
+					h.client,
+				)
+				.await
+				.unwrap();
+			let grant = h.grant().await;
+			assert_eq!(grant.options().vrr_requested, requested);
+			assert_eq!(h.announce(&first).await, Err(SessionError::Replaced));
+			h.announce(&grant).await.unwrap();
+			h.core.start_session(&grant).await.unwrap();
+			let plans = h.backend().plans.lock().unwrap();
+			let plan = plans.last().unwrap();
+			assert_eq!(
+				plan.capture_pacing,
+				if requested {
+					requested_pacing
+				} else {
+					CapturePacing::Fixed
+				}
+			);
+			assert_eq!(plan.video_recreated, recreate);
+		}
+		h.core.stop(SessionShutdownReason::UserStopped).await.unwrap();
+		h.assert_released().await;
+	}
+}
+
+#[tokio::test]
+async fn foundation_vplus_uses_global_vrr_without_a_client_flag() {
+	use crate::session::client_observation::{Field, HttpObservation, HttpPhase};
+	use crate::session::compositor::VrrCapture;
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+
+	let observation = |phase, family, compatibility, vrr| HttpObservation {
+		phase,
+		paired: true,
+		profile: Some(ClientProfile {
+			family,
+			compatibility,
+			..Default::default()
+		}),
+		server_info_agent: None,
+		agent: Default::default(),
+		client_name: Default::default(),
+		hdr_mode: Field::Absent,
+		vrr,
+		luminance_triplet: Default::default(),
+		display_report: None,
+		sdr_white: Field::Absent,
+	};
+	let vplus = ClientFamilyPreference::QtVPlus;
+	let foundation = ClientCompatibility::Foundation;
+	for (global, pacing) in [
+		(VrrCapture::Auto, CapturePacing::Vrr),
+		(VrrCapture::Off, CapturePacing::Fixed),
+	] {
+		let h = Harness::with_vrr_capture(global);
+		let mut launch = context();
+		launch.client_identity = Some("vplus-certificate".into());
+		h.core
+			.initialize_session_observed(
+				launch,
+				Some(observation(HttpPhase::Launch, vplus, foundation, Field::Absent)),
+			)
+			.await
+			.unwrap();
+		h.core.launch_session().await.unwrap();
+		let grant = h.grant().await;
+		assert!(!grant.options().vrr_requested);
+		h.announce(&grant).await.unwrap();
+		h.core.start_session(&grant).await.unwrap();
+		assert_eq!(*h.backend().start_pacing.lock().unwrap(), [pacing]);
+
+		for (identity, family, compatibility, flag, expected) in [
+			(Some("vplus-certificate"), vplus, foundation, Field::Absent, pacing),
+			(
+				Some("vplus-certificate"),
+				vplus,
+				foundation,
+				Field::Value(0),
+				CapturePacing::Fixed,
+			),
+			(
+				Some("vplus-certificate"),
+				vplus,
+				ClientCompatibility::Auto,
+				Field::Absent,
+				pacing,
+			),
+			(
+				Some("vplus-certificate"),
+				vplus,
+				ClientCompatibility::Standard,
+				Field::Absent,
+				CapturePacing::Fixed,
+			),
+			(
+				Some("mac-certificate"),
+				ClientFamilyPreference::MacEnhanced,
+				foundation,
+				Field::Absent,
+				CapturePacing::Fixed,
+			),
+			(None, vplus, foundation, Field::Absent, CapturePacing::Fixed),
+		] {
+			h.core
+				.resume_session(
+					keys(),
+					ResumeRequest {
+						client_identity: identity.map(Into::into),
+						observation: Some(observation(HttpPhase::Resume, family, compatibility, flag)),
+						..Default::default()
+					},
+					h.client,
+				)
+				.await
+				.unwrap();
+			let grant = h.grant().await;
+			assert!(!grant.options().vrr_requested);
+			h.announce(&grant).await.unwrap();
+			h.core.start_session(&grant).await.unwrap();
+			assert_eq!(
+				h.backend().plans.lock().unwrap().last().unwrap().capture_pacing,
+				expected
+			);
+		}
+		h.core.stop(SessionShutdownReason::UserStopped).await.unwrap();
+		h.assert_released().await;
 	}
 }
 

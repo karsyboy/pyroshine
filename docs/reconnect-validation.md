@@ -83,6 +83,16 @@ client's video PING, and capture must retain the newest producer picture while
 delivery is paused. Repeat with a delayed video PING and with the PING arriving
 before PLAY; neither ordering may require another desktop redraw to show video.
 
+With the same game and stream format, alternate a Game Mode client that
+requests VRR capture with one that leaves out the request. Check the original
+request and the selected capture mode for each authorization. Repeat with an
+identical resume from a static scene, a changed FPS, and a live mode change
+from a client that supports it. With **Moonlight V+ for PC** selected as the
+paired client's family, omit the VRR request and verify presentation-driven
+capture with **Automatic** and **Foundation Sunshine** compatibility, and fixed
+capture with **Standard**. With `[compositor] vrr_capture = "off"`, verify fixed
+capture both with an explicit request and with **Foundation Sunshine**.
+
 Repeat PyroWave → PyroWave, PyroWave → HEVC, HEVC → HEVC and HEVC →
 PyroWave → PyroWave while the same game remains running. Inspect client frame
 loss, presentation cadence and visible micro-stutter, as well as average host FPS.

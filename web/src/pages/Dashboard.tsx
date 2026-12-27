@@ -440,8 +440,8 @@ function FramePacing({ capture, streamFps }: { capture: CaptureStats; streamFps?
       </Stack>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
         {capture.pacing === "fixed"
-          ? "Captured at the stream's fixed refresh rate. A client with VRR on, such as Nightjar with Real VRR, switches this to VRR capture."
-          : "Captured as the game presents frames, up to the stream's frame rate, so a VRR client can match its timing."}
+          ? "Samples the scene on the stream's refresh clock."
+          : "Captures as the game presents frames, up to the stream's frame rate."}
       </Typography>
     </Box>
   );

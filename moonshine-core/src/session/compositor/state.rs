@@ -42,7 +42,7 @@ use super::client_cursor::ClientCursor;
 use super::clipboard::SessionClipboard;
 use super::color_management::ColorManagementState;
 use super::color_render::ColorShaders;
-use super::config::{CompositorConfig, VrrCapture};
+use super::config::CompositorConfig;
 use super::cursor::{self, CursorState, PointerElement};
 use super::focus::WindowMetadata;
 use super::focus_windows::FocusWindows;
@@ -327,7 +327,7 @@ impl MoonshineCompositor {
 		encoder_scaling_fit: Arc<AtomicBool>,
 	) -> Result<Self, String> {
 		let display_handle = display.handle();
-		let capabilities = graphics.capabilities(config.vrr_capture == VrrCapture::Auto);
+		let capabilities = graphics.capabilities(config.vrr_capture.enabled());
 		let hdr = context.hdr && capabilities.hdr();
 		if config.hdr && context.hdr && !hdr {
 			tracing::warn!(

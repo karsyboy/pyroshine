@@ -239,13 +239,14 @@ impl SessionManager {
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
 		let profiles = config.profiles.clone();
+		let vrr_capture = config.compositor.vrr_capture;
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
 			counters: counters.clone(),
 			presence_tx: presence_tx.clone(),
 		};
-		let core = SessionCore::new(backend, shutdown)?;
+		let core = SessionCore::new(backend, shutdown, vrr_capture)?;
 		spawn_desktop_deadlines(core.clone(), presence_tx.subscribe(), attach, grace);
 		if let Some(patience) = close_after {
 			spawn_away_deadline(core.clone(), presence_tx.subscribe(), patience);

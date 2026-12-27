@@ -6,6 +6,7 @@ use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
+use crate::session::compositor::VrrCapture;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::network_test::NetworkTests;
@@ -38,13 +39,17 @@ pub(crate) struct SessionCore<B: SessionBackend> {
 }
 
 impl<B: SessionBackend> SessionCore<B> {
-	pub(crate) fn new(backend: B, shutdown: ShutdownManager<ShutdownReason>) -> Result<Self, SessionManagerError> {
+	pub(crate) fn new(
+		backend: B,
+		shutdown: ShutdownManager<ShutdownReason>,
+		vrr_capture: VrrCapture,
+	) -> Result<Self, SessionManagerError> {
 		let delay = shutdown
 			.delay_shutdown_token()
 			.map_err(|_| SessionManagerError::ShuttingDown)?;
 		let trigger = shutdown.trigger_shutdown_token(ShutdownReason::SessionManagerShutdown);
 		let core = Self {
-			inner: Arc::new(Mutex::new(SessionManagerInner::new())),
+			inner: Arc::new(Mutex::new(SessionManagerInner::new(vrr_capture))),
 			backend: Arc::new(backend),
 			shutdown,
 			status: Arc::new(watch::channel(ManagerStatus::default()).0),

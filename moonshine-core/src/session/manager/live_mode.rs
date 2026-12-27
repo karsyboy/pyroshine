@@ -10,7 +10,6 @@ use super::reconnect::record_negotiated_mode;
 use super::session_core::SessionCore;
 use super::state::SessionState;
 use super::transition::TransitionKind;
-use crate::session::capture::CapturePacing;
 use crate::session::error::SessionError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::live_mode::{ModeRequest, NewestRequest};
@@ -67,11 +66,11 @@ impl<B: SessionBackend> SessionCore<B> {
 	) -> Result<bool, SessionError> {
 		let (ticket, mut active, plan, audio) = {
 			let mut guard = self.lock().await;
-			let options = guard.authorization_tx.as_ref().and_then(|authorization| {
+			let capture_pacing = guard.authorization_tx.as_ref().and_then(|authorization| {
 				let authorization = authorization.borrow();
-				(authorization.generation() == generation).then(|| authorization.options().vrr_requested)
+				(authorization.generation() == generation).then(|| authorization.capture_pacing())
 			});
-			let vrr = options.ok_or(SessionError::Replaced)?;
+			let capture_pacing = capture_pacing.ok_or(SessionError::Replaced)?;
 			let live = guard.live().ok_or(SessionError::NoSession)?;
 			let Some((video, audio)) = &live.record.streams else {
 				return Err(SessionError::NotLaunched);
@@ -104,7 +103,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			};
 			let plan = ModePlan {
 				video,
-				capture_pacing: if vrr { CapturePacing::Vrr } else { CapturePacing::Fixed },
+				capture_pacing,
 				generation,
 			};
 			(ticket, active, plan, audio)

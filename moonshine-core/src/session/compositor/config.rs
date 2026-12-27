@@ -15,16 +15,21 @@ pub enum CaptureMode {
 	Composited,
 }
 
-/// Whether presentation-driven capture may be used for clients that request
-/// VRR presentation (Nightjar and other Moonlight forks send `clientVrrRequested`).
+/// Host policy for presentation-driven capture in Game Mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VrrCapture {
-	/// Follow the client's request; fixed refresh pacing otherwise.
+	/// Allow the client's explicit request to select it.
 	#[default]
 	Auto,
 	/// Always capture on the fixed refresh clock.
 	Off,
+}
+
+impl VrrCapture {
+	pub(crate) fn enabled(self) -> bool {
+		self == Self::Auto
+	}
 }
 
 /// Benchmark-only synthetic pointer, injected through the normal input path.
@@ -45,7 +50,7 @@ pub struct CompositorConfig {
 	/// Automatic direct export, or forced composition for compatibility diagnosis.
 	pub capture_mode: CaptureMode,
 
-	/// Presentation-driven capture for clients that request VRR presentation.
+	/// Whether Game Mode may capture on presentation.
 	pub vrr_capture: VrrCapture,
 
 	/// Whether to enable HDR mode in the compositor if the client supports it.

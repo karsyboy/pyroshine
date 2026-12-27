@@ -253,6 +253,12 @@ To adjust a device’s Game Mode stream settings:
    used by the current connection. Disconnect and resume to apply a saved
    change to a running game.
 
+Under **Settings → Video**, show advanced settings and find **VRR capture**
+in **Capture and encoding**. Save and restart Pyroshine to apply the host
+setting. **Automatic** allows both explicit requests and the Qt V+ Foundation
+profile to select presentation-driven capture.
+[Configuration reference](CONFIGURATION.md#compositor)
+
 The game inherits the global mode and backend unless its profile specifies
 them. The paired client can override peak, SDR white, middle gray, intensity,
 contrast and saturation. Leave a field blank to inherit it. The veto takes

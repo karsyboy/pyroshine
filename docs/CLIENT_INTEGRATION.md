@@ -622,6 +622,12 @@ The features it unlocks, all served here:
 - `clientVrrRequested=1` at launch and resume, which selects VRR capture.
   Nightjar sends it, with its VRR setting on, only to a host that also reports
   a virtual display. Desktop Mode keeps the fixed refresh clock.
+- The Moonlight V+ build that follows Foundation Sunshine uses local
+  presentation settings and omits the VRR request. For its paired device,
+  select **Qt V+** family and **Foundation** compatibility to use
+  [host-controlled capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing).
+  An explicit `clientVrrRequested=0` keeps fixed pacing. The original host VRR
+  setting gates both client-requested and Foundation-compatible capture.
 - A virtual display request (`virtualDisplay=1&scaleFactor=`) is accepted and
   needs nothing further; the output scale comes from the application's
   configuration. Nightjar on Android then asks for the stream in its window's

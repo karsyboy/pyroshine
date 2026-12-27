@@ -19,6 +19,7 @@
 //! by AES-GCM with the HTTPS-delivered session key.
 
 use crate::session::ClientOptions;
+use crate::session::capture::CapturePacing;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use std::net::{IpAddr, SocketAddr};
@@ -64,6 +65,8 @@ pub struct StreamAuthorization {
 	pub(super) accepted_announce: Option<super::dynamic_hdr::AcceptedAnnounce>,
 	/// What its launch or resume request asked for.
 	options: ClientOptions,
+	/// Host capture policy resolved for this generation.
+	capture_pacing: CapturePacing,
 	/// The browser this generation streams to, instead of a network client.
 	browser: Option<Arc<BrowserEndpoint>>,
 	/// Its client was told to go; only another resume lets one stream again.
@@ -103,6 +106,7 @@ impl StreamAuthorization {
 			session_id_v1: false,
 			accepted_announce: None,
 			options: ClientOptions::default(),
+			capture_pacing: CapturePacing::Fixed,
 			browser: None,
 			dismissed: false,
 			curtain_lifted: false,
@@ -161,6 +165,18 @@ impl StreamAuthorization {
 
 	pub(crate) fn options(&self) -> &ClientOptions {
 		&self.options
+	}
+
+	pub(crate) fn resolve_capture_pacing(&mut self, vrr_enabled: bool, foundation_vrr: bool) {
+		self.capture_pacing = if vrr_enabled && (self.options.vrr_requested || foundation_vrr) {
+			CapturePacing::Vrr
+		} else {
+			CapturePacing::Fixed
+		};
+	}
+
+	pub(crate) fn capture_pacing(&self) -> CapturePacing {
+		self.capture_pacing
 	}
 
 	/// Monotonic launch/resume generation; never reused within a server process.

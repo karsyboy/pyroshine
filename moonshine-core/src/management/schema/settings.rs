@@ -156,7 +156,7 @@ fn video() -> Section {
 				setting(
 					"compositor.vrr_capture",
 					"VRR capture",
-					"Presentation-driven capture for clients that request VRR presentation, such as Nightjar.",
+					"Presentation-driven capture on request, including host-controlled pacing for Qt V+ in Foundation compatibility.",
 					choices(&[VrrCapture::Auto, VrrCapture::Off], vrr_capture),
 				)
 				.advanced(),

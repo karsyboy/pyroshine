@@ -376,7 +376,7 @@ fn vrr_capture(mode: VrrCapture) -> (&'static str, &'static str) {
 	match mode {
 		VrrCapture::Auto => (
 			"Automatic",
-			"Capture each new frame as it is presented when the client requests VRR presentation.",
+			"Allow presentation-driven capture on request and for Qt V+ in Foundation compatibility.",
 		),
 		VrrCapture::Off => ("Off", "Always capture on the fixed refresh clock."),
 	}

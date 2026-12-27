@@ -29,7 +29,7 @@ use super::SessionShutdownReason;
 pub(crate) struct StartRequest {
 	pub video: VideoStreamContext,
 	pub audio: AudioStreamContext,
-	/// Capture pacing requested by the client of `generation`.
+	/// Capture pacing resolved for `generation`.
 	pub capture_pacing: CapturePacing,
 	pub generation: AuthorizationGeneration,
 	pub authorization_rx: AuthorizationReceiver,
@@ -54,7 +54,7 @@ pub(crate) struct StartRequest {
 pub(crate) struct ResumePlan {
 	pub video: Option<VideoStreamContext>,
 	pub audio: AudioStreamContext,
-	/// Capture pacing requested by the resuming client. Applied on both
+	/// Capture pacing resolved for the resuming client. Applied on both
 	/// paths: a pacing change alone never recreates the video pipeline.
 	pub capture_pacing: CapturePacing,
 	pub generation: AuthorizationGeneration,

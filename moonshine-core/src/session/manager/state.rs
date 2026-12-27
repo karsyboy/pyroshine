@@ -7,6 +7,7 @@ use crate::session::SessionKeysSender;
 use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::client_observation::{ClientObservation, HttpObservation};
+use crate::session::compositor::VrrCapture;
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::ids::SessionEpoch;
@@ -149,6 +150,7 @@ pub(crate) struct SessionView {
 
 pub(super) struct SessionManagerInner<B: SessionBackend> {
 	pub(super) lifecycle: Lifecycle<B>,
+	vrr_capture: VrrCapture,
 
 	/// State handed back by transitions that were cancelled or superseded.
 	/// Drained by the teardown of their epoch after all workers completed.
@@ -198,9 +200,10 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 }
 
 impl<B: SessionBackend> SessionManagerInner<B> {
-	pub(super) fn new() -> Self {
+	pub(super) fn new(vrr_capture: VrrCapture) -> Self {
 		Self {
 			lifecycle: Lifecycle::Idle,
+			vrr_capture,
 			orphans: Vec::new(),
 			next_epoch: SessionEpoch::FIRST,
 			next_transition: TransitionId::FIRST,
@@ -272,13 +275,19 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		let mut authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_options(options)
 			.with_browser(browser);
+		let vrr_enabled = self.vrr_capture.enabled();
+		let observation = observation.map(|http| ClientObservation::new(http, verified_fingerprint));
 		if let Some(live) = self.live() {
 			if live.record.owner.is_some() {
 				authorization.set_permissions(ClientPermissions::NONE);
 			}
 			authorization.set_curtain_lifted(live.record.curtain_lifted);
+			authorization.resolve_capture_pacing(
+				vrr_enabled && live.record.context.application.mode.is_game() && authorization.browser().is_none(),
+				observation.as_ref().is_some_and(ClientObservation::uses_foundation_vrr),
+			);
 		}
-		self.client_observation = observation.map(|http| ClientObservation::new(http, verified_fingerprint));
+		self.client_observation = observation;
 		if let Some(summary) = &self.client_observation {
 			summary.log(self.next_generation, "authorization");
 		}
