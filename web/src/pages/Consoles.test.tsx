@@ -122,6 +122,7 @@ describe("what an action does", () => {
     expect(reset(false)).toContain("the games it installed and this PC's own games");
     expect(reset(false)).toContain("Also delete the games and updates it downloaded (1.0 GiB)");
     expect(reset(true)).not.toContain("the games it installed and");
+    expect(reset(true)).toContain("Kept: the console, its devices, the play times on its card and this PC's own games.");
   });
 
   const client = (fingerprint: string, console_only: boolean, console_choices: string[] = []) =>

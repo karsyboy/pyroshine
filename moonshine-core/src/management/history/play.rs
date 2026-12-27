@@ -119,6 +119,10 @@ impl Play {
 		}
 	}
 
+	pub(super) fn is_in(&self, console: &str) -> bool {
+		self.console == console
+	}
+
 	/// What is played from now on.
 	pub(super) fn set_game(&mut self, game: Option<Game>) {
 		self.now = game.and_then(|game| match self.games.iter().position(|known| known.is(&game)) {
@@ -307,11 +311,13 @@ pub(super) fn read(connection: &Connection, totals: &mut Totals) -> rusqlite::Re
 	Ok(())
 }
 
-/// Forget what was played in `console`. The sessions stay in the history.
+/// Forget what was played in `console`. The sessions stay in the history. What cannot be read is
+/// passed over: without the check, one such row would fail them all.
 pub(super) fn forget(connection: &Connection, console: &str) -> rusqlite::Result<()> {
 	if is_kept(connection)? {
 		connection.execute(
-			"UPDATE sessions SET play = NULL WHERE play IS NOT NULL AND json_extract(play, '$.console') = ?1",
+			"UPDATE sessions SET play = NULL WHERE play IS NOT NULL
+			 AND CASE WHEN json_valid(play) THEN json_extract(play, '$.console') END = ?1",
 			params![console],
 		)?;
 	}

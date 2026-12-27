@@ -70,7 +70,7 @@ async fn follow_sessions(management: &Management) {
 			.is_some_and(|session| session.console.is_some())
 			&& let Some(session) = management.sessions.session_view().await
 		{
-			management.history.set_game(Game::of(&session));
+			management.history.set_game(session.epoch.get(), Game::of(&session));
 		}
 		if manager.last_stop != reported_stop {
 			reported_stop = manager.last_stop.clone();

@@ -595,10 +595,18 @@ impl Recorder {
 		writes
 	}
 
-	/// What is played from now on in the session that runs, if it is one of a console.
-	fn set_game(&mut self, game: Option<Game>) {
-		if let Some(play) = self.open.as_mut().and_then(|open| open.play.as_mut()) {
+	/// What is played from now on in the session `epoch`, if that is the open one and in a console.
+	fn set_game(&mut self, epoch: u64, game: Option<Game>) {
+		let open = self.open.as_mut().filter(|open| open.entry.epoch == epoch);
+		if let Some(play) = open.and_then(|open| open.play.as_mut()) {
 			play.set_game(game);
+		}
+	}
+
+	/// `console` was deleted: its last session may still have to be written.
+	fn forget_play(&mut self, console: &str) {
+		if let Some(open) = &mut self.open {
+			open.play.take_if(|play| play.is_in(console));
 		}
 	}
 
@@ -798,8 +806,11 @@ impl Store {
 				timeline
 			],
 		)?;
-		if let Some(play) = &write.play {
-			play::write(&self.connection, &write.key, play)?;
+		// The session itself is saved, which is what the page and the caller ask about.
+		if let Some(play) = &write.play
+			&& let Err(error) = play::write(&self.connection, &write.key, play)
+		{
+			tracing::warn!("Cannot save the play time of a session in a console: {error}");
 		}
 		Ok(())
 	}
@@ -909,7 +920,8 @@ struct Shared {
 /// Handle to the history: recording and queries.
 pub(crate) struct History {
 	config: HistoryConfig,
-	recorder: Mutex<Recorder>,
+	/// Locked until what it writes is queued, so that writes keep their order.
+	recorder: Arc<Mutex<Recorder>>,
 	commands: Option<mpsc::SyncSender<Command>>,
 	shared: Arc<Shared>,
 }
@@ -931,7 +943,7 @@ impl History {
 			*shared.error.lock().unwrap() = Some("Session history is turned off ([history] enabled = false).".into());
 			return Self {
 				config: config.clone(),
-				recorder: Mutex::new(Recorder::new(config.record_client_address)),
+				recorder: Arc::new(Mutex::new(Recorder::new(config.record_client_address))),
 				commands: None,
 				shared,
 			};
@@ -951,7 +963,7 @@ impl History {
 		};
 		Self {
 			config: config.clone(),
-			recorder: Mutex::new(Recorder::new(config.record_client_address)),
+			recorder: Arc::new(Mutex::new(Recorder::new(config.record_client_address))),
 			commands,
 			shared,
 		}
@@ -974,27 +986,20 @@ impl History {
 		if self.commands.is_none() {
 			return;
 		}
-		let writes = self
-			.recorder
-			.lock()
-			.unwrap()
-			.observe(snapshot, unix_millis(SystemTime::now()), label);
-		self.submit(writes);
+		let mut recorder = self.recorder.lock().unwrap();
+		self.submit(recorder.observe(snapshot, unix_millis(SystemTime::now()), label));
 	}
 
-	/// What is played from now on; for a session in a console.
-	pub(crate) fn set_game(&self, game: Option<Game>) {
-		self.recorder.lock().unwrap().set_game(game);
+	/// What is played from now on in the session `epoch`; for one in a console.
+	pub(crate) fn set_game(&self, epoch: u64, game: Option<Game>) {
+		self.recorder.lock().unwrap().set_game(epoch, game);
 	}
 
 	pub(crate) fn observe_stats(&self, stats: &StreamStats, paused: bool) {
 		if self.commands.is_some() {
-			let checkpoint = {
-				let mut recorder = self.recorder.lock().unwrap();
-				recorder.observe_play(stats, paused);
-				recorder.observe_stats(stats)
-			};
-			self.submit(checkpoint.into_iter().collect());
+			let mut recorder = self.recorder.lock().unwrap();
+			recorder.observe_play(stats, paused);
+			self.submit(recorder.observe_stats(stats).into_iter().collect());
 		}
 	}
 
@@ -1079,8 +1084,10 @@ impl History {
 
 	/// What to call when a console was deleted: another one can get its id. It does not wait.
 	pub(crate) fn forgetting(&self) -> impl FnOnce(&str) + Send + 'static {
-		let commands = self.commands.clone();
+		let (commands, recorder) = (self.commands.clone(), self.recorder.clone());
 		move |console| {
+			let mut recorder = recorder.lock().unwrap();
+			recorder.forget_play(console);
 			let forget = Command::ForgetPlay {
 				console: console.into(),
 			};
@@ -1827,14 +1834,58 @@ mod tests {
 		let times = |store: &Store| play_times(store, &both, now_ms);
 		assert_eq!(times(&store), [("alex".to_string(), 15), ("sam".to_string(), 20)]);
 
+		// Also beside a session whose play is damaged.
+		store.write(&played(4, "sam", started, 30)).unwrap();
+		let damage = "UPDATE sessions SET play = '{' WHERE session_key LIKE '%-4'";
+		assert_eq!(store.connection.execute(damage, []).unwrap(), 1);
 		play::forget(&store.connection, "alex").unwrap();
 		assert_eq!(times(&store), [("sam".to_string(), 20)]);
-		assert_eq!(store.page(10, None).unwrap().0, 3, "the sessions stay");
+		assert_eq!(store.page(10, None).unwrap().0, 4, "the sessions stay");
 
 		// What cannot be read is left out.
 		let damage = "UPDATE sessions SET play = 'x' WHERE play IS NOT NULL";
 		store.connection.execute(damage, []).unwrap();
 		assert_eq!(times(&store), []);
+	}
+
+	#[test]
+	fn a_session_is_saved_also_if_its_play_time_cannot_be() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("history.sqlite3");
+		let store = Store::open(&path, &Default::default(), SystemTime::now()).unwrap();
+		store.write(&played(1, "alex", 1_000, 10)).unwrap();
+		let refuse = "CREATE TRIGGER full BEFORE UPDATE OF play ON sessions BEGIN SELECT RAISE(ABORT, 'full'); END";
+		store.connection.execute_batch(refuse).unwrap();
+		store.write(&played(2, "alex", 2_000, 10)).unwrap();
+		assert_eq!(store.page(10, None).unwrap().0, 2);
+		assert_eq!(play_times(&store, &["alex"], 1_000_000), [("alex".to_string(), 10)]);
+	}
+
+	#[test]
+	fn a_game_of_another_session_does_not_count() {
+		let mut recorder = Recorder::new(true);
+		let streaming = snapshot(SessionPhase::Streaming, Some(in_console(1, "alex")), None);
+		recorder.observe(&streaming, 1_000, no_label);
+		let window = StreamStats {
+			window_ms: 60_000,
+			..stats(1, 60.0)
+		};
+		let games = [(1, "Harbor Lights"), (2, "Moss & Iron")];
+		for (epoch, title) in games {
+			recorder.set_game(
+				epoch,
+				serde_json::from_value(serde_json::json!({ "app_id": epoch, "title": title })).unwrap(),
+			);
+			recorder.observe_play(&window, false);
+		}
+		let mut totals = Totals::new([("alex".to_string(), 0)], Periods::new(90, 1_000_000));
+		totals.add(1_000, recorder.open.unwrap().play.unwrap());
+		let played = totals.play_times().remove(0).games;
+		let played: Vec<_> = played
+			.iter()
+			.map(|game| (game.title.as_str(), game.played_ms))
+			.collect();
+		assert_eq!(played, [("Harbor Lights", 120_000)]);
 	}
 
 	/// The index alone answers, so records and timelines are not read.
@@ -1882,6 +1933,19 @@ mod tests {
 
 		history.forgetting()("alex");
 		assert_eq!(played().await, []);
+
+		// Deleted after its session ended, but before that is written.
+		let mut session = in_console(2, "alex");
+		session.started_at_ms = unix_millis(SystemTime::now());
+		history.observe(&snapshot(SessionPhase::Streaming, Some(session), None), no_label);
+		window.epoch = 2;
+		history.observe_stats(&window, false);
+		history.forgetting()("sam");
+		assert_eq!(played().await, running, "another console");
+		history.forgetting()("alex");
+		history.observe(&snapshot(SessionPhase::Idle, None, None), no_label);
+		assert_eq!(played().await, []);
+		assert_eq!(history.page(10, None).await.total, 2);
 	}
 
 	#[tokio::test]

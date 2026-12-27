@@ -179,7 +179,7 @@ export function ResetText({ console, games, onGames, busy }: { console: Console;
         cannot be undone.
       </span>
       <span>
-        <b>Kept:</b> the console, its devices{games ? "" : ", the games it installed"} and this PC's own games. The person signs in to Steam again.
+        <b>Kept:</b> the console, its devices, the play times on its card{games ? "" : ", the games it installed"} and this PC's own games. The person signs in to Steam again.
         {games ? "" : " A few old games keep saves among their own files: in games that the console installed or updated itself, those stay, too."}
       </span>
       <FormControlLabel
