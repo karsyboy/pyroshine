@@ -26,6 +26,9 @@ pub(crate) enum ConvertFormat {
 	Yuv444,
 	/// [`Self::Yuv444`] with P010-style 16-bit samples.
 	Yuv444P10,
+	/// Three full-resolution Y, Cb and Cr planes with equally pitched
+	/// rows of 16-bit samples (10 bits in the high bits), for NVENC.
+	Yuv444Planar10,
 	/// One little-endian 32-bit word per pixel: Cr, Cb, Y and 0xFF from the
 	/// lowest byte. VA-API `XYUV`, DRM `XYUV8888` and NVENC `AYUV` share it.
 	Xyuv,
@@ -39,7 +42,7 @@ impl ConvertFormat {
 	pub(crate) fn bit_depth(self) -> u32 {
 		match self {
 			Self::Nv12 | Self::Yuv444 | Self::Xyuv => 8,
-			Self::P010 | Self::Yuv444P10 | Self::Y410 => 10,
+			Self::P010 | Self::Yuv444P10 | Self::Yuv444Planar10 | Self::Y410 => 10,
 		}
 	}
 
@@ -49,15 +52,15 @@ impl ConvertFormat {
 	}
 }
 
-/// Per-format sample sizes: the 2-plane (Y + interleaved CbCr) layouts, or a
-/// single plane of packed 4:4:4 words.
+/// Per-format sample sizes for planar, semiplanar and packed layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FormatInfo {
 	/// Shader format code.
 	pub(super) code: u32,
 	/// Bytes per luma sample, or per pixel of a packed format.
 	pub(super) luma_bytes: u32,
-	/// Bytes per CbCr pair; 0 for packed formats (no chroma plane).
+	/// Bytes per chroma texel (both components for interleaved chroma).
+	/// Zero for packed formats.
 	pub(super) chroma_bytes: u32,
 	/// 4:2:0 (chroma at half width and height) rather than 4:4:4.
 	pub(super) subsampled: bool,
@@ -83,6 +86,7 @@ pub(super) fn format_info(format: ConvertFormat) -> FormatInfo {
 		ConvertFormat::Yuv444P10 => info(4, 2, 4, false),
 		ConvertFormat::Xyuv => info(5, 4, 0, false),
 		ConvertFormat::Y410 => info(6, 4, 0, false),
+		ConvertFormat::Yuv444Planar10 => info(7, 2, 2, false),
 	}
 }
 
@@ -93,6 +97,7 @@ pub(crate) fn format_label(format: ConvertFormat) -> &'static str {
 		ConvertFormat::P010 => "4:2:0 10-bit (P010)",
 		ConvertFormat::Yuv444 => "4:4:4 8-bit",
 		ConvertFormat::Yuv444P10 => "4:4:4 10-bit",
+		ConvertFormat::Yuv444Planar10 => "4:4:4 10-bit (three planes)",
 		ConvertFormat::Xyuv => "4:4:4 8-bit (packed XYUV)",
 		ConvertFormat::Y410 => "4:4:4 10-bit (packed Y410)",
 	}
@@ -136,6 +141,8 @@ pub(crate) enum ColorSpace {
 	Bt1886ToSrgbBt601,
 	/// Inverse tone mapping of a captured SDR base to BT.2020 PQ.
 	AutoHdr(AutoHdrParameters),
+	/// Convert the capture transfer to the fixed BT.2100 HLG output.
+	Hlg(crate::session::capture::frame::FrameColorSpace),
 }
 
 impl ColorSpace {
@@ -147,13 +154,13 @@ impl ColorSpace {
 			Self::Bt709 | Self::Bt601 => Self::Bt601,
 			Self::Gamma22ToSrgb | Self::Gamma22ToSrgbBt601 => Self::Gamma22ToSrgbBt601,
 			Self::Bt1886ToSrgb | Self::Bt1886ToSrgbBt601 => Self::Bt1886ToSrgbBt601,
-			Self::Bt2020 | Self::SrgbToBt2020Pq | Self::Bt709LinearToBt2020Pq | Self::AutoHdr(_) => self,
+			Self::Bt2020 | Self::SrgbToBt2020Pq | Self::Bt709LinearToBt2020Pq | Self::AutoHdr(_) | Self::Hlg(_) => self,
 		}
 	}
 }
 
 /// Bit of the shader's color code that selects the BT.601 matrix.
-const BT601_MATRIX: u32 = 8;
+const BT601_MATRIX: u32 = 16;
 
 pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 	match color_space {
@@ -167,6 +174,16 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Gamma22ToSrgbBt601 => 4 | BT601_MATRIX,
 		ColorSpace::Bt1886ToSrgbBt601 => 5 | BT601_MATRIX,
 		ColorSpace::AutoHdr(_) => 6,
+		ColorSpace::Hlg(source) => {
+			use crate::session::capture::frame::FrameColorSpace::*;
+			match source {
+				Srgb => 8,
+				Bt2020Pq => 9,
+				ScrgbLinear => 10,
+				Gamma22 => 11,
+				Bt1886 => 12,
+			}
+		},
 	}
 }
 
@@ -307,7 +324,8 @@ impl Layout {
 			)
 		};
 		let chroma_offset = luma_pitch * blocks_y * 2;
-		let words = chroma_offset + chroma_pitch * chroma_rows;
+		let chroma_planes = if format == ConvertFormat::Yuv444Planar10 { 2 } else { 1 };
+		let words = chroma_offset + chroma_pitch * chroma_rows * chroma_planes;
 		// The shader indexes words with 32-bit integers.
 		let word = |value: u64| {
 			u32::try_from(value).map_err(|_| format!("{format:?} {width}x{height} exceeds 32-bit buffer addressing"))
@@ -334,9 +352,21 @@ impl Layout {
 		}
 	}
 
-	/// Number of output planes (2, or 1 for packed formats).
+	/// Number of output planes.
 	pub(crate) fn plane_count(&self) -> usize {
-		if self.info.packed() { 1 } else { 2 }
+		if self.format == ConvertFormat::Yuv444Planar10 {
+			3
+		} else if self.info.packed() {
+			1
+		} else {
+			2
+		}
+	}
+
+	/// Start of the separate Cr plane in words, after equally sized Y and Cb
+	/// planes. Interleaved chroma has no separate Cr plane.
+	pub(crate) fn cr_offset(&self) -> Option<u32> {
+		(self.format == ConvertFormat::Yuv444Planar10).then(|| 2 * self.chroma_offset)
 	}
 
 	/// Row pitch of the luma (or packed) plane in bytes.
@@ -362,6 +392,10 @@ impl Layout {
 	}
 
 	fn plane_regions(&self, aspects: [vk::ImageAspectFlags; 2]) -> [vk::BufferImageCopy; 2] {
+		assert!(
+			self.plane_count() <= aspects.len(),
+			"three-plane output requires a buffer target"
+		);
 		let region = |offset, row_length, aspect, (width, height)| vk::BufferImageCopy {
 			buffer_offset: offset,
 			buffer_row_length: row_length,
@@ -425,12 +459,15 @@ impl Layout {
 				planes.luma[y * width as usize + x] = sample(y * self.luma_pitch as usize * 4 + x * luma_bytes)?;
 			}
 		}
-		let component = luma_bytes;
+		let (chroma_stride, cr_delta) = match self.cr_offset() {
+			Some(cr) => (luma_bytes, (cr - self.chroma_offset) as usize * 4),
+			None => (2 * luma_bytes, luma_bytes),
+		};
 		for y in 0..chroma_height as usize {
 			let row = (self.chroma_offset as usize + y * self.chroma_pitch as usize) * 4;
 			for x in 0..chroma_width as usize {
-				let pair = row + x * 2 * component;
-				planes.chroma[y * chroma_width as usize + x] = [sample(pair)?, sample(pair + component)?];
+				let cb = row + x * chroma_stride;
+				planes.chroma[y * chroma_width as usize + x] = [sample(cb)?, sample(cb + cr_delta)?];
 			}
 		}
 		Ok(planes)

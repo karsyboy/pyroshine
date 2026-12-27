@@ -1341,6 +1341,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 fn video() -> VideoStreamContext {
 	VideoStreamContext {
 		hdr10_plus: false,
+		dolby_vision: None,
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
@@ -2463,12 +2464,13 @@ struct Matrix {
 	encrypt: bool,
 	hdr: bool,
 	yuv444: bool,
+	full_range: bool,
 	channels: usize,
 	high_quality: bool,
 	ten_ms: bool,
 }
 
-const AXES: [&str; 11] = [
+const AXES: [&str; 12] = [
 	"unchanged",
 	"resolution",
 	"fps",
@@ -2480,6 +2482,7 @@ const AXES: [&str; 11] = [
 	"audio channels",
 	"audio quality",
 	"packet duration",
+	"sample range",
 ];
 
 const CODECS: [VideoCodec; 4] = [
@@ -2503,6 +2506,7 @@ impl Matrix {
 			8 => self.channels = (self.channels + 1) % 3,
 			9 => self.high_quality ^= true,
 			10 => self.ten_ms ^= true,
+			11 => self.full_range ^= true,
 			_ => unreachable!(),
 		}
 		self
@@ -2531,7 +2535,7 @@ impl Matrix {
 		} else {
 			ChromaFormat::Yuv420
 		};
-		let range = if codec == VideoCodec::PyroWave {
+		let range = if self.full_range {
 			ColorRange::Full
 		} else {
 			ColorRange::Limited

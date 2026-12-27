@@ -1,6 +1,6 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
-use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
+use crate::session::client_observation::{FamilyHint, HttpObservation, HttpPhase};
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
 	application::SessionMode,
@@ -357,9 +357,8 @@ impl Webserver {
 			}
 		}
 
-		// An explicit HLG hint cannot initialize the virtual output as PQ.
-		let hdr =
-			request.hdr_mode == Some(true) && (!application.mode.is_game() || observation.hdr_mode != Field::Value(2));
+		// The compositor accepts native PQ/scRGB regardless of the eventual wire transfer.
+		let hdr = request.hdr_mode == Some(true);
 		if application.mode == SessionMode::Desktop && hdr {
 			// The client negotiates its codec profile before it launches. The
 			// stream keeps that format and carries the desktop's SDR frames

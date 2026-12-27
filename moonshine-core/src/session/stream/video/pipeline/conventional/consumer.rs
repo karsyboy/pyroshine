@@ -70,6 +70,7 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	/// Optional measurement of these converted pixels, under the frame credit.
 	pub(super) luminance: Option<LuminanceSample>,
 	pub(super) inject_hdr10_plus: bool,
+	pub(super) inject_dolby_vision: bool,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
@@ -140,6 +141,8 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		sequence_number,
 		rtp_clock,
 		logged_padding: false,
+		dolby_vision: Default::default(),
+		reported_rpu_error: false,
 	}
 	.run(messages)
 	.await
@@ -177,6 +180,8 @@ struct PacketConsumer {
 	sequence_number: u32,
 	rtp_clock: RtpClock,
 	logged_padding: bool,
+	dolby_vision: super::super::dolby_vision::RpuWriter,
+	reported_rpu_error: bool,
 	diagnostics: PipelineWindow,
 }
 
@@ -240,6 +245,8 @@ impl PacketConsumer {
 			.parity_level
 			.store(self.fec.percentage(), Ordering::Relaxed);
 		self.rtp_clock.reset(now);
+		self.dolby_vision = Default::default();
+		self.reported_rpu_error = false;
 	}
 
 	fn follow_fec_feedback(&mut self) {
@@ -507,12 +514,49 @@ impl PacketConsumer {
 			let metadata = Hdr10Metadata::for_stream(context.hdr_metadata.as_ref());
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &metadata, codec);
 		}
+		if self.authorization.borrow().generation() != self.generation {
+			return false;
+		}
+		if let Some(profile) = self.outputs.context.dolby_vision {
+			self.write_dolby_vision(packet, context, profile);
+		}
 		context.inject_hdr10_plus
-			&& self.authorization.borrow().generation() == self.generation
 			&& context
 				.luminance
 				.as_ref()
 				.is_some_and(|sample| hdr_sei::inject_hdr10_plus(&mut packet.data, sample))
+	}
+
+	fn write_dolby_vision(
+		&mut self,
+		packet: &mut Packet,
+		context: &FrameContext,
+		profile: crate::session::stream::video::DolbyVisionProfile,
+	) {
+		let Some(sample) = context.luminance.as_ref().filter(|_| context.inject_dolby_vision) else {
+			self.dolby_vision.clear_scene();
+			return;
+		};
+		// PQ keeps the source mastering metadata. HLG has a fixed
+		// 1,000-nit reference and no declared content light levels.
+		let metadata = Hdr10Metadata::for_stream(match profile {
+			crate::session::stream::video::DolbyVisionProfile::Pq => context.hdr_metadata.as_ref(),
+			crate::session::stream::video::DolbyVisionProfile::Hlg => None,
+		});
+		match self
+			.dolby_vision
+			.write(&mut packet.data, sample, profile, metadata, packet.is_key_frame)
+		{
+			Ok(true) => tracing::trace!(target: "moonshine_core::dolby_vision",
+				generation = %self.generation, frame = self.frame_number + 1,
+				key_frame = packet.is_key_frame, replay = !context.new_content, ?profile, "Prepared Dolby Vision RPU"),
+			Ok(false) => {},
+			Err(error) if !self.reported_rpu_error => {
+				self.reported_rpu_error = true;
+				tracing::warn!(%error, "Dolby Vision metadata unavailable; sending the base layer");
+			},
+			Err(_) => {},
+		}
 	}
 
 	fn report(&mut self, stats: &FrameStats) {

@@ -30,6 +30,15 @@ describe("settings menu", () => {
 });
 
 describe("settings that depend on another", () => {
+  it("offers Dolby Vision in Video with HDR on and starts with Dolby Vision off", () => {
+    const dolbyVision = field("compositor.dolby_vision");
+    const compositor = defaults.compositor as Record<string, unknown>;
+    expect(dolbyVision.section).toBe("video");
+    expect(compositor.dolby_vision).toBe(false);
+    expect(applies(dolbyVision, defaults)).toBe(true);
+    expect(applies(dolbyVision, setPath(defaults, "compositor.hdr", false))).toBe(false);
+  });
+
   it("apply with the value they belong to", () => {
     const parity = (mode: string) => applies(field("stream.video.fec_max_percentage"), setPath(defaults, "stream.video.fec_mode", mode));
     expect([parity("off"), parity("fixed"), parity("auto")]).toEqual([false, false, true]);

@@ -148,6 +148,7 @@ pub(crate) enum RtspObservation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HdrRequest {
+	pub game_mode: bool,
 	pub hdr: Option<bool>,
 	pub luminance: Option<ResolvedLuminance>,
 	pub auto_hdr_permission: super::auto_hdr::ClientPermission,

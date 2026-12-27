@@ -25,7 +25,7 @@ fn unavailable_capture_path_advertises_no_video_capabilities() {
 	let mut report = HealthReport::empty();
 	let context = check_vulkan(&mut report, None);
 	assert!(context.is_none());
-	check_codecs(&mut report, context.as_ref(), EncoderPreference::Auto);
+	check_codecs(&mut report, context.as_ref(), EncoderPreference::Auto, None);
 	assert!(!check_dmabuf(&mut report, context.as_ref()));
 	assert_eq!(report.supported_codecs, 0);
 	assert!(!report.hdr_supported);

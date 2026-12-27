@@ -999,12 +999,37 @@ mod enet {
 		server.cancel().await;
 	}
 
+	#[tokio::test]
+	async fn hlg_control_enables_hdr_without_pq_metadata() {
+		let mut server = Server::start(60);
+		server.hdr_tx.send_replace(HdrModeState::hlg());
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.pump(Duration::from_millis(100)).await;
+		let messages = client.feedback(&KEY);
+		let hlg = messages.iter().find(|msg| msg.starts_with(&[0x0e, 0x01])).unwrap();
+		assert_eq!(hlg[4], 1);
+		assert_eq!(hlg[5..], [0; 30]);
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		server.hdr_tx.send_replace(HdrModeState::new(true));
+		let mut client = server.connect().await;
+		client.send(&NEW_KEY, &start_b()).await;
+		client.pump(Duration::from_millis(100)).await;
+		let messages = client.feedback(&NEW_KEY);
+		let pq = messages.iter().find(|msg| msg.starts_with(&[0x0e, 0x01])).unwrap();
+		assert_eq!(pq[4], 1);
+		assert!(pq[5..].iter().any(|byte| *byte != 0));
+		server.cancel().await;
+	}
+
 	/// Every stream starts with the display of its own launch or resume; one that
 	/// the client moves to replaces it, and a report without a peak does not.
 	#[tokio::test]
 	async fn each_client_shows_the_game_on_its_own_display() {
 		let mut server = Server::start(60);
 		let undeclared = |peak| HdrModeState {
+			hlg: false,
 			enabled: true,
 			metadata: Some(
 				DisplayLuminance {

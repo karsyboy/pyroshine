@@ -29,9 +29,9 @@ use ash::vk::TaggedStructure;
 use pixelforge::{ColorDescription, VideoContext};
 use sys::*;
 
-use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
+use super::backend::{EncodeError, NativeFormat, PacketFuture};
 use super::convert::{ConvertFormat, Layout, Target};
-use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+use crate::session::stream::video::{BitDepth, ChromaFormat, NegotiatedVideoFormat, VideoCodec};
 
 #[cfg(test)]
 mod failure_tests;
@@ -526,6 +526,9 @@ impl NvencEncoder {
 				if self.layout.plane_count() > 1 {
 					register.chromaOffset[0] = self.layout.chroma_offset * 4;
 				}
+				if let Some(cr) = self.layout.cr_offset() {
+					register.chromaOffset[1] = cr * 4;
+				}
 				// SAFETY: valid session and CUDA allocation.
 				unsafe {
 					shared.check(
@@ -704,10 +707,10 @@ impl NvencEncoder {
 	/// Apply a changed color description: reinitialize with the new VUI and
 	/// start over with an IDR.
 	fn reconfigure(&mut self, description: ColorDescription) -> Result<(), EncodeError> {
-		let chroma = if self.layout.plane_count() == 1 {
-			ChromaFormat::Yuv444
-		} else {
+		let chroma = if self.layout.format.subsampled() {
 			ChromaFormat::Yuv420
+		} else {
+			ChromaFormat::Yuv444
 		};
 		let depth = if self.layout.format.bit_depth() == 10 {
 			BitDepth::Ten
@@ -902,28 +905,10 @@ impl Drop for NvencEncoder {
 	}
 }
 
-/// Create an encoder for `codec`/`chroma`/`depth` on the capture GPU and
-/// encode one frame: the startup probe of an NVENC profile.
-pub(crate) fn probe(
-	context: &VideoContext,
-	codec: VideoCodec,
-	chroma: ChromaFormat,
-	depth: BitDepth,
-) -> Result<(), String> {
-	profile(codec, chroma, depth)?;
-	let mut encoder = NvencEncoder::new(
-		context,
-		NativeFormat {
-			codec,
-			chroma,
-			bit_depth: depth,
-			width: PROBE_EXTENT.0,
-			height: PROBE_EXTENT.1,
-			fps: 60,
-			bitrate: 10_000_000,
-			color: ColorDescription::srgb(),
-		},
-	)?;
+/// Create an encoder for this stream format on the capture GPU and encode
+/// one frame: the startup probe of an NVENC profile.
+pub(crate) fn probe(context: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
+	let mut encoder = NvencEncoder::new(context, NativeFormat::for_probe(format)?)?;
 	let target = encoder.input_target().map_err(|e| e.to_string())?;
 	let PacketFuture::Native(receiver) = encoder.encode(target).map_err(|e| e.to_string())? else {
 		unreachable!("NVENC frames resolve through the readback thread")

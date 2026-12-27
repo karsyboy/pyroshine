@@ -125,6 +125,62 @@ pub(super) fn auto_hdr_signal(rgb: [f64; 3], itm: AutoHdrParameters) -> [f64; 3]
 	inverse_tone_map(bt709_to_bt2020(rgb.map(srgb_to_linear)), itm).map(|nits| pq(nits / 10_000.0))
 }
 
+// CPU reference in absolute display light, then inverse BT.2100 OOTF and OETF.
+pub(super) fn hlg_signal(rgb: [f64; 3], source: crate::session::capture::frame::FrameColorSpace) -> [f64; 3] {
+	use crate::session::capture::frame::FrameColorSpace::*;
+	let nits = match source {
+		Bt2020Pq => rgb.map(|code| {
+			let p = code.clamp(0.0, 1.0).powf(1.0 / 78.84375);
+			10_000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+		}),
+		ScrgbLinear => bt709_to_bt2020(rgb).map(|c| c * 80.0),
+		Srgb => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| c * 203.0),
+		Gamma22 | Bt1886 => {
+			let gamma = if source == Gamma22 { 2.2 } else { 2.4 };
+			bt709_to_bt2020(rgb.map(|c| c.clamp(0.0, 1.0).powf(gamma))).map(|c| c * 203.0)
+		},
+	}
+	.map(|c| c.max(0.0));
+	let y = 0.2627 * nits[0] + 0.6780 * nits[1] + 0.0593 * nits[2];
+	if y == 0.0 {
+		return [0.0; 3];
+	}
+	nits.map(|n| {
+		let scene = ((n / y) * (y / 1000.0).powf(1.0 / 1.2)).min(1.0);
+		if scene <= 1.0 / 12.0 {
+			(3.0 * scene).sqrt()
+		} else {
+			const A: f64 = 0.17883277;
+			let b = 1.0 - 4.0 * A;
+			let c = 0.5 - A * (4.0 * A).ln();
+			A * (12.0 * scene - b).ln() + c
+		}
+	})
+}
+
+#[test]
+fn hlg_reference_preserves_display_light() {
+	use crate::session::capture::frame::FrameColorSpace::*;
+	let gray = |code, source| hlg_signal([code; 3], source)[0];
+	assert_eq!(gray(0.0, Bt2020Pq), 0.0);
+	assert!((gray(1.0, Srgb) - 0.75).abs() < 0.001);
+	for nits in [1.0, 50.0, 203.0, 500.0, 1000.0] {
+		let hlg = gray(pq(nits / 10_000.0), Bt2020Pq);
+		assert!((hlg - gray(nits / 80.0, ScrgbLinear)).abs() < 1e-8);
+		let scene = if hlg <= 0.5 {
+			hlg * hlg / 3.0
+		} else {
+			(((hlg - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+		};
+		assert!((scene.powf(1.2) * 1000.0 - nits).abs() < 0.001);
+	}
+	assert!((gray(1.0, Bt2020Pq) - 1.0).abs() < 1e-7);
+	// The inverse OOTF uses BT.2020 luminance for saturated colors too.
+	let red = hlg_signal([pq(0.05), 0.0, 0.0], Bt2020Pq);
+	assert!((red[0] - 0.93468).abs() < 0.0001, "{red:?}");
+	assert_eq!(&red[1..], &[0.0, 0.0]);
+}
+
 /// Normalized (Y, Cb + 1/2, Cr + 1/2), each clamped to [0, 1], of an RGB
 /// sample in the source's signal encoding.
 pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
@@ -133,6 +189,7 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 	let signal = match color.space {
 		ColorSpace::Bt709 | ColorSpace::Bt601 | ColorSpace::Bt2020 => rgb,
 		ColorSpace::AutoHdr(itm) => auto_hdr_signal(rgb, itm),
+		ColorSpace::Hlg(source) => hlg_signal(rgb, source),
 		ColorSpace::SrgbToBt2020Pq => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| pq(c * scale)),
 		ColorSpace::Bt709LinearToBt2020Pq => bt709_to_bt2020(rgb).map(|c| pq(c * scale)),
 		ColorSpace::Gamma22ToSrgb | ColorSpace::Gamma22ToSrgbBt601 => {
@@ -148,7 +205,8 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 		ColorSpace::Bt2020
 		| ColorSpace::SrgbToBt2020Pq
 		| ColorSpace::Bt709LinearToBt2020Pq
-		| ColorSpace::AutoHdr(_) => (0.2627, 0.0593),
+		| ColorSpace::AutoHdr(_)
+		| ColorSpace::Hlg(_) => (0.2627, 0.0593),
 	};
 	let [r, g, b] = signal;
 	let y = kr * r + (1.0 - kr - kb) * g + kb * b;

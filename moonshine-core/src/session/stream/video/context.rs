@@ -2,12 +2,39 @@
 
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::format::{ChromaFormat, NegotiatedVideoFormat, VideoCodec};
+use super::format::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, TransferFunction, VideoCodec};
 use super::transport::fec::FecChoice;
 use super::transport::gso_socket::FramePacing;
 
 use super::transport::link_budget::PyroWavePacing;
 use super::transport::{gso_socket, link_budget, packetizer};
+
+/// Dolby Vision profile and its base-layer compatibility identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DolbyVisionProfile {
+	/// Profile 8.1 carries a PQ base layer.
+	Pq,
+	/// Profile 8.4 carries an HLG base layer.
+	Hlg,
+}
+
+impl DolbyVisionProfile {
+	pub(crate) fn for_base(format: NegotiatedVideoFormat) -> Option<Self> {
+		if format.codec != VideoCodec::Hevc
+			|| !format.hdr
+			|| format.bit_depth != BitDepth::Ten
+			|| format.chroma != ChromaFormat::Yuv420
+			|| format.range != ColorRange::Limited
+		{
+			return None;
+		}
+		match format.transfer {
+			TransferFunction::Pq => Some(Self::Pq),
+			TransferFunction::Hlg => Some(Self::Hlg),
+			_ => None,
+		}
+	}
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoStreamContext {
@@ -43,6 +70,8 @@ pub struct VideoStreamContext {
 	pub format: NegotiatedVideoFormat,
 	/// Carry per-frame ST 2094-40 in this HEVC epoch.
 	pub hdr10_plus: bool,
+	/// Carry frame-local Dolby Vision metadata for this HEVC epoch.
+	pub dolby_vision: Option<DolbyVisionProfile>,
 	/// Display limits for the isolated output, independent of frame metadata.
 	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
 	/// Certificate policy captured by the active authorization.
@@ -87,9 +116,7 @@ pub struct VideoStreamContext {
 
 impl VideoStreamContext {
 	pub(crate) fn hdr10_plus_base(format: NegotiatedVideoFormat) -> bool {
-		use super::format::{BitDepth, TransferFunction};
 		format.codec == VideoCodec::Hevc
-			&& format.chroma == ChromaFormat::Yuv420
 			&& format.bit_depth == BitDepth::Ten
 			&& format.hdr
 			&& format.transfer == TransferFunction::Pq
@@ -185,7 +212,14 @@ impl VideoStreamContext {
 		crate::session::negotiation::validate_display_mode(self.width, self.height, self.fps)?;
 		self.format.validate().map_err(str::to_string)?;
 		if self.hdr10_plus && !Self::hdr10_plus_base(self.format) {
-			return Err("HDR10+ requires HEVC Main10 4:2:0 PQ".into());
+			return Err("HDR10+ requires 10-bit HEVC PQ".into());
+		}
+		if let Some(profile) = self.dolby_vision
+			&& (self.hdr10_plus || DolbyVisionProfile::for_base(self.format) != Some(profile))
+		{
+			return Err(
+				"Dolby Vision requires limited-range HEVC Main10 4:2:0 with matching PQ or HLG and no HDR10+".into(),
+			);
 		}
 		let minimum = if self.capture_timing {
 			packetizer::MIN_TIMED_VIDEO_PACKET_SIZE
@@ -272,6 +306,7 @@ impl VideoStreamContext {
 			qos,
 			format,
 			hdr10_plus,
+			dolby_vision,
 			max_reference_frames,
 			acknowledged_references,
 			adaptive_bitrate,
@@ -293,6 +328,7 @@ impl VideoStreamContext {
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
 		changed!(width, "width");
 		changed!(hdr10_plus, "HDR10+");
+		changed!(dolby_vision, "Dolby Vision profile");
 		changed!(output_luminance, "output luminance");
 		changed!(auto_hdr_permission, "Auto HDR permission");
 		changed!(height, "height");

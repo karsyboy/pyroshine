@@ -3,19 +3,26 @@
 use crate::session::stream::video::encode_caps::{self, Av1Fault, RateMode};
 use crate::session::stream::video::pyrowave::{PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL};
 use crate::session::stream::video::{
-	BitDepth, ChromaFormat, ConversionQueueMode, EncoderBackend, EncoderPreference, VideoCodec, convert,
+	BitDepth, ChromaFormat, ColorRange, ConversionQueueMode, EncoderBackend, EncoderPreference, NegotiatedVideoFormat,
+	VideoCodec, color_description_for, convert,
 };
-use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, VideoContext};
+use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, Source, StreamColor, VideoContext};
 use std::time::Instant;
 
 use super::codecs::{
 	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_H264_HIGH_8444,
-	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444, CODEC_PROFILES, CODEC_PYROWAVE,
-	CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, codec_profile_labels,
+	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444,
+	CODEC_HEVC_REXT_10444_HLG, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR,
+	codec_profile_labels, hlg_base_bit,
 };
 use super::report::{HealthReport, ProfileProbe};
 
-pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoContext>, preference: EncoderPreference) {
+pub(super) fn check_codecs(
+	report: &mut HealthReport,
+	context: Option<&VideoContext>,
+	preference: EncoderPreference,
+	hlg_queue: Option<ConversionQueueMode>,
+) {
 	let start = Instant::now();
 	let Some(context) = context else {
 		report.add_failed(
@@ -27,7 +34,7 @@ pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoCont
 	};
 	report.gpu.probe_identity = Some((crate::gpu::device_uuid(context), preference));
 	let mut offer = Offer::default();
-	probe_conventional(report, &mut offer, context, preference);
+	probe_conventional(report, &mut offer, context, preference, hlg_queue);
 	probe_pyrowave(report, &mut offer, context, start);
 	report.supported_codecs = offer.profiles;
 	summarize(report, &offer, start);
@@ -70,12 +77,20 @@ fn probe_conventional(
 	offer: &mut Offer,
 	context: &VideoContext,
 	preference: EncoderPreference,
+	hlg_queue: Option<ConversionQueueMode>,
 ) {
 	let several = preference.candidates().len() > 1;
 	for &(codec, chroma, depth, bit, label) in CONVENTIONAL_PROFILES {
+		let hlg_base = hlg_base_bit(bit);
+		if hlg_base.is_some_and(|base| hlg_queue.is_none() || offer.profiles & base == 0) {
+			continue;
+		}
 		let mut reasons = Vec::new();
 		let backend = preference.candidates().iter().copied().find(|&backend| {
-			let probe = probe_backend(context, backend, codec, chroma, depth);
+			let probe = match hlg_queue {
+				Some(queue) if hlg_base.is_some() => probe_hlg(context, backend, chroma, queue),
+				_ => probe_profile(context, backend, codec, chroma, depth),
+			};
 			if let Err(error) = &probe {
 				tracing::debug!(label, backend = backend.label(), %error, "Video profile is not supported");
 				reasons.push(if several {
@@ -185,11 +200,13 @@ fn summarize(report: &mut HealthReport, offer: &Offer, start: Instant) {
 
 /// Every conventional profile bit (H.264/HEVC/AV1 on any encoder).
 pub(super) const CODEC_CONVENTIONAL_MASK: u32 = CODEC_H264
+	| CODEC_HEVC_MAIN10_HLG
 	| CODEC_H264_HIGH_8444
 	| CODEC_HEVC
 	| CODEC_HEVC_MAIN10
 	| CODEC_HEVC_REXT_8444
 	| CODEC_HEVC_REXT_10444
+	| CODEC_HEVC_REXT_10444_HLG
 	| CODEC_AV1_MAIN8
 	| CODEC_AV1_MAIN10
 	| CODEC_AV1_HIGH_8444
@@ -228,6 +245,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 	),
 	(
 		VideoCodec::Hevc,
+		ChromaFormat::Yuv420,
+		BitDepth::Ten,
+		CODEC_HEVC_MAIN10_HLG,
+		"HEVC Main10 HLG",
+	),
+	(
+		VideoCodec::Hevc,
 		ChromaFormat::Yuv444,
 		BitDepth::Eight,
 		CODEC_HEVC_REXT_8444,
@@ -239,6 +263,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 		BitDepth::Ten,
 		CODEC_HEVC_REXT_10444,
 		"HEVC 4:4:4 10-bit",
+	),
+	(
+		VideoCodec::Hevc,
+		ChromaFormat::Yuv444,
+		BitDepth::Ten,
+		CODEC_HEVC_REXT_10444_HLG,
+		"HEVC 4:4:4 10-bit HLG",
 	),
 	(
 		VideoCodec::Av1,
@@ -273,18 +304,57 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 /// Probe a conventional profile on one backend exactly as a stream would use
 /// it (an encoder instance with constant-bitrate rate control); returns the
 /// first reason it cannot be used.
-fn probe_backend(
+fn probe_profile(
 	ctx: &VideoContext,
 	backend: EncoderBackend,
 	codec: VideoCodec,
 	chroma: ChromaFormat,
 	depth: BitDepth,
 ) -> Result<(), String> {
+	let limited_sdr = NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Limited);
+	probe_backend(ctx, backend, limited_sdr)?;
+	// The protocol uses the same HEVC flag for both sample ranges and, at
+	// 10 bits, both SDR and PQ. A backend must accept every format of that
+	// flag before the host advertises it.
+	if codec == VideoCodec::Hevc {
+		probe_backend(
+			ctx,
+			backend,
+			NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Full),
+		)
+		.map_err(|error| format!("full-range SDR: {error}"))?;
+		if depth == BitDepth::Ten {
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				probe_backend(ctx, backend, NegotiatedVideoFormat::hdr10(codec, chroma, range))
+					.map_err(|error| format!("{range:?}-range PQ: {error}"))?;
+			}
+		}
+	}
+	Ok(())
+}
+
+fn probe_hlg(
+	ctx: &VideoContext,
+	backend: EncoderBackend,
+	chroma: ChromaFormat,
+	queue: ConversionQueueMode,
+) -> Result<(), String> {
+	use crate::session::capture::frame::FrameColorSpace::Srgb;
+	for range in [ColorRange::Limited, ColorRange::Full] {
+		let format = NegotiatedVideoFormat::hlg(VideoCodec::Hevc, chroma, range);
+		probe_backend(ctx, backend, format).map_err(|error| format!("{range:?}-range HLG: {error}"))?;
+	}
+	let format = backend.convert_format(chroma, BitDepth::Ten)?;
+	let hlg = convert::ColorSpace::Hlg(Srgb);
+	convert::self_check(ctx, queue, format, &[(hlg, false), (hlg, true)]).map_err(|error| error.detail)
+}
+
+fn probe_backend(ctx: &VideoContext, backend: EncoderBackend, format: NegotiatedVideoFormat) -> Result<(), String> {
 	use crate::session::stream::video::{nvenc, vaapi};
 	match backend {
-		EncoderBackend::Vulkan => probe_vulkan(ctx, codec, chroma, depth),
-		EncoderBackend::Vaapi => vaapi::probe(ctx, codec, chroma, depth),
-		EncoderBackend::Nvenc => nvenc::probe(ctx, codec, chroma, depth),
+		EncoderBackend::Vulkan => probe_vulkan(ctx, format),
+		EncoderBackend::Vaapi => vaapi::probe(ctx, format),
+		EncoderBackend::Nvenc => nvenc::probe(ctx, format),
 	}
 }
 
@@ -338,9 +408,12 @@ pub(crate) fn probe_vulkan_capabilities(
 	encode_caps::target_bitrate(&caps, codec, mode, u64::from(PROBE_BITRATE)).map(drop)
 }
 
-fn probe_vulkan(ctx: &VideoContext, codec: VideoCodec, chroma: ChromaFormat, depth: BitDepth) -> Result<(), String> {
-	let (pixelforge_codec, _, config) = vulkan_probe_config(ctx, codec, chroma, depth)?;
-	probe_vulkan_capabilities(ctx, pixelforge_codec, chroma, depth)?;
+pub(crate) fn probe_vulkan(ctx: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
+	let (pixelforge_codec, _, config) = vulkan_probe_config(ctx, format.codec, format.chroma, format.bit_depth)?;
+	probe_vulkan_capabilities(ctx, pixelforge_codec, format.chroma, format.bit_depth)?;
+	let config = config
+		.with_source(Source::Yuv)
+		.with_color(StreamColor::Other(color_description_for(format)?));
 	Encoder::new(ctx.clone(), config)
 		.map(drop)
 		.map_err(|error| error.to_string())
@@ -419,7 +492,13 @@ pub(super) fn check_color_conversion(
 		return;
 	};
 	record_color_conversion(report, |format| {
-		convert::self_check(context, mode, format).map_err(|failure| failure.detail)
+		use convert::ColorSpace::{Bt709, Bt2020};
+		let colors: &[_] = if format.bit_depth() == 10 {
+			&[(Bt709, false), (Bt709, true), (Bt2020, false), (Bt2020, true)]
+		} else {
+			&[(Bt709, false), (Bt709, true)]
+		};
+		convert::self_check(context, mode, format, colors).map_err(|failure| failure.detail)
 	});
 }
 
@@ -451,6 +530,11 @@ pub(super) fn record_color_conversion(
 			);
 		}
 		return;
+	}
+	for hlg in [CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444_HLG] {
+		if hlg_base_bit(hlg).is_some_and(|base| withdrawn & base != 0) {
+			withdrawn |= report.supported_codecs & hlg;
+		}
 	}
 	report.supported_codecs &= !withdrawn;
 	for (bit, _, _) in CODEC_PROFILES.iter().filter(|(bit, _, _)| withdrawn & bit != 0) {

@@ -799,7 +799,7 @@ impl ControlLoop {
 			return;
 		}
 		let state = self.hdr_metadata_rx.borrow_and_update().clone();
-		let metadata = state.enabled.then(|| {
+		let metadata = (state.enabled && !state.hlg).then(|| {
 			let declared = state.metadata.filter(|metadata| !metadata.assumed);
 			Hdr10Metadata::for_stream(declared.or(self.display.map(DisplayLuminance::hdr_metadata)).as_ref())
 		});

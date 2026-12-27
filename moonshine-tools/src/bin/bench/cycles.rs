@@ -135,6 +135,7 @@ impl Settings {
 		let (width, height) = self.resolution();
 		VideoStreamContext {
 			hdr10_plus: false,
+			dolby_vision: None,
 			output_luminance: None,
 			auto_hdr_permission: Default::default(),
 			pyrowave_sdr_as_sdr: pyrowave,

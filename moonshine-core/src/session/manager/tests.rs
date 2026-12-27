@@ -8,6 +8,7 @@ use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, Negotiat
 fn video(codec: VideoCodec) -> VideoStreamContext {
 	VideoStreamContext {
 		hdr10_plus: false,
+		dolby_vision: None,
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
@@ -114,6 +115,7 @@ fn hdr10_plus_changes_require_a_new_video_epoch() {
 	};
 	let plus = VideoStreamContext {
 		hdr10_plus: true,
+		dolby_vision: None,
 		..base.clone()
 	};
 	assert!(plus.validate().is_ok());
@@ -123,8 +125,18 @@ fn hdr10_plus_changes_require_a_new_video_epoch() {
 		reconnect_decision(&plus, &plus, &audio(), &audio()),
 		ReconnectDecision::FastResume
 	);
+	let mut plus_444 = plus.clone();
+	plus_444.format.chroma = ChromaFormat::Yuv444;
+	assert!(plus_444.validate().is_ok());
+	assert_video_reconfigure(&plus, &plus_444);
+	assert_video_reconfigure(&plus_444, &plus);
+	let mut base_444 = plus_444.clone();
+	base_444.hdr10_plus = false;
+	assert_video_reconfigure(&plus_444, &base_444);
+	assert_video_reconfigure(&base_444, &plus_444);
 	let sdr = VideoStreamContext {
 		hdr10_plus: true,
+		dolby_vision: None,
 		..video(VideoCodec::Hevc)
 	};
 	assert!(sdr.validate().is_err());

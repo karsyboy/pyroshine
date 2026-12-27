@@ -289,6 +289,7 @@ fn video_context(
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	let mut context = VideoStreamContext {
 		hdr10_plus: args.hdr10_plus,
+		dolby_vision: None,
 		output_luminance: None,
 		auto_hdr_permission: if args.auto_hdr_backend.is_some() {
 			moonshine_core::session::auto_hdr::ClientPermission::Allow

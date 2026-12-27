@@ -189,12 +189,14 @@ impl Hdr10Metadata {
 /// HDR mode state sent from the video pipeline to the control stream.
 ///
 /// Combines the `enabled` flag (whether the client should be in HDR mode)
-/// with optional HDR metadata. The `enabled` flag toggles based on actual
-/// frame content — SDR frames set it to false, HDR frames set it to true.
+/// with optional HDR metadata. PQ streams follow the frame's transfer.
+/// HLG streams keep HDR enabled for the whole video epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HdrModeState {
 	/// Whether the client's display should be in HDR mode.
 	pub enabled: bool,
+	/// HLG uses the HDR flag with an empty static metadata payload.
+	pub hlg: bool,
 	/// HDR10 static metadata from the composited content.
 	pub metadata: Option<HdrMetadata>,
 }
@@ -205,7 +207,14 @@ impl HdrModeState {
 	pub fn new(enabled: bool) -> Self {
 		Self {
 			enabled,
+			hlg: false,
 			metadata: None,
+		}
+	}
+	pub fn hlg() -> Self {
+		Self {
+			hlg: true,
+			..Self::new(true)
 		}
 	}
 }

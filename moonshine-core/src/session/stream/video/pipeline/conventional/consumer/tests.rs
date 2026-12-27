@@ -5,7 +5,7 @@ use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
 use crate::session::stream::video::pipeline::backend::EncodeError;
 use crate::session::stream::video::pipeline::credits::DEFAULT_FRAMES_IN_FLIGHT;
-use crate::session::stream::video::{VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{DolbyVisionProfile, TransferFunction, VideoStreamConfig, VideoStreamContext};
 
 /// The consumer only hands a browser's frame over. Its statistics follow once, when the frame is
 /// sent or dropped; here it is dropped, so nothing counts as sent.
@@ -67,6 +67,7 @@ async fn a_browser_frame_is_counted_when_it_is_done_and_not_when_it_is_handed_ov
 		hdr_metadata: None,
 		luminance: None,
 		inject_hdr10_plus: false,
+		inject_dolby_vision: false,
 	};
 	let (encoded, future) = tokio::sync::oneshot::channel();
 	let packet = Packet {
@@ -128,6 +129,7 @@ async fn the_conversion_includes_the_wait_for_the_encoder() {
 			hdr_metadata: None,
 			luminance: None,
 			inject_hdr10_plus: false,
+			inject_dolby_vision: false,
 		};
 		let (encoded, future) = tokio::sync::oneshot::channel();
 		let packet = Packet {
@@ -239,6 +241,7 @@ async fn unreadable_frames_ask_for_a_new_encoder_and_leave_the_clients_numbers()
 			hdr_metadata: None,
 			luminance: None,
 			inject_hdr10_plus: false,
+			inject_dolby_vision: false,
 		};
 		let (encoded, future) = tokio::sync::oneshot::channel();
 		assert!(encoded.send(result).is_ok());
@@ -273,6 +276,16 @@ async fn receive(packets: &mut mpsc::Receiver<VideoPacketMessage>) -> Option<Vid
 
 #[tokio::test]
 async fn hdr_luminance_and_hdr10_plus_follow_packet_futures_across_drops_and_resume() {
+	dynamic_metadata_follows_packet_futures(None).await;
+}
+
+#[tokio::test]
+async fn dolby_vision_follows_packet_futures_across_drops_and_resume() {
+	dynamic_metadata_follows_packet_futures(Some(DolbyVisionProfile::Pq)).await;
+	dynamic_metadata_follows_packet_futures(Some(DolbyVisionProfile::Hlg)).await;
+}
+
+async fn dynamic_metadata_follows_packet_futures(dolby_vision: Option<DolbyVisionProfile>) {
 	use tokio::sync::oneshot;
 
 	#[derive(Clone, Default)]
@@ -306,6 +319,14 @@ async fn hdr_luminance_and_hdr10_plus_follow_packet_futures_across_drops_and_res
 	let (tx, rx) = mpsc::channel(4);
 	let (packets, mut received) = mpsc::channel(4);
 	let credits = Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT));
+	let mut format = crate::session::stream::video::NegotiatedVideoFormat::hdr10(
+		crate::session::stream::video::VideoCodec::Hevc,
+		crate::session::stream::video::ChromaFormat::Yuv420,
+		Default::default(),
+	);
+	if dolby_vision == Some(DolbyVisionProfile::Hlg) {
+		format.transfer = TransferFunction::Hlg;
+	}
 	let consumer = tokio::spawn(run_packet_consumer(
 		rx,
 		ConsumerOutputs {
@@ -314,12 +335,9 @@ async fn hdr_luminance_and_hdr10_plus_follow_packet_futures_across_drops_and_res
 			stats: broadcast::channel(1).0,
 			telemetry: Default::default(),
 			context: VideoStreamContext {
-				hdr10_plus: true,
-				format: crate::session::stream::video::NegotiatedVideoFormat::hdr10(
-					crate::session::stream::video::VideoCodec::Hevc,
-					crate::session::stream::video::ChromaFormat::Yuv420,
-					Default::default(),
-				),
+				hdr10_plus: dolby_vision.is_none(),
+				dolby_vision,
+				format,
 				fps: 60,
 				packet_size: 1392,
 				..Default::default()
@@ -362,7 +380,8 @@ async fn hdr_luminance_and_hdr10_plus_follow_packet_futures_across_drops_and_res
 				recovers_invalidation: false,
 				hdr_metadata: None,
 				luminance: peak.map(LuminanceSample::test_sample),
-				inject_hdr10_plus: true,
+				inject_hdr10_plus: dolby_vision.is_none(),
+				inject_dolby_vision: dolby_vision.is_some(),
 				buffer_index: 0,
 			},
 			PacketFuture::Native(pending),
@@ -437,10 +456,12 @@ async fn hdr_luminance_and_hdr10_plus_follow_packet_futures_across_drops_and_res
 		.filter(|line| line.contains("HDR luminance at packet enqueue"))
 		.collect::<Vec<_>>();
 	assert_eq!(records.len(), 2, "{trace}");
-	let inserted = trace
-		.lines()
-		.filter(|line| line.contains("Prepared HDR10+ prefix SEI"))
-		.collect::<Vec<_>>();
+	let message = if dolby_vision.is_some() {
+		"Prepared Dolby Vision RPU"
+	} else {
+		"Prepared HDR10+ prefix SEI"
+	};
+	let inserted = trace.lines().filter(|line| line.contains(message)).collect::<Vec<_>>();
 	assert_eq!(inserted.len(), 2, "{trace}");
 	assert!(inserted[0].contains("generation=1 frame=1"), "{}", inserted[0]);
 	assert!(inserted[1].contains("generation=2 frame=2"), "{}", inserted[1]);

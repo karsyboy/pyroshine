@@ -299,6 +299,12 @@ writes the encoder's input itself wherever the driver allows that:
 
 The extra copy reads and writes the whole frame before the encode can start.
 
+NVENC HEVC 4:4:4 10-bit uses a pitched CUDA-imported buffer with three
+full-resolution Y, Cb and Cr planes. The shader writes the samples in the
+high bits of 16-bit words. The planes share the row pitch and padded height.
+The existing external buffer handoff makes all three planes visible before
+NVENC reads the slot.
+
 4:2:0 chroma is generated where the encoder signals it. H.264 and HEVC use
 the 2x2 mean, centered in the block, and signal `chroma_sample_loc_type` 1.
 AV1 has no code for centered chroma, so it uses left siting (a [1 2 1]/4 filter

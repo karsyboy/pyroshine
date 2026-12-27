@@ -448,10 +448,19 @@ suppress_home = true
 | `detached_frame_rate` | integer, `0` | Frame callbacks per second while no client receives the stream (detached or reconnecting), which paces most games (FIFO presentation) to that rate to save power and GPU time while nobody watches. `0` keeps the stream's rate. A returning client gets the stream rate on the next refresh. Games that render without waiting for the compositor are unaffected, and games may treat the lower rate like a slow display. |
 | `late_frame_callbacks` | boolean, `false` | Experimental. Let a game that waits for the display (V-Sync) and finishes its frames early start each one later, so the picture shows newer input. A game whose frames suddenly take longer can miss a frame; Pyroshine then goes back to the normal timing for a while. See [late frame callbacks](PIPELINE_OPTIMIZATION.md#late-frame-callbacks). |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
+| `dolby_vision` | boolean, `false` | Allow Dolby Vision 8.1 and 8.4 in Game Mode when HDR is enabled. Requires a matching client offer, Direct Surface and a successful NVENC probe for the requested base. Save and restart Pyroshine to apply this host setting. See [setting up Dolby Vision](NATIVE_PRESENTATION.md#dolby-vision-81). |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |
 | `keyboard` | table | XKB keyboard configuration below. |
 
 See [compositor architecture](COMPOSITOR.md) for scene capture and Steam input behavior.
+
+To allow Dolby Vision on an eligible host, add this setting to the existing
+`[compositor]` table in `config.toml` and restart Pyroshine:
+
+```toml
+[compositor]
+dolby_vision = true
+```
 
 GPU selection is verified against the opened capture node before codecs are
 advertised and before a session becomes ready. Vulkan must expose the same DRM

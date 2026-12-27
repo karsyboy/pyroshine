@@ -59,6 +59,7 @@ use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
 pub(super) use self::luminance::LuminanceSample;
 use self::luminance::LuminanceSlot;
+pub(super) use self::luminance::pq_code;
 use self::output::{BufferWriter, external_buffer_handoff};
 use self::pipeline::{ConvertPipeline, PlaneViews, PushConstants, SampledView, dispatchable, workgroups};
 use self::self_check::self_check_external_planes;
@@ -357,7 +358,12 @@ impl InputConverter {
 	/// corrupted the same way.
 	pub(crate) fn new(context: VideoContext, config: ConverterConfig) -> Result<Self, ConverterError> {
 		let converter = Self::create(context.clone(), config, false).map_err(ConverterError::Create)?;
-		self_check(&context, config.queue, config.format)?;
+		self_check(
+			&context,
+			config.queue,
+			config.format,
+			&[(config.color_space, config.full_range)],
+		)?;
 		Ok(converter)
 	}
 
@@ -434,7 +440,7 @@ impl InputConverter {
 		converter.create_resources(queue.timestamps)?;
 		if readback {
 			converter.ensure_output_buffer(true)?;
-		} else if !layout.info.packed() {
+		} else if layout.plane_count() == 2 {
 			let blocks = (
 				extent.0.div_ceil(DIRECT_BLOCK_SIZE),
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
@@ -1052,6 +1058,7 @@ impl InputConverter {
 					| ColorSpace::SrgbToBt2020Pq
 					| ColorSpace::Bt709LinearToBt2020Pq
 					| ColorSpace::AutoHdr(_)
+					| ColorSpace::Hlg(_)
 			)
 		});
 

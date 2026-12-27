@@ -36,17 +36,18 @@ use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
 use crate::session::auto_hdr::SdrToHdr;
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
 use crate::session::capture::frame::{
-	CaptureOrigin, ExportedFrame, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS, OverlayContent,
+	CaptureOrigin, ExportedFrame, FrameColorSpace, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS,
+	OverlayContent,
 };
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::video::NegotiatedVideoFormat;
 use crate::session::stream::video::handle::ReferenceReport;
 use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::EncoderBudget;
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
 use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{NegotiatedVideoFormat, TransferFunction};
 
 mod consumer;
 
@@ -145,7 +146,8 @@ struct ConventionalEpoch<'a> {
 	last_output: bool,
 	/// Measurement of the exact converted pixels retained for recovery, in
 	/// the current authorization. Never use it to describe a new capture.
-	last_hdr10_plus_luminance: Option<LuminanceSample>,
+	last_dynamic_hdr_luminance: Option<LuminanceSample>,
+	last_dolby_vision: bool,
 	/// Pacing and origin of the last captured frame, reported for its replays.
 	last_vrr_capture: bool,
 	last_capture_origin: CaptureOrigin,
@@ -196,6 +198,9 @@ impl VideoPipelineInner {
 
 /// A desktop output remains SDR when the client selects an HDR-capable profile.
 fn initial_conventional_hdr_state(format: NegotiatedVideoFormat, capture_sdr_only: bool) -> HdrModeState {
+	if format.transfer == TransferFunction::Hlg && !capture_sdr_only {
+		return HdrModeState::hlg();
+	}
 	HdrModeState::new(format.hdr && !capture_sdr_only)
 }
 
@@ -223,8 +228,9 @@ impl<'a> ConventionalEpoch<'a> {
 		let ctx = &pipeline.context;
 		let config = &pipeline.config;
 		if !ctx.hdr10_plus
+			&& ctx.dolby_vision.is_none()
 			&& !pipeline.capture_sdr_only
-			&& ctx.format.hdr
+			&& ctx.format.transfer == TransferFunction::Pq
 			&& std::env::var("MOONSHINE_HDR_LUMINANCE").as_deref() == Ok("1")
 			&& let Err(error) = converter.enable_luminance()
 		{
@@ -321,7 +327,8 @@ impl<'a> ConventionalEpoch<'a> {
 			still: StillPicture::new(Duration::from_secs_f64(1.0 / ctx.fps as f64)),
 			has_encoded: false,
 			last_output: false,
-			last_hdr10_plus_luminance: None,
+			last_dynamic_hdr_luminance: None,
+			last_dolby_vision: false,
 			last_vrr_capture: false,
 			last_capture_origin: CaptureOrigin::default(),
 			signaled: Some(color_description_for(ctx.format)?),
@@ -450,7 +457,8 @@ impl<'a> ConventionalEpoch<'a> {
 	fn restart_for_client(&mut self, activation: EpochActivation) -> Result<(), LoopError> {
 		tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 		self.frames.reset();
-		self.last_hdr10_plus_luminance = None;
+		self.last_dynamic_hdr_luminance = None;
+		self.last_dolby_vision = false;
 		self.demand.reset_attach_grace();
 		let generation = activation.generation;
 		// The consumer orders activation after every old encoder future/batch.
@@ -656,11 +664,12 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit: submitted_at.duration_since(now),
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.signals_pq(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
-					luminance: self.last_hdr10_plus_luminance.clone(),
-					inject_hdr10_plus: self.signals_hdr() && self.last_hdr10_plus_luminance.is_some(),
+					luminance: self.last_dynamic_hdr_luminance.clone(),
+					inject_hdr10_plus: self.ctx.hdr10_plus && self.signals_pq(),
+					inject_dolby_vision: self.last_dolby_vision && self.last_dynamic_hdr_luminance.is_some(),
 				};
 				self.telemetry.rates.repeated();
 				self.still.repeated(now);
@@ -705,8 +714,9 @@ impl<'a> ConventionalEpoch<'a> {
 		Ok(())
 	}
 
-	fn signals_hdr(&self) -> bool {
-		self.signaled.is_some_and(|description| description.is_hdr())
+	fn signals_pq(&self) -> bool {
+		self.ctx.format.transfer == TransferFunction::Pq
+			&& self.signaled.is_some_and(|description| description.is_hdr())
 	}
 
 	/// Drop `frame` for `failure`, releasing its source if no GPU work can
@@ -759,7 +769,7 @@ impl<'a> ConventionalEpoch<'a> {
 			Ok(luminance) => luminance,
 			Err(error) => {
 				self.last_output = false;
-				self.last_hdr10_plus_luminance = None;
+				self.last_dynamic_hdr_luminance = None;
 				if metadata_key_frame {
 					self.metadata_refresh.failed();
 				}
@@ -789,8 +799,37 @@ impl<'a> ConventionalEpoch<'a> {
 		// Store the measurement only alongside the matching output. A
 		// conversion to SDR, TrueHDR or a frame with no valid measurement
 		// replaces it even when the subsequent encode fails.
-		let inject_hdr10_plus = self.ctx.hdr10_plus && self.signals_hdr() && !true_hdr_active;
-		self.last_hdr10_plus_luminance = if inject_hdr10_plus { luminance.clone() } else { None };
+		let inject_hdr10_plus = self.ctx.hdr10_plus && self.signals_pq() && !true_hdr_active;
+		let inject_dolby_vision = frame.sdr_to_hdr.is_none()
+			&& luminance.is_some()
+			&& match self.ctx.dolby_vision {
+				Some(crate::session::stream::video::DolbyVisionProfile::Pq) => {
+					self.signals_pq()
+						&& matches!(
+							frame.color_space,
+							FrameColorSpace::Bt2020Pq | FrameColorSpace::ScrgbLinear
+						)
+				},
+				// HLG stays active across SDR and HDR content. The SDR reference
+				// white is part of the HLG base and is measured in the same units.
+				Some(crate::session::stream::video::DolbyVisionProfile::Hlg) => {
+					self.ctx.format.transfer == TransferFunction::Hlg
+				},
+				None => false,
+			};
+		if self.last_dolby_vision != inject_dolby_vision {
+			// NVENC submits below, after conversion. A change of RPU
+			// availability must be decodable from this picture onward.
+			self.request_key_frame();
+			tracing::debug!(target: "moonshine_core::dolby_vision", active = inject_dolby_vision,
+				"Changed native HDR metadata availability");
+		}
+		self.last_dolby_vision = inject_dolby_vision;
+		self.last_dynamic_hdr_luminance = if inject_hdr10_plus || inject_dolby_vision {
+			luminance.clone()
+		} else {
+			None
+		};
 		let (target, slot_wait) = (input.target, input.slot_wait);
 
 		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
@@ -838,11 +877,12 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit,
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.signals_pq(),
 					recovers_invalidation: false,
 					hdr_metadata,
 					luminance,
 					inject_hdr10_plus,
+					inject_dolby_vision,
 				};
 				if !self.hand_to_consumer(context, future, display_order) {
 					tracing::debug!("Packet consumer gone; stopping encoding loop.");
@@ -1038,6 +1078,14 @@ impl<'a> ConventionalEpoch<'a> {
 	///
 	/// In HDR mode the encoder's signalling also follows the frame.
 	fn follow_color(&mut self, frame: &ExportedFrame) -> Result<(ColorSpace, f32), LoopError> {
+		if self.ctx.format.transfer == TransferFunction::Hlg {
+			// The stream keeps HLG even over SDR launch screens so the decoder
+			// sees the same transfer until a new epoch is negotiated.
+			return Ok((
+				ColorSpace::Hlg(frame.color_space),
+				super::color::BT2408_SDR_REFERENCE_NITS,
+			));
+		}
 		let (space, description, white_nits) = frame_color(self.ctx.format, frame.color_space);
 		if !self.ctx.format.hdr {
 			// One description for the whole SDR session, signaled at creation.
@@ -1089,12 +1137,13 @@ impl<'a> ConventionalEpoch<'a> {
 	/// semaphore. Returns the metadata to inject and whether it made this frame a
 	/// key frame.
 	fn follow_hdr_metadata(&mut self, frame: &ExportedFrame, now: Instant) -> (Option<HdrMetadata>, bool) {
-		if !self.ctx.format.hdr {
-			return (self.hdr_state.metadata, false);
+		if self.ctx.format.transfer != TransferFunction::Pq {
+			return (None, false);
 		}
 		let mut key_frame = false;
 		let state = HdrModeState {
-			enabled: self.signals_hdr(),
+			hlg: false,
+			enabled: self.signals_pq(),
 			metadata: match frame.sdr_to_hdr {
 				Some(SdrToHdr::VulkanItm(itm)) => Some(itm.mastering()),
 				Some(SdrToHdr::TrueHdr { parameters, .. }) => Some(parameters.mastering()),

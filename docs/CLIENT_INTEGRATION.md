@@ -401,9 +401,10 @@ Foundation markers.
 | `dynamicRangeMode` | Request's `hdrMode` | Stream |
 | --- | --- | --- |
 | `0` or absent | any | 8-bit SDR |
-| `1` | `1` or absent | HDR10 (10-bit, BT.2020/PQ) |
+| `1` | nonzero or absent | HDR10 (10-bit, BT.2020/PQ) |
 | `1` | `0` | 10-bit SDR (sRGB, BT.709 primaries), H.264/HEVC/AV1 only |
-| `2` | any | HLG request refused with `hlg_unsupported` |
+| `2` | nonzero or absent | BT.2020 HLG, Game Mode with verified 10-bit HEVC 4:2:0 or 4:4:4 |
+| `2` | `0` | Refused with `hlg_unsupported` |
 
 Moonlight clients send `hdrMode=1` with HDR and nothing otherwise. Sunshine
 reads `dynamicRangeMode=1` as 10-bit encoding and HDR as a separate launch
@@ -415,6 +416,20 @@ launch hint for the same verified certificate. A different client uses its own
 offer. PyroWave's `dynamicRangeMode=1` stays HDR10. A codec the GPU cannot
 encode in the negotiated format is refused. Repeating `hdrMode` makes the HTTP
 request invalid, and repeating a numeric profile attribute makes ANNOUNCE invalid.
+
+Bit 0 of `x-nv-video[0].encoderCscMode` selects full YCbCr sample range
+when set and limited range when clear. Omission uses limited range.
+Malformed or repeated values receive 400. The sample range is independent
+of transfer, bit depth and chroma.
+
+macOS Enhanced sends `hdrMode=1` for HLG, while Qt clients can send
+`hdrMode=2`. Both select HLG with SDP mode 2. HTTP alone is a launch hint
+for the compositor. An unsupported HLG request gets RTSP 415 with
+`hlg_unsupported` during ANNOUNCE. HEVC VUI carries transfer 18
+(ARIB STD-B67), BT.2020 primaries and the BT.2020 non-constant-luminance
+matrix. Control message `0x010e` enables HDR with a zeroed static metadata
+block. A change between PQ and HLG opens a new video epoch.
+See [HLG output](NATIVE_PRESENTATION.md#hlg-output).
 
 ### Dynamic HDR offers in Game Mode
 
@@ -429,19 +444,31 @@ Clients may send the following session-level SDP attributes once per ANNOUNCE:
 Missing capabilities offer no dynamic format. An explicit zero remains visible
 in the diagnostic summary. Duplicate or malformed extension fields result in
 400. The ordinary video profile is validated before selecting a metadata
-format. Requests for an unavailable base, including HLG, receive the ordinary
-profile error.
+format. An HDR10+ preference on HLG selects the HLG base with
+`colorspace_unsupported`.
 
 A successful ANNOUNCE with any of these fields includes `X-SS-Dynamic-HDR`.
-The value is `1` for an HDR10+ offer accepted on HEVC Main10 4:2:0 PQ when
-the Game Mode encoder probe selected NVENC for that profile. The value is
-`0` for the ordinary base, including a base-only preference or a profile
-selected on another backend. Pyroshine keeps the probed encoder choice.
+
+| Value | Selection |
+| --- | --- |
+| `0` | Ordinary base, including a base-only preference or a profile selected on another backend. |
+| `1` | HDR10+ on 10-bit HEVC PQ with 4:2:0 or 4:4:4, when the Game Mode probe selected NVENC for the requested profile. |
+| `4` | Dolby Vision 8.1 on limited-range HEVC Main10 4:2:0 PQ, with NVENC, the [host Dolby Vision setting](CONFIGURATION.md#compositor), a matching offer and Direct Surface. |
+| `5` | Dolby Vision 8.4 on limited-range HEVC Main10 4:2:0 HLG, with NVENC probed for HLG, the same host setting, capability mask `16` and Direct Surface. |
+
+Pyroshine keeps the probed encoder choice. A Dolby Vision offer can fall
+back to HDR10+ when the client offered it, or to the ordinary base.
+Dolby Vision offers follow this fallback while the host setting is off.
 When applicable, `X-SS-Dynamic-HDR-Fallback` explains the choice using
 `codec_unsupported`, `colorspace_unsupported`, `client_caps_missing`,
 `direct_surface_missing`, `encoder_unsupported` or `preference`.
-The base uses the negotiated transfer, bit depth and chroma. The existing
-Game Mode negotiation summary includes the accepted choice and reason.
+The base uses the negotiated transfer, bit depth, chroma and sample range.
+A client offering both Dolby Vision profiles gives priority to 8.1. An
+HLG request should offer 8.4 alone among the Dolby Vision profiles.
+The Game Mode negotiation summary includes the accepted choice and reason.
+See [profile 8.1](NATIVE_PRESENTATION.md#dolby-vision-81) and
+[profile 8.4](NATIVE_PRESENTATION.md#dolby-vision-84) for frame
+eligibility and transitions.
 
 The host omits both headers when the client sends none of the attributes or
 the device uses Standard compatibility.

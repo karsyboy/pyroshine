@@ -77,6 +77,40 @@ impl LuminanceSample {
 			.min(self.max_rgb_nits)
 	}
 
+	/// CM v2.9 uses the PQ-domain brightness distribution. Average only after
+	/// converting the MaxRGB histogram bins to PQ, since PQ is nonlinear.
+	pub(in crate::session::stream::video::pipeline) fn dolby_level1(&self) -> (u16, u16, u16) {
+		static BINS_PQ: std::sync::LazyLock<[u16; BINS]> = std::sync::LazyLock::new(|| {
+			std::array::from_fn(|bin| {
+				let nits = if bin == 0 {
+					0.125
+				} else {
+					0.25 * 2.0_f32.powf((bin as f32 - 0.5) / 8.0)
+				};
+				pq_code(nits)
+			})
+		});
+		let peak = pq_code(self.max_rgb_nits);
+		let first = self
+			.maxrgb_histogram
+			.iter()
+			.position(|&count| count != 0)
+			.expect("validated histogram");
+		let minimum = if first == 0 {
+			0
+		} else {
+			pq_code(0.25 * 2.0_f32.powf((first as f32 - 1.0) / 8.0))
+		};
+		let sum: u64 = self
+			.maxrgb_histogram
+			.iter()
+			.zip(BINS_PQ.iter())
+			.map(|(&count, &pq)| u64::from(count) * u64::from(pq.min(peak)))
+			.sum();
+		let average = (sum + u64::from(self.pixels / 2)) / u64::from(self.pixels);
+		(minimum, peak, average as u16)
+	}
+
 	fn percentile(&self, histogram: &[u32; BINS], percentile: u32) -> f32 {
 		debug_assert!((1..=100).contains(&percentile));
 		let rank = (u64::from(self.pixels) * u64::from(percentile)).div_ceil(100);
@@ -93,6 +127,12 @@ impl LuminanceSample {
 		}
 		unreachable!("validated histogram and percentile")
 	}
+}
+
+pub(in crate::session::stream::video::pipeline) fn pq_code(nits: f32) -> u16 {
+	let p = (nits.clamp(0.0, 10_000.0) / 10_000.0).powf(2610.0 / 16384.0);
+	let pq = ((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p)).powf(2523.0 / 32.0);
+	(pq * 4095.0).round() as u16
 }
 
 /// One slot is sufficient: the converter already owns one command buffer and

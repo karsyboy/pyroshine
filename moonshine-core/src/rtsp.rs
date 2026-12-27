@@ -11,14 +11,15 @@ use tokio::net::TcpStream;
 use crate::ShutdownReason;
 use crate::config::RuntimeConfig;
 use crate::ingress::{Ingress, Listener};
+use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444};
 use crate::session::authorization::canonical_ip;
 use crate::session::failure::Problem;
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
-use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::transport::link_budget::HostRoute;
+use crate::session::stream::video::{EncoderBackend, EncoderTable, VideoStreamConfig};
 
 mod secure;
 
@@ -67,10 +68,18 @@ pub struct RtspServer {
 	control_config: ControlStreamConfig,
 	session_manager: SessionManager,
 	supported_codecs: u32,
-	hdr10_plus_nvenc: bool,
+	dynamic_hdr_profiles: u32,
+	dolby_vision: bool,
 	limits: RtspLimits,
 	/// Looks up the route to a client; replaced in tests.
 	route_to: fn(IpAddr) -> HostRoute,
+}
+
+fn nvenc_dynamic_hdr_profiles(encoders: &EncoderTable) -> u32 {
+	[CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444]
+		.into_iter()
+		.filter(|&bit| encoders.get(bit) == Some(EncoderBackend::Nvenc))
+		.fold(0, |mask, bit| mask | bit)
 }
 
 impl RtspServer {
@@ -90,8 +99,8 @@ impl RtspServer {
 			control_config: settings.stream.control.clone(),
 			session_manager,
 			supported_codecs: runtime.host.supported_codecs,
-			hdr10_plus_nvenc: runtime.host.encoder_table.get(crate::healthcheck::CODEC_HEVC_MAIN10)
-				== Some(crate::session::stream::video::EncoderBackend::Nvenc),
+			dynamic_hdr_profiles: nvenc_dynamic_hdr_profiles(&runtime.host.encoder_table),
+			dolby_vision: settings.compositor.hdr && settings.compositor.dolby_vision,
 			limits: RtspLimits::default(),
 			route_to: HostRoute::to,
 		};
@@ -130,7 +139,8 @@ impl RtspServer {
 			control_config: Default::default(),
 			session_manager,
 			supported_codecs: 0,
-			hdr10_plus_nvenc: false,
+			dynamic_hdr_profiles: 0,
+			dolby_vision: false,
 			limits,
 			route_to: HostRoute::to,
 		}

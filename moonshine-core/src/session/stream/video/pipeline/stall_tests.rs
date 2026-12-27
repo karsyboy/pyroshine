@@ -12,7 +12,7 @@ use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
 
-use super::convert::ConvertFormat;
+use super::convert::{ColorSpace, ConvertFormat};
 use super::dmabuf::imports_destroyed;
 use super::*;
 use crate::session::capture::admission::{CaptureCredit, CaptureSender, capture_channel};
@@ -341,9 +341,15 @@ fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
 		EncoderPreference::Nvenc,
 	] {
 		let context = context();
+		let format = NegotiatedVideoFormat::sdr(
+			VideoCodec::Hevc,
+			ChromaFormat::Yuv420,
+			BitDepth::Eight,
+			ColorRange::Limited,
+		);
 		let probed = match encoder {
-			EncoderPreference::Vaapi => vaapi::probe(&context, VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight),
-			EncoderPreference::Nvenc => nvenc::probe(&context, VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight),
+			EncoderPreference::Vaapi => vaapi::probe(&context, format),
+			EncoderPreference::Nvenc => nvenc::probe(&context, format),
 			_ => crate::healthcheck::probe_vulkan_capabilities(
 				&context,
 				pixelforge::Codec::H265,
@@ -432,7 +438,8 @@ fn a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu() {
 		let (result_tx, result) = std::sync::mpsc::channel();
 		let checked = context.clone();
 		std::thread::spawn(move || {
-			let failure = convert::self_check(&checked, queue, ConvertFormat::Nv12).err();
+			let failure =
+				convert::self_check(&checked, queue, ConvertFormat::Nv12, &[(ColorSpace::Bt709, false)]).err();
 			drop(checked);
 			let _ = result_tx.send((failure, convert::self_check_sources_destroyed()));
 		});
@@ -448,7 +455,13 @@ fn a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu() {
 		assert_eq!(freed, 0, "{queue:?}: the GPU may still use the source");
 		// A working GPU frees it.
 		let before = convert::self_check_sources_destroyed();
-		convert::self_check(&self::context(), queue, ConvertFormat::Nv12).unwrap();
+		convert::self_check(
+			&self::context(),
+			queue,
+			ConvertFormat::Nv12,
+			&[(ColorSpace::Bt709, false)],
+		)
+		.unwrap();
 		assert_eq!(convert::self_check_sources_destroyed(), before + 1);
 	}
 }

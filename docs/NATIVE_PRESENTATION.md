@@ -276,7 +276,8 @@ p50, p95 and p99 at 1080p and 2160p.
 ### HDR10+ metadata
 
 [Game Mode negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode)
-enables analysis for accepted HDR10+ streams on NVENC. It uses the same
+enables analysis for accepted HDR10+ streams on 10-bit NVENC HEVC PQ in
+4:2:0 and 4:4:4. It uses the same
 conversion slot to measure the maximum of each RGB component, mean MaxRGB
 with 0.1 cd/m² input steps, and the MaxRGB distribution. The distribution
 uses the luminance histogram's bin boundaries and clamps percentile estimates
@@ -294,6 +295,72 @@ new authorization clears it. SDR, TrueHDR and frames without a valid
 matching sample use their ordinary signaling. Use `moonshine_core::hdr10_plus=trace` to
 correlate inserted SEI with the authorization generation and frame number
 before packetization. Confirm receipt and use separately on the decoder.
+
+### Dolby Vision 8.1
+
+In **Settings → Video → Picture**, check that **HDR** is on and turn on
+**Dolby Vision**. Save and restart Pyroshine. The setting is off by default
+and is also available as [`compositor.dolby_vision`](CONFIGURATION.md#compositor).
+Use Game Mode, NVENC and a compatible client that offers Direct Surface with
+limited-range HEVC Main10 4:2:0 PQ. With Dolby Vision disabled the host uses
+the [negotiated fallback](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
+Pyroshine uses the MIT-licensed
+[`dolby_vision` crate](https://github.com/quietvoid/dovi_tool/tree/main/dolby_vision)
+to serialize CM v2.9 metadata.
+
+After native PQ or scRGB conversion, the same-frame MaxRGB distribution
+provides L1 brightness statistics. The minimum uses the lower bound of
+the first occupied bin. The mean is weighted in PQ code space and the
+peak uses the measured maximum. The consumer adds one Annex B NAL 62
+after the base picture. Mapping is identity. The HDR10 MDCV and CLLI
+remain on key frames. Each IDR refreshes the scene metadata. Changes
+in mean and peak PQ between coded frames can also mark a scene refresh.
+
+SDR, Auto HDR and frames without a valid matching sample use the
+ordinary base signaling. Entry into or exit from native HDR metadata
+requests an IDR. Replays use only the sample of the converted pixels
+within the current authorization. A new authorization clears the
+sample and scene state. Use `moonshine_core::dolby_vision=trace` to
+correlate RPU insertion with the generation, coded frame and IDR.
+On Moonlight Enhanced 1.3.9 (1728), a session that already activated
+`dvh1` can retain that decoder when it returns to SDR. Use **HDR10
+Only** and resume for content that alternates between HDR and SDR on
+that client.
+### Dolby Vision 8.4
+
+The same Dolby Vision setting enables profile 8.4 for clients that offer it with
+Direct Surface and request limited-range HEVC Main10 4:2:0 HLG. The probe
+must select NVENC for that HLG profile. The base keeps its HLG VUI and
+empty static HDR control block. Use the same stream settings with the
+base-only preference to compare HLG presentation on the client.
+
+The converter measures the display light represented by the clipped HLG
+scene components. This covers native PQ and scRGB input, and SDR at
+reference white while the stream stays in HLG. Auto HDR expansion requires
+a PQ destination and stays inactive here. The consumer appends the
+single-layer RPU with the HLG-to-PQ polynomial and MMR reshaping from
+the Dolby Vision crate. It uses the 1,000 cd/m² HLG reference for
+the metadata template and refreshes the scene at random access points.
+Each authorization starts with fresh samples and RPU state.
+
+### HLG output
+
+Game Mode can produce BT.2020 HLG on 10-bit HEVC in 4:2:0 or 4:4:4 after
+the encoder and conversion probes for that chroma profile pass. The compositor keeps its native PQ and
+linear scRGB inputs. The converter applies the ST 2084 EOTF to PQ or
+maps scRGB at 80 cd/m² per unit, with a linear BT.709 to BT.2020 gamut
+conversion for scRGB. It composites late layers in display light.
+The inverse BT.2100 OOTF uses a 1,000 cd/m² reference peak, zero black
+and system gamma 1.2. The HLG OETF maps the result to the coded signal,
+clipping scene components at the coding limits.
+
+SDR service surfaces and late overlays use 203 cd/m² for reference
+white, about 75% HLG signal. HLG stays active across SDR and native
+HDR content in the same epoch. The epoch carries HLG VUI and no PQ
+mastering, content light or HDR10+ metadata. The Dolby Vision 8.4 path
+adds RPU when negotiated. Native HLG
+Wayland input and synthetic Auto HDR expansion into HLG are outside this
+path. See [client negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
 
 ### HDR applications in an SDR stream
 

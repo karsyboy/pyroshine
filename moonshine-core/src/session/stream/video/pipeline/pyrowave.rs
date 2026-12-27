@@ -762,6 +762,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		}
 		let enabled = self.encoder.encodes_as_hdr(color_space);
 		let state = HdrModeState {
+			hlg: false,
 			enabled,
 			metadata: metadata.filter(|_| enabled),
 		};

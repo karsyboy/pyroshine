@@ -423,6 +423,14 @@ mod tests {
 			decide(config, format, scene),
 			Expansion::Convert(SdrToHdr::TrueHdr { fallback: false, .. })
 		));
+		let hlg = NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+		for backend in [AutoHdrBackend::TrueHdr, AutoHdrBackend::VulkanItm] {
+			config.auto_hdr_backend = Some(backend);
+			assert_eq!(
+				decide(config, hlg, scene),
+				Expansion::Excluded(Exclusion::SdrDestination)
+			);
+		}
 		config.auto_hdr_backend = Some(AutoHdrBackend::Auto);
 		assert!(matches!(
 			decide_with_runtime(config, ClientPermission::Allow, format, scene, true),

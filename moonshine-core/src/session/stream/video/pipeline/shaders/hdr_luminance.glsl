@@ -1,4 +1,4 @@
-// Statistics in linear BT.2020 light from the visible PQ RGB entering the
+// Statistics in linear BT.2020 light from the visible RGB entering the
 // encoder conversion. Chroma-filter taps and replicated padding never count.
 #ifdef HDR_LUMINANCE
 const uint LUMINANCE_BINS = 128u;
@@ -26,7 +26,7 @@ uint invocation_maxrgb_sum = 0u;
 
 // One uniform decision per workgroup, including partially covered groups.
 bool measure_luminance() {
-    return (params.color_space >= 1u && params.color_space <= 3u) || params.color_space == 6u;
+    return output_hlg() || (params.color_space >= 1u && params.color_space <= 3u) || params.color_space == 6u;
 }
 
 void begin_luminance() {
@@ -52,13 +52,22 @@ uint luminance_bin(float nits) {
 
 vec3 frame_pixel(uint x, uint y, bool hit0, bool hit1) {
     ivec2 coord = ivec2(min(x, params.width - 1u), min(y, params.height - 1u));
-    vec3 pq = read_rgb(coord, hit0, hit1);
+    vec3 hlg_scene;
+    vec3 signal = read_rgb(coord, hit0, hit1, hlg_scene);
     if (measure_luminance() && x < params.width && y < params.height &&
-        !any(isnan(pq)) && !any(isinf(pq))) {
-        // SMPTE ST 2084 EOTF. Positive float bits are ordered as uints.
-        vec3 p = pow(clamp(pq, 0.0, 1.0), vec3(32.0 / 2523.0));
-        vec3 nits = 10000.0 * pow(max(p - 3424.0 / 4096.0, 0.0) /
-            (2413.0 / 128.0 - 2392.0 / 128.0 * p), vec3(16384.0 / 2610.0));
+        !any(isnan(signal)) && !any(isinf(signal))) {
+        vec3 nits;
+        if (output_hlg()) {
+            // BT.2100 OOTF on the clipped scene components that enter the
+            // HLG OETF. This measures the representable base-layer light.
+            float y = dot(hlg_scene, vec3(BT2020_KR, 1.0 - BT2020_KR - BT2020_KB, BT2020_KB));
+            nits = 1000.0 * hlg_scene * pow(y, 0.2);
+        } else {
+            // SMPTE ST 2084 EOTF. Positive float bits are ordered as uints.
+            vec3 p = pow(clamp(signal, 0.0, 1.0), vec3(32.0 / 2523.0));
+            nits = 10000.0 * pow(max(p - 3424.0 / 4096.0, 0.0) /
+                (2413.0 / 128.0 - 2392.0 / 128.0 * p), vec3(16384.0 / 2610.0));
+        }
         float y_nits = dot(nits, vec3(BT2020_KR, 1.0 - BT2020_KR - BT2020_KB, BT2020_KB));
         float maxrgb = max(nits.r, max(nits.g, nits.b));
         atomicAdd(luminance_histogram[luminance_bin(y_nits)], 1u);
@@ -67,7 +76,7 @@ vec3 frame_pixel(uint x, uint y, bool hit0, bool hit1) {
         invocation_rgb_peak = max(invocation_rgb_peak, floatBitsToUint(nits));
         invocation_maxrgb_sum += uint(round(clamp(maxrgb, 0.0, 10000.0) * 10.0));
     }
-    return rgb_to_yuv(pq);
+    return rgb_to_yuv(signal);
 }
 
 void merge_luminance_bin(uint bin) {

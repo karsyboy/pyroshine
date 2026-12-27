@@ -17,6 +17,7 @@ pub(crate) mod convert;
 mod credits;
 mod demand;
 pub(crate) mod dmabuf;
+mod dolby_vision;
 pub(crate) mod encode_caps;
 mod epoch;
 mod error;
@@ -69,6 +70,7 @@ use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoCodec, Vid
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 pub use self::backend::{EncoderBackend, EncoderPreference, EncoderTable};
+pub(crate) use self::color::color_description_for;
 pub use self::convert::ConversionQueueMode;
 pub(crate) use self::dmabuf::KcmpProbe;
 pub(crate) use self::epoch::EpochActivation;

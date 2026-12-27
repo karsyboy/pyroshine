@@ -267,7 +267,10 @@ mod negotiation_domains {
 		let hlg = sdp(&[("x-nv-video[0].dynamicRangeMode", "2")]);
 		assert_eq!(
 			announce(&server, &grant, hlg).await,
-			(400, "HLG transfer is unavailable".into())
+			(
+				415,
+				"HLG requires Game Mode, HDR enabled and verified 10-bit HEVC for the requested chroma".into()
+			)
 		);
 		let rejected = manager.client_observation_for_test().await.unwrap().announce.unwrap();
 		assert_eq!(rejected.offer.unwrap().dynamic_range, Field::Value(2));
@@ -385,6 +388,40 @@ mod negotiation_domains {
 			overrides.push(("x-nv-video[0].encoderCscMode", csc));
 			let (status, body) = announce(&server, &grant, sdp(&overrides)).await;
 			assert_eq!(status, 500, "encoderCscMode {csc}: {body}");
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn hevc_hdr_444_rejects_ambiguous_range_and_missing_profile() {
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_10444};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		let request = |range| {
+			sdp(&[
+				("x-nv-video[0].dynamicRangeMode", "1"),
+				("x-ss-video[0].chromaSamplingType", "1"),
+				("x-nv-video[0].encoderCscMode", range),
+			])
+		};
+		server.supported_codecs = CODEC_HEVC_MAIN10;
+		assert_eq!(announce(&server, &grant, request("3")).await.0, 415);
+
+		server.supported_codecs |= CODEC_HEVC_REXT_10444;
+		for value in ["2", "3"] {
+			// The profile passed negotiation and reached the manager without a running session.
+			assert_eq!(announce(&server, &grant, request(value)).await.0, 500);
+		}
+		for body in [
+			request(""),
+			request("-1"),
+			request("4294967296"),
+			request("3") + "a=x-nv-video[0].encoderCscMode:2\r\n",
+		] {
+			assert_eq!(announce(&server, &grant, body).await.0, 400);
 		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
@@ -1166,7 +1203,7 @@ fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 
 #[test]
 fn profile_axes_follow_dynamic_range_and_chroma() {
-	for (hdr, depth) in [(0, BitDepth::Eight), (1, BitDepth::Ten)] {
+	for (hdr, depth) in [(0, BitDepth::Eight), (1, BitDepth::Ten), (2, BitDepth::Ten)] {
 		for chroma in [0, 1] {
 			// A retired client's bit-depth attribute changes nothing.
 			let data = format!(
@@ -1194,7 +1231,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 		(VideoDynamicRange::Sdr, VideoChromaSampling::Yuv420, BitDepth::Eight)
 	);
 	for (attribute, value) in [
-		("x-nv-video[0].dynamicRangeMode", "2"),
+		("x-nv-video[0].dynamicRangeMode", "3"),
 		("x-ss-video[0].chromaSamplingType", "2"),
 		("x-nv-video[0].dynamicRangeMode", "hdr"),
 		("x-ss-video[0].chromaSamplingType", "444"),

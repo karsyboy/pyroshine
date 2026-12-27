@@ -2,7 +2,7 @@
 
 use super::backend::ConventionalEncoder;
 use super::backend::EncoderBackend;
-use super::convert::{ConvertFormat, InputConverter};
+use super::convert::{ColorSpace, ConvertFormat, InputConverter};
 use crate::session::capture::frame::FrameColorSpace;
 use crate::session::stream::video::convert::ConverterConfig;
 use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, VideoCodec};
@@ -52,16 +52,20 @@ impl VideoPipelineInner {
 				extent: setup.extent,
 				format: setup.convert,
 				row_alignment: setup.row_alignment,
-				// Until the first frame says what it holds.
-				color_space: frame_color(
-					ctx.format,
-					if ctx.format.hdr {
-						FrameColorSpace::Bt2020Pq
-					} else {
-						FrameColorSpace::Srgb
-					},
-				)
-				.0,
+				color_space: if ctx.format.transfer == crate::session::stream::video::TransferFunction::Hlg {
+					ColorSpace::Hlg(FrameColorSpace::Srgb)
+				} else {
+					// Until the first frame says what it holds.
+					frame_color(
+						ctx.format,
+						if ctx.format.hdr {
+							FrameColorSpace::Bt2020Pq
+						} else {
+							FrameColorSpace::Srgb
+						},
+					)
+					.0
+				},
 				full_range: ctx.format.range == ColorRange::Full,
 			},
 		)
@@ -78,9 +82,9 @@ impl VideoPipelineInner {
 			},
 			convert::ConverterError::SelfCheck(failure) => EncoderError::ColorConversion(failure),
 		})?;
-		if ctx.hdr10_plus {
+		if ctx.hdr10_plus || ctx.dolby_vision.is_some() {
 			if self.capture_sdr_only || setup.backend != EncoderBackend::Nvenc {
-				return Err(EncoderError::Setup("HDR10+ requires Game Mode and NVENC".into()));
+				return Err(EncoderError::Setup("Dynamic HDR requires Game Mode and NVENC".into()));
 			}
 			converter.enable_luminance().map_err(EncoderError::Setup)?;
 		}
@@ -111,18 +115,17 @@ impl VideoPipelineInner {
 		let mut reasons = Vec::new();
 		for &backend in self.config.encoder.candidates() {
 			let available = match backend {
+				EncoderBackend::Vulkan if format.transfer == crate::session::stream::video::TransferFunction::Hlg => {
+					crate::healthcheck::probe_vulkan(&self.capture_context, format)
+				},
 				EncoderBackend::Vulkan => crate::healthcheck::probe_vulkan_capabilities(
 					&self.capture_context,
 					codec,
 					format.chroma,
 					format.bit_depth,
 				),
-				EncoderBackend::Vaapi => {
-					vaapi::probe(&self.capture_context, format.codec, format.chroma, format.bit_depth)
-				},
-				EncoderBackend::Nvenc => {
-					nvenc::probe(&self.capture_context, format.codec, format.chroma, format.bit_depth)
-				},
+				EncoderBackend::Vaapi => vaapi::probe(&self.capture_context, format),
+				EncoderBackend::Nvenc => nvenc::probe(&self.capture_context, format),
 			};
 			match available {
 				Ok(()) => return Ok(backend),

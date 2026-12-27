@@ -3,6 +3,7 @@
 use super::sys::*;
 use crate::session::stream::video::pipeline::convert::ConvertFormat;
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+use pixelforge::ColorDescription;
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -140,21 +141,22 @@ pub(super) fn entrypoint_label(entrypoint: VAEntrypoint) -> &'static str {
 	}
 }
 
-/// Entry points the startup probe encoded a frame with, per render node and
-/// profile.
-static VERIFIED: Mutex<Vec<(PathBuf, VAProfile, VAEntrypoint)>> = Mutex::new(Vec::new());
+/// Entry points the startup probe encoded a frame with, per render node,
+/// profile and color description.
+type VerifiedEntryPoint = (PathBuf, VAProfile, ColorDescription, VAEntrypoint);
+static VERIFIED: Mutex<Vec<VerifiedEntryPoint>> = Mutex::new(Vec::new());
 
-pub(super) fn verified_entrypoint(node: &Path, profile: VAProfile) -> Option<VAEntrypoint> {
+pub(super) fn verified_entrypoint(node: &Path, profile: VAProfile, color: ColorDescription) -> Option<VAEntrypoint> {
 	VERIFIED
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.iter()
-		.find(|(n, p, _)| n == node && *p == profile)
+		.find(|(n, p, c, _)| n == node && *p == profile && *c == color)
 		.map(|(.., entrypoint)| *entrypoint)
 }
 
-pub(super) fn remember_verified(node: &Path, profile: VAProfile, entrypoint: VAEntrypoint) {
+pub(super) fn remember_verified(node: &Path, profile: VAProfile, color: ColorDescription, entrypoint: VAEntrypoint) {
 	let mut verified = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
-	verified.retain(|(n, p, _)| !(n == node && *p == profile));
-	verified.push((node.to_path_buf(), profile, entrypoint));
+	verified.retain(|(n, p, c, _)| !(n == node && *p == profile && *c == color));
+	verified.push((node.to_path_buf(), profile, color, entrypoint));
 }

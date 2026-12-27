@@ -25,8 +25,9 @@ layout(push_constant) uniform PushConstants {
     // untouched so coded-extent granularity padding keeps its initial values).
     uint extent_x;
     uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
-                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB, 6=Auto HDR; plus 8: the
-                         // BT.601 matrix in place of BT.709's (modes 0, 4 and 5)
+                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB, 6=Auto HDR
+                         // 8–12=HLG from sRGB, PQ, scRGB, gamma 2.2, BT.1886
+                         // plus 16: the BT.601 matrix for modes 0, 4 and 5
     uint full_range;
     float sdr_white_nits;
     uint extent_y;
@@ -90,7 +91,7 @@ const float BT2020_KB = 0.0593;
 
 // The conversion mode without the matrix choice in bit 3.
 uint color_mode() {
-    return params.color_space & 7u;
+    return params.color_space & 15u;
 }
 
 const float PQ_M1 = 0.1593017578125;
@@ -136,8 +137,11 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 // layer is unpremultiplied, converted to PQ at the SDR reference white, and
 // premultiplied again before the blend.
 #include "auto_hdr.glsl"
+#include "hlg.glsl"
 
 vec4 layer_signal(vec4 o) {
+    if (output_hlg() && o.a > 0.0)
+        return vec4(srgb_to_hlg_display(o.rgb / o.a) * o.a, o.a);
     if ((color_mode() != 1u && color_mode() != 6u) || o.a <= 0.0)
         return o;
     vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
@@ -168,7 +172,8 @@ vec3 blend_layer1(vec3 dst, ivec2 coord) {
     return o.rgb + dst * (1.0 - o.a);
 }
 
-vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
+vec3 read_rgb(ivec2 coord, bool hit0, bool hit1, out vec3 hlg_scene) {
+    hlg_scene = vec3(0.0);
     vec3 rgb = vec3(0.0);
     if (params.scaled != 0u) {
         ivec2 rel = coord - ivec2(params.viewport.xy);
@@ -185,9 +190,11 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
         ivec2 texel = min(coord, ivec2(params.source_max_x, params.source_max_y));
         rgb = texelFetch(inputImage, texel, 0).rgb;
     }
+    if (output_hlg()) rgb = source_to_hlg_display(rgb);
     if (params.color_space == 6u) rgb = auto_hdr_to_pq(rgb);
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
+    if (output_hlg()) return display_to_hlg(rgb, hlg_scene);
     uint mode = color_mode();
     if (mode == 2u) {
         vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
@@ -206,9 +213,9 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
 
 vec3 rgb_to_yuv(vec3 rgb) {
     uint mode = color_mode();
-    bool bt2020 = (mode >= 1u && mode <= 3u) || mode == 6u;
+    bool bt2020 = (mode >= 1u && mode <= 3u) || mode == 6u || output_hlg();
     // BT.601 is an SDR matrix: the BT.2020 modes never take it.
-    bool bt601 = (params.color_space & 8u) != 0u;
+    bool bt601 = (params.color_space & 16u) != 0u;
     float kr = bt2020 ? BT2020_KR : (bt601 ? BT601_KR : BT709_KR);
     float kb = bt2020 ? BT2020_KB : (bt601 ? BT601_KB : BT709_KB);
     float y = kr * rgb.r + (1.0 - kr - kb) * rgb.g + kb * rgb.b;
@@ -219,7 +226,8 @@ vec3 rgb_to_yuv(vec3 rgb) {
 
 vec3 pixel(uint x, uint y, bool hit0, bool hit1) {
     ivec2 coord = ivec2(min(x, params.width - 1u), min(y, params.height - 1u));
-    return rgb_to_yuv(read_rgb(coord, hit0, hit1));
+    vec3 hlg_scene;
+    return rgb_to_yuv(read_rgb(coord, hit0, hit1, hlg_scene));
 }
 
 uint quantize(float value, float max_code) {

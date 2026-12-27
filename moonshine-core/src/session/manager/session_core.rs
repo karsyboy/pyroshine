@@ -312,6 +312,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			None => resumed.or_else(|| launch.and_then(|context| context.hdr_mode)),
 		};
 		Some(crate::session::client_observation::HdrRequest {
+			game_mode: launch.is_none_or(|context| context.application.mode.is_game()),
 			hdr,
 			luminance,
 			auto_hdr_permission,

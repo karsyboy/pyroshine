@@ -1,12 +1,16 @@
 //! Selection of one dynamic metadata format for an already negotiated video base.
 
-use super::stream::video::{BitDepth, NegotiatedVideoFormat, TransferFunction, VideoChromaSampling, VideoCodec};
+use super::stream::video::{
+	BitDepth, ColorRange, NegotiatedVideoFormat, TransferFunction, VideoChromaSampling, VideoCodec,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Caps(u8);
 
 impl Caps {
 	pub(crate) const HDR10_PLUS: Self = Self(1);
+	pub(crate) const HDR10_PLUS_WITH_DOLBY_VISION81: Self = Self(0x09);
+	pub(crate) const DOLBY_VISION84: Self = Self(0x10);
 
 	pub(crate) fn from_wire(bits: u64) -> Self {
 		Self((bits & 0x1f) as u8)
@@ -87,8 +91,6 @@ pub(crate) struct AcceptedAnnounce {
 pub(crate) enum BaseTransfer {
 	Sdr,
 	Pq,
-	// The production video format currently has no HLG variant.
-	#[allow(dead_code)]
 	Hlg,
 }
 
@@ -97,6 +99,7 @@ pub(crate) struct Base {
 	codec: VideoCodec,
 	chroma: VideoChromaSampling,
 	transfer: BaseTransfer,
+	range: ColorRange,
 	synthetic_hdr: bool,
 }
 
@@ -104,13 +107,15 @@ impl From<NegotiatedVideoFormat> for Base {
 	fn from(format: NegotiatedVideoFormat) -> Self {
 		let transfer = match format.transfer {
 			TransferFunction::Pq if format.hdr && format.bit_depth == BitDepth::Ten => BaseTransfer::Pq,
+			TransferFunction::Hlg if format.hdr && format.bit_depth == BitDepth::Ten => BaseTransfer::Hlg,
 			_ => BaseTransfer::Sdr,
 		};
 		Self {
 			codec: format.codec,
 			chroma: format.chroma,
 			transfer,
-			// This pipeline has only the SDR-to-PQ effect. HLG never reaches selection.
+			range: format.range,
+			// The synthetic SDR expansion targets PQ. HLG only maps SDR reference white.
 			synthetic_hdr: false,
 		}
 	}
@@ -131,12 +136,12 @@ impl Base {
 			VividHlg => (self.codec == VideoCodec::Hevc, self.transfer == Hlg),
 			DolbyVision81 | DolbyVision84 => {
 				let transfer_matches = match format {
-					DolbyVision81 => self.transfer == Pq,
+					DolbyVision81 => self.transfer == Pq && !self.synthetic_hdr,
 					_ => self.transfer == Hlg && !self.synthetic_hdr,
 				};
 				(
 					self.codec == VideoCodec::Hevc,
-					transfer_matches && self.chroma == VideoChromaSampling::Yuv420,
+					transfer_matches && self.chroma == VideoChromaSampling::Yuv420 && self.range == ColorRange::Limited,
 				)
 			},
 		};
@@ -254,6 +259,7 @@ mod tests {
 			codec,
 			chroma,
 			transfer: Pq,
+			range: ColorRange::Limited,
 			synthetic_hdr: false,
 		};
 		let hevc = || pq(Hevc, Yuv420);
@@ -312,6 +318,20 @@ mod tests {
 				Some(CodecUnsupported),
 			),
 			(offer(Some(9), Auto, true), pq(Hevc, Yuv444), Hdr10Plus, color, color),
+			(
+				offer(Some(9), DolbyVision, true),
+				NegotiatedVideoFormat::hdr10(Hevc, Yuv444, ColorRange::Full).into(),
+				Hdr10Plus,
+				color,
+				color,
+			),
+			(
+				offer(Some(9), DolbyVision, true),
+				NegotiatedVideoFormat::hdr10(Hevc, Yuv420, ColorRange::Full).into(),
+				Hdr10Plus,
+				color,
+				color,
+			),
 			(auto(1), pq(Hevc, Yuv444), Hdr10Plus, None, unsupported),
 			(
 				offer(Some(9), Preference::Base, true),

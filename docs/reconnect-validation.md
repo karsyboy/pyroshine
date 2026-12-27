@@ -17,6 +17,7 @@ and reconnect to the still-running session.
 | --- | --- |
 | 1920x1080 SDR H.264 | 3840x2160 SDR H.264 |
 | 3840x2160 SDR HEVC | 3840x2160 HDR HEVC |
+| HEVC 4:4:4 10-bit PQ | HEVC 4:2:0 10-bit PQ |
 | 3840x2160 HDR HEVC | 3840x2160 HDR AV1 |
 | PyroWave 4:2:0 8-bit SDR | PyroWave 4:4:4 10-bit HDR |
 | Any supported mode | The identical mode |
@@ -27,6 +28,8 @@ and reconnect to the still-running session.
 Repeat reversible mode changes in both directions, including HDR back to SDR
 and surround back to stereo. Where the client exposes them, also vary packet
 size/encryption and exercise codec/chroma/bit-depth changes independently.
+With a client that exposes YCbCr range, repeat HEVC PQ with full and limited
+range at the same chroma and verify both the new VUI and decoded levels.
 
 Before client testing, `moonshine-bench --reconnect-cycles 100` and `--cycles 100`
 ([lifecycle cycles](BENCHMARKING.md#lifecycle-cycles)) exercise the same
@@ -76,6 +79,33 @@ stream, switch between HDR10+ and base only in both directions. Verify that
 the video epoch changes and that the first eligible IDR carries only the new
 epoch's metadata. An identical HDR10+ resume continues with fresh frame
 measurements and restarted counters.
+Repeat between HEVC 4:2:0 and 4:4:4 when both profiles were probed on NVENC.
+Read the chroma from the new SPS and verify HDR10+ on its first eligible IDR.
+
+For HLG, reconnect with the same settings, then change HLG → PQ → HLG.
+Read each epoch's first IDR for transfer, range and static metadata.
+Check the new control peer receives HDR enabled with zero static metadata
+in HLG and that PQ resumes with its own metadata. Include an unsupported
+HLG offer and verify ANNOUNCE rejects it before PLAY. On a host that probes
+both chroma profiles, repeat the HLG cycle for HEVC 4:4:4 in each sample range.
+
+With the host's Dolby Vision setting off, offer 8.1 on PQ and 8.4 on HLG.
+Verify that each stream keeps its base and carries no RPU. Verify HDR10+
+remains selectable when offered on PQ.
+
+Enable **Dolby Vision** in **Settings → Video → Picture** and restart Pyroshine.
+Repeat with limited-range HEVC Main10 4:2:0 on NVENC. Verify one NAL 62 on
+the first native PQ IDR, no RPU on SDR or an unoffered profile, and fresh metadata after an identical resume
+or resize. After losing a frame, read from the next RPU-bearing IDR with an
+independent decoder. Repeat with Direct Surface absent and with a base-only
+resume to verify the fallbacks.
+
+For profile 8.4, offer mask 16 with HLG and Direct Surface. Verify HLG
+VUI and one RPU on the first IDR at launch and again on identical resume.
+Change the stream from 8.4 to 8.1 and back with matching offers, then
+resume with base only. Check the transfer, RPU reshaping and absence of
+RPU in the base-only epoch. Repeat with full range or 4:4:4 and check the
+ordinary HLG base. Finish with a standard PQ client and check teardown.
 
 Leave the desktop still during disconnect, then reconnect without moving the
 pointer or typing. The first recovery frame must wait for StartB and the current

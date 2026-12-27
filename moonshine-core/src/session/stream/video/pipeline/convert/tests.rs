@@ -79,11 +79,12 @@ fn copied_bytes(layout: &Layout) -> Vec<std::ops::Range<u64>> {
 	ranges
 }
 
-const FORMATS: [ConvertFormat; 4] = [
+const FORMATS: [ConvertFormat; 5] = [
 	ConvertFormat::Nv12,
 	ConvertFormat::P010,
 	ConvertFormat::Yuv444,
 	ConvertFormat::Yuv444P10,
+	ConvertFormat::Yuv444Planar10,
 ];
 
 /// The multi-planar Vulkan image format of a 2-plane conversion format.
@@ -93,7 +94,7 @@ fn vulkan_format(format: ConvertFormat) -> vk::Format {
 		ConvertFormat::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
 		ConvertFormat::Yuv444 => vk::Format::G8_B8R8_2PLANE_444_UNORM,
 		ConvertFormat::Yuv444P10 => vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
-		ConvertFormat::Xyuv | ConvertFormat::Y410 => vk::Format::UNDEFINED,
+		ConvertFormat::Xyuv | ConvertFormat::Y410 | ConvertFormat::Yuv444Planar10 => vk::Format::UNDEFINED,
 	}
 }
 
@@ -235,7 +236,10 @@ fn every_copied_byte_has_exactly_one_writer() {
 		seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
 		extents.push((1 + (seed >> 33) as u32 % 700, 1 + (seed >> 13) as u32 % 300));
 	}
-	for format in FORMATS {
+	for format in FORMATS
+		.into_iter()
+		.filter(|&format| vulkan_format(format) != vk::Format::UNDEFINED)
+	{
 		for &frame in &extents {
 			let extent = tight_extent(format, frame);
 			let layout = Layout::new(format, extent).unwrap();
@@ -260,6 +264,35 @@ fn every_copied_byte_has_exactly_one_writer() {
 			assert!(y.buffer_row_length >= y.image_extent.width && c.buffer_row_length >= c.image_extent.width);
 		}
 	}
+}
+
+#[test]
+fn nvenc_planar_444_layout_preserves_pitch_plane_order_and_odd_edges() {
+	let layout = Layout::aligned(ConvertFormat::Yuv444Planar10, (5, 3), 256).unwrap();
+	assert_eq!(layout.plane_count(), 3);
+	assert_eq!(layout.row_pitch_bytes(), 256);
+	assert_eq!(layout.luma_rows(), 4);
+	assert_eq!(layout.chroma_pitch, layout.luma_pitch);
+	assert_eq!(layout.chroma_offset * 4, 1024);
+	assert_eq!(layout.cr_offset().unwrap() * 4, 2048);
+	assert_eq!(layout.size, 3072);
+
+	let mut bytes = vec![0xff; layout.size as usize];
+	for (plane, level) in [120u16, 343, 781].into_iter().enumerate() {
+		for y in 0..3 {
+			for x in 0..5 {
+				let offset = plane * 1024 + y * 256 + x * 2;
+				let code = level + (y * 5 + x) as u16;
+				bytes[offset..offset + 2].copy_from_slice(&(code << 6).to_le_bytes());
+			}
+		}
+	}
+	let planes = layout.read_planes(&bytes).unwrap();
+	assert_eq!(planes.luma, (120..135).collect::<Vec<_>>());
+	assert_eq!(
+		planes.chroma,
+		(0..15).map(|offset| [343 + offset, 781 + offset]).collect::<Vec<_>>()
+	);
 }
 
 #[test]
@@ -413,8 +446,8 @@ fn bt601_is_a_bit_of_the_sdr_color_codes() {
 		(ColorSpace::Gamma22ToSrgb, ColorSpace::Gamma22ToSrgbBt601),
 		(ColorSpace::Bt1886ToSrgb, ColorSpace::Bt1886ToSrgbBt601),
 	] {
-		assert!(color_space_code(space) < 8);
-		assert_eq!(color_space_code(bt601), color_space_code(space) | 8);
+		assert!(color_space_code(space) < 16);
+		assert_eq!(color_space_code(bt601), color_space_code(space) | 16);
 	}
 	for space in [
 		ColorSpace::Bt2020,
@@ -422,6 +455,15 @@ fn bt601_is_a_bit_of_the_sdr_color_codes() {
 		ColorSpace::Bt709LinearToBt2020Pq,
 	] {
 		assert!((1..=3).contains(&color_space_code(space)));
+	}
+	for source in [
+		FrameColorSpace::Srgb,
+		FrameColorSpace::Bt2020Pq,
+		FrameColorSpace::ScrgbLinear,
+		FrameColorSpace::Gamma22,
+		FrameColorSpace::Bt1886,
+	] {
+		assert!((8..=12).contains(&color_space_code(ColorSpace::Hlg(source))));
 	}
 }
 
@@ -1731,7 +1773,12 @@ mod gpu {
 			let create = started.elapsed();
 			drop(created);
 			let started = std::time::Instant::now();
-			let checked = self_check(&context, ConversionQueueMode::Auto, format);
+			let checked = self_check(
+				&context,
+				ConversionQueueMode::Auto,
+				format,
+				&[(ColorSpace::Bt709, false)],
+			);
 			eprintln!(
 				"{format:?}: converter creation {:.2} ms, self-check {:.2} ms",
 				create.as_secs_f64() * 1e3,
@@ -1879,6 +1926,37 @@ mod gpu {
 				check(&context, &case, &image, &source, (&[None, None], &[])),
 				&mut failures,
 			);
+		}
+
+		use crate::session::capture::frame::FrameColorSpace::*;
+		for (transfer, source_format) in [
+			(Srgb, vk::Format::R8G8B8A8_UNORM),
+			(Gamma22, vk::Format::R8G8B8A8_UNORM),
+			(Bt1886, vk::Format::R8G8B8A8_UNORM),
+			(Bt2020Pq, vk::Format::A2B10G10R10_UNORM_PACK32),
+			(ScrgbLinear, vk::Format::R16G16B16A16_SFLOAT),
+		] {
+			let source = pattern(&mut rng, source_format, frame);
+			let image = source_image(&context, frame, source_format, &source);
+			for full_range in [false, true] {
+				let case = Case {
+					format: ConvertFormat::P010,
+					frame,
+					extent: tight_extent(ConvertFormat::P010, frame),
+					color: Color {
+						space: ColorSpace::Hlg(transfer),
+						full_range,
+						..BT709_LIMITED
+					},
+					source_format,
+					source_extent: frame,
+				};
+				assert_agreement(
+					&format!("HLG from {transfer:?} full={full_range}"),
+					check(&context, &case, &image, &source, (&[None, None], &[])),
+					&mut failures,
+				);
+			}
 		}
 
 		layers_at_frame_edges(&context, &mut rng, &mut failures);
@@ -2934,13 +3012,20 @@ mod gpu {
 		};
 		let mut histogram_cases = 0;
 		let mut direct_cases = 0;
-		for frame in [(67u32, 33u32), (59, 27)] {
+		for (frame, format, full_range) in [
+			((67u32, 33u32), ConvertFormat::P010, false),
+			((59, 27), ConvertFormat::P010, false),
+			((67, 33), ConvertFormat::Yuv444Planar10, false),
+			((59, 27), ConvertFormat::Yuv444Planar10, true),
+		] {
+			let pq = Color { full_range, ..pq };
+			let auto_hdr = Color { full_range, ..auto_hdr };
 			let extent = (frame.0.next_multiple_of(16u32), frame.1.next_multiple_of(16u32));
 			let config = ConverterConfig {
 				queue: ConversionQueueMode::Auto,
 				frame,
 				extent,
-				format: ConvertFormat::P010,
+				format,
 				row_alignment: 4,
 				color_space: pq.space,
 				full_range: pq.full_range,
@@ -2949,7 +3034,11 @@ mod gpu {
 			let mut reference = make_converter();
 			let mut analysis = make_converter();
 			analysis.enable_luminance().unwrap();
-			let direct_target = luminance_target(&context, extent, true);
+			let direct_target = if format == ConvertFormat::P010 {
+				luminance_target(&context, extent, true)
+			} else {
+				None
+			};
 			let mut direct = direct_target.as_ref().map(|_| {
 				let mut converter = InputConverter::create(context.clone(), config, false).unwrap();
 				converter.enable_luminance().unwrap();
@@ -2961,6 +3050,11 @@ mod gpu {
 				if let Some(direct) = &mut direct {
 					direct.set_chroma_siting(site);
 				}
+				use crate::session::capture::frame::FrameColorSpace;
+				let hlg = |source| Color {
+					space: ColorSpace::Hlg(source),
+					..pq
+				};
 				for (index, color, overlay) in [
 					(0, pq, false),
 					(1, pq, false),
@@ -2969,6 +3063,9 @@ mod gpu {
 					(3, auto_hdr, true),
 					(4, BT709_LIMITED, false),
 					(5, pq, false),
+					(0, hlg(FrameColorSpace::Bt2020Pq), false),
+					(8, hlg(FrameColorSpace::Bt2020Pq), false),
+					(7, hlg(FrameColorSpace::Srgb), false),
 				] {
 					let rgb = |x, y| {
 						if index == 0 || (x != frame.0 - 1 && y < frame.1 / 2) {
@@ -3049,7 +3146,7 @@ mod gpu {
 						assert!(actual.is_none(), "SDR inherited an HDR sample");
 						continue;
 					}
-					let actual = actual.expect("complete PQ histogram");
+					let actual = actual.expect("complete HDR histogram");
 					let mut expected = [0; 128];
 					let mut peak = 0.0_f64;
 					let mut channel_peaks = [0.0_f64; 3];
@@ -3058,13 +3155,25 @@ mod gpu {
 					let mut sorted = Vec::new();
 					for y in 0..frame.1 {
 						for x in 0..frame.0 {
-							let pq = composite(
+							let signal = composite(
 								rgb(x, y).map(|c| f32::from(c) / 255.0),
 								(x, y),
 								cpu_layers.as_slice(),
 								color,
 							);
-							let [r, g, b] = pq.map(|v| pq_decode_nits(f64::from(v)));
+							let [r, g, b] = if let ColorSpace::Hlg(source) = color.space {
+								let scene = reference::hlg_signal(signal.map(f64::from), source).map(|v| {
+									if v <= 0.5 {
+										v * v / 3.0
+									} else {
+										(((v - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+									}
+								});
+								let y = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
+								scene.map(|v| v * 1000.0 * y.powf(0.2))
+							} else {
+								signal.map(|v| pq_decode_nits(f64::from(v)))
+							};
 							let nits = 0.2627 * r + 0.6780 * g + 0.0593 * b;
 							peak = peak.max(nits);
 							for (peak, component) in channel_peaks.iter_mut().zip([r, g, b]) {
@@ -3082,7 +3191,7 @@ mod gpu {
 							sorted.push(nits);
 						}
 					}
-					assert_eq!(actual.histogram(), &expected, "PQ histogram case {index} at {frame:?}");
+					assert_eq!(actual.histogram(), &expected, "HDR histogram case {index} at {frame:?}");
 					for (measured, expected) in actual
 						.channel_peaks
 						.into_iter()
@@ -3889,7 +3998,7 @@ mod gpu {
 	pub(super) fn native_encode_decode_matrix(backend: EncoderBackend, loss_injection: bool) {
 		use crate::session::stream::video::pipeline::backend::{ConventionalEncoder, EncoderInput, NativeFormat};
 		use crate::session::stream::video::pipeline::{nvenc, vaapi};
-		use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+		use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
 
 		let frame_count = std::env::var("MOONSHINE_TEST_RFI_FRAMES")
 			.ok()
@@ -3932,9 +4041,10 @@ mod gpu {
 			(VideoCodec::Av1, ChromaFormat::Yuv420, BitDepth::Ten),
 		];
 		for (codec, chroma, depth) in profiles {
+			let format = NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Full);
 			let probe = match backend {
-				EncoderBackend::Vaapi => vaapi::probe(&capture_context, codec, chroma, depth),
-				EncoderBackend::Nvenc => nvenc::probe(&capture_context, codec, chroma, depth),
+				EncoderBackend::Vaapi => vaapi::probe(&capture_context, format),
+				EncoderBackend::Nvenc => nvenc::probe(&capture_context, format),
 				EncoderBackend::Vulkan => unreachable!("covered by encode_decode_matrix"),
 			};
 			let profile = format!("{} {codec:?} {chroma:?} {depth:?}", backend.label());
@@ -4330,14 +4440,14 @@ mod gpu {
 							color: description,
 						};
 						if backend == EncoderBackend::Vaapi {
-							vaapi::probe(&capture_context, codec, native.chroma, native.bit_depth)
+							vaapi::probe(&capture_context, format)
 								.and_then(|()| vaapi::VaapiEncoder::new(&capture_context, native))
 								.map(|encoder| {
 									let (format, extent) = encoder.conversion();
 									(ConventionalEncoder::Vaapi(encoder), format, extent, 4)
 								})
 						} else {
-							nvenc::probe(&capture_context, codec, native.chroma, native.bit_depth)
+							nvenc::probe(&capture_context, format)
 								.and_then(|()| nvenc::NvencEncoder::new(&capture_context, native))
 								.map(|encoder| {
 									let (format, extent, alignment) = encoder.conversion();

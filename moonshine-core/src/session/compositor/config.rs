@@ -56,6 +56,9 @@ pub struct CompositorConfig {
 	/// Whether to enable HDR mode in the compositor if the client supports it.
 	pub hdr: bool,
 
+	/// Allow matching clients to negotiate Dolby Vision in Game Mode.
+	pub dolby_vision: bool,
+
 	/// Auto HDR defaults for Game Mode applications.
 	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
 
@@ -88,6 +91,7 @@ impl Default for CompositorConfig {
 			capture_mode: CaptureMode::Auto,
 			vrr_capture: VrrCapture::Auto,
 			hdr: true,
+			dolby_vision: false,
 			auto_hdr: crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults(),
 			steam_mode: true,
 			keyboard: KeyboardConfig::default(),

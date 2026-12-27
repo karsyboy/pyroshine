@@ -1,7 +1,7 @@
 //! ANNOUNCE: validates a client's stream request and hands the negotiated
 //! contexts to the session manager.
 
-use crate::healthcheck::{codec_profile_labels, supports_video_format};
+use crate::healthcheck::{codec_profile_labels, profile_bit, supports_video_format};
 use crate::session::ClientOptions;
 use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
 use crate::session::client_observation::{AnnounceObservation, AnnounceOffer, Field, RtspObservation};
@@ -25,7 +25,8 @@ use crate::session::stream::video::pyrowave_protocol::{
 use crate::session::stream::video::transport::link_budget::{self, PyroWavePacing};
 use crate::session::stream::video::transport::packet_size;
 use crate::session::stream::video::{
-	BitDepth, ColorRange, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec, video_bitrate_within,
+	BitDepth, ColorRange, DolbyVisionProfile, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec,
+	video_bitrate_within,
 };
 use rtsp_types::StatusCode;
 use sdp_types::Session;
@@ -214,6 +215,24 @@ fn announce_response(cseq: i32, version: rtsp_types::Version, selection: Option<
 }
 
 impl RtspServer {
+	fn dynamic_hdr_caps(&self, format: NegotiatedVideoFormat) -> Caps {
+		if !profile_bit(format).is_some_and(|bit| self.dynamic_hdr_profiles & bit != 0) {
+			return Caps::default();
+		}
+		if self.dolby_vision {
+			match DolbyVisionProfile::for_base(format) {
+				Some(DolbyVisionProfile::Pq) => return Caps::HDR10_PLUS_WITH_DOLBY_VISION81,
+				Some(DolbyVisionProfile::Hlg) => return Caps::DOLBY_VISION84,
+				None => {},
+			}
+		}
+		if VideoStreamContext::hdr10_plus_base(format) {
+			Caps::HDR10_PLUS
+		} else {
+			Caps::default()
+		}
+	}
+
 	pub(super) async fn handle_announce_request(
 		&self,
 		request: &rtsp_types::Request<Vec<u8>>,
@@ -299,16 +318,15 @@ impl RtspServer {
 			body,
 			peer: grant.client_ip(),
 			base: format,
-			selection: offer.select(
-				format.into(),
-				if self.hdr10_plus_nvenc && VideoStreamContext::hdr10_plus_base(format) {
-					Caps::HDR10_PLUS
-				} else {
-					Caps::default()
-				},
-			),
+			selection: offer.select(format.into(), self.dynamic_hdr_caps(format)),
 		});
-		video.hdr10_plus = candidate.is_some_and(|candidate| candidate.selection.format == DynamicHdrFormat::Hdr10Plus);
+		let dynamic_format = candidate.map_or(DynamicHdrFormat::Base, |candidate| candidate.selection.format);
+		video.hdr10_plus = dynamic_format == DynamicHdrFormat::Hdr10Plus;
+		video.dolby_vision = match dynamic_format {
+			DynamicHdrFormat::DolbyVision81 => Some(DolbyVisionProfile::Pq),
+			DynamicHdrFormat::DolbyVision84 => Some(DolbyVisionProfile::Hlg),
+			_ => None,
+		};
 		let accepted = self
 			.session_manager
 			.commit_announce(grant, video, audio, session_id_v1, candidate)
@@ -440,13 +458,7 @@ impl RtspServer {
 			.await
 			.ok_or_else(Refusal::malformed)?;
 		let axes = negotiated_video_axes(sdp, codec, hdr_request.hdr).map_err(|error| match error {
-			VideoAxesError::HlgUnavailable => Refusal::malformed()
-				.with_body("HLG transfer is unavailable")
-				.with_problem(
-					"hlg_unsupported",
-					"The requested HLG transfer is unavailable.",
-					"Select PQ HDR or SDR on the client.",
-				),
+			VideoAxesError::HlgUnavailable => hlg_unavailable(),
 			VideoAxesError::Invalid => {
 				tracing::warn!("Client requested malformed or unsupported video profile attributes");
 				Refusal::malformed().with_problem(
@@ -466,7 +478,10 @@ impl RtspServer {
 			.codec_mask_for(grant, self.supported_codecs)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		let format = Self::supported_format(supported_codecs, codec, axes, requested_color(sdp))?;
+		if axes.0 == VideoDynamicRange::Hlg && !hdr_request.game_mode {
+			return Err(hlg_unavailable());
+		}
+		let format = Self::supported_format(supported_codecs, codec, axes, requested_color(sdp)?)?;
 
 		tracing::info!(
 			codec = %format.codec,
@@ -490,6 +505,7 @@ impl RtspServer {
 		let route = (self.route_to)(grant.client_ip());
 		let mut video = VideoStreamContext {
 			hdr10_plus: false,
+			dolby_vision: None,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
 			width: output.width,
 			height: output.height,
@@ -547,15 +563,13 @@ impl RtspServer {
 		(dynamic_range, chroma, bit_depth): (VideoDynamicRange, VideoChromaSampling, BitDepth),
 		color: RequestedColor,
 	) -> Result<NegotiatedVideoFormat, Refusal> {
-		let format = if dynamic_range == VideoDynamicRange::Hdr {
-			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, color.range);
-			// Preserve an explicit client bit-depth choice so validation rejects a
-			// contradictory 8-bit HDR request rather than silently promoting it.
-			format.bit_depth = bit_depth;
-			format
-		} else {
-			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, color.range)
+		let mut format = match dynamic_range {
+			VideoDynamicRange::Hdr => NegotiatedVideoFormat::hdr10(codec, chroma, color.range),
+			VideoDynamicRange::Hlg => NegotiatedVideoFormat::hlg(codec, chroma, color.range),
+			VideoDynamicRange::Sdr => NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, color.range),
 		};
+		// Validate the explicitly chosen depth for both HDR transfers.
+		format.bit_depth = bit_depth;
 		// PyroWave's sequence header has no code for BT.601, and its clients
 		// convert with BT.709, so it keeps that matrix whatever the mode says.
 		let format = if color.rec601 && codec != VideoCodec::PyroWave {
@@ -582,6 +596,9 @@ impl RtspServer {
 			range = ?format.range,
 			"Requested video combination was not detected on this GPU/encoder; refusing silent fallback"
 		);
+		if dynamic_range == VideoDynamicRange::Hlg {
+			return Err(hlg_unavailable());
+		}
 		let verified = codec_profile_labels(supported_codecs);
 		let hint = if verified.is_empty() {
 			"No codec profile passed the checks for this session; see the Diagnostics page.".to_string()
@@ -738,10 +755,23 @@ struct RequestedColor {
 /// A client that sends no mode gets Rec.709 in limited range. Colorspace 0 is
 /// Rec.601, which Moonlight on Apple TV asks for and then decodes with; an SDR
 /// colorspace other than 0 and 1 is encoded as Rec.709.
-fn requested_color(sdp: &Session) -> RequestedColor {
+fn requested_color(sdp: &Session) -> Result<RequestedColor, Refusal> {
+	const ATTRIBUTE: &str = "x-nv-video[0].encoderCscMode";
 	const CSC_COLORSPACE_REC601: u32 = 0;
 	const CSC_COLORSPACE_REC709: u32 = 1;
-	let mode: Option<u32> = get_optional_sdp_attribute(sdp, "x-nv-video[0].encoderCscMode");
+	let invalid = || {
+		tracing::warn!("Rejecting a malformed or repeated {ATTRIBUTE}");
+		Refusal::malformed().with_body("Invalid encoderCscMode").with_problem(
+			"video_profile_invalid",
+			"The client sent an invalid or repeated encoderCscMode.",
+			"Reset the client's video settings, or update the client.",
+		)
+	};
+	let mode = unique_sdp_attribute(sdp, ATTRIBUTE)
+		.map_err(|_| invalid())?
+		.map(|value| value.parse::<u32>().map_err(|_| invalid()))
+		.transpose()?;
+
 	let rec601 = match mode.map(|mode| mode >> 1) {
 		Some(CSC_COLORSPACE_REC601) => true,
 		None | Some(CSC_COLORSPACE_REC709) => false,
@@ -758,7 +788,7 @@ fn requested_color(sdp: &Session) -> RequestedColor {
 		ColorRange::Limited
 	};
 	tracing::debug!(?range, rec601, "Client requested video range and SDR colorspace");
-	RequestedColor { range, rec601 }
+	Ok(RequestedColor { range, rec601 })
 }
 
 /// A requested format for the operator, for example "HEVC 4:4:4 10-bit HDR".
@@ -893,6 +923,16 @@ pub(super) fn negotiated_audio_layout(
 	}
 }
 
+fn hlg_unavailable() -> Refusal {
+	Refusal::status(StatusCode::UnsupportedMediaType)
+		.with_body("HLG requires Game Mode, HDR enabled and verified 10-bit HEVC for the requested chroma")
+		.with_problem(
+			"hlg_unsupported",
+			"The requested HLG transfer is unavailable for this session.",
+			"Choose a verified 10-bit HEVC profile with HDR enabled in Game Mode, or select PQ HDR or SDR.",
+		)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum VideoAxesError {
 	Invalid,
@@ -918,9 +958,6 @@ pub(super) fn negotiated_video_axes(
 			.transpose()
 	}
 	let dynamic_value = optional_u32(session, "x-nv-video[0].dynamicRangeMode")?.unwrap_or(0);
-	if dynamic_value == 2 {
-		return Err(VideoAxesError::HlgUnavailable);
-	}
 	let dynamic = VideoDynamicRange::try_from(dynamic_value).map_err(|_| VideoAxesError::Invalid)?;
 	let chroma = VideoChromaSampling::try_from(optional_u32(session, "x-ss-video[0].chromaSamplingType")?.unwrap_or(0))
 		.map_err(|_| VideoAxesError::Invalid)?;
@@ -928,6 +965,12 @@ pub(super) fn negotiated_video_axes(
 		VideoDynamicRange::Hdr => {
 			if requested_hdr_mode == Some(false) && codec != VideoCodec::PyroWave {
 				return Ok((VideoDynamicRange::Sdr, chroma, BitDepth::Ten));
+			}
+			BitDepth::Ten
+		},
+		VideoDynamicRange::Hlg => {
+			if requested_hdr_mode == Some(false) || codec != VideoCodec::Hevc {
+				return Err(VideoAxesError::HlgUnavailable);
 			}
 			BitDepth::Ten
 		},
@@ -1010,6 +1053,206 @@ mod observation_tests {
 #[cfg(test)]
 mod dynamic_hdr_tests {
 	use super::*;
+
+	#[test]
+	fn hlg_uses_sdp_and_requires_a_separate_probe() {
+		use crate::healthcheck::{
+			CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444, CODEC_HEVC_REXT_10444_HLG,
+		};
+		let parse = |extra| {
+			parse_sdp(
+				format!(
+					"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=x-nv-video[0].dynamicRangeMode:2\r\n{extra}"
+				)
+				.as_bytes(),
+			)
+			.unwrap()
+		};
+		let sdp = parse("");
+		let axes = negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(true)).unwrap();
+		assert_eq!(
+			axes,
+			(VideoDynamicRange::Hlg, VideoChromaSampling::Yuv420, BitDepth::Ten)
+		);
+		assert_eq!(negotiated_video_axes(&sdp, VideoCodec::Hevc, None), Ok(axes));
+		assert_eq!(
+			negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(false)),
+			Err(VideoAxesError::HlgUnavailable)
+		);
+		assert_eq!(
+			negotiated_video_axes(&sdp, VideoCodec::Av1, Some(true)),
+			Err(VideoAxesError::HlgUnavailable)
+		);
+		let yuv444 = parse("a=x-ss-video[0].chromaSamplingType:1\r\n");
+		let axes444 = negotiated_video_axes(&yuv444, VideoCodec::Hevc, Some(true)).unwrap();
+		assert_eq!(
+			axes444,
+			(VideoDynamicRange::Hlg, VideoChromaSampling::Yuv444, BitDepth::Ten)
+		);
+		let offer = dynamic_hdr_offer(self::parse("a=x-ss-video[0].dynamicHdrCaps:1\r\n"))
+			.unwrap()
+			.unwrap();
+		let advertised = CODEC_HEVC_MAIN10 | CODEC_HEVC_REXT_10444;
+		for (axes, probe, other) in [
+			(axes, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444_HLG),
+			(axes444, CODEC_HEVC_REXT_10444_HLG, CODEC_HEVC_MAIN10_HLG),
+		] {
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				let select = |mask| {
+					RtspServer::supported_format(mask, VideoCodec::Hevc, axes, RequestedColor { range, rec601: false })
+				};
+				assert_eq!(
+					select(advertised | other).unwrap_err().status,
+					StatusCode::UnsupportedMediaType
+				);
+				let mask = advertised | probe;
+				assert_eq!(crate::healthcheck::server_codec_mode_support(mask), advertised);
+				let format = select(mask).unwrap();
+				assert_eq!(format, NegotiatedVideoFormat::hlg(VideoCodec::Hevc, axes.1, range));
+				let selection = offer.select(format.into(), Caps::HDR10_PLUS);
+				assert_eq!(selection.format, DynamicHdrFormat::Base);
+				assert_eq!(
+					selection.fallback,
+					Some(crate::session::dynamic_hdr::Fallback::ColorspaceUnsupported)
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn hdr10_plus_uses_the_backend_of_each_hevc_profile() {
+		use crate::ShutdownReason;
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_10444};
+		use crate::session::manager::SessionManager;
+		use crate::session::stream::video::{EncoderBackend, EncoderTable};
+
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let mut server = RtspServer::for_test(manager, crate::rtsp::RtspLimits::default());
+		let offer = dynamic_hdr_offer(parse("a=x-ss-video[0].dynamicHdrCaps:1\r\n"))
+			.unwrap()
+			.unwrap();
+		let pq = |chroma| NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, chroma, ColorRange::Limited);
+		let select = |server: &RtspServer, format: NegotiatedVideoFormat| {
+			offer.select(format.into(), server.dynamic_hdr_caps(format)).format
+		};
+		let mut encoders = EncoderTable::default();
+		for (bit, chroma, other_bit, other_chroma) in [
+			(
+				CODEC_HEVC_MAIN10,
+				VideoChromaSampling::Yuv420,
+				CODEC_HEVC_REXT_10444,
+				VideoChromaSampling::Yuv444,
+			),
+			(
+				CODEC_HEVC_REXT_10444,
+				VideoChromaSampling::Yuv444,
+				CODEC_HEVC_MAIN10,
+				VideoChromaSampling::Yuv420,
+			),
+		] {
+			encoders.insert(bit, EncoderBackend::Nvenc);
+			encoders.insert(other_bit, EncoderBackend::Vulkan);
+			server.dynamic_hdr_profiles = crate::rtsp::nvenc_dynamic_hdr_profiles(&encoders);
+			assert_eq!(select(&server, pq(chroma)), DynamicHdrFormat::Hdr10Plus);
+			assert_eq!(select(&server, pq(other_chroma)), DynamicHdrFormat::Base);
+			let sdr = NegotiatedVideoFormat::sdr(VideoCodec::Hevc, chroma, BitDepth::Ten, ColorRange::Limited);
+			assert_eq!(select(&server, sdr), DynamicHdrFormat::Base);
+		}
+		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn dolby_vision_requires_host_permission_matching_nvenc_base_and_direct_surface() {
+		use crate::ShutdownReason;
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_10444};
+		use crate::session::manager::SessionManager;
+
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let mut server = RtspServer::for_test(manager, crate::rtsp::RtspLimits::default());
+		let limited = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, VideoChromaSampling::Yuv420, ColorRange::Limited);
+		let full = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, VideoChromaSampling::Yuv420, ColorRange::Full);
+		let yuv444 = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, VideoChromaSampling::Yuv444, ColorRange::Limited);
+		let hlg = |chroma, range| NegotiatedVideoFormat::hlg(VideoCodec::Hevc, chroma, range);
+		let hlg_limited = hlg(VideoChromaSampling::Yuv420, ColorRange::Limited);
+		let reply = |server: &RtspServer, format: NegotiatedVideoFormat, caps, preference, surface| {
+			let attributes = format!(
+				"a=x-ss-video[0].dynamicHdrCaps:{caps}\r\na=x-ss-video[0].dynamicHdrPreference:{preference}\r\na=x-ss-video[0].dolbyVisionDirectSurface:{surface}\r\n"
+			);
+			let offer = dynamic_hdr_offer(parse(&attributes)).unwrap().unwrap();
+			let selection = offer.select(format.into(), server.dynamic_hdr_caps(format));
+			String::from_utf8(
+				announce_response(7, rtsp_types::Version::V1_0, Some(selection))
+					.serialize()
+					.unwrap(),
+			)
+			.unwrap()
+		};
+		let assert_reply = |response: String, format, fallback: Option<&str>| {
+			assert!(
+				response.contains(&format!("\r\nX-SS-Dynamic-HDR: {format}\r\n")),
+				"{response}"
+			);
+			if let Some(fallback) = fallback {
+				assert!(
+					response.contains(&format!("\r\nX-SS-Dynamic-HDR-Fallback: {fallback}\r\n")),
+					"{response}"
+				);
+			} else {
+				assert!(!response.contains("X-SS-Dynamic-HDR-Fallback"), "{response}");
+			}
+		};
+		assert_reply(reply(&server, limited, 9, 0, 1), 0, Some("encoder_unsupported"));
+		server.dynamic_hdr_profiles = CODEC_HEVC_MAIN10 | CODEC_HEVC_REXT_10444;
+		assert_reply(reply(&server, hlg_limited, 16, 1, 1), 0, Some("encoder_unsupported"));
+		let mut encoders = crate::session::stream::video::EncoderTable::default();
+		use crate::healthcheck::CODEC_HEVC_MAIN10_HLG;
+		use crate::session::stream::video::EncoderBackend;
+		encoders.insert(CODEC_HEVC_MAIN10, EncoderBackend::Nvenc);
+		encoders.insert(CODEC_HEVC_REXT_10444, EncoderBackend::Nvenc);
+		encoders.insert(CODEC_HEVC_MAIN10_HLG, EncoderBackend::Nvenc);
+		server.dynamic_hdr_profiles = crate::rtsp::nvenc_dynamic_hdr_profiles(&encoders);
+		for preference in [0, 1] {
+			assert_reply(
+				reply(&server, limited, 9, preference, 1),
+				1,
+				Some("encoder_unsupported"),
+			);
+			assert_reply(
+				reply(&server, hlg_limited, 16, preference, 1),
+				0,
+				Some("encoder_unsupported"),
+			);
+		}
+		assert_reply(reply(&server, limited, 1, 0, 0), 1, None);
+		server.dolby_vision = true;
+		for preference in [0, 1] {
+			assert_reply(reply(&server, limited, 9, preference, 1), 4, None);
+			assert_reply(reply(&server, hlg_limited, 16, preference, 1), 5, None);
+		}
+		assert_reply(reply(&server, limited, 1, 0, 0), 1, None);
+		assert_reply(reply(&server, limited, 9, 0, 0), 1, Some("direct_surface_missing"));
+		assert_reply(reply(&server, limited, 8, 1, 0), 0, Some("direct_surface_missing"));
+		assert_reply(reply(&server, limited, 9, 3, 1), 0, Some("preference"));
+		assert_reply(reply(&server, hlg_limited, 16, 0, 0), 0, Some("direct_surface_missing"));
+		assert_reply(reply(&server, hlg_limited, 16, 3, 1), 0, Some("preference"));
+		assert_reply(reply(&server, hlg_limited, 24, 0, 1), 0, Some("colorspace_unsupported"));
+		assert_reply(reply(&server, limited, 16, 1, 1), 0, Some("colorspace_unsupported"));
+		for format in [
+			hlg(VideoChromaSampling::Yuv420, ColorRange::Full),
+			hlg(VideoChromaSampling::Yuv444, ColorRange::Limited),
+		] {
+			assert_reply(reply(&server, format, 16, 1, 1), 0, Some("colorspace_unsupported"));
+		}
+		for format in [full, yuv444] {
+			assert_reply(reply(&server, format, 9, 1, 1), 1, Some("colorspace_unsupported"));
+		}
+		encoders.insert(CODEC_HEVC_MAIN10_HLG, EncoderBackend::Vulkan);
+		server.dynamic_hdr_profiles = crate::rtsp::nvenc_dynamic_hdr_profiles(&encoders);
+		assert_reply(reply(&server, hlg_limited, 16, 1, 1), 0, Some("encoder_unsupported"));
+		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	}
 
 	fn parse(attributes: &str) -> AnnounceOffer {
 		observe_offer(

@@ -97,12 +97,21 @@ pub(super) fn sections() -> Vec<Section> {
 fn video() -> Section {
 	let hdr = "compositor.hdr";
 	let auto_hdr_mode = "compositor.auto_hdr.auto_hdr_mode";
-	let mut picture = vec![setting(
-		hdr,
-		"HDR",
-		"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
-		FieldKind::Bool,
-	)];
+	let mut picture = vec![
+		setting(
+			hdr,
+			"HDR",
+			"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
+			FieldKind::Bool,
+		),
+		setting(
+			"compositor.dolby_vision",
+			"Dolby Vision",
+			"Allow compatible Game Mode clients to negotiate Dolby Vision 8.1 or 8.4 with NVENC. Takes effect after a restart.",
+			FieldKind::Bool,
+		)
+		.applies_when(hdr, &[json!(true)]),
+	];
 	picture.extend(
 		auto_hdr_fields("video", "compositor.auto_hdr.")
 			.into_iter()

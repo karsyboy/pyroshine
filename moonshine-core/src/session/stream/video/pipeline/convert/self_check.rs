@@ -59,15 +59,16 @@ impl std::fmt::Display for SelfCheckFailure {
 }
 
 /// Convert the self-check pattern on `mode`'s queue and compare with
-/// [`reference`] (BT.709, limited range). Stream setup runs it for every
-/// converter; the health check runs it for every format a verified profile
-/// needs.
+/// [`reference`] for each requested color space and sample range. Stream
+/// setup checks its configured output; the health check covers the modes
+/// offered for the format.
 pub(crate) fn self_check(
 	context: &VideoContext,
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
+	colors: &[(ColorSpace, bool)],
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format, false).map_err(|detail| SelfCheckFailure { format, detail })
+	self_check_inner(context, mode, format, false, colors).map_err(|detail| SelfCheckFailure { format, detail })
 }
 
 /// [`self_check`] of the shader that writes the planes of a VA-API surface, into
@@ -77,7 +78,7 @@ pub(super) fn self_check_external_planes(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), String> {
-	self_check_inner(context, mode, format, true).map_err(|detail| format!("{format:?} planes: {detail}"))
+	self_check_inner(context, mode, format, true, &[(ColorSpace::Bt709, false)]).map_err(|detail| format!("{format:?} planes: {detail}"))
 }
 
 fn self_check_inner(
@@ -85,6 +86,7 @@ fn self_check_inner(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 	external_planes: bool,
+	colors: &[(ColorSpace, bool)],
 ) -> Result<(), String> {
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
@@ -116,7 +118,7 @@ fn self_check_inner(
 	} else {
 		None
 	};
-	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent);
+	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent, colors);
 	if converter.stalled {
 		// The GPU may still use them (see `InputConverter::stalled`).
 		crate::kept::keep((source, planes));
@@ -132,6 +134,7 @@ fn check_conversion(
 	planes: Option<&SelfCheckPlanes>,
 	frame: (u32, u32),
 	extent: (u32, u32),
+	colors: &[(ColorSpace, bool)],
 ) -> Result<(), String> {
 	source
 		.upload(converter, frame)
@@ -148,7 +151,11 @@ fn check_conversion(
 	} else {
 		&[ChromaSiting::Center]
 	};
-	for &siting in sitings {
+	for (&(space, full_range), &siting) in colors
+		.iter()
+		.flat_map(|color| sitings.iter().map(move |siting| (color, siting)))
+	{
+		converter.set_color(space, full_range, 203.0);
 		converter.set_chroma_siting(siting);
 		let source = SourceBinding {
 			image: source.image,
@@ -166,8 +173,8 @@ fn check_conversion(
 		let expected = reference::convert(
 			format,
 			reference::Color {
-				space: ColorSpace::Bt709,
-				full_range: false,
+				space,
+				full_range,
 				sdr_white_nits: 203.0,
 				siting,
 			},
@@ -177,7 +184,7 @@ fn check_conversion(
 			&|_| true,
 		);
 		reference::compare(&expected, &actual, 1, &|_| true)
-			.map_err(|detail| format!("{siting:?} chroma: {detail}"))?;
+			.map_err(|detail| format!("{space:?}, full range={full_range}, {siting:?} chroma: {detail}"))?;
 	}
 	Ok(())
 }

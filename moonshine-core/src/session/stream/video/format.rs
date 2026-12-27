@@ -117,6 +117,7 @@ pub enum TransferFunction {
 	#[default]
 	Srgb,
 	Pq,
+	Hlg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -159,6 +160,7 @@ pub enum VideoDynamicRange {
 	#[default]
 	Sdr,
 	Hdr,
+	Hlg,
 }
 
 impl TryFrom<u32> for VideoDynamicRange {
@@ -168,6 +170,7 @@ impl TryFrom<u32> for VideoDynamicRange {
 		match value {
 			0 => Ok(Self::Sdr),
 			1 => Ok(Self::Hdr),
+			2 => Ok(Self::Hlg),
 			_ => Err(()),
 		}
 	}
@@ -231,18 +234,38 @@ impl NegotiatedVideoFormat {
 		self
 	}
 
+	pub const fn hlg(codec: VideoCodec, chroma: ChromaFormat, range: ColorRange) -> Self {
+		Self {
+			transfer: TransferFunction::Hlg,
+			..Self::hdr10(codec, chroma, range)
+		}
+	}
+
+	pub const fn dynamic_range(self) -> VideoDynamicRange {
+		if matches!(self.transfer, TransferFunction::Hlg) {
+			VideoDynamicRange::Hlg
+		} else if self.hdr {
+			VideoDynamicRange::Hdr
+		} else {
+			VideoDynamicRange::Sdr
+		}
+	}
+
 	/// Reject internally contradictory formats before GPU initialization.
 	pub fn validate(self) -> Result<(), &'static str> {
 		if self.hdr
 			&& (self.bit_depth != BitDepth::Ten
 				|| self.primaries != ColorPrimaries::Bt2020
-				|| self.transfer != TransferFunction::Pq
+				|| self.transfer == TransferFunction::Srgb
 				|| self.matrix != MatrixCoefficients::Bt2020Ncl)
 		{
-			return Err("HDR10 requires 10-bit BT.2020 primaries, PQ transfer, and BT.2020 NCL matrix");
+			return Err("HDR requires 10-bit BT.2020 primaries, PQ or HLG transfer, and BT.2020 NCL matrix");
 		}
-		if !self.hdr && self.transfer == TransferFunction::Pq {
-			return Err("PQ transfer must be marked as HDR");
+		if !self.hdr && self.transfer != TransferFunction::Srgb {
+			return Err("PQ and HLG transfers must be marked as HDR");
+		}
+		if self.transfer == TransferFunction::Hlg && self.codec != VideoCodec::Hevc {
+			return Err("HLG requires 10-bit HEVC");
 		}
 		if self.sdr_matrix == MatrixCoefficients::Bt2020Ncl || (!self.hdr && self.matrix != self.sdr_matrix) {
 			return Err("SDR frames need the stream's BT.709 or BT.601 matrix");

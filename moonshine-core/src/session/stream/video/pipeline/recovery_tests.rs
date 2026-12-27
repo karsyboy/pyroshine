@@ -8,7 +8,7 @@ use super::stall_tests::{Stream, context, until};
 use super::*;
 use crate::session::stream::video::handle::ReferenceReport;
 use crate::session::stream::video::transport::packetizer::FrameType;
-use crate::session::stream::video::{BitDepth, ChromaFormat};
+use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat};
 
 const SOON: Duration = Duration::from_secs(5);
 /// The test stream runs at 60 FPS.
@@ -46,9 +46,10 @@ fn a_request_during_the_capture_wait_shapes_the_next_frame_on_gpu() {
 	] {
 		let context = context();
 		let (hevc, chroma, depth) = (VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight);
+		let format = NegotiatedVideoFormat::sdr(hevc, chroma, depth, ColorRange::Limited);
 		let probed = match encoder {
-			EncoderPreference::Vaapi => vaapi::probe(&context, hevc, chroma, depth),
-			EncoderPreference::Nvenc => nvenc::probe(&context, hevc, chroma, depth),
+			EncoderPreference::Vaapi => vaapi::probe(&context, format),
+			EncoderPreference::Nvenc => nvenc::probe(&context, format),
 			_ => crate::healthcheck::probe_vulkan_capabilities(&context, pixelforge::Codec::H265, chroma, depth),
 		};
 		if let Err(reason) = probed {
