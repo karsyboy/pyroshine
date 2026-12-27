@@ -120,6 +120,9 @@ struct LibraryRecord {
 	tools: BTreeMap<String, String>,
 }
 
+/// Shared games by app ID, with the identity of each one's folder.
+type Settled = BTreeMap<String, String>;
+
 /// What was known when the console started, for the sync after the session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Played {
@@ -128,7 +131,7 @@ struct Played {
 	/// By library, the shared games that the console had and that Steam had not begun to update.
 	/// Whatever an update did to their files was after that.
 	#[serde(default)]
-	settled: BTreeMap<String, BTreeSet<u32>>,
+	settled: BTreeMap<String, Settled>,
 }
 
 /// The files that the console changed, by library. Those of a game that the console does not have
@@ -181,6 +184,17 @@ impl Place {
 	fn shared_games(&self) -> Option<Folder> {
 		Folder::open(&self.library.common()).ok()
 	}
+}
+
+/// Whether Steam has not begun to change the files of `app` in the library with this `steamapps`.
+/// On any doubt it has.
+fn is_settled(steamapps: &Folder, id: &str, app: &App) -> bool {
+	// It gets the new files there first.
+	let update = || match steamapps.folder(OsStr::new("downloading"))? {
+		Some(downloading) => downloading.find(OsStr::new(id)),
+		None => Ok(None),
+	};
+	app.settled && matches!(update(), Ok(None))
 }
 
 fn manifest_name(app: u32) -> String {
@@ -509,14 +523,15 @@ impl ConsoleFolders {
 				configured: known.configured,
 				path: known.path,
 			};
-			let apps = library.apps().unwrap_or_default();
+			let (Some(apps), Ok(steamapps)) = (library.apps(), Folder::open(&library.steamapps())) else {
+				continue;
+			};
 			let is_settled = |(id, app): (u32, Option<App>)| {
-				let (id, given) = (id, known.apps.get(&id.to_string())?);
-				let app = app.filter(|app| app.settled && app.version == *given)?;
-				// Steam gets the new files there first.
-				let update = library.steamapps().join("downloading").join(id.to_string());
-				let begun = !matches!(update.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound);
-				(!begun && !app.tool).then_some(id)
+				let id = id.to_string();
+				let given = known.apps.get(&id)?;
+				let app = app.filter(|app| app.version == *given && !app.tool && is_settled(&steamapps, &id, app))?;
+				let folder = steamapps.walk(&Path::new("common").join(app.folder)).ok()??;
+				Some((id, folder.identity().ok()?))
 			};
 			settled.insert(library.name(), apps.into_iter().filter_map(is_settled).collect());
 		}
@@ -648,8 +663,8 @@ impl ConsoleFolders {
 			let shared = place.shared_games();
 			for (path, original) in files {
 				let stamp = shared.as_ref().and_then(|shared| layer::stamp(shared, Path::new(path)));
-				let undecided = stamp.is_some_and(|stamp| original.is_undecided(stamp));
-				(path, stamp, undecided).hash(&mut hasher);
+				let is_open = stamp.is_some_and(|stamp| original.is_open(stamp));
+				(path, stamp, is_open).hash(&mut hasher);
 			}
 		}
 		hasher.finish()
@@ -1224,7 +1239,7 @@ struct LibrarySync<'a> {
 	folders: KnownFolders,
 	/// The games that were settled when the console started, and that time for
 	/// [`layer::changes`]. `None` when nothing is known about it.
-	settled: Option<(i64, &'a BTreeSet<u32>)>,
+	settled: Option<(i64, &'a Settled)>,
 	/// The console did not have this library before, so its games are complete without it.
 	first: bool,
 }
@@ -1276,6 +1291,10 @@ impl LibrarySync<'_> {
 		let (Some(own), Some(below)) = (self.place.open(COMMON)?, self.place.shared_games()) else {
 			return Ok(());
 		};
+		let Some(steamapps) = self.place.open(STEAMAPPS)? else {
+			return Ok(());
+		};
+		// Files that the console's own Steam has begun to change are not the player's.
 		let is_same = |id: &u32, mine: &App| {
 			let theirs = shared.get(id).and_then(Option::as_ref);
 			theirs.is_some_and(|theirs| {
@@ -1288,7 +1307,8 @@ impl LibrarySync<'_> {
 			let Some(app) = app else {
 				continue;
 			};
-			if is_same(id, app) { &mut same } else { &mut others }.push(app);
+			let is_players = is_same(id, app) && is_settled(&steamapps, &id.to_string(), app);
+			if is_players { &mut same } else { &mut others }.push(app);
 		}
 		let shares_with_others = |app: &App| others.iter().any(|other| other.shares_folder_with(app));
 		for app in &same {
@@ -1309,12 +1329,15 @@ impl LibrarySync<'_> {
 		let Some((before, settled)) = self.settled else {
 			return Ok(());
 		};
-		// The console's own Steam did not change these.
+		// The console's own Steam did not change these, and nobody put another folder in the place of
+		// the shared one, where files may be new that did not change.
 		let as_given = |id: &u32, mine: &App| {
-			mine.ready
-				&& !mine.tool
-				&& settled.contains(id)
-				&& self.record.apps.get(&id.to_string()) == Some(&mine.version)
+			let id = id.to_string();
+			let folder = || below.walk(&mine.folder).ok()??.identity().ok();
+			!mine.tool
+				&& self.record.apps.get(&id) == Some(&mine.version)
+				&& settled.get(&id).is_some_and(|known| folder().as_ref() == Some(known))
+				&& is_settled(&steamapps, &id, mine)
 		};
 		let mut found = Changes::new();
 		for (id, app) in &self.own {
@@ -1333,16 +1356,45 @@ impl LibrarySync<'_> {
 		Ok(())
 	}
 
-	/// Whether a long file has to be compared before it is known if the player's version of it stays.
-	fn is_undecided(&self, app: &App) -> bool {
+	/// The files of the record of which only the content can tell whether they are another one now.
+	fn open_changes(&self) -> BTreeSet<String> {
 		let Some(shared) = self.place.shared_games() else {
-			return false;
+			return BTreeSet::new();
 		};
-		let mut changes = self.changes.iter().map(|(path, original)| (Path::new(path), original));
-		changes.any(|(path, original)| {
-			path.starts_with(&app.folder)
-				&& layer::stamp(&shared, path).is_some_and(|stamp| original.is_undecided(stamp))
-		})
+		let is_open = |(path, original): &(&String, &layer::Original)| {
+			layer::stamp(&shared, Path::new(path)).is_some_and(|now| original.is_open(now))
+		};
+		self.changes
+			.iter()
+			.filter(is_open)
+			.map(|(path, _)| path.clone())
+			.collect()
+	}
+
+	/// Find out what the game's files in `open` are, before it is taken back. Only the background reads
+	/// long ones. Without a game that the console `has` already, that can be waited for;
+	/// otherwise the shared ones win. Returns whether the game can be given now.
+	fn decide_files(&mut self, app: &App, has: bool, open: &BTreeSet<String>) -> bool {
+		let Some(shared) = self.place.shared_games() else {
+			return true;
+		};
+		let mut decided = true;
+		for path in open.iter().map(Path::new).filter(|path| path.starts_with(&app.folder)) {
+			let Some(original) = path.to_str().and_then(|path| self.changes.get_mut(path)) else {
+				continue;
+			};
+			if !original.is_long() {
+				original.compare(&shared, path, &|| false);
+			}
+			if let Some(now) = layer::stamp(&shared, path).filter(|now| original.is_open(*now)) {
+				if has && original.is_long() {
+					original.give_up(now);
+				} else {
+					decided = false;
+				}
+			}
+		}
+		decided
 	}
 
 	fn know_folder(&mut self, app: u32, installed: &App, shared: bool) {
@@ -1412,6 +1464,7 @@ impl LibrarySync<'_> {
 			return Ok(());
 		};
 		let all: Vec<App> = shared.values().flatten().cloned().collect();
+		let open = self.open_changes();
 		for (id, app) in shared {
 			let Some(app) = app.filter(|app| app.ready) else {
 				continue;
@@ -1447,7 +1500,7 @@ impl LibrarySync<'_> {
 					continue;
 				},
 				Decision::Take => {
-					if mine.is_none() && self.is_undecided(&app) {
+					if !self.decide_files(&app, mine.is_some(), &open) {
 						tracing::info!(
 							game = app.title,
 							"A game waits until the player's files in it are compared with it"

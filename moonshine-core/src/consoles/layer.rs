@@ -88,32 +88,25 @@ impl Original {
 		self.content.len() == self.pieces().saturating_mul(DIGITS)
 	}
 
-	/// Whether only its content can tell if the file with the stamp `now` is this one.
-	fn is_open(&self, now: Stamp) -> bool {
+	/// Whether only its content can tell if the file with the stamp `now` is this one, and nobody
+	/// compared it yet. [`Self::compare`] does.
+	pub fn is_open(&self, now: Stamp) -> bool {
 		let differs = || matches!(&self.now, Some(compared) if compared.file == now && compared.differs);
 		self.file != now && self.file.0 == now.0 && self.is_complete() && !differs()
 	}
 
-	/// Whether that is so, and the file too long to look now. [`Self::compare`] does.
-	pub fn is_undecided(&self, now: Stamp) -> bool {
-		self.is_open(now) && self.pieces() > 1
+	/// Whether it takes a while to read.
+	pub fn is_long(&self) -> bool {
+		self.pieces() > 1
 	}
 
-	/// Whether the file `name` in `folder` is still this one. A long one that was not compared yet
-	/// counts as another.
-	fn is_in(&self, folder: &Folder, name: &OsStr, file: &Found) -> bool {
-		let now = stamp_of(file);
-		if !self.is_open(now) || self.pieces() > 1 {
-			return self.file == now;
-		}
-		let read = || {
-			folder
-				.file(name)?
-				.map(|mut file| digest(&mut file, 0, &|| false))
-				.transpose()
-		};
-		// One that cannot be read says nothing against what the player has.
-		read().map_or(true, |content| content.flatten().as_ref() == Some(&self.content))
+	/// Take the file with the stamp `now` for another one, without a look.
+	pub fn give_up(&mut self, now: Stamp) {
+		self.now = Some(Compared {
+			file: now,
+			same: 0,
+			differs: true,
+		});
 	}
 
 	/// Read the content of the file at `path` below `folder`, if it is still this one. Returns
@@ -135,7 +128,8 @@ impl Original {
 	}
 
 	/// Find out whether the file at `path` below `folder` has the same content, if only that can
-	/// tell, and record it as this one then. Returns as [`Self::read`].
+	/// tell, and record it as this one then. Returns as [`Self::read`]. After an error it is still
+	/// open, for the next time.
 	pub fn compare(&mut self, folder: &Folder, path: &Path, cancelled: &dyn Fn() -> bool) -> bool {
 		let Some(file) = stamp(folder, path).filter(|file| self.is_open(*file)) else {
 			return true;
@@ -153,8 +147,12 @@ impl Original {
 			now.same += usize::from(!now.differs);
 			!now.differs
 		});
-		// One that cannot be read says nothing against what the player has.
-		if done.is_err() || now.same >= pieces {
+		// One that nobody may read stays like that, and says nothing against what the player has.
+		let forbidden = matches!(&done, Err(error) if error.kind() == io::ErrorKind::PermissionDenied);
+		if let Err(error) = &done {
+			tracing::warn!(path = %path.display(), %error, "Cannot compare a file of a shared game with the one that a player changed");
+		}
+		if forbidden || now.same >= pieces {
 			self.file = file;
 		} else {
 			self.now = Some(now);
@@ -195,8 +193,18 @@ fn for_each_piece(
 	Ok(true)
 }
 
+#[cfg(test)]
+thread_local! {
+	/// As if the disk were broken.
+	pub(super) static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The digest of a piece of `file`. `None` once `cancelled`.
 fn digest(file: &mut File, piece: usize, cancelled: &dyn Fn() -> bool) -> io::Result<Option<String>> {
+	#[cfg(test)]
+	if FAIL.get() {
+		return Err(io::Error::from_raw_os_error(libc::EIO));
+	}
 	file.seek(SeekFrom::Start((piece as u64).saturating_mul(PIECE)))?;
 	let mut hasher = Sha256::new();
 	let mut buffer = vec![0; CHUNK];
@@ -313,7 +321,7 @@ fn joined(folder: &str, name: &str) -> String {
 /// console has stays, such as files that a game wrote; so do folders with such files.
 ///
 /// So does the console's version of a file in `keep` while the shared file is the one recorded
-/// there: whatever happened to the others, this one did not change.
+/// there, or may be: whatever happened to the others, this one did not change.
 ///
 /// Neither folder has to exist.
 pub(super) fn take_back(own: &Folder, shared: Option<&Folder>, game: &Path, keep: &Changes) -> io::Result<()> {
@@ -354,7 +362,8 @@ fn take_back_in(
 		let unchanged = || {
 			let (path, keep) = game?;
 			let theirs = theirs.as_ref().filter(|theirs| theirs.is_file() && mine.is_file())?;
-			keep.get(path)?.is_in(shared?, name, theirs).then_some(())
+			let (original, now) = (keep.get(path)?, stamp_of(theirs));
+			(original.file == now || original.is_open(now)).then_some(())
 		};
 		if mine.is_whiteout()
 			|| theirs.is_some() && unchanged().is_none()

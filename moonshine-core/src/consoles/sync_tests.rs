@@ -826,14 +826,10 @@ fn an_update_during_a_session_keeps_what_it_did_not_change() {
 	pc.update(RACER, "Meadow Racer", 3, &[("saved", "new")]);
 	assert_eq!(pc.play(VIEW), "v2 mine new new- new- old- old- ");
 
-	// The update is not over with the session, or the console's Steam prepares it, too.
+	// The update is not over with the session.
 	let pc = start();
 	let path = pc.library.join("steamapps/appmanifest_10.acf");
 	std::fs::write(&path, manifest(RACER, "Meadow Racer", 1, 4 | 1024 | 256)).unwrap();
-	write(
-		&pc.own("appmanifest_10.acf"),
-		&manifest(RACER, "Meadow Racer", 1, 4 | 2 | 1024 | 512),
-	);
 	pc.sync(&SharedGames::All);
 	assert!(!pc.console.layers.join("played").exists());
 	change(&pc, false);
@@ -845,6 +841,44 @@ fn an_update_during_a_session_keeps_what_it_did_not_change() {
 	pc.set_build(RACER, "Meadow Racer", 2);
 	pc.update(RACER, "Meadow Racer", 3, &[("game", "v3")]);
 	assert_eq!(pc.play(VIEW), "v3 old- old- old- old- old- old- ");
+
+	// Or it had begun to, also for another language: the version is still the one it was given.
+	// The PC's update may also come after the session.
+	for (begun, later) in [
+		("downloading", false),
+		("manifest", false),
+		("downloading", true),
+		("manifest", true),
+	] {
+		let pc = start();
+		if begun == "downloading" {
+			std::fs::create_dir_all(pc.own("downloading/10")).unwrap();
+		} else {
+			let flags = 4 | 2 | 1024 | 512;
+			write(
+				&pc.own("appmanifest_10.acf"),
+				&manifest(RACER, "Meadow Racer", 1, flags),
+			);
+		}
+		if later {
+			pc.sync(&SharedGames::All);
+		}
+		pc.update(RACER, "Meadow Racer", 2, &[("game", "v2")]);
+		assert_eq!(pc.play(VIEW), "v2 old- old- old- old- old- old- ", "{begun} {later}");
+	}
+
+	// Somebody put another folder in the place of the game's. Its files did not change since long.
+	let pc = Pc::new();
+	pc.install(RACER, "Meadow Racer", 1, &first);
+	let other = pc.shared("Backup");
+	for (file, _) in first {
+		write(&other.join(file), "bak-");
+	}
+	pc.play(PLAY);
+	std::fs::rename(pc.shared("Meadow Racer"), pc.shared("Before")).unwrap();
+	std::fs::rename(&other, pc.shared("Meadow Racer")).unwrap();
+	pc.update(RACER, "Meadow Racer", 2, &[("game", "v2")]);
+	assert_eq!(pc.play(VIEW), "v2 bak- bak- bak- bak- bak- bak- ");
 
 	// An update that had begun before the session may have made its files before it.
 	for begun in ["downloading", "manifest"] {
@@ -957,6 +991,39 @@ fn a_long_file_outlasts_a_new_installation_of_the_game() {
 	assert!(compare(&pc, 100));
 	assert!(pc.console.sync(Some(pc.libraries()), &SharedGames::All).is_ok());
 	assert_eq!((pc.build(RACER), mine(&pc).as_deref()), (Some(1), Some("mine")));
+}
+
+/// Only a file that nobody may read is never compared. After any other error the game waits.
+#[test]
+fn a_file_that_cannot_be_read_now_is_compared_later() {
+	let long = "x".repeat(layer::PIECE as usize * 2);
+	let changed = format!("{}y", &long[1..]);
+	for (shipped, again) in [("new game", "new life"), (&long, &changed)] {
+		let pc = Pc::new();
+		pc.install(RACER, "Meadow Racer", 1, &[("progress.sav", shipped)]);
+		pc.sync(&SharedGames::All);
+		let save = pc.own("common/Meadow Racer/progress.sav");
+		write(&save, "gold");
+		pc.console.begin().unwrap();
+		pc.sync(&SharedGames::All);
+		pc.drop_copies();
+		pc.uninstall(RACER, "Meadow Racer");
+		pc.sync(&SharedGames::All);
+		pc.install(RACER, "Meadow Racer", 1, &[("progress.sav", again)]);
+
+		layer::FAIL.set(true);
+		for _ in 0..2 {
+			assert!(pc.console.compare_changes(&|| false).unwrap(), "nothing more to do now");
+			pc.sync(&SharedGames::All);
+			assert_eq!(pc.build(RACER), None);
+			assert_eq!(std::fs::read_to_string(&save).unwrap(), "gold");
+		}
+		layer::FAIL.set(false);
+		assert!(pc.console.compare_changes(&|| false).unwrap());
+		pc.sync(&SharedGames::All);
+		assert_eq!(pc.build(RACER), Some(1));
+		assert!(!save.exists(), "it is another file");
+	}
 }
 
 /// Taking a game off a console's list, or the host removing it, costs a player nothing.

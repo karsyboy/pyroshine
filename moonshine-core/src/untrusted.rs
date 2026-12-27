@@ -286,6 +286,12 @@ impl Folder {
 		Ok(result?)
 	}
 
+	/// Which folder it is, whatever its path: another one that takes its place has another identity.
+	pub fn identity(&self) -> io::Result<String> {
+		let found = rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?;
+		Ok(format!("{:x}:{:x}", found.st_dev, found.st_ino))
+	}
+
 	fn mode(&self) -> io::Result<RawMode> {
 		Ok(rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?.st_mode)
 	}

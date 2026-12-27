@@ -266,17 +266,21 @@ in the shared library, in the console, and as `shared.toml` says the last sync g
   shared files tell which ones the update left alone: those from before the session started. No program can set
   that time, and a file that Steam writes, replaces, moves or restores gets a new one.
   `layers/played` has the start of the session and the games that Steam had not begun to update
-  then, because Steam writes new files to `steamapps/downloading/<app>` first, maybe long before.
-  The shared file wins on any doubt: such an update had begun, the clock was set back or the PC restarted
-  since, the console's own Steam installed another build, or the library is not on ext4, btrfs,
-  XFS or F2FS.
+  then, because Steam writes new files to `steamapps/downloading/<app>` first, maybe long before,
+  and the identity (device and inode) of each one's folder.
+  The shared file wins on any doubt: such an update had begun, another folder is in the place of
+  the game's, the clock was set back or the PC restarted since, or the library is not on ext4, btrfs, XFS or F2FS.
+  Two things are not noticed: a clock that was set back and forward again within the session, and a folder
+  inside the game's that a person replaced by an older one with a rename.
+- Nothing is recorded while the console's own Steam has installed another build, or has begun to
+  change the game (an update, another language or branch): the files may be Steam's.
 - After a session the background adds a digest of the shared file's content to the record, for each 64 MiB of it. It
   tells that a file is the same after the PC installed the game again or Steam checked its files. The
   background also compares, before it syncs. A launch, a reset or a delete interrupts both,
   and they go on after the last 64 MiB. A sync before a launch compares only files up to
   64 MiB itself. A game that comes back to the console with a longer one to compare is not in the console
-  until that is done; if the console still had the game, the shared file wins.
-- The files that the console's own Steam updated have no record.
+  until that is done; if the console still had the game, the shared file wins. A shared file that
+  nobody may read counts as the same. After any other error a game with such a file waits for the next try.
 - One game's folder may be in another's. The record is of files, not of games, so taking back one
   game's files keeps the player's files of all games in the folder.
 - The versions that stay are kept with their record when a game leaves a console. If the console gets
