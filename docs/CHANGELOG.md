@@ -119,6 +119,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Rumble, HDR and other messages to your device no longer arrive five seconds late on a lossy network.** When the network lost such a message, Pyroshine sent it again only after five seconds, and everything behind it waited, so a controller could keep rumbling that long. A lost message now goes out again after about one round trip.
 - **Mouse, keyboard and controller react faster when you play in the browser.** Pyroshine took in the browser's input only between two looks at another connection, up to two milliseconds apart. It now takes it in as it comes.
 - **Input works after a paused game is continued in the browser.** When a game was paused and you started it again on the **Play** page, it ran but ignored your mouse, keyboard and controller.
+- **Buttons and sticks of a controller change together.** When you pressed a button and moved a stick at the same moment, games got the button first, with the old position of the stick and triggers. They now get both in one report.
 
 ### Security
 
