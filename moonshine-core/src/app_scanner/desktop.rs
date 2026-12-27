@@ -10,7 +10,9 @@ use walkdir::WalkDir;
 
 use super::icons::IconIndex;
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, expand_path_for, launcher_target};
+use super::{
+	ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, expand_path_for, is_full, launcher_target,
+};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -80,6 +82,18 @@ const SKIPPED_EXEC_FIELD_CODES: [char; 10] = ['f', 'F', 'u', 'U', 'd', 'D', 'n',
 /// Subdirectories watched per configured directory; deeper or wider trees
 /// are still covered by the periodic check.
 const MAX_WATCHED_DIRECTORIES: usize = 256;
+/// The most files and folders that are looked at in a directory of a console, where a link can lead
+/// to the whole disk.
+const MOST_ENTRIES_IN_CONSOLE: usize = 20_000;
+/// The longest desktop entry of a console, in bytes.
+const LONGEST_IN_CONSOLE: u64 = 256 << 10;
+
+fn most_entries(config: &DesktopApplicationScannerConfig) -> usize {
+	match config.profile {
+		Some(_) => MOST_ENTRIES_IN_CONSOLE,
+		None => usize::MAX,
+	}
+}
 
 /// One parsed, launchable entry before icon resolution.
 struct Parsed {
@@ -133,6 +147,7 @@ pub(crate) fn scan(config: &DesktopApplicationScannerConfig, icons: &mut IconInd
 		let mut files: Vec<PathBuf> = WalkDir::new(&directory)
 			.follow_links(true)
 			.into_iter()
+			.take(most_entries(config))
 			.filter_map(|entry| entry.ok())
 			.filter(|entry| entry.file_type().is_file())
 			.map(|entry| entry.into_path())
@@ -145,10 +160,18 @@ pub(crate) fn scan(config: &DesktopApplicationScannerConfig, icons: &mut IconInd
 		// Directory order is arbitrary; sort for stable identities and order.
 		files.sort();
 
+		let longest = if config.profile.is_some() {
+			LONGEST_IN_CONSOLE
+		} else {
+			LAUNCHER_FILE
+		};
 		let mut parsed = Vec::new();
 		for path in files {
+			if is_full(&config.profile, parsed.len()) {
+				break;
+			}
 			let file_id = desktop_file_id(&directory, &path);
-			let entry = match DesktopEntry::load(&path) {
+			let entry = match DesktopEntry::load(&path, longest) {
 				Ok(Some(entry)) => entry,
 				Ok(None) => continue,
 				Err(e) => {
@@ -223,6 +246,7 @@ pub(crate) fn watch_targets(config: &DesktopApplicationScannerConfig) -> Vec<Wat
 		let mut subdirectories: Vec<PathBuf> = WalkDir::new(&directory)
 			.follow_links(true)
 			.into_iter()
+			.take(most_entries(config))
 			.filter_map(|entry| entry.ok())
 			.filter(|entry| entry.file_type().is_dir())
 			.map(|entry| entry.into_path())
@@ -312,8 +336,8 @@ struct DesktopEntry {
 }
 
 impl DesktopEntry {
-	fn load(path: &Path) -> std::io::Result<Option<Self>> {
-		let contents = read_text(path, LAUNCHER_FILE)?;
+	fn load(path: &Path, longest: u64) -> std::io::Result<Option<Self>> {
+		let contents = read_text(path, longest)?;
 		let mut entry = DesktopEntry::default();
 		let mut in_desktop_entry = false;
 		let mut found_desktop_entry = false;

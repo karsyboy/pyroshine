@@ -395,14 +395,15 @@ impl IdentityStore {
 	}
 
 	/// The IDs of the applications `present` in a console. One that this PC has or had too keeps
-	/// that ID. Another one is recorded like a removed application, so that it has its ID in every
-	/// console, and also here once it is installed here. It does not get the ID of its title,
+	/// that ID. Another one is recorded like an application that was removed long ago, so that it has
+	/// its ID in every console, and also here once it is installed here, and is the first one to go
+	/// when there are too many. It does not get the ID of its title,
 	/// which an application of this PC with the same title would inherit.
 	pub(crate) fn assign_in_console(
 		&mut self,
 		present: &[(String, String)],
 		reserved: &HashSet<i32>,
-		now_ms: u64,
+		_now_ms: u64,
 	) -> HashMap<String, i32> {
 		let mut assigned = HashMap::with_capacity(present.len());
 		let mut recorded: Option<HashSet<i32>> = None;
@@ -423,7 +424,7 @@ impl IdentityStore {
 				id,
 				title: title.clone(),
 				hidden: false,
-				removed_ms: Some(now_ms),
+				removed_ms: Some(0),
 			});
 			record.id = id;
 			self.dirty = true;
@@ -636,6 +637,16 @@ mod tests {
 		// Installed here too, it keeps the ID.
 		assert_eq!(store.assign(&in_console, &none, 5), first);
 		assert_eq!(store.record("steam:2").unwrap().removed_ms, None);
+
+		// Any number of games in a console costs no removed game of this PC its ID.
+		let removed = store.assign(&present(&[("steam:3", "Removed")]), &none, 6)["steam:3"];
+		store.assign(&host, &none, 7);
+		let many: Vec<_> = (0..MAX_RECORDS + 5)
+			.map(|index| (format!("steam:9{index}"), format!("Made Up {index}")))
+			.collect();
+		assert_eq!(store.assign_in_console(&many, &none, 8).len(), many.len());
+		assert_eq!(store.len(), MAX_RECORDS);
+		assert_eq!(store.record("steam:3").unwrap().id, removed);
 
 		// A configured application has the ID that it always had.
 		let reserved = HashSet::from([first["steam:2"]]);
