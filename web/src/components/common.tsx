@@ -181,6 +181,7 @@ export function ConfirmDialog({
   confirm,
   destructive,
   busy,
+  disabled,
   onConfirm,
   onClose,
 }: {
@@ -190,6 +191,8 @@ export function ConfirmDialog({
   confirm: string;
   destructive?: boolean;
   busy?: boolean;
+  /// It cannot be confirmed yet.
+  disabled?: boolean;
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -203,7 +206,7 @@ export function ConfirmDialog({
         <Button onClick={onClose} disabled={busy}>
           Cancel
         </Button>
-        <Button variant="contained" color={destructive ? "error" : "primary"} onClick={onConfirm} disabled={busy}>
+        <Button variant="contained" color={destructive ? "error" : "primary"} onClick={onConfirm} disabled={busy || disabled}>
           {confirm}
         </Button>
       </DialogActions>

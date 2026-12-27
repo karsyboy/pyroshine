@@ -345,7 +345,26 @@ export interface ConsoleSizes {
   home_bytes: number;
   /** Games it installed and its changes to shared ones: what a reset keeps unless told. */
   games_bytes: number;
+  /** What a copy takes at most; 0 where both consoles can share their files on the disk. */
+  copy_bytes: number;
   measured_at_ms: number;
+}
+
+export interface ConsoleCopy {
+  /** The id of the console that is copied. */
+  source: string;
+  /** What the new console is called. */
+  name: string;
+  /** `waiting`: until a session ends. */
+  state: "copying" | "waiting" | "finished" | "failed";
+  done_bytes: number;
+  /** 0 until it is known. */
+  total_bytes: number;
+  /** The new console, once it is finished. */
+  id: string | null;
+  /** Files that cannot be copied: pipes, sockets, and what nobody may read. */
+  left_out: number;
+  error: string | null;
 }
 
 export interface ConsoleClient {
@@ -358,6 +377,8 @@ export interface ConsoleClient {
 export interface ConsolesSnapshot {
   /** By name. */
   consoles: Console[];
+  /** The copy that runs, or how the last one ended until it is dismissed. Absent without one. */
+  copy?: ConsoleCopy | null;
   /** Why this PC cannot give consoles the shared games; null when it can or that was not checked. */
   shared_games_unavailable: string | null;
 }

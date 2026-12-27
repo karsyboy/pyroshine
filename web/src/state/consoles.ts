@@ -47,6 +47,25 @@ export function labelOf(id: string, consoles: Console[]): string {
   return console ? consoleLabel(console, consoles) : `${id} (not on this PC)`;
 }
 
+/// The longest name, in characters.
+export const MAX_NAME = 40;
+
+/// Why a console cannot get the name, or null. `others` are the consoles besides it.
+export function nameProblem(name: string, others: Pick<Console, "name">[]): string | null {
+  const wanted = name.trim().toLowerCase();
+  if (wanted === "") return "Enter a name.";
+  return others.some((console) => console.name.toLowerCase() === wanted) ? "Another console has this name." : null;
+}
+
+/// The name to suggest for a copy: "Alex copy", or "Alex copy 2" when there is one.
+export function copyName(name: string, consoles: Pick<Console, "name">[]): string {
+  for (let number = 1; ; number++) {
+    const ending = number === 1 ? " copy" : ` copy ${number}`;
+    const copy = [...name].slice(0, MAX_NAME - ending.length).join("").trimEnd() + ending;
+    if (nameProblem(copy, consoles) === null) return copy;
+  }
+}
+
 /// Less than Steam's own files: what Pyroshine puts in a home folder before its first start, or
 /// after a reset.
 const BARE = 50 * 2 ** 20;

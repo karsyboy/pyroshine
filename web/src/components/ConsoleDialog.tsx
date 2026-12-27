@@ -21,11 +21,10 @@ import Search from "@mui/icons-material/Search";
 import { api, errorMessage } from "../api/client";
 import type { Console, ConsoleSettings, SharedGame } from "../api/types";
 import { matches } from "../config/sections";
-import { consoleLabel, freeColor } from "../state/consoles";
+import { consoleLabel, freeColor, MAX_NAME, nameProblem } from "../state/consoles";
 import { bytes } from "../util/format";
 import { ColorPicker } from "./ConsoleParts";
 
-const MAX_NAME = 40;
 /// Games shown at once; the search finds the others.
 export const SHOWN_GAMES = 100;
 
@@ -53,9 +52,8 @@ export function newConsole(consoles: Console[], unavailable: string | null): Con
 
 /// Why the draft cannot be saved, or null.
 export function problem(draft: Draft, others: Console[]): string | null {
-  const name = draft.name.trim();
-  if (name === "") return "Enter a name.";
-  if (others.some((console) => console.name.toLowerCase() === name.toLowerCase())) return "Another console has this name.";
+  const name = nameProblem(draft.name, others);
+  if (name) return name;
   if (draft.games === "chosen" && draft.chosen.length === 0) return "Choose at least one game, or None.";
   return null;
 }

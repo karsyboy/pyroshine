@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
 import type { Console, ConsolesSnapshot, PairedClient } from "../api/types";
-import { COLORS, consoleLabel, freeColor, labelOf, list, sizeText, strandedBy, textOn, withChoice } from "./consoles";
+import { COLORS, consoleLabel, copyName, freeColor, labelOf, list, sizeText, MAX_NAME, nameProblem, strandedBy, textOn, withChoice } from "./consoles";
 
 const { consoles } = fixtureJson as ConsolesSnapshot;
 const [alex, family, sam] = consoles;
@@ -15,6 +15,16 @@ describe("console names", () => {
 
   it("cover this PC and consoles that it does not have", () => {
     expect(["@host", "sam", "gone"].map((id) => labelOf(id, consoles))).toEqual(["This PC", "Sam", "gone (not on this PC)"]);
+  });
+
+  it("of a copy are free and fit", () => {
+    expect(copyName("Alex", consoles)).toBe("Alex copy");
+    expect(copyName("Alex", [{ name: "alex COPY" }, { name: "Alex copy 2" }])).toBe("Alex copy 3");
+    const long = copyName("🎮".repeat(MAX_NAME), consoles);
+    expect([...long]).toHaveLength(MAX_NAME);
+    expect(long.endsWith("🎮 copy")).toBe(true);
+    expect(nameProblem(" sam ", consoles)).toBe("Another console has this name.");
+    expect(nameProblem("  ", [])).toBe("Enter a name.");
   });
 
   it("make a readable list", () => {
