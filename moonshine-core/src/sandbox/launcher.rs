@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use super::device_helper::{READY, SOCKET_FD};
+use super::device_helper::{KEEP_X11_LOCKS, READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::host_commands::{CLEANUP_TIMEOUT, CommandError, HostCommands, StopRequest, stop_requested};
 use super::hostdev::Entry;
@@ -46,10 +46,9 @@ mod process_io;
 mod registry;
 
 use self::mounts::{
-	CONTROL_GROUPS, INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_locks,
-	x11_sockets,
+	CONTROL_GROUPS, INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_sockets,
 };
-pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
+pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args, x11_locks};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
 use self::process_io::{describe_exit, dup_to_fixed, open_own_executable, pipe, read_child_pid, read_ready, write_all};
 pub(crate) use self::registry::{
@@ -629,7 +628,6 @@ async fn start_sandbox(
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
 		x11_socket,
 		x11_covered,
-		x11_locks: x11_locks(),
 		hidden: sight.hidden,
 	});
 	args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
@@ -712,7 +710,7 @@ async fn start_sandbox(
 		}
 	}
 	check_stop(stop)?;
-	let helper_socket = start_device_helper(init_pid, &mut process.resources.helper)
+	let helper_socket = start_device_helper(init_pid, spec.profile_home.is_none(), &mut process.resources.helper)
 		.await
 		.map_err(|e| format!("The sandbox-devices helper failed: {e}"))?;
 	check_stop(stop)?;
@@ -835,7 +833,12 @@ fn prepare_user_manager(spec: &LaunchSpec, runtime_dir: &Path) -> Option<(Sandbo
 }
 
 /// Start the device helper for the sandbox whose init has `init_pid`, and wait for its `ready`.
-async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Child>) -> Result<OwnedFd, String> {
+/// `hosts_tmp`: whether the sandbox has the host's `/tmp`.
+async fn start_device_helper(
+	init_pid: i32,
+	hosts_tmp: bool,
+	helper: &mut Option<std::process::Child>,
+) -> Result<OwnedFd, String> {
 	let (ours, theirs) = rustix::net::socketpair(
 		rustix::net::AddressFamily::UNIX,
 		rustix::net::SocketType::SEQPACKET,
@@ -846,6 +849,9 @@ async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Ch
 
 	let mut command = std::process::Command::new("/proc/self/exe");
 	command.arg(DEVICES_ARG).arg(init_pid.to_string());
+	if hosts_tmp {
+		command.arg(KEEP_X11_LOCKS);
+	}
 	let fds = [Some((theirs.as_raw_fd(), SOCKET_FD))];
 	// SAFETY: only async-signal-safe calls (dup2) between fork and exec.
 	unsafe {
@@ -1281,9 +1287,9 @@ mod tests {
 		assert!(has(&a, &["--bind", "/", "/"]));
 		assert!(!a.iter().any(|x| x == "/tmp"));
 		assert!(has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
-		assert!(has(&a, &["--dev-bind", "/dev/dri", "/dev/dri"]));
+		assert!(has(&a, &["--dev-bind-try", "/dev/dri", "/dev/dri"]));
 		assert!(has(&a, &["--symlink", "/run/systemd/journal/dev-log", "/dev/log"]));
-		assert!(has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(has(&a, &["--bind-try", "/run/user", "/run/user"]));
 		assert!(has(&a, &["--symlink", "/var/lock", "/run/lock"]));
 		assert!(has(&a, &["--chdir", "/home/alice"]));
 		assert!(has(&a, &["--dev-bind", "/dev", HOSTDEV]));
@@ -1316,7 +1322,7 @@ mod tests {
 			&["--bind", "/run/user/1000/wayland-1", "/run/user/1000/wayland-1"]
 		));
 		assert!(!a.iter().any(|arg| arg.ends_with("/bus")));
-		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(!has(&a, &["--bind-try", "/run/user", "/run/user"]));
 		// Under the private /run/user, and the session's sockets over the tmpfs.
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("/run/user") < pos("/run/user/1000"));
@@ -1337,7 +1343,7 @@ mod tests {
 			..Default::default()
 		};
 		let a = args(&plan);
-		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(!has(&a, &["--bind-try", "/run/user", "/run/user"]));
 		assert!(has(&a, &["--perms", "0700", "--tmpfs", "/run/pyroshine-test"]));
 		assert!(has(
 			&a,
@@ -1386,20 +1392,6 @@ mod tests {
 	}
 
 	#[test]
-	fn the_host_x11_lock_files_cannot_be_removed_without_a_profile() {
-		let plan = MountPlan {
-			home: "/home/alice".into(),
-			x11_socket: Some("/tmp/.X11-unix/X1".into()),
-			x11_locks: vec!["/tmp/.X1-lock".into()],
-			..Default::default()
-		};
-		let a = args(&plan);
-		assert!(has(&a, &["--perms", "1777", "--tmpfs", "/tmp/.X11-unix"]));
-		assert!(has(&a, &["--bind", "/tmp/.X11-unix/X1", "/tmp/.X11-unix/X1"]));
-		assert!(has(&a, &["--ro-bind", "/tmp/.X1-lock", "/tmp/.X1-lock"]));
-	}
-
-	#[test]
 	fn only_display_lock_files_are_protected() {
 		assert!(is_x11_lock(".X0-lock"));
 		assert!(is_x11_lock(".X12-lock"));
@@ -1416,12 +1408,9 @@ mod tests {
 			profile_home: Some("/home/alice/.local/share/moonshine/profiles/bob".into()),
 			working_directory: Some("/home/alice/Games".into()),
 			x11_socket: Some("/tmp/.X11-unix/X1".into()),
-			x11_locks: vec!["/tmp/.X1-lock".into()],
 			..Default::default()
 		};
 		let a = args(&plan);
-		// The private /tmp has no lock files of the host.
-		assert!(!a.iter().any(|x| x == "/tmp/.X1-lock"));
 		assert!(has(
 			&a,
 			&[

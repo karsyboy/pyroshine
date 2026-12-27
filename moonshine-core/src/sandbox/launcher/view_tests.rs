@@ -747,6 +747,53 @@ async fn a_short_view_has_its_own_folder_for_locks() {
 	assert!(!Path::new("/run/lock/own").exists());
 }
 
+/// X servers can end while an application starts, and must keep their displays while it runs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap and MOONSHINE_TEST_SANDBOX=1"]
+async fn lock_files_of_x_servers_may_go_away_during_a_launch() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	require_sandbox();
+	let first = 1_000_000 + std::process::id() * 100;
+	let lock = move |number: u32| PathBuf::from(format!("/tmp/.X{}-lock", first + number));
+	let stop = Arc::new(AtomicBool::new(false));
+	let coming_and_going = std::thread::spawn({
+		let stop = stop.clone();
+		move || {
+			while !stop.load(Ordering::Relaxed) {
+				(1..50).for_each(|number| std::fs::write(lock(number), "  12345678\n").unwrap());
+				(1..50).for_each(|number| std::fs::remove_file(lock(number)).unwrap());
+			}
+		}
+	});
+	std::fs::write(lock(0), "  12345678\n").unwrap();
+	let mut results = Vec::new();
+	for _ in 0..30 {
+		let console = Console::new();
+		let mut spec = console.spec(false, false, "");
+		spec.profile_home = None;
+		let kept = lock(0).display().to_string();
+		let script = format!("rm -f {kept}; echo > {kept}; cat {kept}");
+		spec.command = vec!["bash".into(), "-c".into(), script];
+		let name = spec.registry_name.clone();
+		spec.stdout = Some(format!("truncate:{}", console.path("output").display()));
+		let result = SandboxedApplication::spawn(spec).await;
+		if let Ok(application) = &result {
+			let _ = application.exited().wait_for(Option::is_some).await;
+		}
+		stop_named(&name).await.unwrap();
+		let output = std::fs::read_to_string(console.path("output")).unwrap_or_default();
+		results.push((result.err().map(|e| format!("{e:?}")), output));
+	}
+	stop.store(true, Ordering::Relaxed);
+	coming_and_going.join().unwrap();
+	let there = lock(0).exists();
+	let _ = std::fs::remove_file(lock(0));
+	assert!(there, "an application removed the lock file of a running X server");
+	for result in results {
+		assert_eq!(result, (None, "  12345678\n".into()));
+	}
+}
+
 /// Makes the shell seem to be a Steam client, and leaves it running.
 const STEAM: &str = "printf steam > /proc/self/comm; sleep 60; true";
 

@@ -54,9 +54,6 @@ pub(in crate::sandbox) struct MountPlan {
 	/// The other X servers' sockets. `/dev/null` is in their place, so that an X server started in
 	/// the sandbox takes their displays for used, as they are.
 	pub x11_covered: Vec<PathBuf>,
-	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
-	/// the host's `/tmp`.
-	pub x11_locks: Vec<PathBuf>,
 	/// The paths of the `hide` setting, mounted over last.
 	pub hidden: Vec<Hidden>,
 }
@@ -109,6 +106,9 @@ pub(in crate::sandbox) struct PrivateRuntime {
 }
 
 /// The bwrap arguments, without the command.
+///
+/// What comes from a list of what is there, and can go away at any time, is bound with `-try`: a
+/// device that is unplugged just then must not make the launch fail.
 pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	let mut args: Vec<OsString> = Vec::new();
 	let mut push = |items: &[&dyn AsRef<std::ffi::OsStr>]| args.extend(items.iter().map(|i| i.as_ref().to_os_string()));
@@ -184,7 +184,7 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 	for device in &plan.devices {
 		match device {
-			Entry::Bind(path) => push(&[&"--dev-bind", path, path]),
+			Entry::Bind(path) => push(&[&"--dev-bind-try", path, path]),
 			Entry::Symlink(path, target) => push(&[&"--symlink", target, path]),
 		}
 	}
@@ -203,7 +203,7 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		}
 		match link {
 			Some(target) => push(&[&"--symlink", target, entry]),
-			None => push(&[&"--bind", entry, entry]),
+			None => push(&[&"--bind-try", entry, entry]),
 		}
 	}
 	if plan.short.is_some() {
@@ -254,14 +254,6 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	for socket in &plan.x11_covered {
 		push(&[&"--ro-bind", &"/dev/null", socket]);
 	}
-	// An Xwayland in the sandbox cannot see the host's processes, so it takes each lock file of the
-	// host's /tmp for a stale one and removes it, taking the display of a running X server. A mount
-	// point cannot be removed: it skips them.
-	if plan.profile_home.is_none() {
-		for lock in &plan.x11_locks {
-			push(&[&"--ro-bind", lock, lock]);
-		}
-	}
 	// After every other mount, so that none shows a hidden path again.
 	for hidden in &plan.hidden {
 		match hidden {
@@ -294,7 +286,7 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 }
 
 fn bind_option(folder: &ExtraFolder) -> &'static str {
-	if folder.writable { "--bind" } else { "--ro-bind" }
+	if folder.writable { "--bind-try" } else { "--ro-bind-try" }
 }
 
 impl ShortView {
@@ -608,8 +600,8 @@ pub(super) fn x11_sockets(own: Option<u32>) -> (Option<PathBuf>, Vec<PathBuf>) {
 	(own.pop(), others)
 }
 
-/// The host's X11 lock files.
-pub(super) fn x11_locks() -> Vec<PathBuf> {
+/// The X11 lock files in `/tmp`.
+pub(in crate::sandbox) fn x11_locks() -> Vec<PathBuf> {
 	let Ok(entries) = std::fs::read_dir("/tmp") else {
 		return Vec::new();
 	};
@@ -695,7 +687,6 @@ mod tests {
 				dir: runtime,
 			}),
 			x11_socket: Some("/tmp/.X11-unix/X1".into()),
-			x11_locks: vec!["/tmp/.X1-lock".into()],
 			hidden: vec![Hidden::Folder("/srv/a".into()), Hidden::File("/srv/b".into())],
 			..Default::default()
 		}
@@ -708,24 +699,20 @@ mod tests {
 		for profile in [false, true] {
 			let runtime = crate::runtime::logind_runtime_dir();
 			let runtime = runtime.to_str().unwrap();
-			let (home, shm, lock) = if profile {
-				(" --bind /data/profiles/sam /home/alex --tmpfs /tmp", "", "")
+			let (home, shm) = if profile {
+				(" --bind /data/profiles/sam /home/alex --tmpfs /tmp", "")
 			} else {
-				(
-					"",
-					" --bind /dev/shm /dev/shm",
-					" --ro-bind /tmp/.X1-lock /tmp/.X1-lock",
-				)
+				("", " --bind /dev/shm /dev/shm")
 			};
 			let expected = format!(
 				"--die-with-parent --unshare-user --unshare-pid --as-pid-1 --info-fd 3 --bind / /{home} \
-				 --dev /dev --dir /dev/input{shm} --dev-bind /dev/dri /dev/dri \
+				 --dev /dev --dir /dev/input{shm} --dev-bind-try /dev/dri /dev/dri \
 				 --symlink /run/systemd/journal/dev-log /dev/log \
 				 --dev-bind /dev/moonshine-uinput-test /dev/uinput --proc /proc --tmpfs /run \
-				 --bind /run/dbus /run/dbus --symlink /var/lock /run/lock --dir /run/user \
+				 --bind-try /run/dbus /run/dbus --symlink /var/lock /run/lock --dir /run/user \
 				 --perms 0700 --tmpfs {runtime} --bind {runtime}/wayland-1 {runtime}/wayland-1 \
 				 --perms 0755 --ro-bind-data 8 /run/moonshine/bin/steamos-session-select \
-				 --perms 1777 --tmpfs /tmp/.X11-unix --bind /tmp/.X11-unix/X1 /tmp/.X11-unix/X1{lock} \
+				 --perms 1777 --tmpfs /tmp/.X11-unix --bind /tmp/.X11-unix/X1 /tmp/.X11-unix/X1 \
 				 --tmpfs /srv/a --ro-bind /dev/null /srv/b \
 				 --ro-bind-data 6 /run/host/container-manager --ro-bind-fd 5 /run/.moonshine-init \
 				 --dev-bind /dev /run/.moonshine-hostdev --chdir /home/alex/Games"
@@ -806,14 +793,14 @@ mod tests {
 		];
 		let arguments = words(&plan);
 		let order = [
-			"--ro-bind /home /home",
+			"--ro-bind-try /home /home",
 			"--ro-bind /usr /usr",
 			"--dir /var/home --symlink var/home /home",
 			"--bind /data/profiles/sam /home/alex",
 			"--tmpfs /run",
-			"--bind /run/media/disk /run/media/disk",
-			"--ro-bind /home/alex/Music /home/alex/Music",
-			"--bind /usr/local /usr/local",
+			"--bind-try /run/media/disk /run/media/disk",
+			"--ro-bind-try /home/alex/Music /home/alex/Music",
+			"--bind-try /usr/local /usr/local",
 			"--bind /data/own /run/media/disk/steamapps",
 			"--bind /data/layer /run/media/disk/steamapps/common",
 			"--tmpfs /srv/a",

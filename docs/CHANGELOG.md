@@ -123,6 +123,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **PyroWave slows down for a slower port on the way.** When a 1 Gb/s switch or adapter lies between a PC and a device that are both faster, it dropped a large part of every picture. The same happened after raising the bitrate above the one that Nightjar's pace calibration was made with. Pyroshine now finds out from the losses how fast the slower port is, and sends pictures just below that speed. Pictures then arrive a little later, but whole. Scattered loss, as on Wi-Fi, does not slow the stream. See [PyroWave behind a slower switch](TIPS.md#pyrowave-behind-a-slower-switch-or-adapter).
 - **A stream that cannot start says why.** When the sound could not be set up, the message always blamed another program using the port. It now does so only when that is the reason.
 - **What a game leaves behind cannot keep the next one from starting.** An application could change the folder with the stream's sound connection so that no later game started until Pyroshine was restarted. Each stream now has a folder of its own, which goes away with it.
+- **A game starts also when a program with an X server ends at that moment** (Game Mode). The launch could fail with "The sandbox's init did not start".
 
 ### Security
 

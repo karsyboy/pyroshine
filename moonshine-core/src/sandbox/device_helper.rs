@@ -16,6 +16,9 @@
 //! 5. `remove <node>`: unmount it in the sandbox, and delete the placeholder. Deleting a mount point
 //!    also detaches it in the other namespaces (Linux 3.18 and later).
 //!
+//! Before the application starts, it also keeps the X servers' lock files in place, when the sandbox
+//! has the host's `/tmp`.
+//!
 //! The commands come on a `SOCK_SEQPACKET` socket at fd 3, one per packet. Each gets the reply `ok`
 //! or `error <message>`. The device helper exits when the socket closes.
 //!
@@ -38,6 +41,9 @@ pub(super) const SOCKET_FD: RawFd = 3;
 /// The reply that says the device helper is ready.
 pub(super) const READY: &str = "ready";
 
+/// The helper's second argument for a sandbox that has the host's `/tmp`: see [`keep_x11_locks`].
+pub(super) const KEEP_X11_LOCKS: &str = "keep-x11-locks";
+
 const NS_GET_USERNS: libc::c_ulong = 0xb701;
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
 
@@ -55,6 +61,9 @@ pub(super) fn run(args: &[String]) -> i32 {
 			return 1;
 		},
 	};
+	if args.get(1).is_some_and(|argument| argument == KEEP_X11_LOCKS) {
+		keep_x11_locks();
+	}
 	if send(&socket, READY).is_err() {
 		return 1;
 	}
@@ -132,6 +141,80 @@ fn send(socket: &OwnedFd, message: &str) -> io::Result<()> {
 		)
 	};
 	if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Mount each X11 lock file (`/tmp/.X<n>-lock`) on itself, in the sandbox that this process entered.
+///
+/// An X server that the application starts cannot see the host's processes, so it takes each lock file
+/// for a stale one and removes it, taking the display of a running X server. A mount point cannot be
+/// removed: it skips them. This is not left to bwrap, which would not start when an X server ends, and
+/// its file goes, between looking for the files and mounting them.
+fn keep_x11_locks() {
+	for lock in super::launcher::x11_locks() {
+		match lock.to_str().map(mount_on_itself) {
+			None | Some(Ok(())) => {},
+			Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {},
+			Some(Err(e)) => eprintln!("moonshine sandbox-devices: keep {}: {e}", lock.display()),
+		}
+	}
+}
+
+/// Mount the file at `path` on itself, read-only.
+fn mount_on_itself(path: &str) -> io::Result<()> {
+	/// `struct mount_attr` of `mount_setattr(2)`.
+	#[repr(C)]
+	struct Attributes {
+		set: u64,
+		clear: u64,
+		propagation: u64,
+		userns_fd: u64,
+	}
+	const MOUNT_ATTR_RDONLY: u64 = 1;
+
+	let file = open(path, libc::O_PATH | libc::O_NOFOLLOW)?;
+	// SAFETY: a valid descriptor and path; the flags are valid for open_tree.
+	let tree = unsafe {
+		libc::syscall(
+			libc::SYS_open_tree,
+			file.as_raw_fd(),
+			c"".as_ptr(),
+			libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | libc::AT_EMPTY_PATH as libc::c_uint,
+		)
+	};
+	check(tree as libc::c_int)?;
+	// SAFETY: a new descriptor from open_tree.
+	let tree = unsafe { OwnedFd::from_raw_fd(tree as RawFd) };
+	let read_only = Attributes {
+		set: MOUNT_ATTR_RDONLY,
+		clear: 0,
+		propagation: 0,
+		userns_fd: 0,
+	};
+	// A kernel before 5.12 cannot do this. The file is a mount point without it, too.
+	// SAFETY: a valid descriptor and path, and a structure of the given size.
+	unsafe {
+		libc::syscall(
+			libc::SYS_mount_setattr,
+			tree.as_raw_fd(),
+			c"".as_ptr(),
+			libc::AT_EMPTY_PATH,
+			&raw const read_only,
+			size_of::<Attributes>(),
+		)
+	};
+	let target = CString::new(path).map_err(io::Error::other)?;
+	// SAFETY: a valid descriptor and valid paths.
+	let moved = unsafe {
+		libc::syscall(
+			libc::SYS_move_mount,
+			tree.as_raw_fd(),
+			c"".as_ptr(),
+			libc::AT_FDCWD,
+			target.as_ptr(),
+			MOVE_MOUNT_F_EMPTY_PATH,
+		)
+	};
+	check(moved as libc::c_int)
 }
 
 struct DeviceHelper {

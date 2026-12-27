@@ -305,12 +305,14 @@ network. What keeps it from their sockets, in every view:
 | Video, sound, control and microphone ports | They are bound without `SO_REUSEADDR` and `SO_REUSEPORT`, with which another program could bind them too and receive the datagrams |
 
 In the place of every other X socket is `/dev/null`: an X server that the application starts, such as
-Gamescope's, must not take a display number that is in use.
+Gamescope's, must not take a display number that is in use. For the same reason the lock files of X
+servers are mounted on themselves in a sandbox that has the host's `/tmp`, so that they cannot be
+removed. The device helper does that, since bubblewrap would not start when an X server ends just then;
+whatever else is listed and can go away is bound with `-try`.
 
-Not kept apart are the abstract
-sockets that the desktop and the applications open themselves, shared memory of the System V kind (the
-session's X server runs outside of the sandbox and uses it with its clients), and ports on the
-loopback address.
+Not kept apart are the abstract sockets that the desktop and the applications open themselves, ports on
+the loopback address, and System V shared memory: the session's X server runs outside of the sandbox and
+uses it with its clients, so an IPC namespace for the sandbox would break their pictures.
 
 ## Session lifecycle and negotiation
 
