@@ -174,9 +174,10 @@ misses it as it would on any PC, and the console keeps what it has of it.
 
 `consoles/sync.rs` brings a console in step with the shared libraries: before each launch in it, and
 while no session runs also when a shared game, a console or the configuration changed, so that
-the games of a console are known before it starts. No session may use the console
-meanwhile. It compares names, times and sizes of the manifests first and does nothing more when
-they are the same as after the last sync.
+the games of a console are known before it starts, and after each session in the console. No
+session may use the console meanwhile. It compares names, times and sizes of the manifests first and does nothing more when
+they are the same as after the last sync, no session ran since (`layers/played`), and the files in
+the record are unchanged.
 
 A console gets the chosen games and, with any game, every tool: Proton, the Steam runtimes and
 Steam's redistributables. What to do with a game depends on Steam's build and parts (`Version`)
@@ -186,12 +187,19 @@ in the shared library, in the console, and as `shared.toml` says the last sync g
 | --- | --- |
 | The console does not have the game | It gets the manifest, which makes the game installed for its Steam |
 | The same installation in both | Nothing. Later, in the background, files of the layer that are the same as the shared ones are deleted, which gives their space back |
-| The shared library has a newer build, or any other one while the console still has the one it was given | The shared files win: the console's copies and deletions of them go, and it gets the new manifest. Files that only the console has stay |
+| The shared library has a newer build, or any other one while the console still has the one it was given | It gets the new manifest and the shared files: its copies and deletions of them go. Files that only the console has stay, and so does its version of a file that the update did not change |
 | The console's Steam updated the game first | It is left alone, until the shared library catches up |
 | The host removed the game, or it is no longer chosen for the console | Its manifest and the copies of shared files go. Files that only the console has stay, and so do prefixes and saves |
 
-- A file that a game ships and also writes, such as a settings file in its own folder, counts as
-  a copy: the next build replaces it.
+- A file that a game ships and also writes, such as a save or settings file in its own folder,
+  follows Steam's own rule: an update replaces it only if the update changed it. While both have the same
+  installation, the sync records for each file that the console has its own version of the size
+  and time of the shared one (`layers/changes.toml`). If the shared file is still that one after an
+  update, the console's version stays. Without a record the shared file wins. That is so for a file that a
+  player changed for the first time in a session during which the PC updated the game, and for
+  the files that the console's own Steam updated.
+- A shared file that a player deleted comes back with an update. No data is lost by that, and the
+  game is complete.
 - A game that a person removes in a console is back with its next start, as long as it is chosen.
 - A game that only the console has is its own. If the console had one of the shared games itself, for
   example as a profile from before there were consoles, it shares that one from then on.

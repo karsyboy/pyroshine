@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use moonshine_management::dto::SharedGames;
 use serde::{Deserialize, Serialize};
 
-use super::layer;
+use super::layer::{self, Changes};
 use super::libraries::{self, App, Apps, SharedLibrary, TOOLS, Version, digest};
 use super::steam_files;
 use crate::app_scanner::watch::{Filter, WatchTarget, fingerprint};
@@ -23,6 +23,10 @@ use crate::sandbox::view::OwnFolder;
 /// Counts up when a sync does something else than before, so that it runs once more.
 const RECORD_VERSION: u32 = 1;
 const LIBRARY_LIST: &str = "libraryfolders.vdf";
+/// In a console's layers: the shared files that the console has its own version of.
+const CHANGES: &str = "changes.toml";
+/// In a console's layers while its games may have changed files since the last sync.
+const PLAYED: &str = "played";
 /// In a console's layers, for the kernel's use.
 const WORK: &str = "work";
 /// The same in its home folder, when its layers are on another file system.
@@ -86,6 +90,9 @@ struct LibraryRecord {
 	#[serde(default)]
 	tools: BTreeMap<String, String>,
 }
+
+/// The files that the console changed, by library ([`Place::key`]) and the game's folder.
+type AllChanges = BTreeMap<String, BTreeMap<String, Changes>>;
 
 /// A shared library in a console.
 #[derive(Clone, Debug)]
@@ -227,6 +234,23 @@ impl ConsoleFolders {
 		})
 	}
 
+	fn read_changes(&self) -> AllChanges {
+		let path = self.layers.join(CHANGES);
+		let Ok(text) = std::fs::read_to_string(&path) else {
+			return AllChanges::new();
+		};
+		toml::from_str(&text).unwrap_or_else(|error| {
+			tracing::warn!(path = %path.display(), %error, "Ignoring an unreadable record of a console's own files");
+			AllChanges::new()
+		})
+	}
+
+	/// Its games are about to run, and may change files.
+	pub fn begin(&self) -> Result<(), SyncError> {
+		let path = self.layers.join(PLAYED);
+		std::fs::write(&path, "").map_err(failed("write", &path))
+	}
+
 	/// Refuse to change the console's folder for `place` when a link in it leads elsewhere, or when
 	/// it holds the shared one or is in it: the files would not be the console's.
 	fn check_place(&self, place: &Place) -> Result<(), SyncError> {
@@ -267,6 +291,24 @@ impl ConsoleFolders {
 		fingerprint(&targets)
 	}
 
+	/// The shared files that the console has its own version of, as they are now. The host's own
+	/// play can change them without an update.
+	fn changed_state(&self, places: &[Place], changes: &AllChanges) -> u64 {
+		let mut hasher = DefaultHasher::new();
+		for (key, folders) in changes {
+			let Some(place) = places.iter().find(|place| place.key == *key) else {
+				continue;
+			};
+			for (folder, files) in folders {
+				let shared = place.library.common().join(folder);
+				for name in files.keys() {
+					(folder, name, layer::stamp(&shared.join(name))).hash(&mut hasher);
+				}
+			}
+		}
+		hasher.finish()
+	}
+
 	/// Bring the console in step with `shared`, the libraries of the configuration. Blocking. No
 	/// session may run in the console.
 	///
@@ -301,30 +343,38 @@ impl ConsoleFolders {
 			self.check_place(place)?;
 		}
 
+		let known = self.read_changes();
 		let before = self.shared_state(&places, games);
-		let state = |own: u64| format!("{before:016x}{own:016x}");
-		if record.version == RECORD_VERSION && record.state == state(self.own_state(&places)) {
+		let state = |changes: &AllChanges| {
+			let (own, changed) = (self.own_state(&places), self.changed_state(&places, changes));
+			format!("{before:016x}{own:016x}{changed:016x}")
+		};
+		let played = self.layers.join(PLAYED);
+		if record.version == RECORD_VERSION && !played.exists() && record.state == state(&known) {
 			let given = given(&record);
 			return self.mounts(&places, given, false);
 		}
 
-		let library = self.apply(&places, &record.library, games)?;
+		let mut changes = known.clone();
+		let library = self.apply(&places, &record.library, &mut changes, games)?;
+		if changes != known {
+			let path = self.layers.join(CHANGES);
+			let text = toml::to_string(&changes).map_err(|error| failed("write", &path)(io::Error::other(error)))?;
+			crate::durable::replace(&path, text.as_bytes()).map_err(failed("write", &path))?;
+		}
 		let new = Record {
 			version: RECORD_VERSION,
-			state: state(self.own_state(&places)),
+			state: state(&changes),
 			library,
 		};
 		if new.library.is_empty() && !any_chosen(games) {
-			match std::fs::remove_file(&self.record) {
-				Err(error) if error.kind() != io::ErrorKind::NotFound => {
-					return Err(failed("delete", &self.record)(error));
-				},
-				_ => {},
-			}
+			remove(&self.layers.join(CHANGES))?;
+			remove(&self.record)?;
 		} else {
 			let text = toml::to_string(&new).map_err(|error| failed("write", &self.record)(io::Error::other(error)))?;
 			crate::durable::replace(&self.record, text.as_bytes()).map_err(failed("write", &self.record))?;
 		}
+		remove(&played)?;
 		self.mounts(&places, given(&new), true)
 	}
 
@@ -332,6 +382,7 @@ impl ConsoleFolders {
 		&self,
 		places: &[Place],
 		recorded: &[LibraryRecord],
+		changes: &mut AllChanges,
 		games: &SharedGames,
 	) -> Result<Vec<LibraryRecord>, SyncError> {
 		let mut libraries = Vec::new();
@@ -346,6 +397,7 @@ impl ConsoleFolders {
 					apps: BTreeMap::new(),
 					tools: BTreeMap::new(),
 				}),
+				changes: changes.remove(&place.key).unwrap_or_default(),
 				first: known.is_none(),
 				place,
 			});
@@ -366,6 +418,7 @@ impl ConsoleFolders {
 				shared: Some(place.library.apps().unwrap_or_default()),
 				own: libraries::apps(&place.own).unwrap_or_default(),
 				record: known.clone(),
+				changes: BTreeMap::new(),
 				first: false,
 				place: &place,
 			};
@@ -384,7 +437,15 @@ impl ConsoleFolders {
 		}
 		self.give_tools(&mut libraries, &steam)?;
 		self.list_libraries(places, &unlisted)?;
-		Ok(libraries.into_iter().map(|library| library.record).collect())
+		changes.clear();
+		let mut records = Vec::new();
+		for library in libraries {
+			if !library.changes.is_empty() {
+				changes.insert(library.place.key.clone(), library.changes);
+			}
+			records.push(library.record);
+		}
+		Ok(records)
 	}
 
 	/// Custom Proton versions: the ones of the first library that has any.
@@ -437,7 +498,7 @@ impl ConsoleFolders {
 				layer::keep_apart(&folder).map_err(SyncError::Layer)?;
 				shared.remove(&name);
 			} else {
-				layer::take_back(&folder, &below.join(&name), true).map_err(SyncError::Layer)?;
+				layer::take_back_tool(&folder, &below.join(&name)).map_err(SyncError::Layer)?;
 			}
 		}
 		Ok(shared)
@@ -682,6 +743,13 @@ fn write(path: &Path, text: &str) -> Result<(), SyncError> {
 	write().map_err(failed("write", path))
 }
 
+fn remove(path: &Path) -> Result<(), SyncError> {
+	match std::fs::remove_file(path) {
+		Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed("delete", path)(error)),
+		_ => Ok(()),
+	}
+}
+
 /// One shared library while a sync changes what the console has of it.
 struct LibrarySync<'a> {
 	place: &'a Place,
@@ -689,6 +757,8 @@ struct LibrarySync<'a> {
 	shared: Option<Apps>,
 	own: Apps,
 	record: LibraryRecord,
+	/// The shared files that the console has its own version of, by the game's folder.
+	changes: BTreeMap<String, Changes>,
 	/// The console did not have this library before, so its games are complete without it.
 	first: bool,
 }
@@ -698,9 +768,9 @@ impl LibrarySync<'_> {
 		self.record.apps.get(&id.to_string())
 	}
 
-	/// Take back a game's files, unless another game that the console has its own way is in the
-	/// same folder.
-	fn take_back(&self, id: u32, app: &App) -> Result<bool, SyncError> {
+	/// Take back a game's files, but for the ones to `keep`, unless another game that the console
+	/// has its own way is in the same folder.
+	fn take_back(&self, id: u32, app: &App, keep: &Changes) -> Result<bool, SyncError> {
 		let theirs = |other: &u32| self.shared.as_ref()?.get(other)?.as_ref();
 		let shared_folder = self.own.iter().all(|(other, mine)| {
 			let Some(mine) = mine.as_ref().filter(|mine| *other != id && mine.folder == app.folder) else {
@@ -710,9 +780,48 @@ impl LibrarySync<'_> {
 		});
 		if shared_folder {
 			let (own, shared) = (self.place.common(), self.place.library.common());
-			layer::take_back(&own.join(&app.folder), &shared.join(&app.folder), app.tool).map_err(SyncError::Layer)?;
+			let (own, shared) = (own.join(&app.folder), shared.join(&app.folder));
+			let taken = if app.tool {
+				layer::take_back_tool(&own, &shared)
+			} else {
+				layer::take_back(&own, &shared, keep)
+			};
+			taken.map_err(SyncError::Layer)?;
 		}
 		Ok(shared_folder)
+	}
+
+	/// What the console has its own version of in a game's folder, as the last sync recorded it.
+	fn changed(&self, app: &App) -> Changes {
+		let folder = app.folder.to_str();
+		folder
+			.and_then(|folder| self.changes.get(folder))
+			.cloned()
+			.unwrap_or_default()
+	}
+
+	/// Record the files of a game that the console has its own version of, while both have the
+	/// same installation of everything in its folder. Steam's own update of the game in the
+	/// console, or one in the shared library that has begun, would look like the player's changes.
+	fn record_changes(&mut self, app: &App) -> Result<(), SyncError> {
+		let theirs = |id: &u32| self.shared.as_ref()?.get(id)?.as_ref();
+		let same = self.own.iter().all(|(id, mine)| {
+			mine.as_ref().is_none_or(|mine| mine.folder != app.folder)
+				|| theirs(id)
+					.zip(mine.as_ref())
+					.is_some_and(|(theirs, mine)| theirs.version == mine.version && !theirs.updating)
+		});
+		let Some(folder) = app.folder.to_str().filter(|_| same && !app.tool) else {
+			return Ok(());
+		};
+		let (own, shared) = (self.place.common(), self.place.library.common());
+		let changes = layer::changes(&own.join(folder), &shared.join(folder)).map_err(SyncError::Layer)?;
+		if changes.is_empty() {
+			self.changes.remove(folder);
+		} else {
+			self.changes.insert(folder.to_string(), changes);
+		}
+		Ok(())
 	}
 
 	/// Remove the games that the console was given and that are not shared, or not with it, any
@@ -736,16 +845,12 @@ impl LibrarySync<'_> {
 		for id in gone {
 			let known = |apps: &Apps| apps.get(&id).cloned().flatten();
 			let app = self.shared.as_ref().and_then(known).or_else(|| known(&self.own));
-			if let Some(app) = app {
-				self.take_back(id, &app)?;
+			if let Some(app) = app
+				&& self.take_back(id, &app, &Changes::new())?
+			{
+				self.changes.remove(app.folder.to_string_lossy().as_ref());
 			}
-			let manifest = self.place.manifest(id);
-			match std::fs::remove_file(&manifest) {
-				Err(error) if error.kind() != io::ErrorKind::NotFound => {
-					return Err(failed("delete", &manifest)(error));
-				},
-				_ => {},
-			}
+			remove(&self.place.manifest(id))?;
 			self.own.remove(&id);
 			self.record.apps.remove(&id.to_string());
 		}
@@ -773,7 +878,7 @@ impl LibrarySync<'_> {
 			}
 			let given = self.given(id).cloned();
 			match decide(&app.version, mine.as_ref().map(|mine| &mine.version), given.as_ref()) {
-				Decision::Same => {},
+				Decision::Same => self.record_changes(&app)?,
 				Decision::Leave => {
 					if self.first
 						&& let Some(mine) = &mine
@@ -795,9 +900,9 @@ impl LibrarySync<'_> {
 						// Steam is writing it. The next sync finds another time or size.
 						continue;
 					};
-					let alone = self.take_back(id, &app)?;
+					let alone = self.take_back(id, &app, &self.changed(&app))?;
 					if let Some(mine) = mine.as_ref().filter(|mine| mine.folder != app.folder) {
-						self.take_back(id, mine)?;
+						self.take_back(id, mine, &self.changed(mine))?;
 					}
 					// With files of another game's version in the folder, the console's Steam
 					// updates this one.
