@@ -51,6 +51,7 @@ pub enum ClearField {
 	OutputScale,
 	Stdout,
 	Stderr,
+	#[serde(rename = "console", alias = "profile")]
 	Profile,
 	FrameLimitMode,
 	FrameLimitFps,
@@ -82,6 +83,7 @@ pub struct ApplicationOverride {
 	pub stderr: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub launch_timeout_secs: Option<u64>,
+	#[serde(rename = "console", alias = "profile")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,7 +225,7 @@ impl ApplicationOverride {
 		.validate(&owner)?;
 		self.gamepad().validate(&owner)?;
 		if let Some(profile) = &self.profile {
-			crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+			crate::consoles::validate_id(profile).map_err(|e| format!("console of {owner}: {e}"))?;
 		}
 		for (name, mode, empty) in [
 			("pre_command", self.pre_command_mode, self.pre_command.is_empty()),

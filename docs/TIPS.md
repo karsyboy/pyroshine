@@ -379,7 +379,7 @@ GPU details, the configuration, the service status and recent log, and
 `vulkaninfo --summary`.
 
 Identifying values are replaced: the home directory, user and host names, the
-server name, client names and IDs, the Steam profiles of devices, certificate
+server name, client names and IDs, the IDs and names of consoles, certificate
 fingerprints, UUIDs and IP addresses (`<lan-ip-1>`, `<ip-1>`, numbered
 consistently). Review the files before sharing.
 
@@ -397,34 +397,35 @@ field.
 
 ### Use another Steam account in the stream
 
-Give the application a profile: a home folder of its own
-(`~/.local/share/moonshine/profiles/<name>`) with its own `/tmp`.
+Give the application a console: a home folder of its own
+(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`. (Earlier versions called
+this a profile, and `profile` is still read.)
 
 ```toml
 [[application]]
-title = "Steam (Alice)"
+title = "Steam (Alex)"
 command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
-profile = "alice"
+console = "alex"
 ```
 
 The first stream starts a new Steam: it downloads its files (about 3 GB) and
 asks you to sign in. Sign in within the stream; Steam keeps the login in the
-profile. The profile's Steam and the desktop's Steam do not see each other, so
-the desktop's Steam can keep running (an application with a profile is not
+console. The console's Steam and the desktop's Steam do not see each other, so
+the desktop's Steam can keep running (an application in a console is not
 checked for it).
 
-To list the profile's own games, add a Steam scanner with the same profile:
+To list the console's own games, add a Steam scanner with the same console:
 
 ```toml
 [[application_scanner]]
 type = "steam"
 library = "~/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
-profile = "alice"
+console = "alex"
 ```
 
-The other scanners take a `profile` too (see
-[configuration](CONFIGURATION.md#application_scanner)). Each profile has its
+The other scanners take a `console` too (see
+[configuration](CONFIGURATION.md#application_scanner)). Each console has its
 own Steam library, so it downloads its games again, and Steam lets one
 account play one game at a time.
 

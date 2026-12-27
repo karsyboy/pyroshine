@@ -1120,6 +1120,9 @@ pub enum FieldKind {
 	/// A list of paths.
 	PathList {
 		expands: bool,
+		/// The string `auto` is a value too: Pyroshine finds the paths itself.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		automatic: bool,
 	},
 	/// A list of short strings (for example host names).
 	TextList {

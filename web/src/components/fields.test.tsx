@@ -38,3 +38,15 @@ describe("environment field", () => {
     expect(render({ GOOD_1: "x" })).not.toContain("Letters, digits and _");
   });
 });
+
+describe("folder list that Pyroshine can fill in", () => {
+  const spec: FieldSpec = { ...env, path: "folders", label: "Shared games", kind: { type: "path_list", expands: true, automatic: true } };
+  const folders = (value: unknown) => renderToStaticMarkup(<FieldControl spec={spec} value={value} onChange={() => {}} />);
+
+  it("shows folders only when they are chosen", () => {
+    expect(folders("auto")).toContain("Automatic");
+    expect(folders("auto")).not.toContain('aria-label="Directory 1"');
+    expect(folders(["/games"])).toContain('value="/games"');
+    expect(folders([])).toContain('aria-label="Directory 1"');
+  });
+});

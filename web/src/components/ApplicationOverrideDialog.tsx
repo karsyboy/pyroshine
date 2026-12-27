@@ -18,7 +18,7 @@ import type { Item } from "../state/applications";
 import { FieldControl, FieldRow } from "./fields";
 
 const CLEARABLE = new Set([
-  "working_directory", "boxart", "output_scale", "stdout", "stderr", "profile",
+  "working_directory", "boxart", "output_scale", "stdout", "stderr", "console",
   "frame_limit_mode", "frame_limit_fps", "frame_limit_method",
 ]);
 const HOOKS = new Set(["pre_command", "post_command", "prep_command"]);

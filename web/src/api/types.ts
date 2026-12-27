@@ -505,7 +505,12 @@ export type FieldKind =
   | { type: "command_list" }
   | { type: "prep_command_list" }
   | { type: "named_command_list" }
-  | { type: "path_list"; expands: boolean }
+  | {
+      type: "path_list";
+      expands: boolean;
+      /** The string "auto" is a value too: Pyroshine finds the paths itself. */
+      automatic?: boolean;
+    }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }
   | { type: "applications"; item: FieldSpec[] }

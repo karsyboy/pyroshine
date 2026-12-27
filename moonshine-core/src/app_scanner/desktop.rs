@@ -66,9 +66,10 @@ pub struct DesktopApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
-	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
-	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// The console of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the console's home folder: a path in the home folder means
 	/// the same path there.
+	#[serde(rename = "console", alias = "profile")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }

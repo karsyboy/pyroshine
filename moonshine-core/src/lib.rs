@@ -1,6 +1,7 @@
 pub mod app_scanner;
 pub mod clients;
 pub mod config;
+pub mod consoles;
 pub(crate) mod crypto;
 pub mod desktop;
 pub mod discovery;
