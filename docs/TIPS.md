@@ -316,6 +316,16 @@ journalctl -u "pyroshine@$USER" | grep "network queue dropped"
 Delete that file to return to the distribution's default. A lower bitrate also
 helps.
 
+### PyroWave behind a slower switch or adapter
+
+If this PC and your device both have a 2.5 Gb/s port but a 1 Gb/s switch or adapter
+lies between them, PyroWave pictures can lose packets there. Pyroshine finds that
+slower speed by itself in the first moments of a stream. A few pictures are damaged
+until then, and one each time it checks again: a few times in the first quarter of
+an hour, then about every ten minutes. To avoid these too, run **PyroWave pace calibration** in
+Nightjar's settings at the bitrate you stream with, or set `pyrowave_pacing = "bitrate"`
+under `[stream.video]`, which shows each picture some milliseconds later.
+
 ### Lower PyroWave latency on a lightly loaded NVIDIA GPU
 
 With only the desktop, a video or a frame-capped game running, an NVIDIA GPU

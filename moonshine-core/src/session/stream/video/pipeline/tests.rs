@@ -47,6 +47,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 				key_frame: idr_tx,
 				parity_level: Default::default(),
 				packet_buffers: None,
+				done: Default::default(),
 			},
 			fec_rx,
 			watch::channel(Default::default()).1,
@@ -136,6 +137,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 			key_frame: idr_tx,
 			parity_level: parity_level.clone(),
 			packet_buffers: None,
+			done: Default::default(),
 		},
 		fec_rx,
 		watch::channel(Default::default()).1,
@@ -311,6 +313,21 @@ fn encoder_failures_are_classified_by_recovery() {
 		Ok(Recovery::RequestIdr)
 	));
 	assert!(apply_failure(&mut policy, &encoder_failure(EncodeStage::Readback, &lost), None).is_err());
+}
+
+/// An encoder that stopped working while the GPU goes on is replaced; the stop
+/// cause of the last one says that new ones were tried.
+#[test]
+fn new_encoders_that_fail_as_well_are_named_as_the_cause() {
+	use super::error::LoopError;
+	let error = || LoopError::from("Submit failed: VA-API end picture: internal encoding error (24)");
+	let replaced = encoder_stop_cause(VideoCodec::H264, &EncoderError::Replaced(error()));
+	assert_eq!(
+		replaced.detail,
+		"The H.264 encoder stopped working, and new ones did not work either: Submit failed: VA-API end picture: \
+		 internal encoding error (24)."
+	);
+	assert!(replaced.hint.unwrap().contains("journalctl -k"));
 }
 
 /// ARCH-001/STAB-004: a failure releases the compositor buffer only when no

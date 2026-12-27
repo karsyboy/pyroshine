@@ -456,6 +456,12 @@ env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 60
 
 [[test]]
+name = "session::stream::video::pipeline::replacement_tests::a_broken_encoder_is_replaced_for_the_same_client_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 120
+
+[[test]]
 name = "session::stream::video::pipeline::nvenc::failure_tests::nvenc_keeps_buffers_the_driver_did_not_give_back"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }

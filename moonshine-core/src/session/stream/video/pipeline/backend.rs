@@ -431,6 +431,10 @@ impl ConventionalEncoder {
 		target: Target,
 		waits: &[pixelforge::TimelinePoint],
 	) -> Result<PacketFuture, EncodeError> {
+		#[cfg(test)]
+		if let Some(failed) = super::replacement_tests::broken_encode() {
+			return failed;
+		}
 		match self {
 			Self::Vulkan(encoder) => encoder.encode_after(target, waits),
 			Self::Vaapi(encoder) => encoder.encode(target),
@@ -475,6 +479,10 @@ impl EncoderInput for ConventionalEncoder {
 	}
 
 	fn encode(&mut self, target: Target) -> Result<PacketFuture, EncodeError> {
+		#[cfg(test)]
+		if let Some(failed) = super::replacement_tests::broken_encode() {
+			return failed;
+		}
 		match self {
 			Self::Vulkan(encoder) => encoder.encode(target),
 			Self::Vaapi(encoder) => encoder.encode(target),

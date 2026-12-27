@@ -403,7 +403,8 @@ three lost frames within two seconds start a trial at one and a half times the s
 50 Mb/s, in groups of 250 µs. The slower pace is kept only if the client then loses fewer frames, judged
 against full speed when some are still lost, because on a lossy link it would only add delay. An answer
 holds for 30 seconds, and up to ten minutes when the same one is found again. A client that connects, or
-moves to another address, starts at full speed. PyroWave and browser streams are not affected.
+moves to another address, starts at full speed. PyroWave frames get a slower pace of their own from the same
+trials ([a slower hop on the way](PYROWAVE.md#a-slower-hop-on-the-way)); browser streams are not affected.
 
 Neither the conventional pipeline nor PyroWave caches DMA-BUF imports across
 frames: each imports the frame's source and overlay layers for one submission,
@@ -588,6 +589,27 @@ submitted, completed or unknown. Only the first two release the source for
 reuse. Device or API loss is terminal; a recoverable failure that repeats for
 300 frames and 5 s without success is escalated. A terminal failure ends the
 pipeline, which stops the session.
+
+A conventional encoder can stop working while the GPU goes on, for example after
+the kernel reset its video engine: the driver then refuses every frame, each
+after a second. When three frames in a row failed in the encoder itself
+(submission or readback) over at least 2 s, the epoch ends and a new encoder of
+the same backend takes over for the same client. Failed imports and conversions
+do not count, and one good frame ends the streak.
+
+- The old encoder must first report every frame it was given as done. Otherwise,
+  and after device loss or a stalled conversion, nothing is replaced: the stream
+  ends as described above, and what the driver may still use is not freed.
+- Frame numbers, RTP clock, live bitrate and HDR state carry on (`Handover`), and
+  the first frame is a key frame, so the client sees only a gap in time. VA-API
+  opens a new display; the capture GPU's Vulkan device stays.
+- What broke the engine may last. The first replacement is immediate, the next
+  ones follow pauses of 1, 2 and then 4 s, which a reconnecting client ends. After
+  25 s of this the stream ends with its cause. An encoder that lasted 10 s and
+  sent 10 frames starts the count over (`Replacements` in `pipeline/failure.rs`).
+
+PyroWave has no such encoder state: it is compute work on the capture GPU, which
+works or loses its device.
 
 ## Transport ownership and outcomes
 

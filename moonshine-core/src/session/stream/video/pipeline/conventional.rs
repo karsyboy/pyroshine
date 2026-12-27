@@ -7,9 +7,9 @@
 
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -137,6 +137,8 @@ struct ConventionalEpoch<'a> {
 	recovery: LossRecovery,
 	/// Recovery policy and bounded diagnostics for frame failures.
 	failures: FailurePolicy,
+	/// Set by the consumer when no frame of this encoder can be read back.
+	encoder_done: Arc<OnceLock<String>>,
 
 	frame_interval: Duration,
 	/// Whether at least one frame has been encoded (for a static replay).
@@ -173,15 +175,19 @@ impl VideoPipelineInner {
 		converter: InputConverter,
 		applied: Option<EpochActivation>,
 	) -> Result<LoopExit, LoopError> {
-		let _ = io.hdr_metadata.send(initial_conventional_hdr_state(
-			self.context.format,
-			self.capture_sdr_only,
-		));
+		let hdr_state = if self.replacing_encoder {
+			// The client's display stays in the mode it is in.
+			io.hdr_metadata.borrow().clone()
+		} else {
+			let initial = initial_conventional_hdr_state(self.context.format, self.capture_sdr_only);
+			let _ = io.hdr_metadata.send(initial.clone());
+			initial
+		};
 		self.activate_reconfigured_epoch(io, applied)?;
 		// Start the 60s attach window once the encoder is ready and the epoch
 		// is active, so slow encoder setup cannot consume the client's grace.
 		self.demand.reset_attach_grace();
-		ConventionalEpoch::start(self, io, encoder, converter)?.run()
+		ConventionalEpoch::start(self, io, encoder, converter, hdr_state)?.run()
 	}
 }
 
@@ -209,6 +215,7 @@ impl<'a> ConventionalEpoch<'a> {
 		io: &'a mut PipelineIo,
 		mut encoder: ConventionalEncoder,
 		converter: InputConverter,
+		hdr_state: HdrModeState,
 	) -> Result<Self, LoopError> {
 		let ctx = &pipeline.context;
 		let config = &pipeline.config;
@@ -228,6 +235,7 @@ impl<'a> ConventionalEpoch<'a> {
 		let mut budget = EncoderBudget::new(fec.mode, initial_parity, ctx.bitrate as u64, io.audio_repeats.clone());
 		// Before the consumer takes them over.
 		let skipped = pipeline.handover.frames();
+		let encoder_done = Arc::new(OnceLock::new());
 		let (consumer_tx, consumer_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
 		let consumer = ConsumerThread::spawn(
 			&io.runtime,
@@ -249,6 +257,7 @@ impl<'a> ConventionalEpoch<'a> {
 					key_frame: io.commands.idr_tx.clone(),
 					parity_level: budget.level(),
 					packet_buffers: encoder.packet_buffer_pool(),
+					done: encoder_done.clone(),
 				},
 				io.commands.fec_feedback.clone(),
 				io.commands.loss_reports.clone(),
@@ -293,7 +302,8 @@ impl<'a> ConventionalEpoch<'a> {
 				pending: None,
 			},
 			recovery: LossRecovery::continuing(skipped.unwrap_or(0)),
-			failures: FailurePolicy::default(),
+			failures: FailurePolicy::replacing_encoder(),
+			encoder_done,
 			frame_interval: Duration::from_secs_f64(1.0 / ctx.fps as f64),
 			still: StillPicture::new(Duration::from_secs_f64(1.0 / ctx.fps as f64)),
 			has_encoded: false,
@@ -301,7 +311,7 @@ impl<'a> ConventionalEpoch<'a> {
 			last_vrr_capture: false,
 			last_capture_origin: CaptureOrigin::default(),
 			signaled: Some(color_description_for(ctx.format)?),
-			hdr_state: initial_conventional_hdr_state(ctx.format, pipeline.capture_sdr_only),
+			hdr_state,
 			metadata_refresh: hdr_sei::MetadataRefresh::default(),
 			last_frame_time: Instant::now(),
 			last_drop_warning: None,
@@ -314,6 +324,7 @@ impl<'a> ConventionalEpoch<'a> {
 	fn run(mut self) -> Result<LoopExit, LoopError> {
 		match self.encode_until_exit() {
 			Ok(exit) => self.finish(exit),
+			Err(error) if error.replace_encoder => self.retire(error),
 			Err(error) => {
 				if self.converter.stalled {
 					// The pending conversion writes this encoder's input, and a
@@ -324,6 +335,28 @@ impl<'a> ConventionalEpoch<'a> {
 				Err(error)
 			},
 		}
+	}
+
+	/// Give up an encoder that stopped working, for a new one. That needs every
+	/// frame it was given to be done: otherwise the driver may still use the
+	/// encoder and freeing it could wait without end, so it is kept and the
+	/// stream ends.
+	fn retire(mut self, cause: LoopError) -> Result<LoopExit, LoopError> {
+		if let Err(error) = self.encoder.flush() {
+			let device_lost = error.device_lost();
+			if !device_lost {
+				crate::kept::keep(self.encoder);
+			}
+			return Err(LoopError {
+				message: format!("{cause}; {error}"),
+				device_lost,
+				replace_encoder: false,
+			});
+		}
+		// The consumer leaves the client's frame numbers for the next encoder.
+		drop(self.consumer_tx);
+		self.consumer.join()?;
+		Ok(LoopExit::ReplaceEncoder(cause))
 	}
 
 	/// Serve commands and captures until the epoch ends.
@@ -341,6 +374,14 @@ impl<'a> ConventionalEpoch<'a> {
 			}
 			while let Ok(activation) = self.commands.reset.try_recv() {
 				self.restart_for_client(activation)?;
+			}
+			// A new bitrate waits for the next encoder.
+			if let Some(message) = self.encoder_done.get() {
+				return Err(LoopError {
+					message: message.clone(),
+					device_lost: false,
+					replace_encoder: true,
+				});
 			}
 			self.install_requested_rate()?;
 			self.fit_parity_into_rate();
@@ -953,6 +994,7 @@ impl<'a> ConventionalEpoch<'a> {
 				.map_err(|error| LoopError {
 					message: format!("Failed to update encoder color description: {error}"),
 					device_lost: error.device_lost(),
+					replace_encoder: false,
 				})?;
 			self.signaled = Some(description);
 		}
