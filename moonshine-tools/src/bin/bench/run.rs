@@ -71,6 +71,7 @@ impl Workload {
 			"hdr": args.hdr,
 			"auto_hdr_backend": args.auto_hdr_backend,
 			"hdr10_plus": args.hdr10_plus,
+			"dolby_vision81": args.dolby_vision81,
 			"encoder": if self.codec == "pyrowave" { "pyrowave".to_string() } else { args.encoder.clone() },
 			"capture_mode": if args.composited { "composited" } else { "auto" },
 			"vrr": args.vrr,
@@ -289,7 +290,9 @@ fn video_context(
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	let mut context = VideoStreamContext {
 		hdr10_plus: args.hdr10_plus,
-		dolby_vision: None,
+		dolby_vision: args
+			.dolby_vision81
+			.then_some(moonshine_core::session::stream::video::DolbyVisionProfile::Pq),
 		output_luminance: None,
 		auto_hdr_permission: if args.auto_hdr_backend.is_some() {
 			moonshine_core::session::auto_hdr::ClientPermission::Allow
