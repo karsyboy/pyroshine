@@ -756,6 +756,39 @@ mod tests {
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
 
+	/// Written by the versions before consoles. Reading it changes nothing, neither what a client
+	/// gets nor the file.
+	#[test]
+	fn a_state_file_from_before_consoles_stays_as_it_is() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("state.toml");
+		let text = r#"unique_id = "u"
+clients = []
+paired_certs = ["a"]
+
+[client_certs]
+
+[client_settings.a]
+max_bitrate_kbps = 20000
+steam_profile = "alex"
+"#;
+		std::fs::write(&path, text).unwrap();
+		let state = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(
+			state.client_settings("a").unwrap(),
+			ClientSettings {
+				max_bitrate_kbps: Some(20_000),
+				steam_profile: Some("alex".into()),
+				..Default::default()
+			}
+		);
+		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+		// Nor does a write of something else.
+		state.set_label("a", Some("TV".into())).unwrap();
+		state.set_label("a", None).unwrap();
+		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+	}
+
 	#[test]
 	fn operator_metadata_is_optional_display_state_removed_with_trust() {
 		let dir = tempfile::tempdir().unwrap();
