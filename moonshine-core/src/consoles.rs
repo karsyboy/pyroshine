@@ -34,7 +34,7 @@ mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
-pub(crate) use self::sync::own_library;
+pub(crate) use self::sync::{linked_layers, own_library};
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
 
@@ -159,14 +159,25 @@ impl Consoles {
 		self.files.join(id).join(SYNC_RECORD)
 	}
 
-	fn folders(&self, id: &str) -> sync::ConsoleFolders {
+	/// The folders of the console `id`, for whatever is done with its files. An error when a link is
+	/// in the place of one that Pyroshine makes: it could lead to anybody's files.
+	fn folders(&self, id: &str) -> Result<sync::ConsoleFolders, ConsoleError> {
 		// Without a home folder of the host, nothing in the console is known by its path.
 		let host_home = dirs::home_dir().unwrap_or_else(|| "/nonexistent".into());
-		sync::ConsoleFolders {
-			home: self.home(id),
-			layers: self.layers(id),
-			record: self.sync_record(id),
-			host_home,
+		self.folders_with(id, host_home).map_err(ConsoleError::Linked)
+	}
+
+	/// The error is the link.
+	fn folders_with(&self, id: &str, host_home: PathBuf) -> Result<sync::ConsoleFolders, PathBuf> {
+		let layers = self.layers(id);
+		match sync::linked_layers(&layers) {
+			Some(link) => Err(link),
+			None => Ok(sync::ConsoleFolders {
+				home: self.home(id),
+				layers,
+				record: self.sync_record(id),
+				host_home,
+			}),
 		}
 	}
 
@@ -290,13 +301,13 @@ impl Consoles {
 		self.existing(id)?;
 		let home = self.home(id);
 		files::refuse_link(&home)?;
-		files::refuse_link(&self.layers(id))?;
+		let folders = self.folders(id)?;
 		let mut removed = Removed::default();
 		if remove_games {
 			files::empty(&home, &BTreeSet::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
-			let games = self.folders(id).games();
+			let games = folders.games();
 			let emptied = files::empty(&home, &games.home, &mut removed);
 			files::empty(&self.layers(id), &games.layers, &mut removed)?;
 			emptied?;
@@ -331,11 +342,29 @@ impl Consoles {
 		files::refuse_link(&home)?;
 		let mut removed = Removed::default();
 		removed.set_aside(&home)?;
+		self.remove_linked_layers(id)?;
 		self.set_layers_aside(id, &mut removed)?;
 		self.state.remove_console(id)?;
 		Ok(removed)
 	}
 
+	/// A program that saw the console's folder for its layers may have replaced it. A link there goes
+	/// with the console, and what it leads to stays.
+	fn remove_linked_layers(&self, id: &str) -> Result<(), ConsoleError> {
+		let folder = self.files.join(id);
+		match std::fs::symlink_metadata(&folder) {
+			Ok(found) if !found.is_dir() => {},
+			_ => return Ok(()),
+		}
+		tracing::warn!(path = %folder.display(), "Removing what is in the place of a console's folder");
+		std::fs::remove_file(&folder).map_err(|source| ConsoleError::Files {
+			action: "delete",
+			path: folder,
+			source,
+		})
+	}
+
+	/// The caller has made sure that no link leads to them.
 	fn set_layers_aside(&self, id: &str, removed: &mut Removed) -> Result<(), ConsoleError> {
 		removed.set_aside(&self.layers(id))?;
 		removed.set_aside(&self.sync_record(id))?;
@@ -347,7 +376,12 @@ impl Consoles {
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
 		std::iter::once(self.homes.clone())
-			.chain(others.map(|entry| entry.path()))
+			// Not what a link leads to.
+			.chain(
+				others
+					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+					.map(|entry| entry.path()),
+			)
 			.map(|folder| Removed::left_in(&folder))
 			.filter(|left| !left.is_empty())
 			.collect()
@@ -359,8 +393,12 @@ impl Consoles {
 		// A home that is a link counts as what it leads to.
 		let home = self.home(id);
 		let home = std::fs::canonicalize(&home).unwrap_or(home);
-		let layers = self.layers(id);
-		let games = self.folders(id).games();
+		let Ok(folders) = self.folders(id) else {
+			// Its layers are not its own.
+			return Some((files::disk_usage(&[home], &HashSet::new(), cancelled)?, 0));
+		};
+		let games = folders.games();
+		let layers = folders.layers;
 		let in_home = games.home.iter().map(|path| home.join(path));
 		let games: Vec<_> = in_home
 			.chain(games.layers.iter().map(|path| layers.join(path)))

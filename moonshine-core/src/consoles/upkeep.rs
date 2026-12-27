@@ -187,7 +187,7 @@ impl ConsoleUpkeep {
 			move || {
 				let _turn = turn;
 				let synced = upkeep.sync(&id, &settings.shared_games)?;
-				if let Some(folders) = upkeep.folders(&id).filter(|_| !synced.layers.is_empty()) {
+				if let Some(folders) = upkeep.folders(&id)?.filter(|_| !synced.layers.is_empty()) {
 					folders.begin()?;
 				}
 				Ok::<_, SyncError>(synced)
@@ -291,13 +291,13 @@ impl ConsoleUpkeep {
 		any_chosen(games) || self.0.consoles.sync_record(id).exists()
 	}
 
-	fn folders(&self, id: &str) -> Option<ConsoleFolders> {
-		Some(ConsoleFolders {
-			home: self.0.consoles.home(id),
-			layers: self.0.consoles.layers(id),
-			record: self.0.consoles.sync_record(id),
-			host_home: self.0.host_home.clone()?,
-		})
+	/// `None` without a home folder of the host.
+	fn folders(&self, id: &str) -> Result<Option<ConsoleFolders>, SyncError> {
+		let Some(host_home) = self.0.host_home.clone() else {
+			return Ok(None);
+		};
+		let folders = self.0.consoles.folders_with(id, host_home);
+		folders.map(Some).map_err(SyncError::Linked)
 	}
 
 	/// `None` while Steam's list of them cannot be read.
@@ -317,7 +317,7 @@ impl ConsoleUpkeep {
 
 	/// Blocking. The caller has the turn, and nothing runs in the console.
 	fn sync(&self, id: &str, games: &SharedGames) -> Result<Synced, SyncError> {
-		let Some(folders) = self.folders(id) else {
+		let Some(folders) = self.folders(id)? else {
 			return Ok(Synced::default());
 		};
 		folders.sync(self.libraries(), games)
@@ -452,7 +452,11 @@ impl ConsoleUpkeep {
 		if !(used || synced.changed) {
 			return Some(());
 		}
-		let (folders, libraries) = (self.folders(id)?, self.libraries().unwrap_or_default());
+		let folders = self.folders(id).unwrap_or_else(|error| {
+			failed(error);
+			None
+		})?;
+		let libraries = self.libraries().unwrap_or_default();
 		match folders.drop_copies(libraries, &games, busy) {
 			Ok(Some(0)) => {},
 			Ok(Some(bytes)) => tracing::info!(console = id, bytes, "Freed the space of copies of shared games"),
@@ -476,7 +480,7 @@ impl ConsoleUpkeep {
 			move || {
 				let libraries = upkeep.libraries().unwrap_or_default();
 				let folders = upkeep.folders(&console);
-				folders.map(|folders| folders.replaced(libraries, &given))
+				Some(folders.ok()??.replaced(libraries, &given))
 			}
 		})
 		.await;

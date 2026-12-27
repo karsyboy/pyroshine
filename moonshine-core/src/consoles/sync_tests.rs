@@ -355,7 +355,9 @@ fn a_game_goes_with_the_shared_one_and_its_saves_stay() {
 	);
 	assert_eq!(pc.build(100), Some(1));
 	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("save", "7")]));
-	assert_eq!(pc.own_files("Star Kitchen"), pairs(&[("save", "7")]));
+	// The shared file did not change, so this one is the player's.
+	let own = pairs(&[("game", "changed"), ("save", "7")]);
+	assert_eq!(pc.own_files("Star Kitchen"), own);
 	assert!(pc.own("compatdata/10/save").exists());
 
 	// Without shared games, only the console's own are left, and no trace of the others.
@@ -763,19 +765,19 @@ fn a_players_files_outlast_the_game() {
 	pc.install(RACER, "Meadow Racer", 1, &shipped);
 	pc.play("cd 'Meadow Racer' && printf 'gold ' > progress.sav && touch same && rm game");
 	pc.sync(&SharedGames::All);
-	// Written after the last sync, so nobody can tell whose it is.
+	// Written after the last sync, but the shared game is still the same.
 	write(&pc.own("common/Meadow Racer/late.sav"), " late");
 	pc.sync(&SharedGames::Only(vec![KITCHEN]));
 	assert_eq!(pc.build(RACER), None);
 	pc.drop_copies();
-	let kept = pairs(&[("progress.sav", "gold ")]);
+	let kept = pairs(&[("late.sav", " late"), ("progress.sav", "gold ")]);
 	assert_eq!(pc.own_files("Meadow Racer"), kept, "without copies and deletions");
 	// Chosen again, it goes on, also after a time without any shared game.
-	assert_eq!(pc.play(VIEW), "gold v1  empty");
+	assert_eq!(pc.play(VIEW), "gold v1  late");
 	pc.sync(&SharedGames::None);
 	pc.drop_copies();
 	assert_eq!((pc.build(RACER), pc.own_files("Meadow Racer")), (None, kept.clone()));
-	assert_eq!(pc.play(VIEW), "gold v1  empty");
+	assert_eq!(pc.play(VIEW), "gold v1  late");
 
 	// The host removes the game and installs it again: every file is a new one.
 	pc.sync(&SharedGames::All);
@@ -784,13 +786,13 @@ fn a_players_files_outlast_the_game() {
 	pc.sync(&SharedGames::All);
 	assert_eq!((pc.build(RACER), pc.own_files("Meadow Racer")), (None, kept));
 	pc.update(RACER, "Meadow Racer", 2, &shipped);
-	assert_eq!(pc.play(VIEW), "gold v1  empty");
+	assert_eq!(pc.play(VIEW), "gold v1  late");
 	// With another one in the game, that one wins.
 	pc.uninstall(RACER, "Meadow Racer");
 	pc.sync(&SharedGames::All);
 	pc.update(RACER, "Meadow Racer", 3, &shipped);
 	pc.update(RACER, "Meadow Racer", 3, &[("progress.sav", "neu")]);
-	assert_eq!(pc.play(VIEW), "neuv1  empty");
+	assert_eq!(pc.play(VIEW), "neuv1  late");
 }
 
 /// The application list reads what the sync wrote.
@@ -1000,6 +1002,49 @@ fn a_game_in_a_folder_of_a_folder_is_like_any_other() {
 	assert!(pc.own("common/Studio/Quiet Harbor/game").exists());
 }
 
+/// The outer game does not take the inner one's saves with it, whatever happens to either.
+#[test]
+fn games_inside_each_other_keep_each_others_saves() {
+	let pc = Pc::new();
+	let (outer, inner) = ("Studio", "Studio/Star Kitchen");
+	pc.install(40, outer, 1, &[("studio", "v1"), ("options", "default")]);
+	pc.install(KITCHEN, inner, 1, &[("game", "v1"), ("progress.sav", "new")]);
+	// The console gets the inner game first, and plays it.
+	pc.sync(&SharedGames::Only(vec![KITCHEN]));
+	let save = pc.own("common").join(inner).join("progress.sav");
+	write(&save, "gold");
+	pc.console.begin().unwrap();
+	let kept = pairs(&[("Star Kitchen/progress.sav", "gold")]);
+	// Not even the session's own sync came before the outer one.
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(40), Some(1));
+	assert_eq!(pc.own_files(outer), kept);
+	pc.drop_copies();
+
+	write(&pc.own("common/Studio/options"), "loud");
+	pc.console.begin().unwrap();
+	pc.sync(&SharedGames::All);
+	let both = pairs(&[("Star Kitchen/progress.sav", "gold"), ("options", "loud")]);
+	pc.update(40, outer, 2, &[("studio", "v2")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!((pc.build(40), pc.own_files(outer)), (Some(2), both.clone()));
+	pc.update(KITCHEN, inner, 2, &[("game", "v2")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!((pc.build(KITCHEN), pc.own_files(outer)), (Some(2), both.clone()));
+	// The outer one goes and comes back, then the inner one.
+	for games in [vec![KITCHEN], vec![40]] {
+		pc.sync(&SharedGames::Only(games));
+		pc.drop_copies();
+		assert_eq!(pc.own_files(outer), both);
+		pc.sync(&SharedGames::All);
+		assert_eq!(pc.own_files(outer), both);
+	}
+	// An update that changes a save wins, whose ever it is.
+	pc.update(KITCHEN, inner, 3, &[("progress.sav", "new game")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.own_files(outer), pairs(&[("options", "loud")]));
+}
+
 /// What a program in a console may leave behind in the console's files. None of it may reach
 /// anything outside of the console, or stop the server.
 mod hostile {
@@ -1140,12 +1185,10 @@ mod hostile {
 		assert_eq!(own.join("steamapps/common").join(&up).canonicalize().unwrap(), root);
 		let folders = [format!("{up}other/data"), "ok".into()];
 		for library in [library.display().to_string(), format!("{}/../../x", library.display())] {
-			let changes: String = folders
+			let files = folders
 				.iter()
-				.map(|folder| {
-					format!("['{library}'.'{folder}']\n'{up}other/data/level' = {{ file = [5, 0, 0], content = '' }}\n")
-				})
-				.collect();
+				.map(|folder| format!("'{folder}/level' = {{ file = [5, 0, 0], content = '' }}\n"));
+			let changes = format!("['{library}']\n{}", files.collect::<String>());
 			let path = pc.console.layers.join("changes.toml");
 			write(&path, &changes);
 			// The background may come first.

@@ -236,6 +236,8 @@ in the shared library, in the console, and as `shared.toml` says the last sync g
   If the shared file is still that one after an update, the console's version stays. Without a record the shared file wins. That is so for a file that a
   player changed for the first time in a session during which the PC updated the game, and for
   the files that the console's own Steam updated.
+- One game's folder may be in another's. The record is of files, not of games, so taking back one
+  game's files keeps the player's files of all games in the folder.
 - The versions that stay are kept with their record when a game leaves a console. If the console gets
   it again, they are on top again, unless the shared file is another one by then. The digest
   tells that also after the host installed the game again.
@@ -337,7 +339,10 @@ client switches, without overwriting another change.
   deleted in the background. What a restart interrupts is deleted at the next start.
 - Deleting is refused while the configuration names the console, because the next launch would
   make it again, and while a client names it, unless the caller asks to clear those settings too.
-- Links are never followed. A home folder that is a link itself is refused, and so are layers.
+- Links are never followed. A home folder that is a link itself is refused.
+- A link in the place of `<layers_dir>/<id>/` or its `layers`, which a program that sees the
+  whole disk could make, is refused by everything that works on these folders. Deleting the console removes the link
+  itself, and nothing that it leads to.
 - Until everything that a reset keeps is in its new place, the old folder is called
   `.pyroshine-emptied-…`, which nothing deletes. If something cannot be moved, the others are, and the
   error names that folder.

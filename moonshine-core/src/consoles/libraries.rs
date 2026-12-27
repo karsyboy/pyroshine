@@ -260,7 +260,8 @@ fn apps_in(
 }
 
 fn app(id: u32, manifest: Manifest, has_tool_manifest: &dyn Fn(&Path) -> bool) -> Option<App> {
-	let folder = PathBuf::from(&manifest.folder);
+	// Written in one way only, as it is compared and recorded.
+	let folder: PathBuf = Path::new(&manifest.folder).components().collect();
 	let inside = folder.components().all(|part| matches!(part, Component::Normal(_)));
 	if folder.as_os_str().is_empty() || !inside {
 		tracing::debug!(app = id, folder = %folder.display(), "Ignoring a Steam app with an unusable folder");

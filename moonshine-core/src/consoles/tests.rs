@@ -404,3 +404,57 @@ fn the_health_check_tries_layers_only_for_a_console_with_shared_games() {
 	}
 	assert!(check_layers(Path::new("/missing/state.toml"), &config).is_none());
 }
+
+/// Where the layers are not in the home folder, a program that sees the whole disk can put a link
+/// in the place of the console's folder, or of the one in it.
+#[test]
+fn what_links_in_the_place_of_layers_lead_to_stays() {
+	let host = tempfile::tempdir().unwrap();
+	let files = [
+		"layers/games/save",
+		"layers/changes.toml",
+		"shared.toml",
+		"layers/.pyroshine-removed-x/file",
+	];
+	let fixture = fixture(
+		"",
+		&format!("[consoles]\nlayers_dir = '{}/consoles'\n", host.path().display()),
+	);
+	let victim = host.path().join("victim");
+	for file in files {
+		let file = victim.join(file);
+		std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+		std::fs::write(file, "the host's").unwrap();
+	}
+	let untouched = || files.iter().all(|file| victim.join(file).exists());
+	let own = host.path().join("consoles/alex");
+	for link in [own.clone(), own.join("layers")] {
+		let target = if link == own {
+			victim.clone()
+		} else {
+			victim.join("layers")
+		};
+		fixture.consoles.create(named("Alex")).unwrap();
+		let save = fixture.folder("profiles/alex").join("save");
+		std::fs::write(&save, "x").unwrap();
+		std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+		std::os::unix::fs::symlink(&target, &link).unwrap();
+
+		for remove_games in [false, true] {
+			let refused = fixture.consoles.reset("alex", remove_games);
+			assert!(matches!(refused, Err(ConsoleError::Linked(found)) if found == link));
+		}
+		assert!(save.exists(), "nothing happens halfway");
+		assert_eq!(fixture.consoles.measure("alex", &|| false).unwrap().1, 0);
+		for removed in fixture.consoles.leftovers() {
+			removed.delete();
+		}
+		assert!(untouched());
+
+		// The console can go, with the link.
+		fixture.consoles.remove("alex", true).unwrap().delete();
+		assert!(untouched());
+		assert!(!link.is_symlink() && !save.exists() && !own.exists());
+		assert_eq!(fixture.consoles.get("alex").unwrap(), None);
+	}
+}
