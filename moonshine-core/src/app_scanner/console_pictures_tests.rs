@@ -233,7 +233,7 @@ fn an_accepted_icon_is_no_way_to_another_picture() {
 #[tokio::test]
 async fn covers_on_another_disk_are_shown() {
 	use sha2::Digest;
-	let directory = tempfile::tempdir().unwrap();
+	let directory = super::super::tests::outside_home();
 	let root = directory.path().canonicalize().unwrap();
 	let cover = |steam: &Path| steam.join("appcache/librarycache/7001/library_600x900.jpg");
 	let (disk, linked) = (root.join("disk/Steam"), root.join("other/Steam"));
