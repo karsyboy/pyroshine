@@ -347,6 +347,29 @@ fn sizes_tell_the_home_from_the_games() {
 	std::fs::write(saves.join("save"), vec![1; 50_000]).unwrap();
 	let (home, games) = fixture.consoles.measure("alex", &|| false).unwrap();
 	assert!((60_000..100_000).contains(&home) && games >= 100_000, "{home} {games}");
+
+	// Whether a manifest names a game, or can be read, makes no difference; that it is a shared
+	// one does, but for a game of the console's own in its folder.
+	let library = fixture.folder("consoles/alex/layers/games-1/steamapps/common");
+	let steamapps = common.parent().unwrap();
+	std::fs::write(steamapps.join("appmanifest_900.acf"), "").unwrap();
+	for (path, size) in [("Unknown", 200_000), ("Shared", 400_000), ("Shared/Own", 800_000)] {
+		std::fs::create_dir_all(common.join(path)).unwrap();
+		std::fs::write(common.join(path).join("data"), vec![1; size]).unwrap();
+	}
+	std::fs::write(library.join("data"), vec![1; 1_600_000]).unwrap();
+	let host = dirs::home_dir().unwrap().join(".local/share/Steam");
+	let record = format!(
+		"[folders.'{}']\nShared = {{ app = 1, shared = true }}\n'Shared/Own' = {{ app = 2, shared = false }}\n",
+		host.display()
+	);
+	std::fs::write(fixture.consoles.sync_record("alex"), record).unwrap();
+	let sizes = fixture.consoles.measure("alex", &|| false).unwrap();
+	let (more_home, more_games) = (sizes.0 - home, sizes.1 - games);
+	assert!((390_000..450_000).contains(&more_home), "{more_home}");
+	assert!((2_600_000..2_700_000).contains(&more_games), "{more_games}");
+	fixture.consoles.reset("alex", false).unwrap().delete();
+	assert_eq!(fixture.consoles.measure("alex", &|| false).unwrap(), (0, sizes.1));
 	assert_eq!(fixture.consoles.measure("alex", &|| true), None);
 }
 
