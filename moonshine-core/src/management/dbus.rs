@@ -320,16 +320,15 @@ impl ManagementInterface {
 	async fn copy_console(
 		&self,
 		id: &str,
-		name: &str,
-		reset: bool,
+		copy: &str,
 		#[zbus(connection)] connection: &zbus::Connection,
 		#[zbus(header)] header: Header<'_>,
 	) -> Result<(), ManagementError> {
 		authorize(connection, &header).await?;
 		let management = self.management.clone();
-		let (id, name) = (id.to_string(), name.to_string());
+		let (id, copy) = (id.to_string(), parse_console(copy)?);
 		on_runtime(&self.management, async move {
-			management.op_copy_console(&id, &name, reset, ACTOR).await
+			management.op_copy_console(&id, copy, ACTOR).await
 		})
 		.await
 	}

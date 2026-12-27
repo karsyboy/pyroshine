@@ -222,7 +222,11 @@ fn digest(file: &mut File, piece: usize, cancelled: &dyn Fn() -> bool) -> io::Re
 }
 
 pub(super) fn named(name: &OsStr) -> impl Fn(io::Error) -> io::Error + '_ {
-	move |error| io::Error::new(error.kind(), format!("{}: {error}", Path::new(name).display()))
+	move |error| {
+		// A program chose it, and it goes to the log and to the administrator.
+		let name = name.to_string_lossy().replace(char::is_control, "\u{fffd}");
+		io::Error::new(error.kind(), format!("{name}: {error}"))
+	}
 }
 
 /// How long the files in the game's folder are together, in bytes.

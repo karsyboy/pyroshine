@@ -752,7 +752,9 @@ async fn a_running_sessions_console_is_left_alone() {
 	// One that is copied stays as it is, too.
 	let copy = json!({ "id": "sam", "name": "Sam copy" });
 	let registry = &server.management.consoles.registry;
-	let copying = registry.begin_copy("sam", "Sam copy", false).unwrap();
+	let copying = registry
+		.begin_copy("sam", serde_json::from_value(copy.clone()).unwrap())
+		.unwrap();
 	for path in [
 		"/api/v1/consoles/reset",
 		"/api/v1/consoles/delete",

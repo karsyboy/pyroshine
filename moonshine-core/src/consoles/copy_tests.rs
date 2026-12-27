@@ -14,7 +14,17 @@ use crate::consoles::libraries::SharedLibrary;
 use crate::sandbox::layers::run_in;
 use crate::state::PersistentState;
 
+fn called(name: &str) -> NewConsoleCopy {
+	NewConsoleCopy {
+		name: name.into(),
+		color: None,
+		reset: false,
+	}
+}
+
 thread_local! {
+	/// How much is free on every disk, in bytes.
+	pub(super) static FREE: Cell<Option<u64>> = const { Cell::new(None) };
 	/// As on a file system without shared space.
 	pub(super) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
 	/// Before which step of [`Consoles::settle_as`] something goes wrong, counted from 1.
@@ -84,7 +94,7 @@ impl Pc {
 	}
 
 	fn copy(&self) -> (Result<Copied, NotCopied>, Removed) {
-		let copy = self.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+		let copy = self.consoles.begin_copy("alex", called("Alex copy")).unwrap();
 		copy.run(&|| false)
 	}
 
@@ -282,6 +292,8 @@ fn what_programs_left_is_copied_as_it_is_and_never_followed() {
 			rustix::fs::XattrFlags::empty(),
 		)
 		.unwrap();
+		let attribute = rustix::fs::XattrFlags::empty();
+		rustix::fs::setxattr(home.join("secret folder"), "user.test", b"x", attribute).unwrap();
 		for (path, mode) in [
 			("locked/file", 0o444),
 			("locked", 0o555),
@@ -373,13 +385,13 @@ fn folders_without_an_end_are_left_out() {
 #[test]
 fn what_cannot_be_copied_is_refused() {
 	let pc = Pc::with_files();
-	let refused = |id: &str, name: &str| pc.consoles.begin_copy(id, name, false).err().unwrap();
+	let refused = |id: &str, name: &str| pc.consoles.begin_copy(id, called(name)).err().unwrap();
 	assert!(matches!(refused("nobody", "Sam"), ConsoleError::Unknown(_)));
 	assert!(matches!(refused("alex", "ALEX"), ConsoleError::NameTaken(_)));
 	assert!(matches!(refused("alex", " "), ConsoleError::Invalid(_)));
 
 	// One at a time, and its name is taken meanwhile.
-	let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+	let copy = pc.consoles.begin_copy("alex", called("Alex copy")).unwrap();
 	assert!(pc.consoles.is_copied("alex") && !pc.consoles.is_copied("sam"));
 	assert!(matches!(refused("alex", "Sam"), ConsoleError::CopyRuns));
 	let new = serde_json::from_value(serde_json::json!({ "name": "alex COPY" })).unwrap();
@@ -405,7 +417,7 @@ fn a_copy_that_is_stopped_leaves_nothing() {
 	let before = snapshot(&pc.root.join("data"));
 	let mut moment = 0;
 	loop {
-		let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+		let copy = pc.consoles.begin_copy("alex", called("Alex copy")).unwrap();
 		let (state, asked) = (copy.state(), Cell::new(0));
 		let (result, removed) = copy.run(&|| {
 			if asked.replace(asked.get() + 1) == moment {
@@ -446,8 +458,15 @@ fn a_crash_leaves_a_whole_console_or_none() {
 				pc.root.join("data/profiles/.pyroshine-removed-new"),
 				pc.consoles.files.join(".pyroshine-removed-new"),
 			);
-			write(&home.join("save"), "gold: 7");
-			write(&files.join("layers/changes.toml"), "");
+			write(&home.join("new/save"), "gold: 7");
+			write(&files.join("new/layers/changes.toml"), "");
+			let part = |path: &Path| {
+				let holder = Folder::open(path).unwrap();
+				let new = holder.folder(OsStr::new(NEW)).unwrap().unwrap();
+				let path = path.join(NEW);
+				Complete { holder, new, path }
+			};
+			let (home, files) = (part(&home), part(&files));
 			let settings = ConsoleSettings {
 				name: "Sam".into(),
 				color: None,
@@ -485,7 +504,7 @@ fn a_crash_leaves_a_whole_console_or_none() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_launch_comes_first_and_a_session_elsewhere_is_waited_for() {
 	let pc = Pc::with_files();
-	let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+	let copy = pc.consoles.begin_copy("alex", called("Alex copy")).unwrap();
 	let state = copy.state();
 	let session = Arc::new(AtomicBool::new(true));
 	let running = tokio::task::spawn_blocking({
@@ -511,7 +530,7 @@ async fn a_launch_comes_first_and_a_session_elsewhere_is_waited_for() {
 	assert_eq!(pc.others(), Vec::<String>::new());
 
 	// When the session is over, it goes on.
-	let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+	let copy = pc.consoles.begin_copy("alex", called("Alex copy")).unwrap();
 	let state = copy.state();
 	let running = tokio::task::spawn_blocking({
 		let session = session.clone();
@@ -526,11 +545,40 @@ async fn a_launch_comes_first_and_a_session_elsewhere_is_waited_for() {
 	assert!(!state.waits() && total > 0 && done == total, "{done} of {total}");
 }
 
+#[test]
+fn a_copy_gets_the_color_that_it_is_given() {
+	let pc = Pc::new();
+	let new = NewConsoleCopy {
+		color: Some("#D05A3F".into()),
+		..called("Sam")
+	};
+	pc.consoles.begin_copy("alex", new).unwrap().run(&|| false).0.unwrap();
+	let color = |id: &str| pc.consoles.record(id).unwrap().settings.color.unwrap();
+	assert_eq!((color("alex").as_str(), color("sam").as_str()), ("#3f7fd0", "#d05a3f"));
+}
+
+/// Names go to the log and to the administrator.
+#[test]
+fn an_error_names_a_file_without_control_characters() {
+	let error = named(OsStr::new("a\nERROR\u{1b}[2J"))(ErrorKind::NotFound.into());
+	assert!(!error.to_string().contains(char::is_control), "{error:?}");
+	assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
 /// The same as a copy that is reset.
 #[test]
 fn a_copy_without_the_sign_in_is_a_copy_that_was_reset() {
 	let pc = Pc::with_files();
-	let copy = pc.consoles.begin_copy("alex", "Fresh", true).unwrap();
+	let copy = pc
+		.consoles
+		.begin_copy(
+			"alex",
+			NewConsoleCopy {
+				reset: true,
+				..called("Fresh")
+			},
+		)
+		.unwrap();
 	let (copied, removed) = copy.run(&|| false);
 	removed.delete();
 	copied.unwrap();
@@ -559,14 +607,189 @@ fn the_space_of_a_copy_is_known_before() {
 	let space = pc.consoles.copy_space("alex", &|| false).unwrap();
 	assert!((100_000..150_000).contains(&space), "{space}");
 	assert_eq!(pc.consoles.copy_space("alex", &|| true), None);
-	let part = &pc.consoles.parts(&pc.consoles.copied_folders("alex").unwrap())[0];
-	part.check_space(space).unwrap();
-	let refused = part.check_space(u64::MAX).unwrap_err();
-	assert!(matches!(refused, ConsoleError::NoSpace { .. }));
 	NO_SHARING.set(false);
 	let file = File::open(pc.home().join("file")).unwrap();
 	let shares = rustix::fs::ioctl_ficlone(tempfile::tempfile_in(&pc.root).unwrap(), file).is_ok();
 	assert_eq!(pc.consoles.copy_space("alex", &|| false).unwrap() == 0, shares);
+}
+
+fn no_space(result: &Result<Copied, NotCopied>) -> bool {
+	matches!(result, Err(NotCopied::Failed(ConsoleError::NoSpace { .. })))
+}
+
+/// A copy never fills the disk, whatever was thought before.
+#[test]
+fn a_copy_leaves_space_on_the_disk() {
+	for (sharing, free, fits) in [
+		(false, RESERVE + 20_000, false),
+		(false, RESERVE + 200_000, true),
+		(true, RESERVE - 5_000, false),
+		(true, RESERVE + 5_000, true),
+	] {
+		let pc = Pc::new();
+		write(&pc.home().join("file"), &"x".repeat(100_000));
+		let file = File::open(pc.home().join("file")).unwrap();
+		if sharing && rustix::fs::ioctl_ficlone(tempfile::tempfile_in(&pc.root).unwrap(), file).is_err() {
+			continue;
+		}
+		NO_SHARING.set(!sharing);
+		FREE.set(Some(free));
+		let (result, removed) = pc.copy();
+		NO_SHARING.set(false);
+		FREE.set(None);
+		removed.delete();
+		assert_eq!(
+			(result.is_ok(), no_space(&result)),
+			(fits, !fits),
+			"{sharing} {free}: {result:?}"
+		);
+		assert_eq!(pc.ids().len(), if fits { 2 } else { 1 });
+	}
+
+	// It counts what it wrote, although the disk says that nothing is less.
+	let pc = Pc::new();
+	for name in ["a", "b", "c"] {
+		write(&pc.home().join(name), &"x".repeat(100_000));
+	}
+	let copy = pc.consoles.begin_copy("alex", called("Sam")).unwrap();
+	let (state, mut removed) = (copy.state(), Removed::default());
+	let disk = Rc::new(Disk {
+		free: RESERVE + 250_000,
+		..Disk::of(&pc.root).unwrap()
+	});
+	NO_SHARING.set(true);
+	let result = copy.part(
+		&pc.consoles.homes,
+		(disk, None),
+		&|| false,
+		&mut removed,
+		|copier, homes, new| copier.top(&own_folder(homes, OsStr::new("alex"))?.unwrap(), new, NEW, WORK),
+	);
+	NO_SHARING.set(false);
+	assert!(no_space(&result.map(|_| unreachable!())));
+	assert_eq!(state.progress().0, 0, "no total yet");
+	removed.delete();
+}
+
+/// btrfs shares nothing between a file that is written in place and one that is not.
+#[test]
+fn files_that_are_written_in_place_share_their_space_too() {
+	let folder = tempfile::tempdir().unwrap();
+	let file = |name: &str, in_place: bool| {
+		let file = File::options()
+			.create(true)
+			.truncate(true)
+			.read(true)
+			.write(true)
+			.open(folder.path().join(name))
+			.unwrap();
+		if in_place {
+			let flags = rustix::fs::ioctl_getflags(&file)?;
+			rustix::fs::ioctl_setflags(&file, flags | IFlags::NOCOW)?;
+		}
+		io::Result::Ok(file)
+	};
+	let plain = file("plain", false).unwrap();
+	plain.write_all_at(&[1; 100_000], 0).unwrap();
+	let shares = share(&plain, &file("copy of plain", false).unwrap());
+	let Ok(in_place) = file("in place", true) else {
+		return;
+	};
+	in_place.write_all_at(&[1; 100_000], 0).unwrap();
+	for (source, copy_in_place) in [(&plain, true), (&in_place, false), (&in_place, true)] {
+		let copy = file("copy", copy_in_place).unwrap();
+		assert_eq!(share(source, &copy), shares);
+		let is_in_place = |file: &File| rustix::fs::ioctl_getflags(file).unwrap().contains(IFlags::NOCOW);
+		if shares {
+			assert_eq!(is_in_place(&copy), is_in_place(source));
+			assert_eq!(copy.metadata().unwrap().len(), 100_000);
+		}
+		drop(copy);
+		std::fs::remove_file(folder.path().join("copy")).unwrap();
+	}
+}
+
+/// While a copy waits, a program in another console that sees the whole disk puts links to files of the
+/// host, or another folder, in the place of the unfinished ones.
+#[test]
+fn what_replaces_an_unfinished_copy_is_never_followed() {
+	let host = tempfile::tempdir().unwrap();
+	let host = host.path().canonicalize().unwrap();
+	let victim = host.join("victim");
+	for file in ["layers/save", "layers/changes.toml", "shared.toml", ".config/save"] {
+		write(&victim.join(file), "the host's");
+	}
+	let before = snapshot(&victim);
+	let layers_dir = host.join("layers dir");
+	let config: Config = toml::from_str(&format!("[consoles]\nlayers_dir = '{}'\n", layers_dir.display())).unwrap();
+	let mut replaced = 0;
+	for reset in [false, true] {
+		for (swapped, link) in [("new", true), ("new/layers", true), ("", true), ("new", false)] {
+			for moment in 0.. {
+				let mut pc = Pc::with_files();
+				std::fs::rename(pc.root.join("data/consoles"), &layers_dir).unwrap();
+				pc.consoles = Consoles::open(&pc.consoles.state, &config);
+				let new = NewConsoleCopy {
+					reset,
+					..called("Alex copy")
+				};
+				let copy = pc.consoles.begin_copy("alex", new).unwrap();
+				let (asked, done) = (Cell::new(0), Cell::new(false));
+				let (result, removed) = copy.run(&|| {
+					if asked.replace(asked.get() + 1) != moment {
+						return false;
+					}
+					let mut entries = std::fs::read_dir(&layers_dir)
+						.unwrap()
+						.map(|entry| entry.unwrap().path());
+					let hidden = entries.find(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(b"."));
+					let Some(hidden) = hidden.map(|hidden| hidden.join(swapped)).filter(|path| path.is_dir()) else {
+						return false;
+					};
+					// A path that ends with a separator is what a link leads to.
+					let hidden: PathBuf = hidden.components().collect();
+					let target = if swapped == "new/layers" {
+						victim.join("layers")
+					} else {
+						victim.clone()
+					};
+					std::fs::rename(&hidden, host.join("stolen")).unwrap();
+					if link {
+						symlink(target, &hidden).unwrap();
+					} else {
+						write(&hidden.join("layers/changes.toml"), "another folder");
+					}
+					done.set(true);
+					false
+				});
+				let ids = pc.ids();
+				removed.delete();
+				open(&pc.root).leftovers().into_iter().for_each(Removed::delete);
+				Consoles::open(&pc.consoles.state, &config)
+					.leftovers()
+					.into_iter()
+					.for_each(Removed::delete);
+				let why = format!("{reset} {swapped:?} {moment}: {result:?}");
+				assert_same(&snapshot(&victim), &before, &why);
+				if done.get() {
+					replaced += 1;
+					// Nobody misses the folder out of sight itself: what is in it goes by the opened one.
+					if !swapped.is_empty() {
+						assert!(result.is_err(), "{why}");
+					}
+				}
+				assert_eq!(ids.len(), if result.is_ok() { 2 } else { 1 }, "{why}");
+				let is_over = asked.get() <= moment;
+				for left in [&layers_dir, &host.join("stolen")] {
+					let _ = Folder::open(&host).unwrap().remove_all(left.file_name().unwrap());
+				}
+				if is_over {
+					break;
+				}
+			}
+		}
+	}
+	assert!(replaced > 20, "{replaced}");
 }
 
 /// A played shared game: the copy sees what the original saw, and both go on alike.
@@ -683,7 +906,7 @@ fn a_copied_layer_shows_the_same_game() {
 		sync("alex-copy");
 		pc.consoles.reset("alex-copy", true).unwrap().delete();
 		assert_same(&all("alex"), &before, "the original after its copy");
-		let (copied, removed) = pc.consoles.begin_copy("alex", "Sam", false).unwrap().run(&|| false);
+		let (copied, removed) = pc.consoles.begin_copy("alex", called("Sam")).unwrap().run(&|| false);
 		removed.delete();
 		copied.unwrap();
 		let before = all("sam");

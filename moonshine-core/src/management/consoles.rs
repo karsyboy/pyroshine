@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	Console, ConsoleClient, ConsoleCopy, ConsoleCopyState, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole,
-	SharedGamesSnapshot,
+	NewConsoleCopy, SharedGamesSnapshot,
 };
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
 
@@ -179,6 +179,7 @@ impl From<ConsoleError> for ManagementError {
 			ConsoleError::Files { .. }
 			| ConsoleError::NotKept { .. }
 			| ConsoleError::NoSpace { .. }
+			| ConsoleError::TooManyFiles
 			| ConsoleError::Interrupted(_)
 			| ConsoleError::State(_) => Self::Failed(message),
 		}
@@ -424,17 +425,16 @@ impl Management {
 		Ok(())
 	}
 
-	/// Begin to copy a console to a new one called `name`, with `reset` without what a reset of it
-	/// deletes. [`ConsolesSnapshot::copy`] tells how it goes.
+	/// Begin to copy a console as `new` says. [`ConsolesSnapshot::copy`] tells how it goes.
 	pub(crate) async fn op_copy_console(
 		&self,
 		id: &str,
-		name: &str,
-		reset: bool,
+		new: NewConsoleCopy,
 		actor: &str,
 	) -> Result<(), ManagementError> {
 		let at_rest = self.console_at_rest(id).await?;
-		let copy = self.consoles.registry.begin_copy(id, name, reset)?;
+		let reset = new.reset;
+		let copy = self.consoles.registry.begin_copy(id, new)?;
 		drop(at_rest);
 		tracing::info!(actor, console = id, reset, "Copying a console");
 		*self.consoles.copies.lock().unwrap() = Copies {

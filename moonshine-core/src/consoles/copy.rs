@@ -9,24 +9,31 @@
 //! and nothing is written outside of the new folders whatever is in the old ones: links are copied
 //! as links, and pipes, sockets and devices are left out and counted.
 //!
+//! Another console that sees the whole disk sees `[consoles] layers_dir`, too, and the unfinished copy in
+//! it. Its programs run whenever this one waits. So everything here goes by opened folders, and what
+//! is renamed is compared with the opened one: a path may lead elsewhere by then.
+//!
 //! It takes a while, and gives way ([`Copying`]): it waits while a session runs anywhere, and a launch
 //! in the console that is copied stops it.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use rustix::fs::SeekFrom;
+use moonshine_management::dto::NewConsoleCopy;
+use rustix::fs::{IFlags, SeekFrom};
 use rustix::io::Errno;
 use tokio::sync::watch;
 
-use super::files::{self, REMOVED, Removed};
+use super::files::{self, Fate, Fates, REMOVED, Removed};
 use super::layer::named;
 use super::sync::{ConsoleFolders, WORK, WORK_IN_HOME};
 use super::{ConsoleError, ConsoleSettings, Consoles, LAYERS, SYNC_RECORD, now, validate_id};
@@ -40,6 +47,9 @@ const CHUNK: usize = 1 << 20;
 /// [`crate::untrusted::is_inside`].
 const DEEPEST_FOLDER: usize = 2 * DEEPEST;
 const LONGEST_PATH: usize = 4096;
+/// What a copy leaves free on a disk, in bytes and in files. A full one would stop the whole PC.
+const RESERVE: u64 = 1 << 30;
+const RESERVED_FILES: u64 = 20_000;
 /// How soon a copy that waits looks again whether the session is over.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
 
@@ -156,7 +166,7 @@ impl Copying {
 pub(crate) struct Copy {
 	consoles: Consoles,
 	settings: ConsoleSettings,
-	/// Without what a reset deletes.
+	/// Only what a reset of the console would keep.
 	reset: bool,
 	state: Arc<Copying>,
 }
@@ -177,13 +187,16 @@ fn failed<'a>(action: &'static str, path: &'a Path) -> impl Fn(io::Error) -> Con
 }
 
 impl Consoles {
-	/// Begin to copy the console `id` to a new one called `name`, `reset` or as it is.
+	/// Begin to copy the console `id` as `new` says.
 	///
 	/// No session may run in the console, and the caller has the [`Self::turn`]. Both are over once this
 	/// returns.
-	pub(crate) fn begin_copy(&self, id: &str, name: &str, reset: bool) -> Result<Copy, ConsoleError> {
+	pub(crate) fn begin_copy(&self, id: &str, new: NewConsoleCopy) -> Result<Copy, ConsoleError> {
+		// A console that is still to be emptied would have to be refused here: its copy would keep what
+		// should go.
 		let mut settings = self.existing(id)?.settings;
-		settings.name = name.to_string();
+		settings.name = new.name;
+		settings.color = new.color.or(settings.color);
 		let settings = super::checked(settings).map_err(ConsoleError::Invalid)?;
 		self.copied_folders(id)?;
 		let _changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -198,12 +211,13 @@ impl Consoles {
 		Ok(Copy {
 			consoles: self.clone(),
 			settings,
-			reset,
+			reset: new.reset,
 			state,
 		})
 	}
 
-	/// Whether a copy reads the files of the console `id`.
+	/// Whether a copy reads the files of the console `id`. Whoever changes them, also in the background,
+	/// asks this once it has the [`Self::turn`], and leaves them alone then.
 	pub(crate) fn is_copied(&self, id: &str) -> bool {
 		self.turns.copy().as_ref().is_some_and(|copy| copy.reads(id))
 	}
@@ -226,7 +240,13 @@ impl Consoles {
 		};
 		self.parts(&folders)
 			.iter()
-			.map(|part| if part.shares { Some(0) } else { part.space(cancelled) })
+			.map(|part| {
+				if part.shares {
+					Some(0)
+				} else {
+					part.space(None, cancelled)
+				}
+			})
 			.sum()
 	}
 
@@ -235,7 +255,6 @@ impl Consoles {
 		let part = |from: &Path, to: &Path, without| Part {
 			shares: shares(from, to),
 			from: from.to_path_buf(),
-			to: to.to_path_buf(),
 			without,
 		};
 		[
@@ -278,21 +297,20 @@ impl Consoles {
 			// Somebody else made it.
 			return;
 		}
-		let layers = self
-			.remove_linked_layers(id)
-			.and_then(|()| self.set_layers_aside(id, removed));
+		// All of it is the copy's. Whatever is in its place is renamed itself, and not what it leads to.
+		let layers = removed.set_aside(&self.files.join(id)).map(drop);
 		let record = self.state.remove_console(id).map(drop).map_err(ConsoleError::from);
 		for error in [home, layers, record].into_iter().filter_map(Result::err) {
 			tracing::error!(console = id, "Cannot take back the copy of a console: {error}");
 		}
 	}
 
-	/// Make a console of the complete copy in `home` and, if it has any, in `files`. Returns its id.
+	/// Make a console of the complete parts. Returns its id.
 	fn settle(
 		&self,
 		settings: &ConsoleSettings,
-		home: &Path,
-		files: Option<&Path>,
+		home: &Complete,
+		files: Option<&Complete>,
 		removed: &mut Removed,
 	) -> Result<String, ConsoleError> {
 		let _changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -307,38 +325,73 @@ impl Consoles {
 		&self,
 		id: &str,
 		settings: &ConsoleSettings,
-		home: &Path,
-		files: Option<&Path>,
+		home: &Complete,
+		files: Option<&Complete>,
 	) -> Result<(), ConsoleError> {
-		let step = |from: &Path, to: &Path| {
+		let copied = self.copied_home(id);
+		home.take_place(&copied).map_err(failed("move", &home.path))?;
+		if let Some(files) = files {
+			files
+				.take_place(&self.files.join(id))
+				.map_err(failed("move", &files.path))?;
+			if let Some(link) = super::sync::linked_layers(&self.layers(id)) {
+				return Err(ConsoleError::CopiedLink(link));
+			}
+		}
+		let step = || {
 			#[cfg(test)]
 			tests::interrupt()?;
-			// A folder that nobody may write to cannot get another parent.
-			let folder = Folder::open(from)?;
-			let mode = folder.itself()?.mode();
-			folder.make_writable()?;
-			std::fs::rename(from, to)?;
-			folder.set_mode(mode)?;
-			// The record must not be there without it, also after a power failure.
-			crate::durable::sync_parent(to)
+			io::Result::Ok(())
 		};
-		let copied = self.copied_home(id);
-		step(home, &copied).map_err(failed("move", home))?;
-		if let Some(files) = files {
-			step(files, &self.files.join(id)).map_err(failed("move", files))?;
-		}
-		#[cfg(test)]
-		tests::interrupt().map_err(failed("move", home))?;
+		step().map_err(failed("write", &copied))?;
 		self.write(id, settings, now())?;
-		step(&copied, &self.home(id)).map_err(failed("move", &copied))
+		// No console sees this folder.
+		step()
+			.and_then(|()| std::fs::rename(&copied, self.home(id)))
+			.and_then(|()| crate::durable::sync_parent(&copied))
+			.map_err(failed("move", &copied))
+	}
+}
+
+/// A part of the new console that has all of its files, still out of sight.
+struct Complete {
+	/// The folder out of sight, which has it as [`NEW`].
+	holder: Folder,
+	new: Folder,
+	/// For messages.
+	path: PathBuf,
+}
+
+impl Complete {
+	/// Whether it is what is called `name` in `folder`.
+	fn is(&self, folder: &Folder, name: &OsStr) -> io::Result<bool> {
+		let found = folder.folder(name)?;
+		Ok(found.map(|found| found.identity()).transpose()? == Some(self.new.identity()?))
+	}
+
+	/// Rename it to `path`, where nothing is.
+	fn take_place(&self, path: &Path) -> io::Result<()> {
+		#[cfg(test)]
+		tests::interrupt()?;
+		let replaced = || io::Error::other("something else is in the place of the copy");
+		let to = Folder::open(crate::durable::directory(path))?;
+		let name = path.file_name().unwrap_or_default();
+		if !self.is(&self.holder, OsStr::new(NEW))? {
+			return Err(replaced());
+		}
+		self.holder.rename_to(OsStr::new(NEW), &to, name)?;
+		// It may have been replaced just before.
+		if !self.is(&to, name)? {
+			return Err(replaced());
+		}
+		// The record must not be there without it, also after a power failure.
+		crate::durable::sync_parent(path)
 	}
 }
 
 /// One part of a console's files.
 struct Part {
 	from: PathBuf,
-	/// The folder that the copy goes to.
-	to: PathBuf,
 	/// The kernel's folder in it, which each console has for itself.
 	without: &'static str,
 	/// The file system lets a copy share the space.
@@ -346,26 +399,80 @@ struct Part {
 }
 
 impl Part {
-	/// What a copy has to read at most, in bytes. `None` once `cancelled`.
-	fn space(&self, cancelled: &dyn Fn() -> bool) -> Option<u64> {
-		let except = HashSet::from([self.from.join(self.without)]);
-		files::disk_usage(std::slice::from_ref(&self.from), &except, cancelled)
+	/// What a copy has to read at most, in bytes, or with `kept` what a copy of that has to. `None`
+	/// once `cancelled`.
+	fn space(&self, kept: Option<&Fates>, cancelled: &dyn Fn() -> bool) -> Option<u64> {
+		let Some(kept) = kept else {
+			let except = HashSet::from([self.from.join(self.without)]);
+			return files::disk_usage(std::slice::from_ref(&self.from), &except, cancelled);
+		};
+		let of = |fate| {
+			let paths = kept.iter().filter(move |(_, found)| **found == fate);
+			paths.map(|(path, _)| self.from.join(path))
+		};
+		let (stays, goes) = (of(Fate::Stays).collect::<Vec<_>>(), of(Fate::Goes).collect());
+		files::disk_usage(&stays, &goes, cancelled)
+	}
+}
+
+/// The disk that a part of the copy goes to.
+struct Disk {
+	folder: Folder,
+	/// What was free before the copy, in bytes.
+	free: u64,
+	/// What the copy wrote. The disk may not say so yet.
+	written: Cell<u64>,
+	/// How large it is, which tells whether two folders are on the same one.
+	blocks: u64,
+}
+
+impl Disk {
+	/// The one of `folder`, which may not exist yet.
+	fn of(folder: &Path) -> io::Result<Self> {
+		let folder = Folder::open(existing_parent(folder))?;
+		let room = Self::room(&folder)?;
+		Ok(Self {
+			free: room.f_bavail.saturating_mul(room.f_frsize),
+			written: Cell::new(0),
+			blocks: room.f_blocks,
+			folder,
+		})
 	}
 
-	/// An error when the disk has less than `needed`, in bytes.
-	fn check_space(&self, needed: u64) -> Result<(), ConsoleError> {
-		if self.shares {
+	fn room(folder: &Folder) -> io::Result<rustix::fs::StatVfs> {
+		#[allow(unused_mut, reason = "only a test changes it")]
+		let mut room = rustix::fs::fstatvfs(folder)?;
+		#[cfg(test)]
+		if let Some(free) = tests::FREE.get() {
+			room.f_bavail = free / room.f_frsize;
+		}
+		Ok(room)
+	}
+
+	/// An error unless `bytes` more fit on it, and the [`RESERVE`]. `remaining` is what is left to copy at most.
+	fn check(&self, bytes: u64, remaining: u64) -> Result<(), ConsoleError> {
+		let room = Self::room(&self.folder).map_err(failed("look at the space of", &self.path()))?;
+		if room.f_blocks == 0 {
+			// The file system does not say.
 			return Ok(());
 		}
-		let Ok(disk) = Folder::open(existing_parent(&self.to)).and_then(|folder| Ok(rustix::fs::fstatvfs(folder)?))
-		else {
-			return Ok(());
-		};
-		let free = disk.f_bavail.saturating_mul(disk.f_frsize);
-		if needed > free {
-			return Err(ConsoleError::NoSpace { needed, free });
+		let now = room.f_bavail.saturating_mul(room.f_frsize);
+		let free = now.min(self.free.saturating_sub(self.written.get()));
+		if bytes.saturating_add(RESERVE) > free {
+			return Err(ConsoleError::NoSpace {
+				needed: remaining.max(bytes),
+				free,
+				reserve: RESERVE,
+			});
+		}
+		if room.f_files > 0 && room.f_favail < RESERVED_FILES {
+			return Err(ConsoleError::TooManyFiles);
 		}
 		Ok(())
+	}
+
+	fn path(&self) -> PathBuf {
+		self.folder.real_path().unwrap_or_default()
 	}
 }
 
@@ -375,20 +482,16 @@ fn existing_parent(path: &Path) -> &Path {
 }
 
 /// Whether a file in `to` can share the space of one in `from`. Tries it, with files that have no
-/// name.
+/// name. That says nothing for certain about the others.
 fn shares(from: &Path, to: &Path) -> bool {
-	#[cfg(test)]
-	if tests::NO_SHARING.get() {
-		return false;
-	}
-	let try_it = || -> io::Result<()> {
+	let try_it = || -> io::Result<bool> {
 		let mut source = tempfile::tempfile_in(from)?;
 		// More than a file system keeps beside the file's name.
 		io::Write::write_all(&mut source, &[1; 64 << 10])?;
 		let copy = tempfile::tempfile_in(existing_parent(to))?;
-		Ok(rustix::fs::ioctl_ficlone(&copy, &source)?)
+		Ok(share(&source, &copy))
 	};
-	try_it().is_ok()
+	try_it().unwrap_or(false)
 }
 
 /// In a folder out of sight: a part of the new console, and one name of each file with several.
@@ -421,104 +524,137 @@ impl Copy {
 		let (consoles, source) = (&self.consoles, OsStr::new(&self.state.source));
 		let stop = || self.state.has_to_stop(pauses);
 		let folders = consoles.copied_folders(&self.state.source)?;
-		let mut total = 0;
-		for part in consoles.parts(&folders) {
-			let space = part.space(&stop).ok_or_else(|| self.why_stopped())?;
-			part.check_space(space)?;
+		// A reset decides now what it would keep, and the rest is not copied. So nothing has to be taken out
+		// of the copy later.
+		let kept = self.reset.then(|| folders.games());
+		let (home_kept, files_kept) = (
+			kept.as_ref().map(|kept| &kept.home),
+			kept.as_ref().map(|kept| &kept.layers),
+		);
+
+		let disk = |folder: &Path| Disk::of(folder).map_err(failed("look at the space of", folder));
+		let home_disk = Rc::new(disk(&consoles.homes)?);
+		let files_disk = Rc::new(disk(&consoles.files)?);
+		let is_one = home_disk.blocks == files_disk.blocks;
+		let files_disk = if is_one { home_disk.clone() } else { files_disk };
+		let (mut total, mut stored) = (0, 0);
+		for (part, kept, disk) in consoles
+			.parts(&folders)
+			.iter()
+			.zip([home_kept, files_kept])
+			.zip([&home_disk, &files_disk])
+			.map(|((part, kept), disk)| (part, kept, disk))
+		{
+			let space = part.space(kept, &stop).ok_or_else(|| self.why_stopped())?;
 			total += space;
+			if !part.shares {
+				stored = if is_one { stored + space } else { space };
+				disk.check(stored, stored)?;
+			}
 		}
 		self.state.total.store(total, Ordering::Relaxed);
 
-		let (home, mut left_out) = self.part(&consoles.homes, &stop, removed, |copier, homes, new| {
-			if !copier.top(homes, source, new, OsStr::new(NEW), WORK_IN_HOME)? {
-				// It never started.
-				new.make_new(OsStr::new(NEW))?;
-			}
-			Ok(())
-		})?;
-		let mut files = None;
-		if consoles.files.join(source).is_dir() {
-			let (copied, more) = self.part(&consoles.files, &stop, removed, |copier, all, new| {
-				let new = new.make_new(OsStr::new(NEW))?;
-				if let Some(own) = all.folder(source)? {
-					copier.top(&own, OsStr::new(LAYERS), &new, OsStr::new(LAYERS), WORK)?;
-					copier.record(&own, &new, OsStr::new(SYNC_RECORD))?;
+		let (home, mut left_out) = self.part(
+			&consoles.homes,
+			(home_disk, home_kept),
+			&stop,
+			removed,
+			|copier, homes, new| {
+				match own_folder(homes, source)? {
+					Some(home) => copier.top(&home, new, NEW, WORK_IN_HOME),
+					// It never started.
+					None => Ok(new.make_new(OsStr::new(NEW))?),
 				}
-				Ok(())
-			})?;
+			},
+		)?;
+		let mut files = None;
+		if super::exists(&consoles.files.join(source)) {
+			let (copied, more) = self.part(
+				&consoles.files,
+				(files_disk, files_kept),
+				&stop,
+				removed,
+				|copier, all, new| {
+					let new = new.make_new(OsStr::new(NEW))?;
+					if let Some(own) = own_folder(all, source)? {
+						if let Some(layers) = own_folder(&own, OsStr::new(LAYERS))? {
+							copier.top(&layers, &new, LAYERS, WORK)?;
+						}
+						copier.record(&own, &new, OsStr::new(SYNC_RECORD))?;
+					}
+					Ok(new)
+				},
+			)?;
 			left_out += more;
 			files = Some(copied);
 		}
 		self.state.released.send_replace(true);
 
-		if self.reset {
-			let files = files.as_deref().unwrap_or(&home);
-			let copy = ConsoleFolders {
-				home: home.clone(),
-				layers: files.join(LAYERS),
-				record: files.join(SYNC_RECORD),
-				host_home: folders.host_home,
-			};
-			let mut emptied = Removed::default();
-			super::empty(&copy, &mut emptied).map_err(|error| match error {
-				// The original has everything.
-				ConsoleError::NotKept { path, source, .. } => failed("copy", &path)(source),
-				error => error,
-			})?;
-			emptied.delete();
+		// A console in the list has its files, also after a power failure. The kernel cannot be interrupted in
+		// this, by a session or the server's stop. It writes what it would write by itself, and never more than
+		// the part of the memory that it keeps for that; the rest is on the disk already.
+		for part in std::iter::once(&home).chain(&files) {
+			if stop() {
+				return Err(self.why_stopped());
+			}
+			part.holder.write_out().map_err(failed("write", &part.path))?;
 		}
-		// A console in the list has its files, also after a power failure.
-		for part in [Some(&home), files.as_ref()].into_iter().flatten() {
-			// Its own folder may be one that nobody may read.
-			let written =
-				File::open(crate::durable::directory(part)).and_then(|folder| Ok(rustix::fs::syncfs(folder)?));
-			written.map_err(failed("write", part))?;
-		}
-		if self.state.stopped().is_some() {
+		if stop() {
 			return Err(self.why_stopped());
 		}
-		let id = consoles.settle(&self.settings, &home, files.as_deref(), removed)?;
+		let id = consoles.settle(&self.settings, &home, files.as_ref(), removed)?;
 		Ok(Copied { id, left_out })
 	}
 
-	/// Let `copy` copy one part in `parent` to a new folder there, out of sight. Returns where [`NEW`]
-	/// is, and how many files were left out.
+	/// Let `copy` copy one part in `parent`, or what is `kept` of it, to a new folder there, out of sight. It
+	/// returns the folder that it made. Also returns how many files were left out.
 	fn part(
 		&self,
 		parent: &Path,
+		(disk, kept): (Rc<Disk>, Option<&Fates>),
 		stop: &dyn Fn() -> bool,
 		removed: &mut Removed,
-		copy: impl FnOnce(&mut Copier, &Folder, &Folder) -> Result<(), Interrupted>,
-	) -> Result<(PathBuf, u64), NotCopied> {
+		copy: impl FnOnce(&mut Copier, &Folder, &Folder) -> Result<Folder, Interrupted>,
+	) -> Result<(Complete, u64), NotCopied> {
 		let name = format!("{REMOVED}copy-{}", uuid::Uuid::new_v4().simple());
 		let path = parent.join(&name);
 		let run = || {
 			std::fs::create_dir_all(parent)?;
 			let folder = Folder::open(parent)?;
-			let new = folder.make_new(OsStr::new(&name))?;
+			let holder = folder.make_new(OsStr::new(&name))?;
 			removed.also(path.clone());
 			let mut copier = Copier {
 				stop,
-				copied: &|bytes| {
-					self.state.done.fetch_add(bytes, Ordering::Relaxed);
-				},
-				names: new.make_new(OsStr::new(NAMES))?,
+				state: &self.state,
+				disk,
+				names: holder.make_new(OsStr::new(NAMES))?,
+				inside: PathBuf::new(),
+				kept: kept.map(Kept::new),
 				left_out: 0,
 				buffer: vec![0; CHUNK],
 			};
-			copy(&mut copier, &folder, &new)?;
-			Ok(copier.left_out)
+			let new = copy(&mut copier, &folder, &holder)?;
+			let path = path.join(NEW);
+			Ok((Complete { holder, new, path }, copier.left_out))
 		};
-		match run() {
-			Ok(left_out) => Ok((path.join(NEW), left_out)),
-			Err(Interrupted::Stopped) => Err(self.why_stopped()),
-			Err(Interrupted::Failed(source)) => Err(ConsoleError::Files {
+		run().map_err(|interrupted| match interrupted {
+			Interrupted::Stopped => self.why_stopped(),
+			Interrupted::Refused(error) => error.into(),
+			Interrupted::Failed(source) => ConsoleError::Files {
 				action: "copy the console to",
 				path: parent.to_path_buf(),
 				source,
 			}
-			.into()),
-		}
+			.into(),
+		})
+	}
+}
+
+/// The folder `name` in `parent`. `None` when nothing is there, and an error for anything else.
+fn own_folder(parent: &Folder, name: &OsStr) -> io::Result<Option<Folder>> {
+	match parent.folder(name)? {
+		None if parent.find(name)?.is_some() => Err(named(name)(ErrorKind::NotADirectory.into())),
+		folder => Ok(folder),
 	}
 }
 
@@ -526,6 +662,7 @@ impl Copy {
 #[derive(Debug)]
 enum Interrupted {
 	Stopped,
+	Refused(ConsoleError),
 	Failed(io::Error),
 }
 
@@ -539,10 +676,14 @@ impl From<io::Error> for Interrupted {
 struct Copier<'a> {
 	/// Asked before each file and each [`CHUNK`]. It may wait.
 	stop: &'a dyn Fn() -> bool,
-	/// Told the space of what is copied, in bytes.
-	copied: &'a dyn Fn(u64),
+	/// Has how much is copied.
+	state: &'a Copying,
+	disk: Rc<Disk>,
 	/// Has one name of each new file that has several, called by the identity of the old one.
 	names: Folder,
+	/// Where it is in the part.
+	inside: PathBuf,
+	kept: Option<Kept<'a>>,
 	left_out: u64,
 	/// As long as a [`CHUNK`], and longer than any attribute.
 	buffer: Vec<u8>,
@@ -550,12 +691,29 @@ struct Copier<'a> {
 
 const _: () = assert!(CHUNK >= LONGEST_ATTRIBUTE);
 
-/// Where in the console a folder is.
+/// What of a part is copied, if not everything.
+struct Kept<'a> {
+	fates: &'a Fates,
+	/// The folders that something kept is in.
+	above: HashSet<&'a Path>,
+}
+
+impl<'a> Kept<'a> {
+	fn new(fates: &'a Fates) -> Self {
+		let stays = fates.iter().filter(|(_, fate)| **fate == Fate::Stays);
+		Self {
+			above: stays.flat_map(|(path, _)| path.ancestors().skip(1)).collect(),
+			fates,
+		}
+	}
+}
+
+/// A folder in the part.
 #[derive(Clone, Copy)]
 struct Place {
 	depth: usize,
-	/// Of its path.
-	length: usize,
+	/// What is in it is copied, unless [`Kept`] says otherwise.
+	stays: bool,
 }
 
 fn is_forbidden(error: &io::Error) -> bool {
@@ -571,22 +729,23 @@ impl Copier<'_> {
 		}
 	}
 
-	/// Copy the folder `name` in `from`, but for `without` in it, as `new` in `to`. Returns whether it is
-	/// there.
-	fn top(
-		&mut self,
-		from: &Folder,
-		name: &OsStr,
-		to: &Folder,
-		new: &OsStr,
-		without: &str,
-	) -> Result<bool, Interrupted> {
-		let Some(folder) = from.folder(name)? else {
-			return Ok(false);
+	fn copied(&self, bytes: u64) {
+		self.state.done.fetch_add(bytes, Ordering::Relaxed);
+	}
+
+	/// An error unless `bytes` more fit on the disk.
+	fn check_space(&self, bytes: u64) -> Result<(), Interrupted> {
+		let (done, total) = self.state.progress();
+		self.disk.check(bytes, total - done).map_err(Interrupted::Refused)
+	}
+
+	/// Copy the folder `from`, but for `without` in it, as `new` in `to`. With [`Self::kept`] only that.
+	fn top(&mut self, from: &Folder, to: &Folder, new: &str, without: &str) -> Result<Folder, Interrupted> {
+		let place = Place {
+			depth: 0,
+			stays: self.kept.is_none(),
 		};
-		let place = Place { depth: 0, length: 0 };
-		self.folder(&folder, to, new, place, Some(OsStr::new(without)))?;
-		Ok(true)
+		self.folder(from, to, OsStr::new(new), place, Some(OsStr::new(without)))
 	}
 
 	/// Copy the file `name`, if it is one.
@@ -604,28 +763,50 @@ impl Copier<'_> {
 		new: &OsStr,
 		place: Place,
 		without: Option<&OsStr>,
-	) -> Result<(), Interrupted> {
+	) -> Result<Folder, Interrupted> {
 		let copy = to.make_new(new).map_err(named(new))?;
+		let mut is_whole = true;
 		match from.names() {
 			Ok(names) => {
 				for name in names {
 					let name = name?;
 					if Some(name.as_os_str()) != without {
+						self.inside.push(&name);
 						self.entry(from, &copy, &name, place)?;
+						self.inside.pop();
 					}
 				}
 			},
-			Err(error) if is_forbidden(&error) => self.left_out += 1,
+			Err(error) if is_forbidden(&error) => is_whole = false,
 			Err(error) => return Err(named(new)(error).into()),
 		}
 		// Last, because what is added to it changes its times, and it may be one that nobody writes to.
-		copy.finish_like(from, &from.itself()?, &mut self.buffer)
+		is_whole &= copy
+			.finish_like(from, &from.itself()?, &mut self.buffer)
 			.map_err(named(new))?;
-		Ok(())
+		self.left_out += u64::from(!is_whole);
+		Ok(copy)
 	}
 
 	fn entry(&mut self, from: &Folder, to: &Folder, name: &OsStr, place: Place) -> Result<(), Interrupted> {
+		let stays = match &self.kept {
+			Some(kept) => match kept.fates.get(&self.inside) {
+				Some(fate) => *fate == Fate::Stays,
+				None => place.stays,
+			},
+			None => true,
+		};
+		let is_above = || {
+			self.kept
+				.as_ref()
+				.is_some_and(|kept| kept.above.contains(self.inside.as_path()))
+		};
+		if !stays && !is_above() {
+			return Ok(());
+		}
 		self.go_on()?;
+		// Names and small files take space, too.
+		self.check_space(0)?;
 		let found = match from.find(name) {
 			Ok(Some(found)) => found,
 			Ok(None) => return Ok(()),
@@ -638,14 +819,18 @@ impl Copier<'_> {
 		if found.is_folder() {
 			let place = Place {
 				depth: place.depth + 1,
-				length: place.length + name.len() + 1,
+				stays,
 			};
+			let is_near = place.depth < DEEPEST_FOLDER && self.inside.as_os_str().len() < LONGEST_PATH;
 			let folder = from.folder(name).map_err(named(name))?;
-			let Some(folder) = folder.filter(|_| place.depth < DEEPEST_FOLDER && place.length < LONGEST_PATH) else {
+			let Some(folder) = folder.filter(|_| is_near) else {
 				self.left_out += 1;
 				return Ok(());
 			};
-			return self.folder(&folder, to, name, place, None);
+			return self.folder(&folder, to, name, place, None).map(drop);
+		}
+		if !stays {
+			return Ok(());
 		}
 		if found.is_file() {
 			return self.file(from, name, &found, to);
@@ -658,7 +843,7 @@ impl Copier<'_> {
 		} else {
 			self.left_out += 1;
 		}
-		(self.copied)(found.space());
+		self.copied(found.space());
 		Ok(())
 	}
 
@@ -681,9 +866,12 @@ impl Copier<'_> {
 		let copy = to.make_file(name).map_err(named(name))?;
 		let mut told = 0;
 		if found.size() > 0 && !share(&source, &copy) {
+			self.check_space(found.space())?;
 			self.content(&source, &copy, name, found.space(), &mut told)?;
 		}
-		finish_file_like(&source, &copy, &mut self.buffer).map_err(named(name))?;
+		if !finish_file_like(&source, &copy, &mut self.buffer).map_err(named(name))? {
+			self.left_out += 1;
+		}
 		if let Some(known) = &known {
 			// One with as many names as are possible is copied again.
 			match to.name_again(name, &self.names, known) {
@@ -691,7 +879,7 @@ impl Copier<'_> {
 				_ => {},
 			}
 		}
-		(self.copied)(found.space() - told);
+		self.copied(found.space() - told);
 		Ok(())
 	}
 
@@ -726,10 +914,13 @@ impl Copier<'_> {
 				if read == 0 {
 					return Ok(());
 				}
+				// The file may have more in it than the space that it takes, and others use the disk, too.
+				self.check_space(read as u64)?;
 				copy.write_all_at(&self.buffer[..read], at).map_err(failed)?;
+				self.disk.written.set(self.disk.written.get() + read as u64);
 				at += read as u64;
 				let new = (read as u64).min(space - *told);
-				(self.copied)(new);
+				self.copied(new);
 				*told += new;
 			}
 		}
@@ -737,13 +928,25 @@ impl Copier<'_> {
 	}
 }
 
-/// Let `copy` share the space of `source`, if the file system can.
+/// Let the empty file `copy` share the space of `source`, if the file system can.
 fn share(source: &File, copy: &File) -> bool {
 	#[cfg(test)]
 	if tests::NO_SHARING.get() {
 		return false;
 	}
-	rustix::fs::ioctl_ficlone(copy, source).is_ok()
+	let share = || rustix::fs::ioctl_ficlone(copy, source).is_ok();
+	share() || write_in_place_like(source, copy) && share()
+}
+
+/// btrfs lets files share only if both or neither of them is written in place (`chattr +C`). Make the empty
+/// file `copy` like `source`. Returns whether that changed anything.
+fn write_in_place_like(source: &File, copy: &File) -> bool {
+	const IN_PLACE: IFlags = IFlags::NOCOW;
+	let (Ok(theirs), Ok(own)) = (rustix::fs::ioctl_getflags(source), rustix::fs::ioctl_getflags(copy)) else {
+		return false;
+	};
+	let wanted = own.difference(IN_PLACE) | theirs.intersection(IN_PLACE);
+	wanted != own && rustix::fs::ioctl_setflags(copy, wanted).is_ok()
 }
 
 #[cfg(test)]

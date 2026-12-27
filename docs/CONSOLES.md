@@ -411,7 +411,7 @@ sync, launch, reset and delete know nothing of the original.
 
 | Part of the original | In the copy |
 | --- | --- |
-| The record | The settings that this version knows, with a new name, id and `created_at` |
+| The record | The settings that this version knows, with a new name, id and `created_at`. The Consoles page also gives it the next free color |
 | Client settings, `console` entries of the configuration | Stay with the original. No client uses the copy |
 | The home folder | Copied, the Steam sign-in included |
 | `layers/<library>/` | Copied, with the kernel's marks: whiteouts and the attributes `user.overlay.*`. They speak of the shared library, which is the same one. Only `user.overlay.uuid`, which names one mount, stays with the original |
@@ -422,16 +422,21 @@ sync, launch, reset and delete know nothing of the original.
 | Other files in `<layers_dir>/<id>/` | Not copied, as they are not the console's |
 | Sizes, history, covers | Made for the copy, by its own id |
 
-- With `reset` the copy is then emptied by the code of a reset, before anybody sees it.
+- With `reset` only what a reset of the original would keep is copied (`ConsoleFolders::games`). Nothing has to
+  be taken out of the copy.
 - Files keep their content, permissions, times, `user.*` attributes, holes and, within the home and
   within the layers, their hard links. They belong to the account that runs Pyroshine. Other attributes, such as access control
   lists, are not copied.
 - Links are copied as links. Pipes, sockets, devices, files that nobody may read, and what is more than
   128 folders deep or has a path of 4096 bytes are left out and counted (`left_out`).
-- `FICLONE` lets both share a file's space, on btrfs and XFS for example. Where that fails, the content is copied. Which of
-  them it will be is tried with files without a name in the original's folder and beside the copy's.
-  `copy_bytes` in the sizes is what the parts without shared space take, at most. A
-  copy that needs more than the disk has free does not begin.
+- `FICLONE` lets both share a file's space, on btrfs and XFS for example. btrfs does that only if both files are
+  written in place (`chattr +C`) or neither is, so the new one gets the flag of the old one. Where it fails, the
+  content is copied. Which of them it will be is tried with files without a name in the original's folder and beside the copy's.
+  `copy_bytes` in the sizes is what the parts without shared space take, at most.
+- That says nothing for certain about each file, and a program in the console can make files that take
+  much more space again. So whatever was expected, each step first compares what it writes with the free
+  space (`Disk::check`), counting what the copy wrote and the disk does not show yet. 1 GiB and 20,000 files stay free. Otherwise
+  the copy ends with an error, and its files go.
 
 A copy only reads the original, and takes long. So it holds the turn and the authorization gate only
 while it is registered (`Turns::copy`), and then:
@@ -444,7 +449,7 @@ while it is registered (`Turns::copy`), and then:
 | A reset or delete of the original | Refused with `conflict` until the copy is over or stopped |
 | Another copy | Refused with `conflict`: one at a time |
 
-Nobody sees a copy before it is complete. It is made in `.pyroshine-removed-copy-…` beside the home
+A copy is in no list before it is complete. It is made in `.pyroshine-removed-copy-…` beside the home
 folders and in `<layers_dir>`, which is a name of something to delete: whatever interrupts it, the next
 start deletes it. The complete one becomes a console in four steps:
 
@@ -452,6 +457,11 @@ start deletes it. The complete one becomes a console in four steps:
 2. Its other files are renamed to `<layers_dir>/<id>/`.
 3. Its record is written.
 4. The home folder gets its place.
+
+Another console that sees the whole disk sees `<layers_dir>`, and its programs run while a copy waits for
+their session. So the copy works with opened folders, never by a path again. Steps 1 and 2 rename a folder only while it
+is the opened one, by device and inode, and look again afterwards. Folders that go are renamed and deleted themselves,
+not what a link in their place leads to.
 
 The next start goes on after an interruption: with a record it does step 4, and without one it deletes
 the files of steps 1 and 2 (`settle_copies`). Only `profiles/` is asked, which no console sees.
@@ -520,7 +530,8 @@ holds the records but no console's files. A support bundle shows ids and names a
   as before.
 - `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it.
 - `consoles/copy_tests.rs`: that a copy is the same and never leaves its folder, with and without
-  shared space; stopped at every moment and interrupted between the four steps; who comes first. The ignored
+  shared space; stopped at every moment and interrupted between the four steps; its folders replaced by links at
+  every moment; the free space; who comes first. The ignored
   test does it with a played shared game on real layers, and that both go on alike through an update,
   a reset and a delete. `TMPDIR` chooses the file system.
 - By hand, with a signed-in Steam: whether Steam in a copy is still signed in.

@@ -619,6 +619,19 @@ impl From<NewConsole> for ConsoleSettings {
 	}
 }
 
+/// What a copy of a console is to be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewConsoleCopy {
+	/// Its name, by the rules of [`ConsoleSettings::name`].
+	pub name: String,
+	/// `#rrggbb`. Absent: the original's.
+	#[serde(default)]
+	pub color: Option<String>,
+	/// Only what a reset of the original would keep: the games that it installed.
+	#[serde(default)]
+	pub reset: bool,
+}
+
 /// The consoles of this PC, sent by `GetConsoles` and `ConsolesChanged`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolesSnapshot {
@@ -695,7 +708,8 @@ pub struct ConsoleSizes {
 	pub home_bytes: u64,
 	/// Games that it installed, and its changes to shared ones: what a reset keeps.
 	pub games_bytes: u64,
-	/// What a copy of the console takes at most. 0 where the file system lets both share the space.
+	/// What a copy of the console takes at most. 0 where the file system lets both share the space: usually
+	/// a copy takes none then, but single files may not be shared.
 	#[serde(default)]
 	pub copy_bytes: u64,
 	pub measured_at_ms: u64,

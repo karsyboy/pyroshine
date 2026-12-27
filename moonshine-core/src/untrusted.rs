@@ -316,16 +316,19 @@ impl Folder {
 	}
 
 	/// Give the folder the attributes of `like`, and the permissions and times that it was `found` with.
-	/// Nothing may be added to it afterwards.
-	pub fn finish_like(&self, like: &Self, found: &Found, buffer: &mut [u8]) -> io::Result<()> {
-		copy_attributes(like.as_fd(), self.as_fd(), buffer)?;
+	/// Nothing may be added to it afterwards. Returns whether it has all attributes that it may read.
+	pub fn finish_like(&self, like: &Self, found: &Found, buffer: &mut [u8]) -> io::Result<bool> {
+		let all = copy_attributes(like.as_fd(), self.as_fd(), buffer)?;
 		self.set_mode(found.mode())?;
-		Ok(rustix::fs::utimensat(
-			CWD,
-			self.as_path(),
-			&found.times(),
-			AtFlags::empty(),
-		)?)
+		rustix::fs::utimensat(CWD, self.as_path(), &found.times(), AtFlags::empty())?;
+		Ok(all)
+	}
+
+	/// Write everything that waits for the disk of the folder. Blocking, and nothing interrupts it.
+	pub fn write_out(&self) -> io::Result<()> {
+		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+		let folder = rustix::fs::openat(&self.0, ".", flags, Mode::empty())?;
+		Ok(rustix::fs::syncfs(folder)?)
 	}
 
 	/// Remove a file or link. Nothing there is fine.
@@ -348,13 +351,18 @@ impl Folder {
 	/// Move `name` to `other`, where nothing has the name. That works for a folder that nobody may
 	/// write to, too, such as a copy from a read-only one, and it stays like that.
 	pub fn move_to(&self, name: &OsStr, other: &Self) -> io::Result<()> {
+		self.rename_to(name, other, name)
+	}
+
+	/// The same, with a new name.
+	pub fn rename_to(&self, name: &OsStr, other: &Self, new: &OsStr) -> io::Result<()> {
 		self.make_writable()?;
 		let moved = self.folder(name)?;
 		let mode = moved.as_ref().map(Self::mode).transpose()?;
 		if let Some(folder) = &moved {
 			folder.make_writable()?;
 		}
-		let result = rustix::fs::renameat(&self.0, name, &other.0, name);
+		let result = rustix::fs::renameat(&self.0, name, &other.0, new);
 		if let (Some(folder), Some(mode)) = (&moved, mode) {
 			folder.set_mode(mode)?;
 		}
@@ -375,7 +383,7 @@ impl Folder {
 		Ok(self.itself()?.mode())
 	}
 
-	pub fn set_mode(&self, mode: RawMode) -> io::Result<()> {
+	fn set_mode(&self, mode: RawMode) -> io::Result<()> {
 		Ok(rustix::fs::chmod(self.as_path(), Mode::from_raw_mode(mode & 0o7777))?)
 	}
 
@@ -483,20 +491,22 @@ impl AsFd for Folder {
 	}
 }
 
-/// Give the new file `to` the attributes, permissions and times of `from`.
-pub(crate) fn finish_file_like(from: &File, to: &File, buffer: &mut [u8]) -> io::Result<()> {
-	copy_attributes(from.as_fd(), to.as_fd(), buffer)?;
+/// Give the new file `to` the attributes, permissions and times of `from`. Returns whether it has all
+/// attributes that it may read.
+pub(crate) fn finish_file_like(from: &File, to: &File, buffer: &mut [u8]) -> io::Result<bool> {
+	let all = copy_attributes(from.as_fd(), to.as_fd(), buffer)?;
 	let found = Found(rustix::fs::fstat(from)?);
 	rustix::fs::fchmod(to, Mode::from_raw_mode(found.mode() & 0o7777))?;
-	Ok(rustix::fs::futimens(to, &found.times())?)
+	rustix::fs::futimens(to, &found.times())?;
+	Ok(all)
 }
 
 /// The longest attribute, and the longest list of their names, in bytes: the kernel's limits.
 pub(crate) const LONGEST_ATTRIBUTE: usize = 64 << 10;
 
 /// Copy the attributes that programs set, the ones of an overlay among them, but not which overlay it
-/// is. `buffer` has [`LONGEST_ATTRIBUTE`] bytes.
-fn copy_attributes(from: BorrowedFd<'_>, to: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<()> {
+/// is. `buffer` has [`LONGEST_ATTRIBUTE`] bytes. Returns whether all of them could be read.
+fn copy_attributes(from: BorrowedFd<'_>, to: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<bool> {
 	const PROGRAMS: &[u8] = b"user.";
 	// Two may be mounted at once.
 	const OVERLAY: &[u8] = b"user.overlay.uuid";
@@ -508,17 +518,25 @@ fn copy_attributes(from: BorrowedFd<'_>, to: BorrowedFd<'_>, buffer: &mut [u8]) 
 		Err(error) => return Err(error.into()),
 	};
 	if length == 0 {
-		return Ok(());
+		return Ok(true);
 	}
+	let mut all = true;
 	let names = buffer[..length].to_vec();
 	for name in names
 		.split(|byte| *byte == 0)
 		.filter(|name| name.starts_with(PROGRAMS) && *name != OVERLAY)
 	{
-		let length = rustix::fs::getxattr(&from, name, &mut *buffer)?;
+		let length = match rustix::fs::getxattr(&from, name, &mut *buffer) {
+			Ok(length) => length,
+			Err(Errno::ACCESS) => {
+				all = false;
+				continue;
+			},
+			Err(error) => return Err(error.into()),
+		};
 		rustix::fs::setxattr(&to, name, &buffer[..length], XattrFlags::empty())?;
 	}
-	Ok(())
+	Ok(all)
 }
 
 fn descriptor_path(descriptor: BorrowedFd<'_>) -> PathBuf {

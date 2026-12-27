@@ -36,7 +36,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, NewConsole};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, NewConsole, NewConsoleCopy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -121,9 +121,8 @@ struct DeleteConsoleRequest {
 #[derive(Deserialize)]
 struct CopyConsoleRequest {
 	id: String,
-	name: String,
-	#[serde(default)]
-	reset: bool,
+	#[serde(flatten)]
+	copy: NewConsoleCopy,
 }
 
 #[derive(Deserialize)]
@@ -637,11 +636,9 @@ impl SignedIn<'_> {
 	}
 
 	async fn copy_console(&self, request: Request<Incoming>) -> Answer {
-		let copy: CopyConsoleRequest = read_json(request, SMALL_BODY).await?;
-		audit!(self, "copy_console", console = copy.id, reset = copy.reset);
-		self.management
-			.op_copy_console(&copy.id, &copy.name, copy.reset, &self.actor)
-			.await?;
+		let CopyConsoleRequest { id, copy } = read_json(request, SMALL_BODY).await?;
+		audit!(self, "copy_console", console = id, reset = copy.reset);
+		self.management.op_copy_console(&id, copy, &self.actor).await?;
 		Ok(no_content())
 	}
 

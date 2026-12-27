@@ -87,9 +87,16 @@ pub(crate) enum ConsoleError {
 	BeingCopied,
 	#[error("Another console is being copied. Try again when that is done.")]
 	CopyRuns,
-	/// Both in bytes.
-	#[error("The copy needs up to {}, and the disk has only {} free.", gigabytes(*needed), gigabytes(*free))]
-	NoSpace { needed: u64, free: u64 },
+	/// In bytes. The reserve is to stay free.
+	#[error(
+		"The disk has too little space for the copy: it needs up to {} more, {} are free, and {} of that are kept free.",
+		gigabytes(*needed),
+		gigabytes(*free),
+		gigabytes(*reserve)
+	)]
+	NoSpace { needed: u64, free: u64, reserve: u64 },
+	#[error("The disk cannot hold as many more files as the copy needs.")]
+	TooManyFiles,
 	#[error("Cannot {action} {}: {source}.", path.display())]
 	Files {
 		action: &'static str,
@@ -324,7 +331,10 @@ impl Consoles {
 			files::empty(&home, &Fates::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
-			empty(&folders, &mut removed)?;
+			let games = folders.games();
+			let emptied = files::empty(&home, &games.home, &mut removed);
+			files::empty(&self.layers(id), &games.layers, &mut removed)?;
+			emptied?;
 		}
 		Ok(removed)
 	}
@@ -498,14 +508,6 @@ impl Consoles {
 fn now() -> Option<u64> {
 	let time = SystemTime::now().duration_since(UNIX_EPOCH);
 	time.map(|time| time.as_secs()).ok()
-}
-
-/// Take everything out of a console but its games.
-fn empty(folders: &sync::ConsoleFolders, removed: &mut Removed) -> Result<(), ConsoleError> {
-	let games = folders.games();
-	let emptied = files::empty(&folders.home, &games.home, removed);
-	files::empty(&folders.layers, &games.layers, removed)?;
-	emptied
 }
 
 fn exists(path: &Path) -> bool {

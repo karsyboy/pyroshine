@@ -643,10 +643,13 @@ async fn consoles_are_managed_and_announced() {
 	assert_eq!(proxy.get_shared_games().await.unwrap(), "{\"games\":[]}");
 
 	assert_eq!(
-		error_kind(proxy.copy_console("nobody", "Alex", false).await.unwrap_err()),
+		error_kind(proxy.copy_console("nobody", "{\"name\":\"Alex\"}").await.unwrap_err()),
 		"not_found"
 	);
-	proxy.copy_console("alex", "Alex", true).await.unwrap();
+	proxy
+		.copy_console("alex", "{\"name\":\"Alex\",\"reset\":true}")
+		.await
+		.unwrap();
 	let copied = async { while next::<ConsolesSnapshot>(&mut changed).await.consoles.len() < 2 {} };
 	tokio::time::timeout(Duration::from_secs(5), copied).await.unwrap();
 	assert_eq!(
