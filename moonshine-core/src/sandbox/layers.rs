@@ -22,7 +22,7 @@
 //! fails with `EXDEV` (programs then copy and delete), and a hard link to a shared file copies it into
 //! the own folder first.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -361,31 +361,8 @@ fn try_layer(layer: &LayerMount) -> Result<(), String> {
 		std::fs::write(layer.shared.join("deleted"), "shared")
 	};
 	files().map_err(|e| format!("Cannot write to {}: {e}", layer.shared.display()))?;
-	let describe = |e: LayerError| format!("Folders cannot be layered: {e}.");
-	let (layers, report) = Layers::prepare(std::slice::from_ref(layer)).map_err(describe)?;
-	let mut command = std::process::Command::new("/bin/sh");
-	command
-		.args([
-			OsStr::new("-c"),
-			OsStr::new("cd \"$1\" && echo own >> changed && rm deleted"),
-			OsStr::new("sh"),
-		])
-		.arg(&layer.at)
-		.stdin(Stdio::null())
-		.stdout(Stdio::null())
-		.stderr(Stdio::piped());
-	// SAFETY: `enter` makes only async-signal-safe calls.
-	unsafe { command.pre_exec(move || layers.enter()) };
-	let output = command.output();
-	drop(command);
-	let output = match output {
-		Ok(output) => output,
-		Err(e) => {
-			return Err(report
-				.failure()
-				.map_or_else(|| format!("Cannot run a shell: {e}."), describe));
-		},
-	};
+	let output =
+		run_in(layer, "echo own >> changed && rm deleted").map_err(|e| format!("Folders cannot be layered: {e}."))?;
 	let untouched = || {
 		["changed", "deleted"]
 			.iter()
@@ -398,6 +375,23 @@ fn try_layer(layer: &LayerMount) -> Result<(), String> {
 		));
 	}
 	Ok(())
+}
+
+/// Run a shell script in the mounted layer. Blocking.
+pub(crate) fn run_in(layer: &LayerMount, script: &str) -> Result<std::process::Output, LayerError> {
+	let (layers, report) = Layers::prepare(std::slice::from_ref(layer))?;
+	let mut command = std::process::Command::new("/bin/sh");
+	command
+		.args(["-c", &format!("cd \"$1\" && {script}"), "sh"])
+		.arg(&layer.own)
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	// SAFETY: `enter` makes only async-signal-safe calls.
+	unsafe { command.pre_exec(move || layers.enter()) };
+	let output = command.output();
+	drop(command);
+	output.map_err(|e| report.failure().unwrap_or(LayerError::Other(e)))
 }
 
 /// Delete a layer's work folder. The kernel leaves a folder without any permission in it, which stops

@@ -76,9 +76,7 @@ impl SessionBackend for SystemSession {
 		session: InitializedSession,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
-		session
-			.launch(&self.config.frame_limit, &self.config.sandbox, launch_stop)
-			.await
+		session.launch(&self.config, launch_stop).await
 	}
 
 	async fn start(
@@ -332,8 +330,7 @@ impl InitializedSession {
 	/// cancellation after systemd accepted the unit is still cleaned up.
 	pub(crate) async fn launch(
 		self,
-		frame_limit: &frame_limit::FrameLimitConfig,
-		sandbox: &crate::sandbox::SandboxConfig,
+		config: &SessionManagerConfig,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
@@ -401,7 +398,7 @@ impl InitializedSession {
 					unit_name: application_unit_name().to_string(),
 					session_name: pulse_runtime_subdir().to_string(),
 					device_name,
-					sandbox: sandbox.clone(),
+					sandbox: config.sandbox.clone(),
 					pulse_socket_path,
 					xdisplay: display.xdisplay,
 					wayland_display: display.wayland_display.clone(),
@@ -411,11 +408,12 @@ impl InitializedSession {
 					// Fixed for the application's lifetime: a resume at another frame
 					// rate keeps the limit the launching stream set.
 					frame_limit: frame_limit::resolve(
-						&frame_limit.for_client(context.options.settings.frame_limit),
+						&config.frame_limit.for_client(context.options.settings.frame_limit),
 						&context.application.frame_limit,
 						context.refresh_rate,
 					),
 					extra_env,
+					consoles: config.consoles.clone(),
 				},
 				stop,
 				cause,

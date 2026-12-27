@@ -2528,6 +2528,44 @@ async fn a_client_can_have_a_steam_of_its_own() {
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
+/// A game changed on this PC under the console that a client comes back to.
+#[tokio::test]
+async fn a_client_is_told_about_a_shared_game_that_changed() {
+	use crate::session::manager::SessionManagerConfig;
+	let mut fixture = fixture(true, WebLimits::default());
+	let game = crate::session::application::ApplicationConfig {
+		title: "Star Kitchen".into(),
+		command: vec!["/usr/bin/steam".into()],
+		profile: Some("alex".into()),
+		..Default::default()
+	};
+	fixture.server.library = crate::app_scanner::Library::fixed(std::slice::from_ref(&game));
+	let consoles = crate::consoles::ConsoleUpkeep::open(fixture.client_manager.persistent_state(), &Default::default());
+	let config = SessionManagerConfig {
+		consoles: Some(consoles.clone()),
+		..Default::default()
+	};
+	fixture.server.session_manager = SessionManager::new(config, fixture.server.shutdown.clone()).unwrap();
+	let server = &fixture.server;
+	let mut context = session_context("10.0.0.2".parse().unwrap());
+	context.application_id = crate::app_scanner::legacy_id(&game.title);
+	context.application = game;
+	let _foreground = server.session_manager.reporting_session_for_test(context).await;
+	assert!(server.resume_warning("a").await.is_none());
+	consoles.replaced_for_test("sam", &["Meadow Racer"]);
+	assert!(server.resume_warning("a").await.is_none(), "another console's");
+	consoles.replaced_for_test("alex", &["Star Kitchen", "Meadow Racer"]);
+	let warning = server.resume_warning("a").await.unwrap();
+	assert_eq!(warning.code, "shared_game_changed");
+	assert!(
+		warning
+			.message
+			.starts_with("Star Kitchen, Meadow Racer changed on this PC")
+	);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
 /// The frame-limiter description doubles as Nightjar's marker of Vibepollo's
 /// stream extensions, so it is present on every serverinfo.
 #[tokio::test]

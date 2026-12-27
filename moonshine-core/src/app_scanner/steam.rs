@@ -59,6 +59,11 @@ pub struct SteamApplicationScannerConfig {
 /// Steam tools that are installed like games but cannot be played.
 const TOOL_PREFIXES: [&str; 3] = ["Proton", "Steam Linux Runtime", "Steamworks Common Redistributables"];
 
+/// Whether the installed app with this name is a tool.
+pub(crate) fn is_tool(title: &str) -> bool {
+	TOOL_PREFIXES.iter().any(|prefix| title.starts_with(prefix))
+}
+
 /// Box art Steam caches per app, best first: portrait capsules, then the
 /// landscape header art (letterboxed into Moonlight's portrait tile).
 const LIBRARY_CACHE_ART: [(&str, bool); 4] = [
@@ -145,7 +150,7 @@ pub(super) fn scan_libraries(
 					tracing::debug!("Skipping app {} without a name.", app.app_id);
 					continue;
 				};
-				if TOOL_PREFIXES.iter().any(|prefix| title.starts_with(prefix)) {
+				if is_tool(&title) {
 					continue;
 				}
 				let native_id = app.app_id.to_string();

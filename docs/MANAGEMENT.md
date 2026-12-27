@@ -442,6 +442,33 @@ says why and what to do. Its games stay offered from the last good scan
 Application and launcher changes are saved to the configuration file with the
 same checks as **Settings**, and apply after a restart (**Restart now**).
 
+## Share this PC's games with consoles
+
+A [console](CONSOLES.md) can play the Steam games that are installed on this PC without
+installing them again. A console that you create has all of them.
+
+1. Install games with the PC's own Steam, as always. Every game in one of its library folders is
+   shared, on every Linux file system.
+2. Give the console all games, none, or the ones you pick.
+3. Start Steam in the console from the client, and sign in within the stream. The shared games show as
+   installed.
+
+Good to know:
+
+- Each person needs the games in their own Steam account, or through Steam Families.
+- Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
+  neither are the installed games: what a console changes is kept in the console.
+- Update games with the PC's Steam. A console has the new version with its next start. If its Steam downloads an
+  update first, the console keeps its own copy of the changed files until the PC has the update too.
+- Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs** says so, and
+  Nightjar when it continues the session: end the session and start the game again.
+- A new console needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows game that is
+  played in it.
+- If a console does not start because its shared games cannot be prepared, the message says why. Set its
+  shared games to none to start it without them.
+
+`[consoles]` in the [configuration](CONFIGURATION.md#consoles) changes which libraries are shared.
+
 ## Settings
 
 **Settings** opens on its **Configuration** tab, which edits the server's

@@ -323,7 +323,11 @@ impl ManagementInterface {
 		#[zbus(header)] header: Header<'_>,
 	) -> Result<String, ManagementError> {
 		authorize(connection, &header).await?;
-		Ok(json(&self.management.op_shared_games()))
+		let management = self.management.clone();
+		on_runtime(&self.management, async move {
+			Ok(json(&management.op_shared_games().await))
+		})
+		.await
 	}
 
 	async fn get_config(

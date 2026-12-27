@@ -1185,6 +1185,7 @@ async fn pipewire_preferring_clients_use_the_stream_server() {
 		hdr: false,
 		extra_env: Default::default(),
 		frame_limit: None,
+		consoles: None,
 		sandbox: Default::default(),
 		session_name: "test".into(),
 		device_name: "test".into(),

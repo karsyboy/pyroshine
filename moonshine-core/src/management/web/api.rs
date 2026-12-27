@@ -380,7 +380,7 @@ impl SignedIn<'_> {
 			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
 
 			(&Method::GET, "consoles") => Ok(json(&management.op_consoles()?)),
-			(&Method::GET, "consoles/games") => Ok(json(&management.op_shared_games())),
+			(&Method::GET, "consoles/games") => Ok(json(&management.op_shared_games().await)),
 			(&Method::POST, "consoles") => self.create_console(request).await,
 			(&Method::POST, "consoles/change") => self.change_console(request).await,
 			(&Method::POST, "consoles/reset") => self.reset_console(request).await,

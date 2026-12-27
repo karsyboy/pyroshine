@@ -224,6 +224,22 @@ pub(super) fn check_sandbox(report: &mut HealthReport) {
 	}
 }
 
+/// The layers over the shared games, if a console has any.
+pub(super) fn check_shared_games(report: &mut HealthReport, config: &Config) {
+	let start = Instant::now();
+	let checked = crate::state::state_path().and_then(|state| crate::consoles::check_layers(&state, &config.consoles));
+	let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+	match checked {
+		None => {},
+		Some(Ok(())) => report.add_passed("Shared games", "Consoles can use this PC's games".into(), elapsed),
+		Some(Err(reason)) => report.add_warn(
+			"Shared games",
+			format!("  Consoles cannot use this PC's games, so they do not start. {reason}\n  Until that is solved, set their shared games to none."),
+			elapsed,
+		),
+	}
+}
+
 pub(super) fn check_inhibit(report: &mut HealthReport) {
 	let start = Instant::now();
 

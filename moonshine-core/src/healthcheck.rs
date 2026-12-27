@@ -25,7 +25,7 @@ use self::gpu::{check_dmabuf, check_egl, check_render_node_open, check_render_no
 pub(crate) use self::gpu::{find_render_node, find_render_node_without_override};
 use self::host::{
 	check_dbus_daemon, check_dirs, check_frame_limit, check_inhibit, check_input_group, check_kcmp, check_sandbox,
-	check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
+	check_shared_games, check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
 };
 use self::ports::{check_ports, check_ports_in_server};
 pub use self::report::{
@@ -202,6 +202,7 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 	check_uhid(&mut report);
 	check_input_group(&mut report);
 	check_sandbox(&mut report);
+	check_shared_games(&mut report, config);
 	check_dirs(&mut report, config);
 	check_frame_limit(&mut report, config);
 	report.duration = started.elapsed();
@@ -246,6 +247,7 @@ pub fn run_healthcheck(config: Option<&Config>) -> HealthReport {
 	check_sandbox(&mut report);
 
 	if let Some(config) = config {
+		check_shared_games(&mut report, config);
 		check_dirs(&mut report, config);
 		check_frame_limit(&mut report, config);
 	}
