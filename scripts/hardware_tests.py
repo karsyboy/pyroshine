@@ -20,6 +20,7 @@ copy it, and pass `--test-binary`.
 import argparse
 import datetime
 import glob
+import grp
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,7 @@ REQUIREMENTS = (
     "kde-wayland",
     "desktop-takeover",
     "input-devices",
+    "pad-access",
     "nvidia-gpu",
     "vaapi-encode",
     "nvenc",
@@ -56,6 +58,13 @@ REQUIREMENTS = (
 # Probed environment worth recording beside each result.
 RECORDED_ENVIRONMENT = ("MOONSHINE_TEST_NVML", "MOONSHINE_PYROWAVE_LIBRARY", "MOONSHINE_TEST_RENDER_NODE",
                         "MOONSHINE_RENDER_NODE")
+
+
+def group_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return None
 
 
 def load_registry(path=REGISTRY):
@@ -212,6 +221,9 @@ def probe(args):
                                  "explicit takeover opt-in with saved input grant" if os.environ.get("MOONSHINE_TEST_TAKEOVER") == "1" else "set MOONSHINE_TEST_TAKEOVER=1 to allow physical display takeover")
     devices = writable("/dev/uhid")
     found["input-devices"] = (devices, "/dev/uhid writable" if devices else "/dev/uhid not writable")
+    # The udev rule gives the nodes of the session's pads to the service's group.
+    in_group = any(group_name(group) == "pyroshine" for group in os.getgroups())
+    found["pad-access"] = (in_group, "in the pyroshine group" if in_group else "not in the pyroshine group")
     nvidia = os.environ.get("MOONSHINE_TEST_NVML") or next(
         (pci_address(node) for node in nodes if drm_driver(node) == "nvidia"), None
     )

@@ -161,6 +161,9 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
+			view: crate::sandbox::view::View::Whole,
+			folders: Vec::new(),
+			layers: Vec::new(),
 			seat_input: context.seat_input,
 		})
 		.await
@@ -211,6 +214,19 @@ fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: I
 			.with_hint(
 				"Run `pyroshine --health-check` (the sandbox check) and see Pyroshine's log. bubblewrap must be \
 				 installed and unprivileged user namespaces allowed.",
+			)
+		},
+		LaunchError::Layers(error) => {
+			tracing::error!("{error}");
+			SessionFailure::new(
+				"application_layers_failed",
+				format!(
+					"Pyroshine could not prepare the shared games for \"{}\": {error}.",
+					config.title
+				),
+			)
+			.with_hint(
+				"Set the console's shared games to none to start it without them. Pyroshine's log has the details.",
 			)
 		},
 		LaunchError::Cancelled => SessionFailure::cancelled(),

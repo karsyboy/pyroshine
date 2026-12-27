@@ -9,7 +9,9 @@
 //! - gets a systemd user manager and a session bus of its own, when systemd is installed and
 //!   Pyroshine's cgroup is delegated (see `user_manager.rs`);
 //! - can have a profile: its own home folder, so that for example Steam in the stream can use
-//!   another account than Steam on the desktop.
+//!   another account than Steam on the desktop;
+//! - sees the whole disk or, with a profile, only the system's files and its own home (see
+//!   `view.rs`), and can have shared folders that it changes only for itself (see `layers.rs`).
 //!
 //! The sandbox is not a security boundary. The application can still write to the user's files
 //! (outside a profile) and talk to the session bus. It stops well-behaved games from taking pads
@@ -35,6 +37,7 @@ pub mod profiles;
 mod uinput_proxy;
 mod uinput_seat;
 mod user_manager;
+pub mod view;
 
 pub(crate) use freezer::FreezeError;
 pub(crate) use launcher::{
@@ -262,6 +265,9 @@ pub async fn run_test_sandbox(
 		steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
 		profile_home: None,
+		view: view::View::Whole,
+		folders: Vec::new(),
+		layers: Vec::new(),
 		seat_input: None,
 	};
 	let application = tokio::select! {

@@ -1,0 +1,398 @@
+//! Sandboxes with a view and layers of their own, started for real. They need bubblewrap:
+//! `MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core view_tests -- --ignored`.
+
+use super::mounts::{Hidden, Sight, start_directory};
+use super::tests::hook_spec;
+use super::*;
+use crate::sandbox::TestGamepad;
+use crate::sandbox::view::ExtraFolder;
+
+/// A profile's home, and a shared folder with one game, in a temporary folder.
+struct Console {
+	root: tempfile::TempDir,
+	/// The user's home, whose path the profile's home has in the sandbox.
+	home: PathBuf,
+}
+
+impl Console {
+	fn new() -> Self {
+		let root = tempfile::tempdir().unwrap();
+		let game = root.path().join("shared/Game");
+		std::fs::create_dir_all(game.join("sub")).unwrap();
+		for (name, content) in [
+			("data.bin", "data"),
+			("game.cfg", "config"),
+			("big.pak", "pak"),
+			("sub/extra.bin", "extra"),
+		] {
+			std::fs::write(game.join(name), content).unwrap();
+		}
+		std::fs::create_dir(root.path().join("home")).unwrap();
+		Self {
+			root,
+			home: dirs::home_dir().unwrap(),
+		}
+	}
+
+	fn path(&self, name: &str) -> PathBuf {
+		self.root.path().join(name)
+	}
+
+	fn layer(&self) -> LayerMount {
+		LayerMount {
+			shared: self.path("shared"),
+			own: self.path("home/library/common"),
+			work: self.path("work"),
+			at: self.home.join("library/common"),
+		}
+	}
+
+	fn spec(&self, short: bool, layered: bool, script: &str) -> LaunchSpec {
+		let mut spec = hook_spec(&self.home);
+		spec.command = vec!["bash".into(), "-c".into(), script.into()];
+		spec.envs.push(format!("HOME={}", self.home.display()));
+		spec.profile_home = Some(self.path("home"));
+		if short {
+			spec.view = View::Short { extra: Vec::new() };
+		}
+		if layered {
+			spec.layers = vec![self.layer()];
+		}
+		spec
+	}
+
+	/// Run `script` to its end, and return what it printed.
+	async fn run(&self, short: bool, layered: bool, script: &str) -> String {
+		self.finish(self.spec(short, layered, script)).await
+	}
+
+	async fn finish(&self, mut spec: LaunchSpec) -> String {
+		let (name, output) = (spec.registry_name.clone(), self.path("output"));
+		spec.stdout = Some(format!("truncate:{}", output.display()));
+		spec.stderr = Some("inherit".into());
+		let application = SandboxedApplication::spawn(spec).await.unwrap();
+		let mut exited = application.exited();
+		tokio::time::timeout(Duration::from_secs(30), exited.wait_for(Option::is_some))
+			.await
+			.expect("the script ends")
+			.unwrap();
+		stop_named(&name).await.unwrap();
+		std::fs::read_to_string(output).unwrap()
+	}
+}
+
+/// The files below `root` and their content.
+fn files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+	let mut files: Vec<_> = walkdir::WalkDir::new(root)
+		.into_iter()
+		.map(Result::unwrap)
+		.filter(|entry| entry.file_type().is_file())
+		.map(|entry| {
+			let path = entry.path().strip_prefix(root).unwrap().to_path_buf();
+			(path, std::fs::read(entry.path()).unwrap())
+		})
+		.collect();
+	files.sort();
+	files
+}
+
+fn require_sandbox() {
+	assert!(
+		std::env::var_os("MOONSHINE_TEST_SANDBOX").is_some(),
+		"set MOONSHINE_TEST_SANDBOX=1"
+	);
+}
+
+/// Each view, with and without a layer.
+const KINDS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+#[test]
+fn an_application_starts_in_a_folder_that_only_a_layer_has() {
+	let console = Console::new();
+	let mut spec = console.spec(true, true, "");
+	let game = console.home.join("library/common/Game");
+	spec.working_directory = Some(game.to_str().unwrap().into());
+	assert_eq!(start_directory(&spec, &console.home), spec.working_directory);
+	assert_eq!(
+		Sight::new(&spec, &console.home).working_directory,
+		spec.working_directory
+	);
+	spec.working_directory = Some(game.join("missing").to_str().unwrap().into());
+	assert_eq!(start_directory(&spec, &console.home), None);
+}
+
+#[test]
+fn a_working_directory_out_of_sight_is_not_used() {
+	let console = Console::new();
+	let mut spec = console.spec(true, false, "");
+	let directory = console.path("shared").canonicalize().unwrap();
+	spec.working_directory = Some(directory.to_str().unwrap().into());
+	assert_eq!(Sight::new(&spec, &console.home).working_directory, None);
+	spec.view = View::Short {
+		extra: vec![ExtraFolder {
+			path: directory,
+			writable: false,
+		}],
+	};
+	assert_eq!(
+		Sight::new(&spec, &console.home).working_directory,
+		spec.working_directory
+	);
+	spec.working_directory = Some("/usr".into());
+	assert_eq!(
+		Sight::new(&spec, &console.home).working_directory,
+		spec.working_directory
+	);
+}
+
+#[test]
+fn hidden_paths_stay_hidden_in_a_layer_and_add_nothing_to_the_short_view() {
+	let console = Console::new();
+	let mut spec = console.spec(true, true, "");
+	spec.sandbox.hide = vec![
+		console.path("shared/Game/sub"),
+		console.path("home"),
+		"/etc/hostname".into(),
+	];
+	let hidden = Sight::new(&spec, &console.home).hidden;
+	let layered = Hidden::Folder(console.home.join("library/common/Game/sub"));
+	assert!(hidden.contains(&layered), "{hidden:?}");
+	assert!(
+		hidden
+			.iter()
+			.all(|hidden| { *hidden == layered || matches!(hidden, Hidden::File(path) if path.starts_with("/etc")) }),
+		"{hidden:?}"
+	);
+}
+
+#[tokio::test]
+async fn the_short_view_needs_a_home_of_its_own() {
+	let console = Console::new();
+	let mut spec = console.spec(true, false, "exit 0");
+	spec.profile_home = None;
+	assert!(matches!(
+		SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), console.home.clone()).await,
+		Err(LaunchError::Setup(reason)) if reason.contains("home")
+	));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn the_short_view_shows_the_system_and_its_own_home_only() {
+	require_sandbox();
+	let console = Console::new();
+	std::fs::write(console.path("home/mine"), "").unwrap();
+	let script = format!(
+		"for path in ~/mine /usr/bin/env /etc/passwd /bin/sh /sys/class /proc/self /var/run/user; do
+			[ -e $path ] || echo missing $path; done
+		for path in {root} /mnt /media /run/media /srv /boot /root /run/docker.sock /var/log; do
+			[ -e $path ] && echo visible $path; done
+		[ \"$(ls -A ~)\" = mine ] || echo home $(ls -A ~)
+		[ \"$(ls -A /home)\" = \"$(basename ~)\" ] || echo others $(ls -A /home)
+		for path in / /usr /etc; do touch $path/pyroshine-test 2>/dev/null && echo writable $path; done
+		for path in ~ /tmp /var/tmp /dev/shm; do touch $path/pyroshine-test || echo read-only $path; done
+		echo end",
+		root = console.root.path().display()
+	);
+	assert_eq!(console.run(true, false, &script).await, "end\n");
+	assert!(console.path("home/pyroshine-test").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_layer_never_changes_the_shared_folder() {
+	require_sandbox();
+	let script = "cd ~/library/common || exit 1
+		try() { name=$1; shift; \"$@\" 2>/dev/null && echo $name yes || echo $name no; }
+		try read grep -q data Game/data.bin
+		try change sh -c 'echo more >> Game/data.bin'
+		try replace sh -c 'echo new > Game/.new && mv Game/.new Game/game.cfg'
+		try add sh -c 'echo save > Game/save'
+		try install sh -c 'mkdir Other && echo x > Other/x'
+		try delete rm Game/sub/extra.bin
+		try link ln Game/big.pak Game/big.link
+		try rename perl -e 'rename(\"Game/sub\", \"Game/sub2\") or exit 1'
+		try move mv Game/sub Game/sub2";
+	for short in [false, true] {
+		let console = Console::new();
+		let before = files(&console.path("shared"));
+		let output = console.run(short, true, script).await;
+		assert_eq!(
+			output,
+			"read yes\nchange yes\nreplace yes\nadd yes\ninstall yes\ndelete yes\nlink yes\nrename no\nmove yes\n"
+		);
+		assert_eq!(files(&console.path("shared")), before);
+		let own = |name: &str| std::fs::read_to_string(console.path("home/library/common").join(name)).unwrap();
+		assert_eq!(own("Game/data.bin"), "datamore\n");
+		assert_eq!(own("Game/game.cfg"), "new\n");
+		assert_eq!(own("Other/x"), "x\n");
+
+		// The next start finds the same state, and a file the shared folder got meanwhile.
+		std::fs::write(console.path("shared/Game/update"), "").unwrap();
+		let output = console
+			.run(short, true, "cd ~/library/common/Game && ls && cat data.bin")
+			.await;
+		assert_eq!(
+			output,
+			"big.link\nbig.pak\ndata.bin\ngame.cfg\nsave\nsub2\nupdate\ndatamore\n"
+		);
+		super::super::layers::remove_work_folder(&console.path("work")).unwrap();
+	}
+}
+
+/// A shared library on another disk: the application's own `steamapps` at the library's path, with the
+/// shared games layered in it. The rest of that disk stays out of sight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_shared_library_outside_the_home_keeps_its_path() {
+	require_sandbox();
+	let console = Console::new();
+	let library = PathBuf::from("/run/media/pyroshine-test/library");
+	let script = format!(
+		"cd {}/steamapps && echo manifest > game.acf && ls . common && echo save > common/Game/save
+		ls {} /run/media",
+		library.display(),
+		library.display()
+	);
+	let mut spec = console.spec(true, false, &script);
+	spec.folders = vec![OwnFolder {
+		own: console.path("layers/steamapps"),
+		at: library.join("steamapps"),
+	}];
+	spec.layers = vec![LayerMount {
+		shared: console.path("shared"),
+		own: console.path("layers/steamapps/common"),
+		work: console.path("layers/work"),
+		at: library.join("steamapps/common"),
+	}];
+	assert_eq!(
+		console.finish(spec).await,
+		format!(
+			".:\ncommon\ngame.acf\n\ncommon:\nGame\n/run/media:\npyroshine-test\n\n{}:\nsteamapps\n",
+			library.display()
+		)
+	);
+	assert!(console.path("layers/steamapps/game.acf").exists());
+	assert!(console.path("layers/steamapps/common/Game/save").exists());
+	assert!(!console.path("shared/Game/save").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_layer_that_the_kernel_refuses_fails_the_launch() {
+	require_sandbox();
+	let console = Console::new();
+	let mut spec = console.spec(true, true, "exit 0");
+	spec.layers[0].work = spec.layers[0].own.join("work");
+	let name = spec.registry_name.clone();
+	let error = SandboxedApplication::spawn(spec).await.err();
+	let Some(LaunchError::Layers(LayerError::Mount { shared, .. })) = error else {
+		panic!("{error:?}");
+	};
+	assert_eq!(shared, console.path("shared"));
+	assert!(!is_running(&name));
+}
+
+/// The sandbox's own user manager, a pause and a stop work in every view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap and a delegated cgroup: MOONSHINE_TEST_SANDBOX=1"]
+async fn every_view_has_a_user_manager_and_can_be_paused_and_stopped() {
+	require_sandbox();
+	let script = "trap 'echo saved > ~/saved; exit 0' TERM
+		busctl --user list > ~/bus && systemctl --user show -P Version > ~/manager
+		bwrap --unshare-user --unshare-pid --dev-bind / / true && echo > ~/nested
+		while :; do echo >> ~/progress; sleep 0.02; done";
+	for (short, layered) in KINDS {
+		let console = Console::new();
+		let spec = console.spec(short, layered, script);
+		let name = spec.registry_name.clone();
+		let _application = SandboxedApplication::spawn(spec).await.unwrap();
+		let progress = console.path("home/progress");
+		let length = || std::fs::metadata(&progress).map_or(0, |file| file.len());
+		let moves = || async {
+			let before = length();
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			length() > before
+		};
+		for _ in 0..100 {
+			if length() > 0 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		let kind = format!("short: {short}, layered: {layered}");
+		assert!(moves().await, "{kind}");
+		assert_ne!(
+			std::fs::read_to_string(console.path("home/manager")).unwrap_or_default(),
+			"",
+			"no user manager ({kind}): is this service delegated?"
+		);
+		assert!(
+			console.path("home/nested").exists(),
+			"no sandbox in the sandbox ({kind})"
+		);
+		pause(&name).unwrap();
+		assert!(!moves().await, "{kind}");
+		resume(&name).unwrap();
+		assert!(moves().await, "{kind}");
+		pause(&name).unwrap();
+		let started = std::time::Instant::now();
+		stop_named(&name).await.unwrap();
+		assert!(started.elapsed() < Duration::from_secs(3), "it was killed ({kind})");
+		assert!(console.path("home/saved").exists(), "{kind}");
+	}
+}
+
+/// The device helper enters every sandbox, also with the extra namespace of a layer, and reaches the
+/// namespace that a game's own sandbox made before. The device task adds only nodes that this user may
+/// open, so the user must be in the `pyroshine` group, as the service is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap and creates uhid devices: MOONSHINE_TEST_SANDBOX=1"]
+async fn every_view_gets_the_pads_of_its_session() {
+	require_sandbox();
+	let script = "watch='while :; do
+			for node in /dev/hidraw* /dev/input/*; do [ -c $node ] && echo $node; done > $0.new
+			mv $0.new $0; sleep 0.05; done'
+		sh -c \"$watch\" ~/outer & exec bwrap --unshare-user --dev-bind / / sh -c \"$watch\" ~/inner";
+	for (short, layered) in KINDS {
+		let console = Console::new();
+		let spec = console.spec(short, layered, script);
+		let (name, device_name) = (spec.registry_name.clone(), spec.device_name.clone());
+		let _application = SandboxedApplication::spawn(spec).await.unwrap();
+		// Whether both namespaces get to show, or not show, all of `nodes`.
+		let shows = |nodes: Vec<String>, expected: bool| {
+			let lists = ["home/outer", "home/inner"].map(|file| console.path(file));
+			async move {
+				for _ in 0..100 {
+					let done = lists.iter().all(|list| {
+						std::fs::read_to_string(list).is_ok_and(|text| {
+							nodes
+								.iter()
+								.all(|node| text.lines().any(|line| line == node) == expected)
+						})
+					});
+					if done {
+						return true;
+					}
+					tokio::time::sleep(Duration::from_millis(100)).await;
+				}
+				false
+			}
+		};
+		let kind = format!("short: {short}, layered: {layered}");
+		assert!(shows(Vec::new(), true).await, "{kind}");
+		let (pad, nodes) = tokio::task::spawn_blocking(move || {
+			let pad = TestGamepad::new(&device_name, 0, false).unwrap();
+			let mut nodes = pad.nodes();
+			nodes.retain(|node| crate::sandbox::devices::is_ready(node));
+			(pad, nodes)
+		})
+		.await
+		.unwrap();
+		assert!(!nodes.is_empty(), "this user may open none of the pad's nodes");
+		assert!(shows(nodes.clone(), true).await, "no {nodes:?} ({kind})");
+		tokio::task::spawn_blocking(move || drop(pad)).await.unwrap();
+		assert!(shows(nodes.clone(), false).await, "{nodes:?} stays ({kind})");
+		stop_named(&name).await.unwrap();
+	}
+}
