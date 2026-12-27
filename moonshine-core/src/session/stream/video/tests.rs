@@ -850,7 +850,9 @@ async fn busy_udp_port_fails_stream_construction() {
 /// and must release the port for the next session.
 #[tokio::test]
 async fn failed_pipeline_construction_releases_the_started_packet_handler() {
-	use crate::session::stream::test_support::{construct_on_fixed_port, fixed_udp_port, udp_port_open_here};
+	use crate::session::stream::test_support::{
+		construct_on_fixed_port, fixed_udp_port, udp_port_can_be_taken, udp_port_open_here,
+	};
 	let port = fixed_udp_port();
 	let config = VideoStreamConfig {
 		port,
@@ -874,6 +876,7 @@ async fn failed_pipeline_construction_releases_the_started_packet_handler() {
 		})
 		.await
 		.unwrap_or_else(|e| panic!("cycle {cycle}: {e}"));
+		assert!(cycle > 0 || !udp_port_can_be_taken(port));
 		let keys = watch::channel(crate::session::keys::KeyLedger::default().publish(
 			crate::session::SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([1; 16]),

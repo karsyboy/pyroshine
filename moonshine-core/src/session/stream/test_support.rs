@@ -86,6 +86,37 @@ pub(crate) fn udp_port_open_here(port: u16) -> bool {
 			.any(|link| inodes.iter().any(|inode| link.as_os_str() == inode.as_str()))
 }
 
+/// Whether another program of this user can bind `port` beside the stream that has it, and so
+/// receive its datagrams.
+pub(crate) fn udp_port_can_be_taken(port: u16) -> bool {
+	use socket2::{Domain, Socket, Type};
+	[
+		("0.0.0.0", Domain::IPV4),
+		("127.0.0.1", Domain::IPV4),
+		("::", Domain::IPV6),
+	]
+	.into_iter()
+	.any(|(address, domain)| {
+		let address: std::net::IpAddr = address.parse().unwrap();
+		Socket::new(domain, Type::DGRAM, None).is_ok_and(|socket| {
+			socket.set_reuse_address(true).unwrap();
+			// SAFETY: a valid option of an open socket.
+			let shared: libc::c_int = 1;
+			let set = unsafe {
+				libc::setsockopt(
+					socket.as_raw_fd(),
+					libc::SOL_SOCKET,
+					libc::SO_REUSEPORT,
+					(&raw const shared).cast(),
+					size_of_val(&shared) as libc::socklen_t,
+				)
+			};
+			assert_eq!(set, 0);
+			socket.bind(&std::net::SocketAddr::new(address, port).into()).is_ok()
+		})
+	})
+}
+
 /// Construct a stream on fixed `port`, retrying while only another process
 /// holds the port (see [`udp_port_open_here`]). A socket still open in this
 /// process is a leak and fails at once; a port held elsewhere for 5 s fails too.

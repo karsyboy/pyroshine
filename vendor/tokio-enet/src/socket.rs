@@ -21,7 +21,8 @@ impl EnetSocket {
         let socket =
             socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
         socket.set_nonblocking(true)?;
-        socket.set_reuse_address(true)?;
+        // Without SO_REUSEADDR: for UDP it would let another program of this user bind the same
+        // port too, and receive the datagrams instead. A closed UDP port is free at once.
         socket.set_recv_buffer_size(RECEIVE_BUFFER_SIZE)?;
         socket.set_send_buffer_size(SEND_BUFFER_SIZE)?;
         if addr.is_ipv4() {

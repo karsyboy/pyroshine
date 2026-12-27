@@ -1,0 +1,41 @@
+diff --color -ruN a/src/socket.rs b/src/socket.rs
+--- a/src/socket.rs	2026-12-27 02:26:15.962626864 -0500
++++ b/src/socket.rs	2026-12-27 02:26:15.979972768 -0500
+@@ -21,7 +21,8 @@
+         let socket =
+             socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+         socket.set_nonblocking(true)?;
+-        socket.set_reuse_address(true)?;
++        // Without SO_REUSEADDR: for UDP it would let another program of this user bind the same
++        // port too, and receive the datagrams instead. A closed UDP port is free at once.
+         socket.set_recv_buffer_size(RECEIVE_BUFFER_SIZE)?;
+         socket.set_send_buffer_size(SEND_BUFFER_SIZE)?;
+         if addr.is_ipv4() {
+diff --color -ruN a/tests/connection.rs b/tests/connection.rs
+--- a/tests/connection.rs	2026-12-27 02:26:15.962708154 -0500
++++ b/tests/connection.rs	2026-12-27 02:26:15.980238487 -0500
+@@ -345,3 +345,24 @@
+         None
+     );
+ }
++
++/// Another program must not be able to join the port, also not with SO_REUSEADDR, and the port must
++/// be free for the next host as soon as this one is gone.
++#[tokio::test]
++async fn a_port_belongs_to_one_host_and_is_free_after_it() {
++    let host = |address| {
++        Host::new(HostConfig {
++            address: Some(address),
++            ..Default::default()
++        })
++    };
++    let first = host("127.0.0.1:0".parse().unwrap()).unwrap();
++    let address = first.local_addr().unwrap();
++    assert!(host(address).is_err());
++    let other = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
++    other.set_reuse_address(true).unwrap();
++    assert!(other.bind(&address.into()).is_err());
++
++    drop(first);
++    host(address).unwrap();
++}

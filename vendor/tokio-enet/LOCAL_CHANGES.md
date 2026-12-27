@@ -48,6 +48,12 @@ nothing for 500 ms, but counts unacknowledged packets too, so a client that gets
 for an acknowledgement put off the next ping. `Peer::take_measured_round_trip` gives the
 measurements themselves; the mean starts at 500 ms and needs dozens of them to be right.
 
+## One host for a port
+
+The published crate binds with `SO_REUSEADDR`, which for UDP lets any other program of the same user
+that sets it too bind the port and receive the clients' datagrams, also a streamed application. Bind
+without it. The option is of no use here: a closed UDP port can be bound again at once.
+
 ## Validation
 
 Run `scripts/vendor-tokio-enet.sh --check` and

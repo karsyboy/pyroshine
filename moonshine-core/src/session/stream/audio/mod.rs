@@ -749,7 +749,9 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn hundred_real_audio_sessions_release_a_fixed_port() {
 		let pulse_dir = tempfile::tempdir().unwrap();
-		use crate::session::stream::test_support::{construct_on_fixed_port, fixed_udp_port, udp_port_open_here};
+		use crate::session::stream::test_support::{
+			construct_on_fixed_port, fixed_udp_port, udp_port_can_be_taken, udp_port_open_here,
+		};
 		let port = fixed_udp_port();
 		let mut ledger = crate::session::keys::KeyLedger::default();
 		for cycle in 0..100u32 {
@@ -769,6 +771,7 @@ mod tests {
 			})
 			.await
 			.unwrap_or_else(|e| panic!("cycle {cycle}: {e}"));
+			assert!(cycle > 0 || !udp_port_can_be_taken(port));
 			let (channels, mask) = [
 				(AudioChannels::Stereo, 0x3),
 				(AudioChannels::Surround51, 0x3f),

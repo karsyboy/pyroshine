@@ -345,3 +345,24 @@ async fn unsequenced_traffic_does_not_hold_back_pings() {
         None
     );
 }
+
+/// Another program must not be able to join the port, also not with SO_REUSEADDR, and the port must
+/// be free for the next host as soon as this one is gone.
+#[tokio::test]
+async fn a_port_belongs_to_one_host_and_is_free_after_it() {
+    let host = |address| {
+        Host::new(HostConfig {
+            address: Some(address),
+            ..Default::default()
+        })
+    };
+    let first = host("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = first.local_addr().unwrap();
+    assert!(host(address).is_err());
+    let other = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    other.set_reuse_address(true).unwrap();
+    assert!(other.bind(&address.into()).is_err());
+
+    drop(first);
+    host(address).unwrap();
+}
