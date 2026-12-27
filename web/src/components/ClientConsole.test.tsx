@@ -31,7 +31,7 @@ describe("a device's console", () => {
 
   it("says whose sign-in and saves games use", () => {
     expect(consoleHelp(null, consoles)).toContain("this PC's own sign-in");
-    expect(consoleHelp("sam", consoles)).toContain("sign-in and saves of Sam");
+    expect(consoleHelp("sam", consoles)).toContain("lists and plays the Steam games of Sam");
   });
 
   it("offers this PC and every console to switch between", () => {
@@ -54,7 +54,13 @@ describe("a device's console", () => {
   it("says when a limited device is offered nothing", () => {
     expect(render({ console_only: true })).toContain("offered nothing now");
     expect(render({ console_only: true }, [])).toContain("offered nothing now");
+    expect(render({ console_only: true, console_choices: ["gone"] })).toContain("offered nothing now");
     expect(render({ console_only: true, console_choices: ["sam"] })).not.toContain("offered nothing now");
+  });
+
+  it("warns that a limited device can still open this PC's own Steam", () => {
+    expect(render({ console_only: true, console_choices: ["@host", "sam"] })).toContain("own Steam.</p>");
+    expect(render({ console_only: true, console_choices: ["sam"] })).not.toContain("own Steam.</p>");
   });
 
   it("can drop a console that this PC does not have", () => {
