@@ -488,20 +488,7 @@ async fn session(
 	};
 
 	tracing::info!(target: "pyroshine::audit", %peer, ?request, "A browser starts a stream");
-	let started = match negotiate(&management, &request, peer.ip()) {
-		Ok(start) => {
-			let (endpoint, link) = BrowserEndpoint::new();
-			let audio = start.audio.clone();
-			let config = &management.running_config.stream.video;
-			management
-				.sessions
-				.stream_to_browser(start, endpoint)
-				.await
-				.map(|video| (stream_params(&video, &audio, parity_percent(config, &video)), link))
-		},
-		Err(reason) => Err(reason),
-	};
-	let (params, link) = match started {
+	let (params, link) = match start(&management, &request, peer.ip()).await {
 		Ok(started) => started,
 		Err(reason) => {
 			tracing::warn!("The browser stream from {peer} failed to start: {reason}");
@@ -520,6 +507,23 @@ async fn session(
 
 	run(connection, send, recv, link, params, &webtransport, &management).await;
 	tracing::info!("The browser stream from {peer} ended.");
+}
+
+/// Start the application, or take over the running session, for the browser.
+async fn start(
+	management: &Management,
+	request: &StreamRequest,
+	peer: IpAddr,
+) -> Result<(StreamParams, BrowserLink), String> {
+	// As for `/launch`: whoever has the gate keeps new sessions out, such as for the deletion of
+	// a console that the application runs in.
+	let _authorization = management.clients.authorization_gate.read().await;
+	let start = negotiate(management, request, peer)?;
+	let (endpoint, link) = BrowserEndpoint::new();
+	let audio = start.audio.clone();
+	let config = &management.running_config.stream.video;
+	let video = management.sessions.stream_to_browser(start, endpoint).await?;
+	Ok((stream_params(&video, &audio, parity_percent(config, &video)), link))
 }
 
 /// Prepare the browser's ordered decoder offers and stream parameters. The session manager
@@ -1897,6 +1901,32 @@ mod tests {
 			}
 		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	/// While a console is deleted, nothing starts in it, in the browser either.
+	#[tokio::test]
+	async fn a_browser_start_waits_for_the_authorization_gate() {
+		let directory = tempfile::tempdir().unwrap();
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let management = management(directory.path(), Default::default(), &shutdown);
+		let request = StreamRequest {
+			application_id: Some(1),
+			width: 1920,
+			height: 1080,
+			fps: 60,
+			bitrate_kbps: 20_000,
+			codecs: vec![BrowserCodec::H264],
+			codecs_10bit: Vec::new(),
+			hdr: false,
+			yuv444: false,
+			audio_channels: 2,
+		};
+		let gate = management.clients.authorization_gate.clone().write_owned().await;
+		let mut started = std::pin::pin!(start(&management, &request, "127.0.0.1".parse().unwrap()));
+		let early = tokio::time::timeout(Duration::from_millis(50), &mut started).await;
+		assert!(early.is_err(), "it did not wait");
+		drop(gate);
+		assert_eq!(started.await.err().unwrap(), "The application is not in the library.");
 	}
 
 	#[tokio::test]
