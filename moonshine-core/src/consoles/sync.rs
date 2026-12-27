@@ -24,7 +24,7 @@ use super::steam_files;
 use crate::app_scanner::watch::{Filter, WatchTarget, fingerprint};
 use crate::sandbox::layers::LayerMount;
 use crate::sandbox::view::OwnFolder;
-use crate::untrusted::{Folder, read_text};
+use crate::untrusted::{Folder, is_inside, read_text};
 
 /// Counts up when a sync does something else than before, so that it runs once more.
 const RECORD_VERSION: u32 = 2;
@@ -392,7 +392,19 @@ impl ConsoleFolders {
 	}
 
 	fn read_changes(&self) -> AllChanges {
-		self.read(&self.layers.join(CHANGES))
+		let mut changes: AllChanges = self.read(&self.layers.join(CHANGES));
+		for files in changes.values_mut() {
+			files.retain(|path, _| is_inside(Path::new(path)));
+		}
+		changes
+	}
+
+	fn read_record(&self) -> Record {
+		let mut record: Record = self.read(&self.record);
+		for folders in record.folders.values_mut() {
+			folders.retain(|folder, _| is_inside(Path::new(folder)));
+		}
+		record
 	}
 
 	fn write_changes(&self, changes: &AllChanges) -> Result<(), SyncError> {
@@ -484,7 +496,7 @@ impl ConsoleFolders {
 	/// these say. For a shared game that it has as it was given, or had, its own files are only what
 	/// was changed over the shared ones, a person's saves among them, and so they go.
 	pub fn games(&self) -> Games {
-		let record: Record = self.read(&self.record);
+		let record = self.read_record();
 		let steam = self.steam();
 		let mut games = Games::default();
 		// With what the record knows them by.
@@ -613,7 +625,7 @@ impl ConsoleFolders {
 	/// the last sync.
 	pub fn sync(&self, shared: Option<Vec<SharedLibrary>>, games: &SharedGames) -> Result<Synced, SyncError> {
 		self.check()?;
-		let record: Record = self.read(&self.record);
+		let record = self.read_record();
 		let shared = shared.unwrap_or_else(|| {
 			let known = record.library.iter();
 			known

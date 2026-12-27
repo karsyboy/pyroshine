@@ -1283,6 +1283,53 @@ mod hostile {
 		}
 	}
 
+	/// The same for the folders that a reset takes out of the console's library.
+	#[test]
+	fn a_reset_deletes_only_files_of_the_console() {
+		let pc = pc_with_games();
+		let before = outside(&pc);
+		let common = pc.own("common");
+		write(&common.join("Star Kitchen/save"), "Alex's");
+		symlink(pc.root.path(), common.join("link")).unwrap();
+		let root = pc.root.path().canonicalize().unwrap();
+		let up = "../".repeat(
+			common
+				.canonicalize()
+				.unwrap()
+				.strip_prefix(&root)
+				.unwrap()
+				.components()
+				.count(),
+		);
+		let deep = |end: &str| format!("{}{end}", "a/".repeat(1 << 20));
+		let mut record = format!("[folders.'{}']\n", pc.library.display());
+		for folder in [
+			"",
+			".",
+			"..",
+			"/",
+			"link/other",
+			"link",
+			&format!("{up}other"),
+			&deep("b"),
+			&deep("c"),
+		] {
+			record += &format!("'{folder}' = {{ app = 7, shared = true }}\n");
+		}
+		write(&pc.console.record, &record);
+		write(
+			&pc.own("appmanifest_78.acf"),
+			&manifest(78, &"a/".repeat(400_000), 1, 4),
+		);
+		let console = pc.console.clone();
+		let games = soon(move || console.games());
+		let mut removed = Removed::default();
+		files::empty(&pc.console.home, &games.home, &mut removed).unwrap();
+		removed.delete();
+		assert_eq!(outside(&pc), before);
+		assert!(common.join("Star Kitchen/save").exists() && !common.join("link").exists());
+	}
+
 	#[test]
 	fn a_manifest_that_is_no_file_does_not_stop_a_sync() {
 		let pc = pc_with_games();
