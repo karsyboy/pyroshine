@@ -67,6 +67,13 @@ impl Found {
 		(self.0.st_mtime as i64, self.0.st_mtime_nsec as i64)
 	}
 
+	/// When its content, name or permissions last changed, in seconds and nanoseconds. No program
+	/// can set this time.
+	#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
+	pub fn changed(&self) -> (i64, i64) {
+		(self.0.st_ctime as i64, self.0.st_ctime_nsec as i64)
+	}
+
 	pub fn links(&self) -> u64 {
 		#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
 		let links = self.0.st_nlink as u64;
@@ -183,6 +190,19 @@ impl Folder {
 			},
 			Err(error) => Some(Err(error.into())),
 		}))
+	}
+
+	/// Whether [`Found::changed`] is what it says for the files in it: on a file system of this PC
+	/// that is known to set that time, by this PC's clock, also for a file that is renamed.
+	pub fn dates_changes(&self) -> bool {
+		const EXT: u32 = 0xef53;
+		const BTRFS: u32 = 0x9123_683e;
+		const XFS: u32 = 0x5846_5342;
+		const F2FS: u32 = 0xf2f5_2010;
+		const TMPFS: u32 = 0x0102_1994;
+		// The number has 32 bits, whatever the type is.
+		#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
+		rustix::fs::fstatfs(&self.0).is_ok_and(|found| [EXT, BTRFS, XFS, F2FS, TMPFS].contains(&(found.f_type as u32)))
 	}
 
 	/// What `name` is. `None` when there is nothing.
@@ -443,6 +463,11 @@ pub(crate) fn read_text(path: &Path, limit: u64) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn only_known_file_systems_date_changes() {
+		assert!(!Folder::open(Path::new("/proc")).unwrap().dates_changes());
+	}
 	use std::os::unix::fs::{PermissionsExt, symlink};
 
 	fn name(name: &str) -> &OsStr {

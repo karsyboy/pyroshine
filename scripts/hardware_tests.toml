@@ -46,6 +46,18 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "consoles::sync_tests::an_update_during_a_session_keeps_what_it_did_not_change"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::a_long_file_outlasts_a_new_installation_of_the_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "consoles::sync_tests::a_game_installed_again_in_a_console_gives_its_space_back"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

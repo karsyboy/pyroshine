@@ -67,6 +67,8 @@ pub(super) struct App {
 	pub ready: bool,
 	/// Steam has begun to update it.
 	pub updating: bool,
+	/// Steam does nothing with its files, though it may know of an update or run the game.
+	pub settled: bool,
 }
 
 /// The apps in a library by their ID. `None` for a manifest that cannot be read, for example
@@ -282,9 +284,12 @@ fn app(id: u32, manifest: Manifest, has_tool_manifest: &dyn Fn(&Path) -> bool) -
 		size: manifest.size,
 		ready: is_ready(manifest.flags),
 		updating: manifest.flags & (UPDATE_RUNNING | UPDATE_STARTED) != 0,
+		settled: is_ready(manifest.flags) && manifest.flags & !SETTLED == 0,
 	})
 }
 
+/// Installed, an update that is required, queued or optional, and running.
+const SETTLED: u64 = 1 << 2 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 6;
 const UPDATE_RUNNING: u64 = 1 << 8;
 const UPDATE_STARTED: u64 = 1 << 10;
 
