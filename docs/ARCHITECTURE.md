@@ -257,7 +257,7 @@ without layers. For the others `consoles::ConsoleUpkeep` sets the fields.
 | --- | --- |
 | `profile_home` | This folder is mounted over the user's home path; `/tmp` and `/dev/shm` are fresh |
 | `view: View::Whole` | The whole disk, writable where the user may write (the default) |
-| `view: View::Short` | The system's files, read-only; `/sys`; the private runtime folder and the entries of `/run` for the system bus, name resolution and drivers; the profile's home; and the `extra` folders. Nothing else: not the user's home, other disks or Docker's socket. Needs `profile_home` |
+| `view: View::Short` | The system's files, read-only; `/sys`; the private runtime folder and the entries of `/run` for the system bus, name resolution and drivers; a `/run/lock` of its own; the profile's home; and the `extra` folders. Nothing else: not the user's home, other disks or Docker's socket. Needs `profile_home` |
 | `folders` | Folders of the application's own, shown at other paths |
 | `layers` | Shared folders with a folder of the application's own on top (`LayerMount`) |
 

@@ -698,6 +698,16 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 	}
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_short_view_has_its_own_folder_for_locks() {
+	require_sandbox();
+	let console = Console::new();
+	let script = "ls -A /run/lock; echo > /var/lock/own && ls /run/lock; stat -c %a /run/lock";
+	assert_eq!(console.run(true, false, script).await, "own\n1777\n");
+	assert!(!Path::new("/run/lock/own").exists());
+}
+
 /// Makes the shell seem to be a Steam client, and leaves it running.
 const STEAM: &str = "printf steam > /proc/self/comm; sleep 60; true";
 

@@ -79,7 +79,8 @@ const VAR: &[&str] = &[
 
 /// The entries of `/run` in the short view: name resolution, the system bus and what it stands for,
 /// and the graphics drivers and programs of NixOS. Not `/run/media` (other disks) and not the sockets
-/// of services that give access to the whole disk, such as Docker's.
+/// of services that give access to the whole disk, such as Docker's. Nor `/run/lock`, where everybody may
+/// leave files on some systems: the sandbox has one of its own.
 const RUN: &[&str] = &[
 	"NetworkManager",
 	"avahi-daemon",
@@ -87,7 +88,6 @@ const RUN: &[&str] = &[
 	"connman",
 	"current-system",
 	"dbus",
-	"lock",
 	"nscd",
 	"nvidia-persistenced",
 	"opengl-driver",

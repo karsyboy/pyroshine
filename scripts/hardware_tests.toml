@@ -130,6 +130,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "sandbox::launcher::view_tests::a_short_view_has_its_own_folder_for_locks"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::an_application_reaches_the_sockets_of_its_own_session_only"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

@@ -193,6 +193,9 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			None => push(&[&"--bind", entry, entry]),
 		}
 	}
+	if plan.short.is_some() {
+		push(&[&"--perms", &"1777", &"--dir", &"/run/lock"]);
+	}
 	// After `/run`, which can hold other disks.
 	if let Some(short) = &plan.short {
 		for folder in short
@@ -753,6 +756,7 @@ mod tests {
 				 --symlink /run/lock /var/lock --perms 1777 --tmpfs /var/tmp --bind /sys /sys",
 				1,
 			)
+			.replacen(" --dir /run/user", " --perms 1777 --dir /run/lock --dir /run/user", 1)
 			.replacen("--chdir", "--remount-ro / --chdir", 1);
 		assert_eq!(words(&plan), expected);
 	}
