@@ -601,6 +601,8 @@ mod enet {
 		foreground_tx: watch::Sender<Option<ForegroundApplication>>,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
+		mode_requests: watch::Receiver<crate::session::live_mode::NewestRequest>,
+		_rates: crate::session::stream::video::rate::RateReceiver,
 	}
 
 	impl Server {
@@ -686,7 +688,10 @@ mod enet {
 			let (cursor_tx, view) = watch::channel(None);
 			let input_handler =
 				InputHandler::new(input_tx, stop.clone(), Default::default(), None, Vec::new()).unwrap();
-			let (video_handle, probe) = VideoStreamHandle::for_test();
+			let (mut video_handle, probe) = VideoStreamHandle::for_test();
+			let (rate_control, rates) = crate::session::stream::video::rate::channel(AuthorizationGeneration::new(1));
+			video_handle.rate_control = rate_control;
+			let (mode_tx, mode_requests) = watch::channel(None);
 			let video_pauses = Arc::new(AtomicUsize::new(0));
 			let mut packet_rx = probe.packet_rx;
 			if video_alive {
@@ -736,7 +741,8 @@ mod enet {
 						foreground,
 						steam_game: None,
 					},
-					mode_requests: watch::channel(None).0,
+					mode_requests: Arc::new(mode_tx),
+					game_mode: true,
 					pause: Some(pause.clone()),
 				},
 				video_handle.clone(),
@@ -763,6 +769,8 @@ mod enet {
 				pause,
 				foreground_tx,
 				phase_lock,
+				mode_requests,
+				_rates: rates,
 			}
 		}
 
@@ -880,6 +888,95 @@ mod enet {
 		assert_eq!(server.presses(), 1);
 		assert!(!client.disconnected);
 		server.assert_alive("after the request of another");
+	}
+
+	#[tokio::test]
+	async fn foundation_live_commands_follow_only_the_started_opted_in_peer() {
+		use crate::session::live_mode::{DYNAMIC_PARAMETER, ModeChange, RESOLUTION_CHANGED, ResolutionNotice};
+		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+		let mut server = Server::start(60);
+		let packet = |words: &[u32]| {
+			let body: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+			plaintext_control(DYNAMIC_PARAMETER, &body)
+		};
+		let resize = packet(&[0, 1280, 720]);
+		let rate = packet(&[2, 8000]);
+		let mut standard = server.connect().await;
+		standard.send(&KEY, &start_b()).await;
+		standard.send(&KEY, &resize).await;
+		standard.send(&KEY, &rate).await;
+		assert!(server.mode_requests.borrow().is_none());
+		assert!(server.video.rate_control.status().is_none());
+		standard.disconnect().await;
+
+		let grant = server.authorization_tx.borrow().clone();
+		let mut options = grant.options().clone();
+		options.settings.profile = Some(ClientProfile {
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility: ClientCompatibility::Foundation,
+			..Default::default()
+		});
+		server.authorization_tx.send_replace(grant.with_options(options));
+		let mut mac = server.connect().await;
+		mac.sequence = standard.sequence;
+		mac.send(&KEY, &resize).await;
+		assert!(server.mode_requests.borrow().is_none(), "requires StartB");
+		mac.send(&KEY, &start_b()).await;
+
+		let mut other = server.connect().await;
+		other.send(&KEY, &resize).await;
+		assert!(
+			server.mode_requests.borrow().is_none(),
+			"the second peer cannot replace the owner"
+		);
+
+		mac.send(&KEY, &packet(&[0, 1024, 768])).await;
+		mac.send(&KEY, &packet(&[1, 90f32.to_bits()])).await;
+		mac.send(&KEY, &resize).await;
+		mac.send(&KEY, &packet(&[9, 203f32.to_bits()])).await;
+		mac.send(&KEY, &rate).await;
+		let Some((generation, ModeChange::Foundation(mode))) = server.mode_requests.borrow().clone() else {
+			panic!("missing Foundation mode");
+		};
+		assert_eq!(generation, AuthorizationGeneration::new(1));
+		assert_eq!(mode.size, Some((1280, 720)));
+		assert_eq!(mode.fps, Some(90));
+		assert_eq!(server.video.rate_control.status().unwrap().requested_bps, 8_000_000);
+		let (sent, waiting) = tokio::sync::oneshot::channel();
+		mode.notices
+			.send(ResolutionNotice {
+				size: (1280, 720),
+				sent: Some(sent),
+			})
+			.await
+			.unwrap();
+		mac.pump(Duration::from_millis(100)).await;
+		waiting.await.unwrap();
+		let confirmations: Vec<_> = mac
+			.feedback(&KEY)
+			.into_iter()
+			.filter(|packet| packet.starts_with(&RESOLUTION_CHANGED.to_le_bytes()))
+			.collect();
+		assert_eq!(confirmations, [[0x07, 0x55, 8, 0, 0, 5, 0, 0, 0xd0, 2, 0, 0]]);
+		assert!(
+			other
+				.feedback(&KEY)
+				.iter()
+				.all(|packet| !packet.starts_with(&RESOLUTION_CHANGED.to_le_bytes()))
+		);
+
+		mac.disconnect().await;
+		assert!(mode.notices.is_closed(), "the result cannot go to a replacement peer");
+		assert!(server.mode_requests.borrow().is_none(), "detach clears queued edits");
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut next = server.connect().await;
+		next.send(&NEW_KEY, &start_b()).await;
+		next.send(&NEW_KEY, &resize).await;
+		assert!(
+			server.mode_requests.borrow().is_none(),
+			"the next grant uses its own profile"
+		);
+		server.cancel().await;
 	}
 
 	/// The client pauses the game: it hears so, nothing it does reaches the

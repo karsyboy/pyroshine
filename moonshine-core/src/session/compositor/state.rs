@@ -127,6 +127,7 @@ pub(crate) struct MoonshineCompositor {
 	/// below it while a focused game is larger than the stream (see
 	/// `fit_output_to_game`), and returns to it afterwards.
 	pub(crate) base_output_scale: f64,
+	pub(super) configured_output_scale: f64,
 	/// Reported with readiness; `hdr()` says whether HDR can be switched on.
 	capabilities: CaptureCapabilities,
 
@@ -410,6 +411,7 @@ impl MoonshineCompositor {
 			cached_output_rect,
 			retained_fullscreen_subsurface: None,
 			base_output_scale: output.current_scale().fractional_scale(),
+			configured_output_scale: output.current_scale().fractional_scale(),
 			capabilities,
 
 			renderer: graphics.renderer,

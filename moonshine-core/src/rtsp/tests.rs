@@ -485,6 +485,32 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
+	async fn foundation_announce_refuses_an_unsupported_audio_codec_before_streaming() {
+		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut options = grant.options().clone();
+		options.settings.profile = Some(ClientProfile {
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility: ClientCompatibility::Foundation,
+			..Default::default()
+		});
+		let grant = grant.with_options(options);
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		server.encryption_policy = EncryptionPolicy::new(1, 1);
+		let (status, body) = announce(&server, &grant, sdp(&[("x-ml-audio.codec", "eac3")])).await;
+		assert_eq!(status, 400, "{body}");
+		assert!(body.contains("requested Foundation audio codec"));
+		assert_eq!(
+			announce(&server, &grant, sdp(&[("x-ml-audio.codec", "opus")])).await.0,
+			500
+		);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
 	async fn announce_validates_numeric_domains_before_the_session() {
 		let shutdown = ShutdownManager::new();
 		let manager = SessionManager::for_test(shutdown.clone());

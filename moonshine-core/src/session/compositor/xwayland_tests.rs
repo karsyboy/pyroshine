@@ -1007,7 +1007,7 @@ fn map_child(conn: &impl Connection, parent: u32) -> u32 {
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
 fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
-	let (stop, _handles, mut launched) = launch();
+	let (stop, handles, mut launched) = launch();
 	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
 	let root = conn.setup().roots[screen_num].root;
 	let size = |window| {
@@ -1027,9 +1027,8 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 	assert!(wait_until(|| size(windowed) == (640, 480)));
 	assert_eq!(size(big_picture), (WIDTH, HEIGHT));
 
-	let effective_hdr = tokio::runtime::Builder::new_current_thread()
-		.build()
-		.unwrap()
+	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	let effective_hdr = runtime
 		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
 			output_luminance: None,
 			auto_hdr_output: None,
@@ -1047,6 +1046,78 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 		size(big_picture)
 	);
 	assert_eq!(size(windowed), (640, 480));
+
+	use crate::session::authorization::StreamAuthorization;
+	use crate::session::display_scale::{ScaleError, ScalePeer};
+	use crate::session::ids::AuthorizationGeneration;
+	use crate::session::status::ClientPresence;
+	let generation = AuthorizationGeneration::new(1);
+	let grant = StreamAuthorization::new(generation, "127.0.0.1".parse().unwrap()).unwrap();
+	let (_auth, authorization) = tokio::sync::watch::channel(grant);
+	let (presence_tx, presence) = tokio::sync::watch::channel(ClientPresence {
+		generation,
+		attached: true,
+		..Default::default()
+	});
+	let scale = |percent| {
+		launched
+			.request_scale(
+				ScalePeer {
+					authorization: authorization.clone(),
+					presence: presence.clone(),
+					generation,
+				},
+				percent,
+			)
+			.unwrap()
+			.blocking_recv()
+			.unwrap()
+	};
+	let cursor = handles.cursor.as_ref().unwrap();
+	cursor.separate.send(true).unwrap();
+	let move_to = |x, y| {
+		handles
+			.input
+			.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
+				x,
+				y,
+				screen_width: 1920,
+				screen_height: 1080,
+			})
+			.unwrap();
+	};
+	let on_picture = |x: u16, y: u16| {
+		cursor
+			.view
+			.borrow()
+			.as_ref()
+			.is_some_and(|view| view.position.0.abs_diff(x) < 100 && view.position.1.abs_diff(y) < 100)
+	};
+	move_to(192, 108);
+	assert!(wait_until(|| on_picture(6554, 6554)));
+	move_to(960, 540);
+	assert!(wait_until(|| on_picture(32768, 32768)));
+
+	let applied = scale(Some(150)).unwrap();
+	assert_eq!(
+		(applied.previous, applied.current, applied.recommended),
+		(100, 150, 100)
+	);
+	assert!(wait_until(|| size(big_picture) == (1280, 720)));
+	assert_eq!(size(windowed), (640, 480));
+	// The rendered pointer stays at the center without a new client motion.
+	assert!(on_picture(32768, 32768));
+
+	// The client still sends positions in the stream's 1920x1080 space.
+	move_to(1125, 585);
+	assert!(wait_until(|| on_picture(38400, 35500)));
+
+	assert_eq!(scale(Some(151)), Err(ScaleError::Unsupported));
+	presence_tx.send_modify(|peer| peer.attached = false);
+	assert_eq!(scale(Some(200)), Err(ScaleError::NoStream));
+	assert_eq!(scale(None).unwrap().current, 150);
+	runtime.block_on(launched.reset_scale()).unwrap();
+	assert!(wait_until(|| size(big_picture) == (1920, 1080)));
 
 	drop(conn);
 	shut_down(stop);

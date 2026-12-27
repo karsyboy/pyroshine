@@ -1233,14 +1233,18 @@ async fn mode_requests_settle_and_are_spaced() {
 	let h = Harness::new();
 	let grant = h.active().await;
 	let (requests, newest) = watch::channel(None);
-	let follower = tokio::spawn(h.core.clone().follow_mode_requests(newest));
+	let requests = Arc::new(requests);
+	let follower = tokio::spawn(h.core.clone().follow_mode_requests(Arc::downgrade(&requests), newest));
 	let ask = |width| {
 		let request = ModeRequest {
 			width,
 			height: 720,
 			fps: 60,
 		};
-		requests.send_replace(Some((grant.generation(), request)));
+		requests.send_replace(Some((
+			grant.generation(),
+			crate::session::live_mode::ModeChange::Full(request),
+		)));
 	};
 	for width in [1000, 1100, 1200] {
 		ask(width);
@@ -1262,6 +1266,53 @@ async fn mode_requests_settle_and_are_spaced() {
 		.map(|plan| plan.video.width)
 		.collect();
 	assert_eq!(widths, [1200, 1300]);
+	drop(requests);
+	follower.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn foundation_resize_drops_departed_peers_and_preserves_a_refused_mode() {
+	use crate::session::live_mode::{FoundationMode, ModeChange};
+	let h = Harness::new();
+	let grant = h.active().await;
+	let original = h.core.get_session_context().await.unwrap();
+	let (requests, newest) = watch::channel(None);
+	let requests = Arc::new(requests);
+	let follower = tokio::spawn(h.core.clone().follow_mode_requests(Arc::downgrade(&requests), newest));
+	let (notices, mut peer) = tokio::sync::mpsc::channel(1);
+	let ask = |size, notices| {
+		requests.send_replace(Some((
+			grant.generation(),
+			ModeChange::Foundation(FoundationMode {
+				size: Some(size),
+				fps: None,
+				notices,
+			}),
+		)));
+	};
+	h.core.backend.mode_refused.store(true, Ordering::SeqCst);
+	ask((1280, 720), notices.clone());
+	h.entered(Op::ChangeMode, 1).await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert_eq!(
+		h.core.get_session_context().await.unwrap().resolution,
+		original.resolution
+	);
+	assert!(peer.try_recv().is_err(), "a refused change is not confirmed");
+
+	ask(original.resolution, notices.clone());
+	let repeated = peer.recv().await.unwrap();
+	assert_eq!(repeated.size, original.resolution);
+	assert_eq!(
+		h.calls(Op::ChangeMode),
+		1,
+		"an unchanged request does not replace the encoder"
+	);
+
+	ask((1280, 720), notices);
+	drop(peer);
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	assert_eq!(h.calls(Op::ChangeMode), 1, "the request cannot outlive its peer");
 	drop(requests);
 	follower.await.unwrap();
 }

@@ -3,7 +3,7 @@
 use crate::session::capture::frame::Hdr10Metadata;
 use crate::session::capture::phase_lock::{self, PhaseLockMessage};
 use crate::session::display_luminance::{self, DisplayLuminance};
-use crate::session::live_mode::ModeRequest;
+use crate::session::live_mode::{DYNAMIC_PARAMETER, DynamicParameter, ModeRequest};
 use crate::session::stream::video::adaptation::arrivals::{self, ArrivalReport};
 use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
@@ -48,6 +48,7 @@ pub(super) enum ControlMessageType {
 	LossReport = LossReport::MESSAGE_TYPE,
 	ArrivalReport = arrivals::MESSAGE_TYPE,
 	ModeRequest = ModeRequest::MESSAGE_TYPE,
+	DynamicParameter = DYNAMIC_PARAMETER,
 	LinkNotices = network::NOTICE_MESSAGE_TYPE,
 	/// Questions for the client's statistics overlay (see `overlay`).
 	CaptureClock = overlay::CAPTURE_CLOCK_REQUEST,
@@ -92,6 +93,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::LossReport as u16 => Ok(Self::LossReport),
 			x if x == Self::ArrivalReport as u16 => Ok(Self::ArrivalReport),
 			x if x == Self::ModeRequest as u16 => Ok(Self::ModeRequest),
+			x if x == Self::DynamicParameter as u16 => Ok(Self::DynamicParameter),
 			x if x == Self::LinkNotices as u16 => Ok(Self::LinkNotices),
 			x if x == Self::CaptureClock as u16 => Ok(Self::CaptureClock),
 			x if x == Self::ClockSync as u16 => Ok(Self::ClockSync),
@@ -153,6 +155,7 @@ pub(super) enum ControlMessage<'a> {
 	LossReport(Option<LossReport>),
 	ArrivalReport(Option<ArrivalReport>),
 	ModeRequest(Option<ModeRequest>),
+	DynamicParameter(Option<DynamicParameter>),
 	/// The client wants to hear when the bitrate follows the network, or not.
 	LinkNotices(Option<bool>),
 	/// Clock probes and report requests of the client's overlay, `None` when
@@ -287,6 +290,7 @@ impl<'a> ControlMessage<'a> {
 			},
 			ControlMessageType::LossReport => Ok(Self::LossReport(LossReport::decode(body))),
 			ControlMessageType::ModeRequest => Ok(Self::ModeRequest(ModeRequest::decode(body))),
+			ControlMessageType::DynamicParameter => Ok(Self::DynamicParameter(DynamicParameter::decode(body))),
 			ControlMessageType::ArrivalReport => Ok(Self::ArrivalReport(ArrivalReport::parse(body))),
 			ControlMessageType::LinkNotices => Ok(Self::LinkNotices(network::decode_request(body))),
 			ControlMessageType::CaptureClock => Ok(Self::ClockProbe(ClockProbe::decode_capture(body))),

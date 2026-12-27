@@ -188,11 +188,16 @@ impl VideoPipelineInner {
 			let _ = io.hdr_metadata.send(initial.clone());
 			initial
 		};
+		let live_resize = applied.as_ref().is_some_and(|activation| activation.gate.is_some());
 		self.activate_reconfigured_epoch(io, applied)?;
 		// Start the 60s attach window once the encoder is ready and the epoch
 		// is active, so slow encoder setup cannot consume the client's grace.
 		self.demand.reset_attach_grace();
-		ConventionalEpoch::start(self, io, encoder, converter, hdr_state)?.run()
+		let mut epoch = ConventionalEpoch::start(self, io, encoder, converter, hdr_state)?;
+		if live_resize {
+			epoch.request_key_frame();
+		}
+		epoch.run()
 	}
 }
 

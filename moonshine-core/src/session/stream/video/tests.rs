@@ -108,6 +108,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 				.unwrap();
 			let (ready, waiting) = tokio::sync::oneshot::channel();
 			tx.send(VideoPacketMessage::BeginEpoch {
+				preserve_pause: false,
 				generation: AuthorizationGeneration::new(1),
 				context: VideoStreamContext {
 					fps: 120,
@@ -581,6 +582,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		pause_tx.send_modify(|g| *g += 1);
 		tx.send(VideoPacketMessage::Pause(paused)).await.unwrap();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			generation: AuthorizationGeneration::new(1),
 			context: VideoStreamContext::default(),
 			ready,
@@ -664,6 +666,20 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		tx.send(VideoPacketMessage::Batch(old)).await.unwrap();
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: true,
+			generation: AuthorizationGeneration::new(1),
+			context: VideoStreamContext::default(),
+			ready,
+		})
+		.await
+		.unwrap();
+		waiting.await.unwrap();
+		let mut detached = shard_batch::ShardBuf::new(1, 64, 0);
+		detached.shard_mut(0).fill(0xdd);
+		tx.send(VideoPacketMessage::Batch(detached.into_batch())).await.unwrap();
+		let (ready, waiting) = tokio::sync::oneshot::channel();
+		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			generation: AuthorizationGeneration::new(1),
 			context: VideoStreamContext {
 				fps: 120,
@@ -1061,6 +1077,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	let (ready, activated) = tokio::sync::oneshot::channel();
 	tx.send(VideoPacketMessage::BeginEpoch {
+		preserve_pause: false,
 		context: VideoStreamContext::default(),
 		generation: next.generation(),
 		ready,
@@ -1139,6 +1156,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 
 	let (ready, activated) = tokio::sync::oneshot::channel();
 	tx.send(VideoPacketMessage::BeginEpoch {
+		preserve_pause: false,
 		generation: next.generation(),
 		context: VideoStreamContext::default(),
 		ready,
@@ -1211,6 +1229,7 @@ async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 	for (generation, jumbo) in [(1, false), (2, true)] {
 		let (ready, activated) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			generation: AuthorizationGeneration::new(generation),
 			context: VideoStreamContext::default(),
 			ready,
@@ -1340,6 +1359,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 	let activate = || async {
 		let (ready, activated) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			context: VideoStreamContext::default(),
 			generation: AuthorizationGeneration::new(1),
 			ready,

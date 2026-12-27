@@ -13,6 +13,7 @@ use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{ApplicationDisplay, CaptureCapabilities, CapturePacing, OutputMode};
 use crate::session::display_luminance::DisplayLuminance;
+use crate::session::display_scale::{DisplayScale, ScaleError, ScalePeer};
 use crate::session::manager::SessionShutdownReason;
 
 use super::config::CompositorConfig;
@@ -56,9 +57,17 @@ pub(crate) struct CompositorReady {
 /// How long the compositor may take from thread start to XWayland readiness.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(super) struct CompositorReconfigure {
-	pub(super) mode: OutputMode,
-	pub(super) applied: tokio::sync::oneshot::Sender<Result<bool, String>>,
+pub(super) enum CompositorReconfigure {
+	Mode {
+		mode: OutputMode,
+		applied: tokio::sync::oneshot::Sender<Result<bool, String>>,
+	},
+	Scale {
+		peer: ScalePeer,
+		percent: Option<u16>,
+		applied: tokio::sync::oneshot::Sender<Result<DisplayScale, ScaleError>>,
+	},
+	ResetScale(tokio::sync::oneshot::Sender<()>),
 }
 
 /// What the session sends the compositor thread while it runs.
@@ -275,7 +284,7 @@ impl LaunchedCompositor {
 		}
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
-			.send(CompositorReconfigure { mode, applied })
+			.send(CompositorReconfigure::Mode { mode, applied })
 			.map_err(|_| StreamError::OutputMode)?;
 		let hdr = waiting.await.map_err(|_| StreamError::OutputMode)?.map_err(|error| {
 			tracing::warn!(%error, "Compositor reconfiguration failed");
@@ -283,6 +292,26 @@ impl LaunchedCompositor {
 		})?;
 		self.mode = OutputMode { hdr, ..mode };
 		Ok(hdr)
+	}
+
+	pub(crate) fn request_scale(
+		&self,
+		peer: ScalePeer,
+		percent: Option<u16>,
+	) -> Result<tokio::sync::oneshot::Receiver<Result<DisplayScale, ScaleError>>, ScaleError> {
+		let (applied, waiting) = tokio::sync::oneshot::channel();
+		self.reconfigure_tx
+			.send(CompositorReconfigure::Scale { peer, percent, applied })
+			.map_err(|_| ScaleError::Stopped)?;
+		Ok(waiting)
+	}
+
+	pub(crate) async fn reset_scale(&self) -> Result<(), StreamError> {
+		let (applied, waiting) = tokio::sync::oneshot::channel();
+		self.reconfigure_tx
+			.send(CompositorReconfigure::ResetScale(applied))
+			.map_err(|_| StreamError::OutputMode)?;
+		waiting.await.map_err(|_| StreamError::OutputMode)
 	}
 }
 
@@ -345,9 +374,9 @@ mod reconfigure_tests {
 
 		let responder = std::thread::spawn(move || {
 			let mut applied = Vec::new();
-			while let Ok(request) = requests.recv() {
-				applied.push(request.mode);
-				let _ = request.applied.send(Ok(request.mode.hdr));
+			while let Ok(super::CompositorReconfigure::Mode { mode, applied: reply }) = requests.recv() {
+				applied.push(mode);
+				let _ = reply.send(Ok(mode.hdr));
 			}
 			applied
 		});

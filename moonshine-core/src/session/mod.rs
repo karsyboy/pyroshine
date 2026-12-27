@@ -11,6 +11,7 @@ pub(crate) mod capture;
 pub(crate) mod client_observation;
 pub mod compositor;
 pub(crate) mod display_luminance;
+pub(crate) mod display_scale;
 pub(crate) mod doctor;
 pub(crate) mod dynamic_hdr;
 pub mod error;

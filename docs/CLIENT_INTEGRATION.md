@@ -390,8 +390,51 @@ diagnostics and the snapshot stays fixed for that authorization.
 
 The profile is independent of the client offer and host capabilities.
 Standard compatibility uses ordinary format negotiation. Auto and Foundation
-accept explicit Game Mode dynamic HDR offers. No compatibility mode publishes
-Foundation markers.
+accept explicit Game Mode dynamic HDR offers. The macOS Enhanced Foundation
+profile can also enable the [limited Game Mode announcement](#experimental-macos-live-controls).
+
+### Experimental macOS live controls
+
+On the paired device, set **Client family** to **macOS Enhanced** and
+**Compatibility** to **Foundation** before launch or resume. An encrypted
+Game Mode control peer can use the live commands after `StartB`.
+
+| Opcode | Body (little-endian 32-bit words) |
+| --- | --- |
+| `0x5506` | `0, width, height` requests even dimensions from 256 to 8192, subject to encoder and stream limits. |
+| `0x5506` | `1, fps` requests a finite IEEE 754 float from 10 to 500. The host rounds to whole frames per second. |
+| `0x5506` | `2, kbps` requests 1–800,000 kbit/s, subject to the paired device's limit and encoder rate control. |
+| `0x5507` | `width, height` confirms the applied output size to the requesting peer. |
+
+The manager coalesces size and frame-rate changes. For a conventional stream,
+it prepares the replacement encoder, updates the compositor output and input
+mapping, and queues the reliable resolution confirmation before releasing the
+new encoder to send an IDR. An unsupported mode keeps the previous encoder
+configuration. A failure to apply the output ends the session through managed
+teardown. Other subtypes, including retired subtype 9, are ignored. Bitrate
+requests use the existing encoder path shared with [live bitrate](#live-bitrate).
+
+The paired HTTPS `/serverinfo` advertises `FsCapabilityVersion=1` for this
+profile when the offered catalog contains exactly one Game Mode entry named
+`Desktop` or `桌面`, and all offered entries use Game Mode. Use an isolated
+launcher or desktop application for that entry. Enhanced uses it for the
+**Connect** button. The paired app list marks that entry with `FsKind=desktop`.
+If a Desktop Mode session is active, Pyroshine suppresses
+the announcement. To use the experiment on an eligible host, select **Opus**
+in Enhanced and leave **Continuous Audio** off. Unsupported Foundation audio
+codecs fail negotiation with a hint to select Opus.
+
+After PLAY, the paired owner of a conventional Game Mode stream can read the
+isolated output's scale and choices with `GET /display-scale-options`.
+An attached control peer can apply a JSON `scale_percent` with
+`POST /display-scale`. Omit the target or
+use the virtual output ID or name returned by the host. Output scale changes
+the logical geometry and input mapping while preserving the stream pixel
+dimensions, frame rate and encoder. A game that needs a larger logical output
+can temporarily lower the effective scale. A resume restores the application's
+configured scale. Enhanced's `/displays` query reports an empty list of
+selectable monitors. VDD, events, and Foundation-specific audio codecs have
+their own capability contracts.
 
 ## Dynamic range and bit depth
 

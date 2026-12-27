@@ -2741,6 +2741,136 @@ async fn missing_box_art_is_not_found_and_a_malformed_request_is_bad() {
 	assert_eq!(asset(None).await.status(), 400);
 }
 
+#[tokio::test]
+async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry() {
+	use crate::app_scanner::Library;
+	use crate::session::application::{ApplicationConfig, SessionMode};
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile, ClientSettings};
+
+	let mut fixture = fixture(true, WebLimits::default());
+	let desktop = ApplicationConfig {
+		title: "Desktop".into(),
+		..Default::default()
+	};
+	let other_app = ApplicationConfig {
+		title: "Game".into(),
+		..Default::default()
+	};
+	fixture.server.library = Library::fixed(&[desktop.clone(), other_app.clone()]);
+	let mac = PairingClient::new("mac", "1234");
+	let standard = PairingClient::new("standard", "1234");
+	let state = fixture.client_manager.persistent_state();
+	for client in [&mac, &standard] {
+		state.pair(client.unique_id.clone(), client.fingerprint()).unwrap();
+	}
+	let settings = |compatibility| ClientSettings {
+		profile: Some(ClientProfile {
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility,
+			..Default::default()
+		}),
+		..Default::default()
+	};
+	state
+		.set_client_settings(&mac.fingerprint(), &settings(ClientCompatibility::Auto))
+		.unwrap();
+	let fingerprint = mac.fingerprint();
+
+	for (catalog, expected) in [
+		(vec![other_app.clone()], false),
+		(
+			vec![
+				desktop.clone(),
+				ApplicationConfig {
+					title: "桌面".into(),
+					..Default::default()
+				},
+			],
+			false,
+		),
+		(
+			vec![
+				desktop.clone(),
+				ApplicationConfig {
+					mode: SessionMode::Desktop,
+					..other_app.clone()
+				},
+			],
+			false,
+		),
+		(vec![desktop, other_app], true),
+	] {
+		fixture.server.library = Library::fixed(&catalog);
+		// Prefer the actual XML response and caching policy to just the catalog predicate.
+		let mut client = caller(REMOTE.parse().unwrap(), None, true);
+		client.fingerprint = Some(fingerprint.clone());
+		let response = fixture
+			.server
+			.serve_paired("/serverinfo", Default::default(), &client, FamilyHint::Unknown)
+			.await;
+		assert_eq!(response.headers().get(hyper::header::CACHE_CONTROL).is_some(), expected);
+		let body = body_text(response).await;
+		assert_eq!(body.contains("<FsCapabilityVersion>1</FsCapabilityVersion>"), expected);
+		assert!(!body.contains("VddCapabilityVersion") && !body.contains("FsFeatures"));
+	}
+	let address = serve_https(&fixture.server).await;
+	let mac_tls = tls_client_with_identity(Some(&mac));
+	let standard_tls = tls_client_with_identity(Some(&standard));
+	let (_, mac_info) = tls_request(address, &mac_tls, "/serverinfo").await;
+	assert!(mac_info.contains("<FsCapabilityVersion>1</FsCapabilityVersion>"));
+	let (_, mac_list) = tls_request(address, &mac_tls, "/applist").await;
+	assert_eq!(mac_list.matches("<FsKind>desktop</FsKind>").count(), 1);
+	let (_, standard_list) = tls_request(address, &standard_tls, "/applist").await;
+	assert!(!standard_list.contains("FsKind"));
+	let (_, standard_info) = tls_request(address, &standard_tls, "/serverinfo").await;
+	assert!(!standard_info.contains("FsCapabilityVersion"));
+	let (_, public_info) = http(&fixture.server, REMOTE, get("/serverinfo", "localhost")).await;
+	assert!(!public_info.contains("FsCapabilityVersion"));
+	let (_, no_output) = tls_request(address, &mac_tls, "/display-scale-options").await;
+	assert!(no_output.starts_with("HTTP/1.1 403"));
+	assert!(no_output.contains("permission_denied"));
+	let (_, topology) = tls_request(address, &mac_tls, "/displays").await;
+	assert!(topology.contains("\"displays\":[]"));
+	let (_, inaccessible) = tls_request(address, &standard_tls, "/display-scale-options").await;
+	assert!(inaccessible.starts_with("HTTP/1.1 404"));
+
+	let post = |body: &'static str| {
+		let mac_tls = &mac_tls;
+		async move {
+			let mut socket = connect_tls(address, mac_tls).await.unwrap();
+			let request = format!(
+				"POST /display-scale HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			);
+			socket.write_all(request.as_bytes()).await.unwrap();
+			let mut response = Vec::new();
+			socket.read_to_end(&mut response).await.unwrap();
+			String::from_utf8(response).unwrap()
+		}
+	};
+	assert!(
+		post(r#"{"scale_percent":150,"device_id":"foreign-display"}"#)
+			.await
+			.contains("display_not_found")
+	);
+	assert!(
+		post(r#"{"scale_percent":150,"scale_percent":100}"#)
+			.await
+			.contains("invalid_request")
+	);
+	assert!(post(r#"{"scale_percent":150}"#).await.contains("permission_denied"));
+	state
+		.set_client_settings(&fingerprint, &settings(ClientCompatibility::Standard))
+		.unwrap();
+	let (_, disabled) = tls_request(address, &mac_tls, "/serverinfo").await;
+	assert!(!disabled.contains("FsCapabilityVersion"));
+	fixture
+		.server
+		.shutdown
+		.trigger_shutdown(ShutdownReason::AppQuit)
+		.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
 	let Fixture {
@@ -2763,8 +2893,22 @@ async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
 	state.pair("A".into(), "cert-A".into()).unwrap();
 	state.pair("B".into(), "cert-B".into()).unwrap();
 	let info = body_text(server_info(FamilyHint::MacEnhanced).await).await;
+	state
+		.set_client_settings(
+			"cert-A",
+			&moonshine_management::dto::ClientSettings {
+				profile: Some(moonshine_management::dto::ClientProfile {
+					family: moonshine_management::dto::ClientFamilyPreference::MacEnhanced,
+					compatibility: moonshine_management::dto::ClientCompatibility::Foundation,
+					..Default::default()
+				}),
+				..Default::default()
+			},
+		)
+		.unwrap();
 	let repeated = body_text(server_info(FamilyHint::QtVPlus).await).await;
 	assert_eq!(info, repeated);
+	assert!(!repeated.contains("FsCapabilityVersion") && !repeated.contains("VddCapabilityVersion"));
 	assert!(info.contains("<PairStatus>1</PairStatus>"));
 	assert!(!info.contains("MacEnhanced"));
 	assert_eq!(clients.take_server_info("cert-B", peer.ip()), None);
@@ -2779,5 +2923,6 @@ async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
 	paired.https = false;
 	let public = body_text(server.server_info(&paired, FamilyHint::VoidLink).await).await;
 	assert!(public.contains("<PairStatus>0</PairStatus>"));
+	assert!(!public.contains("FsCapabilityVersion") && !public.contains("VddCapabilityVersion"));
 	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
 }

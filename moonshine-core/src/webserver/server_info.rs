@@ -53,6 +53,17 @@ impl Webserver {
 			"ServerCodecModeSupport",
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
 		);
+		let foundation = caller.fingerprint.as_deref().is_some_and(|client| {
+			paired
+				&& session
+					.as_ref()
+					.is_none_or(|session| session.application.mode.is_game())
+				&& self.foundation_enabled(client)
+		});
+		if foundation {
+			info.add("FsCapabilityVersion", 1);
+			info.add("FsPlatform", "linux");
+		}
 		if paired {
 			self.add_paired_fields(&mut info, caller).await;
 		}
@@ -76,7 +87,14 @@ impl Webserver {
 				"MOONSHINE_SERVER_FREE"
 			},
 		);
-		xml_document(format!("<root status_code=\"200\">{}</root>", info.0))
+		let mut response = xml_document(format!("<root status_code=\"200\">{}</root>", info.0));
+		if foundation {
+			response.headers_mut().insert(
+				hyper::header::CACHE_CONTROL,
+				hyper::header::HeaderValue::from_static("no-store"),
+			);
+		}
+		response
 	}
 
 	/// What only a paired client is told.

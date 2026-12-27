@@ -215,6 +215,23 @@ fn apply_reconfigurations(
 			let channel::Event::Msg(request) = event else {
 				return;
 			};
+			let (mode, applied) = match request {
+				CompositorReconfigure::Mode { mode, applied } => (mode, applied),
+				CompositorReconfigure::Scale { peer, percent, applied } => {
+					if !applied.is_closed() {
+						let result = peer
+							.apply(percent.is_some(), || state.remote_display_scale(percent))
+							.and_then(|result| result);
+						let _ = applied.send(result);
+					}
+					return;
+				},
+				CompositorReconfigure::ResetScale(applied) => {
+					state.reset_remote_display_scale();
+					let _ = applied.send(());
+					return;
+				},
+			};
 			let OutputMode {
 				width,
 				height,
@@ -223,7 +240,7 @@ fn apply_reconfigurations(
 				output_luminance,
 				auto_hdr_output,
 				capture_pacing,
-			} = request.mode;
+			} = mode;
 			// A pacing-only change (another client, or VRR toggled) keeps
 			// the output, its damage tracking and the clients' wl_output.
 			let result = if state.output_mode_matches(width, height, refresh_rate, hdr) {
@@ -245,7 +262,7 @@ fn apply_reconfigurations(
 				});
 			}
 			let effective_hdr = result.map(|()| state.hdr);
-			let _ = request.applied.send(effective_hdr);
+			let _ = applied.send(effective_hdr);
 		})
 		.map_err(|e| format!("Failed to insert compositor reconfiguration channel: {e}"))
 }

@@ -224,6 +224,13 @@ and the session is not stopping. A failed transition never leaves half-applied
 state: it starts a full teardown. Duplicate, premature or stale requests are
 rejected without touching the retained application or streams.
 
+The experimental [macOS live controls](CLIENT_INTEGRATION.md#experimental-macos-live-controls)
+hold the replacement conventional encoder until the Game Mode compositor has
+applied the output and the control worker has queued the resolution confirmation.
+Pointer coordinates use the compositor's updated output. A detach during the
+transition closes that peer's notification channel and leaves video delivery
+paused until reconnect. Encoder setup refusal preserves the old mode.
+
 The application's launch environment is created once, from the context that the session has when the application starts,
 including the catalog identity and authenticated client metadata. A browser's
 original HDR preference is kept separately from its selected initial format.

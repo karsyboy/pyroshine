@@ -189,14 +189,9 @@ impl MoonshineCompositor {
 			Some(size) => covering_scale((self.width, self.height), size).min(base),
 			None => base,
 		};
-		let current = self.output.current_scale().fractional_scale();
-		if (current - target).abs() < 1e-9 {
+		if !self.apply_output_scale(target) {
 			return;
 		}
-		self.output
-			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(target)), None);
-		self.refresh_output_rect();
-		self.redraw_output();
 		tracing::info!(
 			game = ?self.window_metadata.get(window).and_then(|m| m.size_above_output).map(|s| (s.w, s.h)),
 			stream = ?(self.width, self.height),
@@ -207,6 +202,61 @@ impl MoonshineCompositor {
 		// logical size; the focus decision in progress resizes `window`.
 		let others: Vec<_> = self.space.elements().filter(|w| *w != window).cloned().collect();
 		self.resize_to_output(&others);
+	}
+
+	fn apply_output_scale(&mut self, scale: f64) -> bool {
+		if (self.output.current_scale().fractional_scale() - scale).abs() < 1e-9 {
+			return false;
+		}
+		self.output
+			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(scale)), None);
+		self.refresh_output_rect();
+		self.redraw_output();
+		true
+	}
+
+	fn set_base_output_scale(&mut self, scale: f64) {
+		if self.base_output_scale == scale {
+			return;
+		}
+		let before = self.output.current_scale().fractional_scale();
+		let cursor = self.scene_to_output(self.cursor_position).to_physical(before);
+		self.base_output_scale = scale;
+		if self.focus.window.is_none() {
+			self.apply_output_scale(scale);
+		}
+		self.resize_windows_to_output();
+		let after = self.output.current_scale().fractional_scale();
+		self.cursor_position = self.pointer_scene_mapping().position(cursor.to_logical(after));
+		super::super::input::refresh_pointer_after_scale(self);
+	}
+
+	pub(in crate::session::compositor) fn reset_remote_display_scale(&mut self) {
+		self.set_base_output_scale(self.configured_output_scale);
+	}
+
+	pub(in crate::session::compositor) fn remote_display_scale(
+		&mut self,
+		percent: Option<u16>,
+	) -> Result<crate::session::display_scale::DisplayScale, crate::session::display_scale::ScaleError> {
+		use crate::session::display_scale::{DisplayScale, STEPS, ScaleError};
+
+		let previous = DisplayScale::percent(self.output.current_scale().fractional_scale());
+		let recommended = DisplayScale::percent(self.configured_output_scale);
+		if let Some(percent) = percent {
+			if percent == recommended {
+				self.reset_remote_display_scale();
+			} else if STEPS.contains(&percent) {
+				self.set_base_output_scale(f64::from(percent) / 100.0);
+			} else {
+				return Err(ScaleError::Unsupported);
+			}
+		}
+		Ok(DisplayScale {
+			previous,
+			current: DisplayScale::percent(self.output.current_scale().fractional_scale()),
+			recommended,
+		})
 	}
 
 	/// Re-apply the output size to existing windows after the output mode

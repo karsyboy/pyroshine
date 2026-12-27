@@ -73,7 +73,7 @@ pub use self::backend::{EncoderBackend, EncoderPreference, EncoderTable};
 pub(crate) use self::color::color_description_for;
 pub use self::convert::ConversionQueueMode;
 pub(crate) use self::dmabuf::KcmpProbe;
-pub(crate) use self::epoch::EpochActivation;
+pub(crate) use self::epoch::{EncoderGate, EpochActivation};
 pub(crate) use self::io::EncoderCommands;
 
 /// Longest wait for the compositor's render of a composited capture
@@ -241,6 +241,7 @@ impl VideoPipelineInner {
 				activations.push(EpochActivation {
 					generation: command.generation,
 					applied: command.applied,
+					gate: command.gate,
 				});
 			}
 			activations.extend(std::iter::from_fn(|| io.commands.reset.try_recv().ok()));
@@ -334,6 +335,7 @@ impl VideoPipelineInner {
 		EpochActivation {
 			generation: command.generation,
 			applied: command.applied,
+			gate: command.gate,
 		}
 	}
 

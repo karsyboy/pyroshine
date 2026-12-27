@@ -48,6 +48,7 @@ mod client_list;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
+mod foundation;
 mod listening;
 mod native_api;
 mod network_path;
@@ -250,6 +251,9 @@ impl Webserver {
 			},
 			(_, pake::START | pake::FINISH) if caller.https => self.pair_with_pake(request, &caller).await,
 			(_, clipboard::PATH) if caller.https => self.clipboard(request, params, &caller).await,
+			(_, foundation::DISPLAYS | foundation::SCALE | foundation::SCALE_OPTIONS) if caller.https => {
+				self.foundation_display(request, params, &caller).await
+			},
 			(_, power::SLEEP_OFFER | power::SLEEP) if caller.https => self.sleep_action(request, &caller).await,
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
 				self.serve_paired(path, params, &caller, agent()).await

@@ -184,6 +184,16 @@ pub(crate) fn recover(stored: &mut toml::Table, saved: toml::Table) -> bool {
 	stored.len() > before
 }
 
+/// The paired client profile shared by Foundation live control and discovery.
+pub(crate) fn mac_foundation(settings: &ClientSettings) -> bool {
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference};
+	settings.stream_profile.is_some_and(|profile| {
+		profile.family == ClientFamilyPreference::MacEnhanced
+			&& profile.effective_compatibility() == ClientCompatibility::Foundation
+	})
+}
+
+/// As much of `bitrate`, in bit/s, as the client may get.
 pub(crate) fn within_limit(settings: &ClientSettings, bitrate: usize) -> usize {
 	settings
 		.max_bitrate_kbps

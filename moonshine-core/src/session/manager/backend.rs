@@ -9,7 +9,7 @@ use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
-use crate::session::live_mode::NewestRequest;
+use crate::session::live_mode::ModeRequests;
 use crate::session::pause::GamePause;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
@@ -36,7 +36,7 @@ pub(crate) struct StartRequest {
 	pub mover: ClientMover,
 	pub launch: LaunchProgress,
 	/// Where the client's requests for another mode go.
-	pub mode_requests: watch::Sender<NewestRequest>,
+	pub mode_requests: ModeRequests,
 	/// `None` when the session launches no application.
 	pub pause: Option<Arc<GamePause>>,
 	pub stop: ShutdownManager<SessionShutdownReason>,
@@ -64,6 +64,7 @@ pub(crate) struct ResumePlan {
 /// Another size or frame rate for the client that is playing.
 #[derive(Clone, Debug)]
 pub(crate) struct ModePlan {
+	pub foundation: Option<crate::session::live_mode::FoundationMode>,
 	pub video: VideoStreamContext,
 	pub capture_pacing: CapturePacing,
 	pub generation: AuthorizationGeneration,

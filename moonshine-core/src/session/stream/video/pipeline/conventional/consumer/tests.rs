@@ -417,6 +417,7 @@ async fn dynamic_metadata_follows_packet_futures(dolby_vision: Option<DolbyVisio
 	auth.send_replace(authorization(resumed));
 	let (applied, waiting) = oneshot::channel();
 	tx.send(ConsumerMessage::ResetCounters(EpochActivation {
+		gate: None,
 		generation: resumed,
 		applied,
 	}))

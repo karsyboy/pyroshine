@@ -8,7 +8,7 @@ use crate::session::authorization::{ClientMover, StreamAuthorization};
 use crate::session::dynamic_hdr::AcceptedAnnounce;
 use crate::session::error::{SessionError, StreamError};
 use crate::session::lifecycle::StartLatch;
-use crate::session::live_mode::NewestRequest;
+use crate::session::live_mode::{ModeRequests, NewestRequest};
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
@@ -57,7 +57,10 @@ struct PreparedStart<B: SessionBackend> {
 	work: StartWork<B>,
 	streams: (VideoStreamContext, AudioStreamContext),
 	/// The other end of [`StartRequest::mode_requests`].
-	mode_requests: watch::Receiver<NewestRequest>,
+	mode_requests: (
+		std::sync::Weak<watch::Sender<NewestRequest>>,
+		watch::Receiver<NewestRequest>,
+	),
 }
 
 enum StartWork<B: SessionBackend> {
@@ -129,7 +132,9 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			capture_pacing = capture_pacing.as_str(),
 			"Selected capture pacing for PLAY"
 		);
-		let (mode_requests_tx, mode_requests) = watch::channel(None);
+		let (mode_requests_tx, mode_requests_rx) = watch::channel(None);
+		let mode_requests_tx: ModeRequests = std::sync::Arc::new(mode_requests_tx);
+		let mode_requests = (std::sync::Arc::downgrade(&mode_requests_tx), mode_requests_rx);
 		let live = self.live().expect("checked above");
 		let work = match live.state.take().expect("checked above") {
 			SessionState::Launched(launched) => StartWork::Start(
@@ -480,7 +485,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				live.record.streams = Some(streams);
 				if let Some(latches) = latches {
 					// Ends with the session's control stream.
-					tokio::spawn(self.clone().follow_mode_requests(mode_requests));
+					tokio::spawn(self.clone().follow_mode_requests(mode_requests.0, mode_requests.1));
 					live.record.start_latches = latches;
 				}
 				live.state = Some(state);

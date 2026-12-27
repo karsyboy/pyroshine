@@ -108,10 +108,13 @@ impl ConsumerOutputs {
 	/// Activate the next client epoch behind every batch of the previous one,
 	/// and acknowledge it to the session manager.
 	pub(super) async fn begin_epoch(&self, activation: EpochActivation) -> Result<(), &'static str> {
-		let EpochActivation { generation, applied } = activation;
+		let EpochActivation {
+			generation, applied, ..
+		} = activation;
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		let begin = VideoPacketMessage::BeginEpoch {
 			context: self.context.clone(),
+			preserve_pause: false,
 			generation,
 			ready,
 		};

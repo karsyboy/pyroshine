@@ -16,7 +16,7 @@ use crate::session::display_luminance::DisplayLuminance;
 use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
-use crate::session::live_mode::NewestRequest;
+use crate::session::live_mode::{DynamicParameter, FoundationMode, ModeChange, ModeRequests, ResolutionNotice};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::{GamePause, Paused};
 use crate::session::status::ClientPresence;
@@ -118,6 +118,8 @@ struct ControlLoop {
 	clipboard: Option<ClipboardSync>,
 	network: NetworkAdaptation,
 	mode_requests: watch::Sender<NewestRequest>,
+	game_mode: bool,
+	foundation: Option<FoundationControl>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -166,6 +168,21 @@ enum Wake {
 	Stop,
 }
 
+/// A notification channel lives exactly as long as the peer that sent StartB.
+struct FoundationControl {
+	tx: mpsc::Sender<ResolutionNotice>,
+	rx: mpsc::Receiver<ResolutionNotice>,
+}
+
+async fn resolution_notice(control: &mut Option<FoundationControl>) -> ResolutionNotice {
+	if let Some(control) = control
+		&& let Some(notice) = control.rx.recv().await
+	{
+		return notice;
+	}
+	std::future::pending().await
+}
+
 /// What the control stream starts and steers for its client.
 pub(super) struct ClientMedia {
 	pub video: VideoStreamHandle,
@@ -187,6 +204,7 @@ pub(super) async fn run_control_loop(
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	let ControlStreamContext {
+		game_mode,
 		keys_rx,
 		mut authorization_rx,
 		mover,
@@ -236,6 +254,8 @@ pub(super) async fn run_control_loop(
 		clipboard: media.clipboard,
 		network,
 		mode_requests,
+		game_mode,
+		foundation: None,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -455,6 +475,20 @@ impl ControlLoop {
 				}
 				Ok(Wake::Served)
 			},
+			notice = resolution_notice(&mut self.foundation) => {
+				let current = {
+					let grant = self.authorization_rx.borrow();
+					grant.generation() == self.peers.generation() && !grant.dismissed()
+				};
+				if current {
+					self.send_to_client(&notice.packet(), "resolution change");
+					self.host.flush().await?;
+				}
+				if let Some(sent) = notice.sent {
+					let _ = sent.send(());
+				}
+				Ok(Wake::Served)
+			},
 			Ok(()) = self.hdr_metadata_rx.changed(), if attached => {
 				self.send_hdr_state("metadata update").await;
 				Ok(Wake::Served)
@@ -551,6 +585,16 @@ impl ControlLoop {
 
 	/// Drop everything the client asked for or is still to be sent.
 	async fn forget_client(&mut self) -> Result<(), ControlEnded> {
+		if self.foundation.take().is_some() {
+			self.mode_requests.send_if_modified(|pending| {
+				if matches!(pending, Some((_, ModeChange::Foundation(_)))) {
+					*pending = None;
+					true
+				} else {
+					false
+				}
+			});
+		}
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		self.reports = ClientReports::default();
 		self.launch_curtain.begin(false, Instant::now());
@@ -942,6 +986,53 @@ impl ControlLoop {
 		}
 	}
 
+	fn enable_foundation_control(&mut self) {
+		let grant = self.authorization_rx.borrow();
+		let eligible = self.game_mode
+			&& grant.generation() == self.peers.generation()
+			&& crate::clients::settings::mac_foundation(&grant.options().settings);
+		if eligible && self.foundation.is_none() {
+			let (tx, rx) = mpsc::channel(1);
+			self.foundation = Some(FoundationControl { tx, rx });
+		}
+	}
+
+	fn change_foundation_parameter(&mut self, parameter: DynamicParameter) {
+		let Some(control) = &self.foundation else {
+			return;
+		};
+		let generation = self.peers.generation();
+		let grant = self.authorization_rx.borrow();
+		if grant.generation() != generation || grant.dismissed() {
+			return;
+		}
+		if let DynamicParameter::Bitrate(bitrate) = parameter {
+			let bitrate = crate::clients::settings::within_limit(&grant.options().settings, bitrate as usize);
+			if let Err(error) = self.video.rate_control.request_by_client(generation, bitrate as u32) {
+				tracing::debug!(%error, "Cannot stage the client's live bitrate");
+			}
+			return;
+		}
+		drop(grant);
+		self.send_phase_lock(PhaseLockUpdate::Release);
+		self.mode_requests.send_modify(|pending| {
+			let mut mode = match pending.take() {
+				Some((owner, ModeChange::Foundation(mode))) if owner == generation => mode,
+				_ => FoundationMode {
+					size: None,
+					fps: None,
+					notices: control.tx.clone(),
+				},
+			};
+			match parameter {
+				DynamicParameter::Resolution(width, height) => mode.size = Some((width, height)),
+				DynamicParameter::FrameRate(fps) => mode.fps = Some(fps),
+				DynamicParameter::Bitrate(_) => unreachable!("staged above"),
+			}
+			*pending = Some((generation, ModeChange::Foundation(mode)));
+		});
+	}
+
 	/// Authenticate and dispatch a packet; true when it started the streams.
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
 		let received = Instant::now();
@@ -994,6 +1085,7 @@ impl ControlLoop {
 				// when it replaced the previous peer without a detach.
 				self.send_phase_lock(PhaseLockUpdate::Release);
 				self.start_streams();
+				self.enable_foundation_control();
 				return true;
 			},
 			ControlMessage::Ping => {
@@ -1027,11 +1119,13 @@ impl ControlLoop {
 				// The lock belongs to the old rate; its next reports lock again.
 				self.send_phase_lock(PhaseLockUpdate::Release);
 				self.mode_requests
-					.send_replace(Some((self.peers.generation(), request)));
+					.send_replace(Some((self.peers.generation(), ModeChange::Full(request))));
 			},
 			ControlMessage::ModeRequest(None) => {
 				tracing::debug!("Ignoring an unusable mode request");
 			},
+			ControlMessage::DynamicParameter(Some(parameter)) => self.change_foundation_parameter(parameter),
+			ControlMessage::DynamicParameter(None) => {},
 			ControlMessage::ArrivalReport(Some(report)) => {
 				let generation = self.peers.generation();
 				self.network.follow(&report, generation, received);

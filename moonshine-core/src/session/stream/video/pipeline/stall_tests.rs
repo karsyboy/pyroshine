@@ -258,7 +258,13 @@ impl Stream {
 	pub(super) fn resume(&self) -> tokio::sync::oneshot::Receiver<Result<(), ()>> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		let generation = AuthorizationGeneration::new(1);
-		self.reset.send(EpochActivation { generation, applied }).unwrap();
+		self.reset
+			.send(EpochActivation {
+				gate: None,
+				generation,
+				applied,
+			})
+			.unwrap();
 		self.demand.wake();
 		waiting
 	}

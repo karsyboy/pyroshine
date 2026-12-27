@@ -138,6 +138,9 @@ impl SessionBackend for SystemSession {
 	}
 
 	async fn resume(&self, session: &mut ActiveSession, plan: ResumePlan) -> Result<(), StreamError> {
+		if let LiveCapture::Isolated(compositor) = &session.capture {
+			compositor.reset_scale().await?;
+		}
 		match plan.video {
 			Some(context) => {
 				session
@@ -663,6 +666,7 @@ impl LaunchedSession {
 		// Start control stream — receives both handles.
 		let input_trouble = control_stream.input_trouble();
 		let control_ctx = ControlStreamContext {
+			game_mode: context.application.mode.is_game(),
 			keys_rx: context.keys.clone_rx().expect("session keys not initialized"),
 			authorization_rx,
 			mover,
@@ -719,6 +723,13 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
+	pub(crate) fn isolated_output(&self) -> Option<&crate::session::compositor::LaunchedCompositor> {
+		match &self.capture {
+			LiveCapture::Isolated(compositor) => Some(compositor),
+			LiveCapture::Desktop(_) => None,
+		}
+	}
+
 	pub(crate) fn rate_control(&self) -> stream::video::rate::RateControl {
 		self.video_handle.rate_control.clone()
 	}
@@ -791,7 +802,29 @@ impl ActiveSession {
 			video,
 			capture_pacing,
 			generation,
+			foundation,
 		} = plan;
+		if let Some(foundation) = foundation {
+			let Some(encoder) = self.video_handle.prepare_mode(video.clone(), generation).await? else {
+				return Ok(false);
+			};
+			let hdr = self.capture.reconfigure(video.output_mode(capture_pacing)).await?;
+			if hdr != video.format.hdr {
+				return Err(StreamError::HdrMode);
+			}
+			if let Some(size) = foundation.size {
+				let (sent, waiting) = tokio::sync::oneshot::channel();
+				let notice = super::live_mode::ResolutionNotice { size, sent: Some(sent) };
+				if foundation.notices.send(notice).await.is_ok() {
+					// The peer may detach while the output changes. In that case
+					// the control loop drops the notice and delivery stays paused.
+					let _ = waiting.await;
+				}
+			}
+			encoder.activate().await?;
+			self.video_context = video;
+			return Ok(true);
+		}
 		if !self.video_handle.change_mode(video.clone(), generation).await? {
 			return Ok(false);
 		}

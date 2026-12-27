@@ -58,6 +58,7 @@ mod browser;
 mod choosing;
 mod client_view;
 mod desktop;
+mod display_scale;
 mod launch;
 mod live_mode;
 mod reconnect;

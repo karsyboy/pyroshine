@@ -20,7 +20,7 @@ use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
-use crate::session::live_mode::NewestRequest;
+use crate::session::live_mode::ModeRequests;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::GamePause;
 use crate::session::profile_choice::ProfileSelection;
@@ -85,6 +85,7 @@ impl Default for ControlStreamConfig {
 /// Context passed to the control stream from Session.
 #[derive(Clone)]
 pub(crate) struct ControlStreamContext {
+	pub game_mode: bool,
 	pub keys_rx: SessionKeysReceiver,
 	/// Authorized client and generation; peers are bound to it (see `peers`).
 	pub authorization_rx: AuthorizationReceiver,
@@ -95,7 +96,7 @@ pub(crate) struct ControlStreamContext {
 	pub presence: Arc<watch::Sender<ClientPresence>>,
 	pub launch: LaunchProgress,
 	/// Where the client's requests for another size or frame rate go.
-	pub mode_requests: watch::Sender<NewestRequest>,
+	pub mode_requests: ModeRequests,
 	/// Pauses the application, if the session launched one.
 	pub pause: Option<Arc<GamePause>>,
 }

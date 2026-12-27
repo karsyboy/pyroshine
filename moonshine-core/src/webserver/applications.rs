@@ -15,7 +15,9 @@ use super::responses::{bad_request, escape_xml, not_found_because};
 impl Webserver {
 	pub(super) async fn app_list(&self, client: &str) -> Response<Full<Bytes>> {
 		let list = self.client_list(client, Read::Now).await;
-		let response = app_list_xml(&list.catalog, self.hdr_supported);
+		let foundation = crate::clients::settings::mac_foundation(&self.client_manager.settings(client))
+			&& super::foundation::supports_catalog(&list.catalog);
+		let response = app_list_xml(&list.catalog, self.hdr_supported, foundation);
 		let mut response = Response::new(Full::new(Bytes::from(response)));
 		response
 			.headers_mut()
@@ -82,7 +84,7 @@ impl Webserver {
 
 /// The `/applist` document for `catalog`: Moonlight's fields for each offered
 /// entry. The list is only served to paired clients, like the titles themselves.
-fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bool) -> String {
+fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bool, foundation: bool) -> String {
 	let mut response = "<root status_code=\"200\">".to_string();
 	for entry in catalog.offered() {
 		response += "<App>";
@@ -94,6 +96,9 @@ fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bo
 		response += format!("<IsHdrSupported>{hdr_supported}</IsHdrSupported>").as_ref();
 		response += format!("<AppTitle>{}</AppTitle>", escape_xml(&entry.application.title)).as_ref();
 		response += format!("<ID>{}</ID>", entry.id).as_ref();
+		if foundation && super::foundation::is_isolated_desktop_title(&entry.application.title) {
+			response += "<FsKind>desktop</FsKind>";
+		}
 
 		response += "</App>";
 	}
@@ -150,7 +155,7 @@ mod app_list_tests {
 				entry("steam:620", 0, "Portal 2", steam("620"), EntryState::Hidden),
 			],
 		);
-		let xml = app_list_xml(&catalog, true);
+		let xml = app_list_xml(&catalog, true, false);
 		assert_eq!(
 			xml,
 			"<root status_code=\"200\">\
