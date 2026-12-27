@@ -2101,7 +2101,7 @@
         "applies_when": [],
         "caution": "Clients and firewalls expect the default ports unless reconfigured.",
         "heading": "Ports",
-        "help": "GameStream HTTP API and host-local revocation (TCP).",
+        "help": "GameStream HTTP API (TCP).",
         "kind": {
           "type": "port"
         },

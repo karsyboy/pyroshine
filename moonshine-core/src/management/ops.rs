@@ -204,11 +204,7 @@ impl Management {
 	/// ends any active session.
 	pub(crate) async fn op_revoke_client(&self, fingerprint: &str, actor: &str) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
-		match self
-			.clients
-			.revoke_and_stop_session(&self.sessions, None, Some(&fingerprint))
-			.await
-		{
+		match self.clients.revoke_and_stop_session(&self.sessions, &fingerprint).await {
 			Ok(()) => {
 				tracing::info!(actor, %fingerprint, "Client revoked through the management interface");
 				Ok(())
