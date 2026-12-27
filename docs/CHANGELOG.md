@@ -135,11 +135,14 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **The picture recovers one frame sooner after lost packets** (H.264, HEVC and AV1). When a device reported a lost picture, Pyroshine often sent one more picture that the device could not show before the one that repairs the stream. The very next picture now repairs it, also when nothing moves on the screen.
 - **Smoother VRR streams of games below the stream's frame rate** (Game Mode, clients that use VRR). While the mouse pointer moved, Pyroshine sent an extra picture just before nearly every frame of a game running at, for example, 100 FPS on a 120 FPS stream. The game's own frame then had to wait, and the stream carried twice as many pictures. The pointer now moves with the game's frames.
 - **Video packets carry their priority mark.** When a client asks for it, Pyroshine marks video packets so that Wi-Fi and routers can send them before downloads. Since packets are sent in groups, nearly all of them left without the mark; sound was not affected.
+- **Streaming works over any address of the PC.** When a PC had several addresses in one network, for example a fixed one and one from the router, or a cable and Wi-Fi, Pyroshine always answered from the first. Nightjar showed no picture when it was connected to another one. Video, sound and controls now come from the address that the device connected to.
+- **A session survives a moment without network.** When the PC lost its network for a second, Pyroshine ended the session and the game with it. Now the stream goes on, or can be resumed.
 
 ### Security
 
 - **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
 - **A game or program on this PC can no longer unpair your devices.** Any program could send `POST /unpair` to Pyroshine's HTTP port, which removed every Moonlight device at once and ended the stream. That request is gone. To remove a device, use **Clients → Revoke** in the web interface, or [the command for a terminal](SECURITY_ADMINISTRATION.md#revoke-a-client).
+- **A device that is not paired can no longer end your session.** One connection request that Pyroshine could not answer, sent by any device on the network, ended the running session and the game with it. Such requests are now ignored.
 
 ## [v0.26.0] - 2026-12-22
 
