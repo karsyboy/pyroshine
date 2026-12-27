@@ -30,6 +30,7 @@ mod host_commands;
 mod hostdev;
 mod init;
 mod launcher;
+pub mod layers;
 pub mod profiles;
 mod uinput_proxy;
 mod uinput_seat;
