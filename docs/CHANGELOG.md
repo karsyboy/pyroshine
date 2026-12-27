@@ -115,6 +115,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Session history shows every session after the clock was corrected.** When the PC's clock went back between sessions, **Show older sessions** left some out and repeated others.
 - **A session that ends is no longer shown as running** in a session history that was open meanwhile, also when the page lost its connection for a while. Until now it stayed so until you refreshed the page.
 - **Changing the release channel during an update check** no longer offers a prerelease to somebody who just chose stable releases, or the other way round.
+- **A Steam scanner with a console lists that console's games.** A scanner with `console` (before: `profile`) listed the games of the PC's own Steam, because the console's Steam names its library folder by the same path.
 
 ### Security
 

@@ -400,15 +400,19 @@ pub(crate) fn expand_path(path: &std::path::Path) -> Option<PathBuf> {
 /// home folder moves into the profile's folder: the sandbox mounts the profile over the home
 /// folder, so the launcher keeps its files there. A path outside the home folder stays.
 pub(crate) fn expand_path_for(path: &std::path::Path, profile: Option<&str>) -> Option<PathBuf> {
-	let expanded = expand_path(path)?;
+	path_for(expand_path(path)?, profile)
+}
+
+/// [`expand_path_for`] for a path that needs no expansion.
+pub(crate) fn path_for(path: PathBuf, profile: Option<&str>) -> Option<PathBuf> {
 	let Some(profile) = profile else {
-		return Some(expanded);
+		return Some(path);
 	};
 	let profile_home = crate::sandbox::profiles::profile_dir(profile)
 		.map_err(|e| tracing::warn!("{e}"))
 		.ok()?;
 	let home = dirs::home_dir()?;
-	Some(in_profile(expanded, &home, &profile_home))
+	Some(in_profile(path, &home, &profile_home))
 }
 
 /// `path` with the home folder replaced by `profile_home`. A path in the profiles folder (the
