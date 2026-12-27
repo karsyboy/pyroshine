@@ -3,6 +3,18 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Run `work`, which waits for the disk. On one of the few workers that also carry the control
+/// stream, another thread takes over the worker's other tasks first: a client's input must not
+/// wait for a disk that is busy with a game's download. The caller still waits, so the order of
+/// writes stays. Elsewhere it only runs.
+fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+	use tokio::runtime::{Handle, RuntimeFlavor};
+	match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+		Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+		_ => work(),
+	}
+}
+
 pub(crate) fn directory(path: &Path) -> &Path {
 	path.parent()
 		.filter(|parent| !parent.as_os_str().is_empty())
@@ -56,16 +68,18 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// [`replace`] with the replacement's permission bits set to `mode` (the
 /// staging file is private until then); `None` keeps it private.
 pub(crate) fn replace_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
-	let temporary = stage(path, bytes)?;
-	if let Some(mode) = mode {
-		use std::os::unix::fs::PermissionsExt;
-		temporary
-			.as_file()
-			.set_permissions(std::fs::Permissions::from_mode(mode))?;
-	}
-	checkpoint("rename")?;
-	temporary.persist(path).map_err(|e| e.error)?;
-	sync_parent(path)
+	off_worker(|| {
+		let temporary = stage(path, bytes)?;
+		if let Some(mode) = mode {
+			use std::os::unix::fs::PermissionsExt;
+			temporary
+				.as_file()
+				.set_permissions(std::fs::Permissions::from_mode(mode))?;
+		}
+		checkpoint("rename")?;
+		temporary.persist(path).map_err(|e| e.error)?;
+		sync_parent(path)
+	})
 }
 
 pub(crate) fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -93,7 +107,21 @@ pub(crate) fn fail_after(operation: &'static str, successful_calls: usize, errno
 	FAILURE.with(|failure| *failure.borrow_mut() = Some((operation, successful_calls, errno)));
 }
 #[cfg(test)]
+type BeforeNext = Option<(&'static str, Box<dyn FnOnce()>)>;
+#[cfg(test)]
+thread_local! {
+	static BEFORE: std::cell::RefCell<BeforeNext> = const { std::cell::RefCell::new(None) };
+}
+/// Run `then` before this thread's next `operation`.
+#[cfg(test)]
+fn before_next(operation: &'static str, then: impl FnOnce() + 'static) {
+	BEFORE.with(|before| *before.borrow_mut() = Some((operation, Box::new(then))));
+}
+#[cfg(test)]
 fn checkpoint(operation: &str) -> io::Result<()> {
+	if let Some((_, then)) = BEFORE.with(|before| before.borrow_mut().take_if(|(expected, _)| *expected == operation)) {
+		then();
+	}
 	FAILURE.with(|failure| {
 		let mut failure = failure.borrow_mut();
 		if failure.is_some_and(|(expected, _, _)| expected == operation) {
@@ -118,6 +146,25 @@ fn checkpoint(operation: &str) -> io::Result<()> {
 mod tests {
 	use super::*;
 	use std::os::unix::fs::PermissionsExt;
+
+	/// Input and everything else on the worker goes on while a write waits for the disk.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+	async fn a_write_does_not_hold_the_workers_other_tasks() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("state");
+		let (disk_done, disk) = std::sync::mpsc::channel();
+		let write = tokio::spawn(async move {
+			// Stands for a disk that answers only after the other task ran.
+			before_next("rename", move || {
+				disk.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+			});
+			replace(&path, b"state").unwrap();
+			std::fs::read(&path).unwrap()
+		});
+		let other = tokio::spawn(async move { disk_done.send(()) });
+		assert_eq!(write.await.unwrap(), b"state");
+		other.await.unwrap().unwrap();
+	}
 
 	#[test]
 	fn staged_file_is_private_and_old_file_survives_failed_replacement() {

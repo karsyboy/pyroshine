@@ -120,6 +120,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Mouse, keyboard and controller react faster when you play in the browser.** Pyroshine took in the browser's input only between two looks at another connection, up to two milliseconds apart. It now takes it in as it comes.
 - **Input works after a paused game is continued in the browser.** When a game was paused and you started it again on the **Play** page, it ran but ignored your mouse, keyboard and controller.
 - **Buttons and sticks of a controller change together.** When you pressed a button and moved a stick at the same moment, games got the button first, with the old position of the stick and triggers. They now get both in one report.
+- **Pairing a device, changing its permissions or signing in to the web interface is less likely to disturb a running stream.** On a busy disk, mouse, keyboard and controller could stop until such a change was written.
 
 ### Security
 
