@@ -180,12 +180,17 @@ else was left running.
 
 The games are read when a client asks for its list or launches (`app_scanner/console.rs`,
 `app_scanner/service/console.rs`): the manifests, shortcuts and art in the console's home folder,
-and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a
-few file attributes. A console's Steam knows its home folder by the path of the host's, so
-paths and links from its files are translated first (`ConsoleFolders::locate`). Of the libraries
-outside the home folder that Steam lists, a shared one is read from the console's layers, and
-another one only if the console sees it. Until Steam has downloaded a game's art in the console,
-the host's is used.
+and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a few
+file attributes. A console's Steam knows its home folder by the path of the host's, so paths and
+links from its files are translated first (`ConsoleFolders::locate`). Its Steam is where the Steam
+that starts there installs itself, which need not be the folder that the scanner reads on the host.
+So that folder and the usual ones (`STEAM_FOLDERS`) are all looked at (`ConsoleFolders::steams`). A
+Steam belongs to the scanner that reads its folder, and its games start with that scanner's command;
+one that no scanner reads belongs to the first scanner for its kind, native or Flatpak, else to the
+first one. If a scanner has several, art, shortcuts and play times come from the one with a list of
+libraries. Of the libraries outside the home folder that Steam lists, a shared one is read from the
+console's layers, and another one only if the console sees it. Until Steam has downloaded a game's
+art in the console, the host's is used.
 
 A program in a console can put links into its folders and write any path into a launcher's
 files. So a picture that they lead to is shown only if the file is in one of these places
@@ -259,10 +264,28 @@ in the shared library, in the console, and as `shared.toml` says the last sync g
 - A file that a game ships and also writes, such as a save or settings file in its own folder,
   follows Steam's own rule: an update replaces it only if the update changed it. While both have the same
   installation, the sync records for each file that the console has its own version of the size
-  and time of the shared one (`layers/changes.toml`). In the background it adds a digest of the content, for files up to 64 MiB.
-  If the shared file is still that one after an update, the console's version stays. Without a record the shared file wins. That is so for a file that a
-  player changed for the first time in a session during which the PC updated the game, and for
-  the files that the console's own Steam updated.
+  and time of the shared one (`layers/changes.toml`). If the shared file is still that one after an
+  update, the console's version stays. Without a record the shared file wins.
+- The first record of a file is made after the session in which the player changed it. If the PC
+  updated the game during that session, or is still updating it, the change times (`ctime`) of the
+  shared files tell which ones the update left alone: those from before the session started. No program can set
+  that time, and a file that Steam writes, replaces, moves or restores gets a new one.
+  `layers/played` has the start of the session and the games that Steam had not begun to update
+  then, because Steam writes new files to `steamapps/downloading/<app>` first, maybe long before,
+  and the identity (device and inode) of each one's folder.
+  The shared file wins on any doubt: such an update had begun, another folder is in the place of
+  the game's, the clock was set back or the PC restarted since, or the library is not on ext4, btrfs, XFS or F2FS.
+  Two things are not noticed: a clock that was set back and forward again within the session, and a folder
+  inside the game's that a person replaced by an older one with a rename.
+- Nothing is recorded while the console's own Steam has installed another build, or has begun to
+  change the game (an update, another language or branch): the files may be Steam's.
+- After a session the background adds a digest of the shared file's content to the record, for each 64 MiB of it. It
+  tells that a file is the same after the PC installed the game again or Steam checked its files. The
+  background also compares, before it syncs. A launch, a reset or a delete interrupts both,
+  and they go on after the last 64 MiB. A sync before a launch compares only files up to
+  64 MiB itself. A game that comes back to the console with a longer one to compare is not in the console
+  until that is done; if the console still had the game, the shared file wins. A shared file that
+  nobody may read counts as the same. After any other error a game with such a file waits for the next try.
 - One game's folder may be in another's. The record is of files, not of games, so taking back one
   game's files keeps the player's files of all games in the folder.
 - The versions that stay are kept with their record when a game leaves a console. If the console gets
