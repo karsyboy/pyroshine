@@ -232,6 +232,9 @@ export interface ClientPermissions {
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
 
+/// Stands for this PC's own account in a list of console ids.
+export const HOST_CONSOLE = "@host";
+
 /// How a client's streams differ from the settings; `null` is as they say.
 export interface ClientSettings {
   /** The most it gets of what it asks for. */
@@ -240,8 +243,12 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
-  /** The sandbox profile in which Steam runs for it. */
-  steam_profile: string | null;
+  /** The id of the console in which Steam runs for it; `null` is this PC's own Steam. */
+  console: string | null;
+  /** The consoles it may switch between from its list of games, by id or `HOST_CONSOLE`. */
+  console_choices: string[];
+  /** Its list holds only what runs in its console: nothing of this PC's own, no Desktop Mode. */
+  console_only: boolean;
 }
 
 export interface PairedClient {

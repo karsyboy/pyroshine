@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use moonshine_management::dto::{ClientPermissions, ClientSettings};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_CONSOLE};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
@@ -110,7 +110,7 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 
 /// Values in the state file that identify this host or its clients, with
 /// the placeholder a support report shows instead: the server ID, client IDs,
-/// operator-assigned client names and the clients' Steam profiles. Reads the
+/// operator-assigned client names and the ids of consoles. Reads the
 /// file without locking or rewriting it, so it is safe while the server runs.
 pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)> {
 	let Some(data) = std::fs::read_to_string(path)
@@ -141,18 +141,22 @@ pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)
 			.enumerate()
 			.map(|(index, label)| (label, format!("<client-name-{}>", index + 1))),
 	);
-	let mut profiles: Vec<_> = data
+	let mut consoles: Vec<_> = data
 		.client_settings
 		.values()
-		.filter_map(|stored| settings::read(Some(stored)).steam_profile)
+		.flat_map(|stored| {
+			let settings = settings::read(Some(stored));
+			settings.console.into_iter().chain(settings.console_choices)
+		})
+		.filter(|id| id != HOST_CONSOLE)
 		.collect();
-	profiles.sort();
-	profiles.dedup();
+	consoles.sort();
+	consoles.dedup();
 	values.extend(
-		profiles
+		consoles
 			.into_iter()
 			.enumerate()
-			.map(|(index, profile)| (profile, format!("<steam-profile-{}>", index + 1))),
+			.map(|(index, id)| (id, format!("<console-{}>", index + 1))),
 	);
 	values
 }
@@ -778,7 +782,7 @@ steam_profile = "alex"
 			state.client_settings("a").unwrap(),
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
-				steam_profile: Some("alex".into()),
+				console: Some("alex".into()),
 				..Default::default()
 			}
 		);

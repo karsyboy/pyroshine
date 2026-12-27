@@ -2476,7 +2476,7 @@ async fn a_client_can_have_a_steam_of_its_own() {
 		clients.persistent_state().add_paired_cert(client.into()).unwrap();
 	}
 	let settings = moonshine_management::dto::ClientSettings {
-		steam_profile: Some("alice".into()),
+		console: Some("alice".into()),
 		..Default::default()
 	};
 	clients.set_settings("a", &settings).unwrap();

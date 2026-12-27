@@ -310,10 +310,10 @@ export function profileHelp(name: string, others: PairedClient[]): string {
     return "Use only unaccented letters, digits, dashes, underscores and dots, without spaces or a dot at the start.";
   }
   const label = (client: PairedClient) => client.label ?? "another device";
-  const same = others.filter((client) => client.settings.steam_profile === name);
+  const same = others.filter((client) => client.settings.console === name);
   if (same.length > 0) return `The same Steam as on ${same.map(label).join(", ")}.`;
-  const similar = others.find((client) => client.settings.steam_profile?.toLowerCase() === name.toLowerCase());
-  if (similar) return `Not the same Steam as “${similar.settings.steam_profile}” on ${label(similar)}: capital letters count.`;
+  const similar = others.find((client) => client.settings.console?.toLowerCase() === name.toLowerCase());
+  if (similar) return `Not the same Steam as “${similar.settings.console}” on ${label(similar)}: capital letters count.`;
   return "A separate Steam with its own sign-in and downloads. Applies to the next game this device starts.";
 }
 
@@ -345,7 +345,7 @@ function ProfileSetting({
   return (
     <Autocomplete
       freeSolo
-      options={[...new Set(others.flatMap((client) => client.settings.steam_profile ?? []))].sort()}
+      options={[...new Set(others.flatMap((client) => client.settings.console ?? []))].sort()}
       value={value}
       inputValue={text}
       readOnly={busy}
@@ -447,10 +447,10 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
           />
         )}
         <ProfileSetting
-          value={settings.steam_profile}
+          value={settings.console}
           others={(daemon.clients?.clients ?? []).filter((other) => other.fingerprint !== client.fingerprint)}
           busy={busy}
-          onSave={(steam_profile) => void change({ steam_profile })}
+          onSave={(console) => void change({ console })}
         />
       </Box>
     </Box>
@@ -466,7 +466,8 @@ function ClientRow({ client }: { client: PairedClient }) {
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState<"permissions" | "settings" | null>(null);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const changed = Object.values(client.settings).filter((value) => value !== null).length;
+  const { console_choices, console_only, ...streams } = client.settings;
+  const changed = Object.values(streams).filter((value) => value !== null).length + (console_choices.length > 0 ? 1 : 0) + (console_only ? 1 : 0);
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
@@ -585,7 +586,7 @@ function ClientRow({ client }: { client: PairedClient }) {
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
         {streaming && " If it owns the running session, that ends too."}
-        {client.settings.steam_profile && ` The Steam profile “${client.settings.steam_profile}” with its games stays on this PC.`}
+        {client.settings.console && ` The Steam profile “${client.settings.console}” with its games stays on this PC.`}
       </ConfirmDialog>
     </Box>
   );

@@ -536,20 +536,35 @@ pub struct ClientSettings {
 	pub frame_limit: Option<ClientFrameLimit>,
 	pub night_mode: Option<bool>,
 	pub headphone_surround: Option<bool>,
-	/// The sandbox profile, a home folder of its own, in which Steam runs when the
-	/// client starts it or one of its games.
-	pub steam_profile: Option<String>,
+	/// The id of the console, a home folder of its own, in which Steam runs when the
+	/// client starts it or one of its games. `None` is the account that runs Pyroshine.
+	/// Read by its former name too, `steam_profile`.
+	#[serde(alias = "steam_profile")]
+	pub console: Option<String>,
+	/// The consoles, by id or [`HOST_CONSOLE`], that the client may switch between from its
+	/// application list. Empty: the list has no console entries.
+	pub console_choices: Vec<String>,
+	/// The client's application list holds only what runs in its console: none of the
+	/// applications of the account that runs Pyroshine, and no Desktop Mode. Without a
+	/// console it holds only the entries of [`Self::console_choices`].
+	pub console_only: bool,
 }
+
+/// Stands for the account that runs Pyroshine where a list of consoles needs it. No console
+/// can have this id.
+pub const HOST_CONSOLE: &str = "@host";
 
 impl ClientSettings {
 	/// The names of the fields.
-	pub const NAMES: [&str; 6] = [
+	pub const NAMES: [&str; 8] = [
 		"max_bitrate_kbps",
 		"adaptive_bitrate",
 		"frame_limit",
 		"night_mode",
 		"headphone_surround",
-		"steam_profile",
+		"console",
+		"console_choices",
+		"console_only",
 	];
 }
 

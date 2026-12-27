@@ -98,7 +98,7 @@ impl Webserver {
 		let own = application.profile.clone();
 		own.or_else(|| {
 			let client = client.filter(|_| application.mode.is_game() && runs_steam(&application.command))?;
-			self.client_manager.settings(client).steam_profile
+			self.client_manager.settings(client).console
 		})
 	}
 

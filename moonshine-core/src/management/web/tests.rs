@@ -429,7 +429,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 		.unwrap();
 	let settings = moonshine_management::dto::ClientSettings {
 		night_mode: Some(true),
-		steam_profile: Some("alice".into()),
+		console: Some("alice".into()),
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();

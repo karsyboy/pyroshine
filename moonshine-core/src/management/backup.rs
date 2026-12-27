@@ -342,10 +342,7 @@ mod tests {
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
 		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
 		assert_eq!(
-			profile("alice").unwrap().clients["ab"]
-				.settings
-				.steam_profile
-				.as_deref(),
+			profile("alice").unwrap().clients["ab"].settings.console.as_deref(),
 			Some("alice")
 		);
 		for name in ["", "..", "/etc", "a/../b", "a b", "é", &"a".repeat(65)] {
