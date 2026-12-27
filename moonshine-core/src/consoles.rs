@@ -89,7 +89,7 @@ pub(crate) enum ConsoleError {
 	Linked(PathBuf),
 	#[error("{} is a link, so this console cannot be copied.", .0.display())]
 	CopiedLink(PathBuf),
-	#[error("This console still has the files of its last use, and is emptied soon. Copy it after that.")]
+	#[error("This console still has the files of its last use. It can be copied once it has been emptied.")]
 	ToBeEmptied,
 	#[error("This console is being copied. Stop the copy first, or wait until it is done.")]
 	BeingCopied,

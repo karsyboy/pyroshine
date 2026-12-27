@@ -220,13 +220,16 @@ enum Wake {
 }
 
 impl ConsoleUpkeep {
+	/// To be called before anything works with the consoles: it completes copies that were interrupted.
 	pub fn open(state: &PersistentState, config: &Config) -> Self {
 		Self::with(state, config, dirs::home_dir())
 	}
 
 	fn with(state: &PersistentState, config: &Config, host_home: Option<PathBuf>) -> Self {
+		let consoles = Consoles::with(state, config, host_home.clone());
+		consoles.settle_copies();
 		Self(Arc::new(Inner {
-			consoles: Consoles::with(state, config, host_home.clone()),
+			consoles,
 			config: config.consoles.clone(),
 			host_home,
 			running: Mutex::default(),
@@ -1133,6 +1136,38 @@ mod tests {
 			let due = upkeep.0.consoles.to_empty().unwrap();
 			assert_eq!(due.len(), usize::from(launch_first));
 		}
+	}
+
+	/// The PC stopped after the record of a copy was written and before its home got its place. At the
+	/// next start the sync comes before the clean-up.
+	#[tokio::test]
+	async fn an_interrupted_copy_is_complete_before_the_upkeep_works() {
+		let (upkeep, _folder, root) = pc("[consoles.sam]\nname = 'Sam'\nshared_games = 'all'\n");
+		drop(upkeep);
+		let copied = root.join("profiles/.pyroshine-copied-sam");
+		std::fs::create_dir_all(copied.join(".config")).unwrap();
+		std::fs::write(copied.join(".config/save"), "gold: 7").unwrap();
+		let open = || {
+			let state = PersistentState::load(root.join("state.toml")).unwrap();
+			ConsoleUpkeep::with(&state, &Config::default(), Some(root.join("host")))
+		};
+		let clean = |upkeep: &ConsoleUpkeep| {
+			let left = upkeep.0.consoles.leftovers();
+			left.into_iter().for_each(super::super::Removed::delete);
+		};
+		let upkeep = open();
+		rest(&upkeep, &sessions(&upkeep)).await;
+		clean(&upkeep);
+		let home = root.join("profiles/sam");
+		assert_eq!(std::fs::read_to_string(home.join(".config/save")).unwrap(), "gold: 7");
+		assert!(home.join(".local/share/Steam/steamapps/appmanifest_10.acf").exists());
+		assert!(!copied.exists());
+
+		// Whatever took its place anyway: its files are not deleted.
+		std::fs::create_dir(&copied).unwrap();
+		std::fs::write(copied.join("save"), "gold: 8").unwrap();
+		clean(&open());
+		assert!(copied.join("save").exists() && home.join(".config/save").exists());
 	}
 
 	/// Whatever set the mark while a copy reads the console.

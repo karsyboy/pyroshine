@@ -525,7 +525,8 @@ is the opened one, by device and inode, and look again afterwards. Folders that 
 not what a link in their place leads to.
 
 The next start goes on after an interruption: with a record it does step 4, and without one it deletes
-the files of steps 1 and 2 (`settle_copies`). Only `profiles/` is asked, which no console sees.
+the files of steps 1 and 2 (`settle_copies`). That happens before anything else works with the consoles, as a sync
+would make a new home in that place; only the deleting is done in the background. Only `profiles/` is asked, which no console sees.
 
 ## Configuration
 

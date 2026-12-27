@@ -285,30 +285,40 @@ impl Consoles {
 		if self.turns.copy().is_some() {
 			return Vec::new();
 		}
-		let mut left = self.settle_copies();
-		left.extend([&self.homes, &self.files].map(|folder| Removed::called(UNFINISHED, folder)));
-		left
+		[&self.homes, &self.files]
+			.map(|folder| Removed::called(UNFINISHED, folder))
+			.into()
 	}
 
 	/// Make of each copy that was complete, but no console yet when Pyroshine was interrupted, a
-	/// console, or take it back.
-	fn settle_copies(&self) -> Vec<Removed> {
+	/// console, or take it back. For the start, before anything else works with the consoles: a sync or
+	/// a launch would make a new home in the place of the copied one. What is taken back is only renamed, for
+	/// [`Self::unfinished_copies`].
+	pub(super) fn settle_copies(&self) {
 		let entries = std::fs::read_dir(&self.homes).into_iter().flatten().flatten();
 		let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
 		let ids = names.filter_map(|name| Some(name.strip_prefix(COPIED_HOME)?.to_string()));
-		ids.filter(|id| validate_id(id).is_ok())
-			.filter_map(|id| {
-				let complete = matches!(self.state.console(&id), Ok(Some(_)));
-				if complete && std::fs::rename(self.copied_home(&id), self.home(&id)).is_ok() {
-					tracing::info!(console = id, "Completed the copy of a console");
-					return None;
-				}
-				tracing::info!(console = id, "Taking back the copy of a console that was interrupted");
-				let mut removed = Removed::default();
-				self.take_back(&id, &mut removed);
-				Some(removed)
-			})
-			.collect()
+		for id in ids.filter(|id| validate_id(id).is_ok()) {
+			let home = self.copied_home(&id);
+			let completed = match self.state.console(&id) {
+				Ok(None) => {
+					tracing::info!(console = id, "Taking back the copy of a console that was interrupted");
+					self.take_back(&id, &mut Removed::default());
+					continue;
+				},
+				Ok(Some(_)) => std::fs::rename(&home, self.home(&id)).map_err(|error| error.to_string()),
+				Err(error) => Err(error.to_string()),
+			};
+			match completed {
+				Ok(()) => tracing::info!(console = id, "Completed the copy of a console"),
+				// Its files are nowhere else.
+				Err(error) => tracing::error!(
+					console = id,
+					path = %home.display(),
+					"Cannot complete the copy of a console, whose home folder stays there: {error}"
+				),
+			}
+		}
 	}
 
 	/// The home of the new console `id` between its completion and its record. Only Pyroshine sees the

@@ -495,6 +495,7 @@ fn a_crash_leaves_a_whole_console_or_none() {
 					.unwrap_err();
 			}
 			let consoles = open(&pc.root);
+			consoles.settle_copies();
 			consoles.leftovers().into_iter().for_each(Removed::delete);
 			removed.delete();
 			let names: Vec<_> = consoles.list().unwrap().into_iter().map(|console| console.id).collect();
