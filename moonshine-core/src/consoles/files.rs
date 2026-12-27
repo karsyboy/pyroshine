@@ -6,7 +6,7 @@
 //! console's; what a crash leaves of them goes at the next start.
 
 use std::collections::{BTreeMap, HashSet};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::ConsoleError;
@@ -118,7 +118,12 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 		source,
 	};
 	std::fs::create_dir(path)
-		.and_then(|()| std::fs::set_permissions(path, std::fs::metadata(&old)?.permissions()))
+		.and_then(|()| {
+			// A program in the console may have locked its home. The next one needs it.
+			let mut permissions = std::fs::metadata(&old)?.permissions();
+			permissions.set_mode(permissions.mode() | 0o700);
+			std::fs::set_permissions(path, permissions)
+		})
 		.map_err(|error| not_kept(path.to_path_buf(), error))?;
 	let mut result = Ok(());
 	// What is in a folder comes after it.
@@ -202,7 +207,6 @@ pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::os::unix::fs::PermissionsExt;
 
 	thread_local! {
 		static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -273,6 +277,19 @@ mod tests {
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
 		// The temporary folder's own clean-up cannot delete it.
 		std::fs::set_permissions(home.join("tools/store"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	#[test]
+	fn a_home_that_its_console_locked_can_be_used_again() {
+		let folder = tempfile::tempdir().unwrap();
+		let home = folder.path().join("alex");
+		write(&home.join("save"));
+		std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
+		let mut removed = Removed::default();
+		empty(&home, &Fates::new(), &mut removed).unwrap();
+		removed.delete();
+		write(&home.join("save"));
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
 	}
 
 	/// Whatever goes wrong, what should stay is not deleted, by this run or the next one.
