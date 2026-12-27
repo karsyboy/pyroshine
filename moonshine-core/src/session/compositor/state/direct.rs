@@ -508,7 +508,7 @@ impl MoonshineCompositor {
 		};
 
 		if send_callbacks {
-			self.send_frame_callbacks(&source.window);
+			self.let_clients_draw(Some(&source.window));
 		}
 		let mut feedback = OutputPresentationFeedback::new(&self.output);
 		take_presentation_feedback_surface_tree(

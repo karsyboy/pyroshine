@@ -1,10 +1,10 @@
-//! When captures of a real client happen.
+//! When captures and frame callbacks of a real client happen.
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier, dmabuf::AsDmabuf};
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 	zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
@@ -13,6 +13,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::{BenchPointer, Compositor, CompositorConfig, CompositorContext, LaunchedCompositor};
+use crate::session::capture::phase_lock::{PhaseLockUpdate, Report};
 use crate::session::capture::{CaptureEndpoints, CapturePacing, OutputMode};
 use crate::session::manager::SessionShutdownReason;
 
@@ -91,6 +92,7 @@ impl Session {
 struct Events {
 	globals: Vec<(u32, String, u32)>,
 	configure: Option<u32>,
+	callbacks: Vec<Instant>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Events {
@@ -140,6 +142,20 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Events {
 		}
 	}
 }
+impl Dispatch<wl_callback::WlCallback, ()> for Events {
+	fn event(
+		state: &mut Self,
+		_: &wl_callback::WlCallback,
+		event: wl_callback::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let wl_callback::Event::Done { .. } = event {
+			state.callbacks.push(Instant::now());
+		}
+	}
+}
 delegate_noop!(Events: ignore wl_compositor::WlCompositor);
 delegate_noop!(Events: ignore wl_surface::WlSurface);
 delegate_noop!(Events: ignore wl_buffer::WlBuffer);
@@ -149,6 +165,7 @@ delegate_noop!(Events: ignore ZwpLinuxBufferParamsV1);
 
 /// A fullscreen game whose frames are exported directly.
 struct Game {
+	connection: Connection,
 	queue: EventQueue<Events>,
 	events: Events,
 	surface: wl_surface::WlSurface,
@@ -230,6 +247,7 @@ impl Game {
 			})
 			.collect();
 		Self {
+			connection,
 			queue,
 			events,
 			surface,
@@ -239,12 +257,56 @@ impl Game {
 		}
 	}
 
-	/// Present buffer `index`.
+	/// Present buffer `index`, asking for a frame callback.
 	fn present(&mut self, index: usize) {
+		self.surface.frame(&self.queue.handle(), ());
 		self.surface.attach(Some(&self.buffers[index]), 0, 0);
 		self.surface.damage_buffer(0, 0, WIDTH as i32, HEIGHT as i32);
 		self.surface.commit();
 		self.queue.roundtrip(&mut self.events).unwrap();
+	}
+
+	/// Present after every capture for `slots` captures, as a game that waits for
+	/// the display does, and return how long after the last capture its frame
+	/// callback came.
+	fn play(&mut self, session: &Session, slots: usize) -> Duration {
+		let mut wait = Duration::ZERO;
+		for slot in 0..slots {
+			self.events.callbacks.clear();
+			self.present(slot % self.buffers.len());
+			let captured = session.capture(Duration::from_millis(500)).expect("a capture per slot");
+			assert!(self.wait(Duration::from_millis(500), |events| !events.callbacks.is_empty()));
+			wait = self.events.callbacks[0].saturating_duration_since(captured);
+		}
+		wait
+	}
+
+	/// Handle events until `done` or `timeout`; returns whether it was done.
+	fn wait(&mut self, timeout: Duration, done: impl Fn(&Events) -> bool) -> bool {
+		let deadline = Instant::now() + timeout;
+		loop {
+			self.queue.dispatch_pending(&mut self.events).unwrap();
+			if done(&self.events) {
+				return true;
+			}
+			let left = deadline.saturating_duration_since(Instant::now());
+			if left.is_zero() {
+				return false;
+			}
+			self.connection.flush().unwrap();
+			if let Some(guard) = self.queue.prepare_read() {
+				let mut fds = [libc::pollfd {
+					fd: std::os::fd::AsRawFd::as_raw_fd(&guard.connection_fd()),
+					events: libc::POLLIN,
+					revents: 0,
+				}];
+				// SAFETY: one valid pollfd whose descriptor the guard keeps open.
+				let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis() as i32 + 1) };
+				if ready > 0 {
+					guard.read().unwrap();
+				}
+			}
+		}
 	}
 }
 
@@ -293,4 +355,63 @@ fn a_moving_cursor_adds_no_captures_between_the_frames_of_a_slower_game() {
 	}
 	assert!(captures >= 20, "{captures} captures of the cursor in a second");
 	session.shut_down();
+}
+
+/// With `late_frame_callbacks` a game that proved it has time to spare is let
+/// go late in the slot; by default right after the capture. The slot ends at the
+/// next refresh tick, the rate limiter's next flip or the phase-locked grid's.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn late_frame_callbacks_wait_for_the_next_capture_only_when_asked() {
+	const RATE: u32 = 30;
+	for (late_frame_callbacks, vrr, phase_lock) in [
+		(false, false, false),
+		(true, false, false),
+		(true, true, false),
+		(true, false, true),
+		(true, true, true),
+	] {
+		let mut session = Session::launch(
+			RATE,
+			CompositorConfig {
+				late_frame_callbacks,
+				..Default::default()
+			},
+		);
+		if vrr {
+			session.use_vrr(RATE);
+		}
+		let mut game = Game::start(&session, 3);
+		let mut play = |slots: usize| {
+			let mut wait = Duration::ZERO;
+			// A client reports about twice a second.
+			for part in (0..slots).step_by(15) {
+				if phase_lock {
+					let period = Duration::from_secs(1) / RATE;
+					let report = Report {
+						frames: 15,
+						period_ns: period.as_nanos() as u32,
+						lead_ns: 1_500_000,
+						spread_ns: 0,
+					};
+					let updates = session.capture.phase_lock.as_ref().expect("phase lock");
+					updates.send(PhaseLockUpdate::Report(report)).unwrap();
+				}
+				wait = game.play(&session, 15.min(slots - part));
+			}
+			wait
+		};
+		let early = play(30);
+		assert!(early < Duration::from_millis(10), "held back without proof: {early:?}");
+		let start = Instant::now();
+		let later = play(120);
+		let rate = 120.0 / start.elapsed().as_secs_f64();
+		eprintln!(
+			"late_frame_callbacks={late_frame_callbacks} vrr={vrr} phase_lock={phase_lock}: \
+			 {early:?}, then {later:?} after the capture, {rate:.1} captures/s"
+		);
+		assert_eq!(later > Duration::from_millis(15), late_frame_callbacks, "{later:?}");
+		assert!(rate > 28.5, "captures were lost: {rate:.1}/s");
+		session.shut_down();
+	}
 }

@@ -200,6 +200,11 @@ requires = ["render-node", "xwayland"]
 timeout = 60
 
 [[test]]
+name = "session::compositor::capture_timing_tests::late_frame_callbacks_wait_for_the_next_capture_only_when_asked"
+requires = ["render-node", "xwayland"]
+timeout = 60
+
+[[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
 requires = ["render-node", "xwayland"]
 timeout = 120

@@ -38,6 +38,7 @@
         "options": null,
         "variant": ""
       },
+      "late_frame_callbacks": false,
       "steam_mode": true,
       "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
@@ -273,6 +274,20 @@
         },
         "label": "VRR capture",
         "path": "compositor.vrr_capture",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": "A game whose frames suddenly take longer can miss a frame.",
+        "heading": "Capture and encoding",
+        "help": "Let a game that finishes its frames early start each one later, so the stream shows newer input. Helps games that wait for the display (V-Sync) and have time to spare.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Late frame start (experimental)",
+        "path": "compositor.late_frame_callbacks",
         "required": false,
         "section": "video"
       },

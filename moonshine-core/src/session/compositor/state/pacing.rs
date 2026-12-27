@@ -8,6 +8,7 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_pre
 use std::time::{Duration, Instant};
 
 use super::MoonshineCompositor;
+use super::callback_delay::CallbackDelay;
 use crate::session::capture::CapturePacing;
 use crate::session::capture::phase_lock::{PhaseLock, PhaseLockUpdate, ReportOutcome};
 use crate::session::compositor::capture::{
@@ -85,13 +86,25 @@ pub(crate) struct CapturePacer {
 	/// Frame callbacks are currently throttled (logged on change).
 	callbacks_throttled: bool,
 
+	/// `[compositor] late_frame_callbacks`: when the focused game may draw.
+	pub(super) callback_delay: CallbackDelay,
+	/// The focused game's callbacks wait for this timer.
+	pub(super) held_callbacks: Option<RegistrationToken>,
+	/// VRR: the flip being run was held by the rate limit or the locked grid.
+	flip_held: bool,
+
 	/// The client's display phase lock: it steers the refresh timer under
 	/// fixed pacing, and holds flips to its grid under VRR pacing.
 	phase_lock: PhaseLock,
 }
 
 impl CapturePacer {
-	pub(super) fn new(refresh: Duration, detached_frame_rate: u32, log_stats: bool) -> Self {
+	pub(super) fn new(
+		refresh: Duration,
+		detached_frame_rate: u32,
+		late_frame_callbacks: bool,
+		log_stats: bool,
+	) -> Self {
 		let now = Instant::now();
 		Self {
 			mode: CapturePacing::Fixed,
@@ -114,6 +127,9 @@ impl CapturePacer {
 			detached_frame_rate,
 			last_detached_callbacks: now,
 			callbacks_throttled: false,
+			callback_delay: CallbackDelay::new(late_frame_callbacks),
+			held_callbacks: None,
+			flip_held: false,
 			phase_lock: PhaseLock::default(),
 		}
 	}
@@ -140,10 +156,36 @@ impl CapturePacer {
 	/// The application's next frame is ready to be captured.
 	pub(in crate::session::compositor) fn game_latched(&mut self, now: Instant) {
 		self.game_latched_at = Some(now);
+		self.callback_delay.latched(now);
 		let interval = self
 			.last_game_frame
 			.map(|(last, _)| now.saturating_duration_since(last));
 		self.last_game_frame = Some((now, interval));
+	}
+
+	/// A capture opportunity that lets clients draw again: tell the callback
+	/// delay whether the game's frame was there in time.
+	pub(super) fn judge_game_frame(&mut self) {
+		let held = match self.trigger {
+			CaptureTrigger::Refresh => true,
+			CaptureTrigger::Presentation => self.flip_held,
+			CaptureTrigger::Heartbeat => false,
+			CaptureTrigger::DeferredSlot | CaptureTrigger::Pending => return,
+		};
+		self.callback_delay.capture_opportunity(held);
+	}
+
+	/// When the next capture may happen at the earliest, seen from `now`.
+	pub(super) fn next_opportunity(&self, now: Instant, interval: Duration) -> Instant {
+		if self.is_vrr() {
+			let slot = self.phase_lock.flip_slot(now);
+			slot.unwrap_or_else(|| self.limiter.next_delivery(now))
+		} else if self.next_refresh_at > now {
+			self.next_refresh_at
+		} else {
+			// During a tick, before the timer moved on.
+			self.next_refresh_at + interval
+		}
 	}
 
 	/// Whether the idle heartbeat at `now` leaves the capture to the
@@ -188,9 +230,9 @@ impl MoonshineCompositor {
 	/// Frame callbacks allow the game to commit its newest buffer. Presentation
 	/// feedback for skipped commits is discarded, never reported as displayed.
 	pub(super) fn service_uncaptured_frame(&mut self) {
+		self.let_clients_draw(None);
 		let mut feedback = OutputPresentationFeedback::new(&self.output);
 		for window in self.space.elements() {
-			self.send_frame_callbacks(window);
 			window.take_presentation_feedback(
 				&mut feedback,
 				|_, _| Some(self.output.clone()),
@@ -222,6 +264,7 @@ impl MoonshineCompositor {
 			return;
 		}
 		self.pacing.mode = pacing;
+		self.pacing.callback_delay.reset();
 		self.pacing.schedule.begin_tick();
 		// A lock belongs to the client epoch and pacing it was learned under.
 		self.release_phase_lock("capture pacing changed");
@@ -354,7 +397,9 @@ impl MoonshineCompositor {
 					// The source outpaces the rate: its content is sampled at
 					// this flip, so the flip, not the latch, is the content time.
 					state.pacing.content_changed_at = None;
+					state.pacing.flip_held = true;
 					state.vrr_flip(trigger);
+					state.pacing.flip_held = false;
 					timer::TimeoutAction::Drop
 				}) {
 					Ok(token) => self.pacing.flip_timer = Some(token),
@@ -555,6 +600,108 @@ mod tests {
 		assert!(!imminent(33_333, 8_333));
 		assert!(!imminent(33_333, 16_666));
 		assert!(!frame_imminent(start, None, stream, start + stream));
+	}
+
+	/// A pacer for a 60 FPS stream with late callbacks, under VRR pacing.
+	fn vrr_pacer() -> CapturePacer {
+		let mut pacer = CapturePacer::new(INTERVAL, 0, true, false);
+		pacer.mode = CapturePacing::Vrr;
+		pacer
+	}
+
+	const INTERVAL: Duration = Duration::from_micros(16_667);
+
+	/// `flips` flips of a game whose frame waits for the limiter, judged as
+	/// `render_and_export` does. Returns the time after the last one.
+	fn held_flips(pacer: &mut CapturePacer, mut now: Instant, flips: u32) -> Instant {
+		for _ in 0..flips {
+			pacer.callback_delay.sent(now);
+			pacer.game_latched(now + Duration::from_millis(1));
+			now += INTERVAL;
+			pacer.trigger = CaptureTrigger::Presentation;
+			pacer.flip_held = true;
+			pacer.judge_game_frame();
+			pacer.flip_held = false;
+		}
+		now
+	}
+
+	/// Under VRR only a frame of the game itself that the limiter held was in
+	/// time: not a held flip of an overlay, a flip of a frame that came after
+	/// its due time, or the heartbeat.
+	#[test]
+	fn vrr_judges_the_games_own_frame_and_the_hold() {
+		let start = Instant::now();
+		type Opportunity = fn(&mut CapturePacer, Instant);
+		let missed: [(&str, Opportunity); 3] = [
+			("an overlay's held flip", |pacer, _| {
+				pacer.trigger = CaptureTrigger::Presentation;
+				pacer.flip_held = true;
+			}),
+			("a late frame's own flip", |pacer, now| {
+				pacer.game_latched(now);
+				pacer.trigger = CaptureTrigger::Presentation;
+			}),
+			("the heartbeat", |pacer, _| pacer.trigger = CaptureTrigger::Heartbeat),
+		];
+		for (what, opportunity) in missed {
+			let mut pacer = vrr_pacer();
+			let now = held_flips(&mut pacer, start, 200);
+			assert!(pacer.callback_delay.delaying());
+			// Demand completing a flip that found no credit decides nothing.
+			for trigger in [CaptureTrigger::Pending, CaptureTrigger::DeferredSlot] {
+				pacer.trigger = trigger;
+				pacer.judge_game_frame();
+				assert!(pacer.callback_delay.delaying());
+			}
+			// A frame an earlier flip had no credit for is not this one's.
+			assert!(pacer.latch_to_capture(now).is_some());
+			pacer.callback_delay.sent(now);
+			opportunity(&mut pacer, now + INTERVAL);
+			pacer.judge_game_frame();
+			assert!(!pacer.callback_delay.delaying(), "{what}");
+		}
+	}
+
+	/// The callbacks are timed for the next refresh tick, the rate limiter's
+	/// next flip or the phase-locked grid's next slot.
+	#[test]
+	fn the_next_opportunity_follows_the_pacing() {
+		let now = Instant::now();
+		let mut fixed = CapturePacer::new(INTERVAL, 0, true, false);
+		fixed.next_refresh_at = now;
+		assert_eq!(fixed.next_opportunity(now, INTERVAL), now + INTERVAL, "during the tick");
+		fixed.next_refresh_at = now + INTERVAL;
+		assert_eq!(
+			fixed.next_opportunity(now + INTERVAL / 3, INTERVAL),
+			now + INTERVAL,
+			"after a composited render"
+		);
+
+		let mut vrr = vrr_pacer();
+		vrr.limiter.delivered(now - INTERVAL);
+		vrr.limiter.delivered(now - INTERVAL);
+		vrr.limiter.delivered(now);
+		assert_eq!(vrr.next_opportunity(now, INTERVAL), vrr.limiter.next_delivery(now));
+		assert!(vrr.next_opportunity(now, INTERVAL) > now);
+
+		// Nothing went out yet, so the limiter alone would allow a flip at once.
+		let mut locked = vrr_pacer();
+		assert_eq!(locked.next_opportunity(now, INTERVAL), now);
+		let report = crate::session::capture::phase_lock::Report {
+			frames: 30,
+			period_ns: INTERVAL.as_nanos() as u32,
+			lead_ns: PhaseLock::DEFAULT_MARGIN_NS as i32,
+			spread_ns: 0,
+		};
+		assert!(matches!(
+			locked.phase_lock.on_report(&report, INTERVAL, now),
+			ReportOutcome::Engaged(_)
+		));
+		locked.phase_lock.flip_delivered(INTERVAL, now);
+		let slot = locked.phase_lock.flip_slot(now).expect("a locked grid");
+		assert_eq!(locked.next_opportunity(now, INTERVAL), slot);
+		assert!(slot > now + INTERVAL * 9 / 10);
 	}
 
 	#[test]

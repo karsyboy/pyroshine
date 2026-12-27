@@ -36,6 +36,7 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--cursor <mode>` | off | Emulate client pointer use so the compositor cursor is visible: `static` (one motion) or `moving` (motion every refresh tick). Also applies to `--cycles` and `--reconnect-cycles` |
 | `--conversion-queue <mode>` | `auto` | H.264/HEVC/AV1 conversion queue: `auto`/`compute` (dedicated compute family when present) or `graphics` |
 | `--detached-frame-rate <N>` | `0` | Frame callbacks per second while no client receives the stream, as [`compositor.detached_frame_rate`](CONFIGURATION.md#compositor); measure with `--detach-seconds` |
+| `--late-frame-callbacks` | off | Hold back the game's frame callbacks while it has time to spare, as [`compositor.late_frame_callbacks`](CONFIGURATION.md#compositor); compare `latch_to_capture` and `missed_frame_slots` |
 | `--fec-threads <N>` | `0` | FEC parity threads per stream, as [`stream.video.fec_threads`](CONFIGURATION.md#streamvideo): `0` scales with the host's CPU threads |
 | `--pyrowave-queue <mode>` | `auto` | Compare PyroWave `auto` (graphics), `graphics`, or explicit `compute` at normal queue priority |
 | `--pyrowave-matrix` | off | Run the PyroWave 1080p/1440p/4K matrix across 60/120/144 FPS |

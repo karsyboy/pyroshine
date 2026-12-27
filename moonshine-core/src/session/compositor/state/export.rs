@@ -61,6 +61,9 @@ impl MoonshineCompositor {
 		self.finish_deferred_presentation();
 		let send_callbacks = self.callbacks_due(send_callbacks);
 		if send_callbacks {
+			// Held callbacks the timer did not get to belong to the last slot.
+			self.send_held_callbacks();
+			self.pacing.judge_game_frame();
 			self.send_cursor_callbacks();
 		}
 		self.refresh_scene();

@@ -120,6 +120,46 @@ pacing stamps content with the refresh deadline, and a held VRR flip with the
 flip. A game paced by frame callbacks waits for the interval minus its render
 time.
 
+### Late frame callbacks
+
+A game paced by frame callbacks normally gets them right after a capture. A game
+with time to spare then has its frame ready long before the next capture, with
+input read that much too early. With
+[`[compositor] late_frame_callbacks`](CONFIGURATION.md#compositor) (off by
+default) the focused game's callbacks go out later in the slot, so that its
+frame latches shortly before the next capture. The capture clock does not
+change, a capture still precedes its slot's callbacks, and other windows, cursor
+callbacks and presentation feedback keep their timing.
+
+`state/callback_delay.rs` decides:
+
+- The callbacks wait until the next capture opportunity minus the longest
+  callback-to-latch time, an eighth of the interval and 1 ms, and at most three
+  quarters of an interval. The longest time is that of the whole proving run
+  below and at least as long again, so a long frame that returns within a run is
+  always allowed for.
+- They wait only after a run of 120 frames in time. The first capture the game
+  misses returns to immediate callbacks. If its frame then arrives late, the run
+  needed for the next try doubles, up to 1920 frames; if the game drew nothing
+  for a while (over 250 ms: a pause, a loading screen), it does not.
+- Under VRR pacing a frame counts as in time when the rate limiter or the
+  phase-locked grid held its flip, so a game slower than the stream always gets
+  immediate callbacks, and another window's flip counts for nothing. The next
+  opportunity is then the limiter's or the grid's, so a phase-locked game stays
+  on the grid.
+- Another focused window or pacing starts from nothing, and nothing waits while
+  no client receives the stream.
+
+A game that renders ahead (FIFO presentation with a queued frame) still has a
+whole interval for each frame. One that starts to render at the callback has only
+the reserved time, so a long frame it did not show during its run can miss its
+capture. With `MOONSHINE_LOG=debug` the compositor logs when it starts to hold
+callbacks back and when a late frame ends it. Judge a game by
+`latch_to_capture_*` together with the benchmark's `missed_frame_slots`: a slot
+without a new frame is usually not captured at all, so
+`captures_without_new_game_commit` counts a miss only when something else, such
+as a moving cursor, changed the picture.
+
 ### Display phase lock
 
 The host and a client on a fixed-refresh display run on

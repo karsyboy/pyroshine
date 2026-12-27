@@ -149,6 +149,15 @@ fn video() -> Section {
 				)
 				.advanced(),
 				setting(
+					"compositor.late_frame_callbacks",
+					"Late frame start (experimental)",
+					"Let a game that finishes its frames early start each one later, so the stream shows newer input. \
+					 Helps games that wait for the display (V-Sync) and have time to spare.",
+					FieldKind::Bool,
+				)
+				.advanced()
+				.caution("A game whose frames suddenly take longer can miss a frame."),
+				setting(
 					"stream.video.conversion_queue",
 					"Color conversion queue",
 					"GPU queue for H.264/HEVC/AV1 color conversion.",
