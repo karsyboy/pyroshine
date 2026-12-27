@@ -28,6 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use super::artwork::Picture;
 use super::identity::{IdentityStore, app_uuid, derived_id, legacy_id, title_key};
 use super::overrides::{ApplicationOverride, ClearField};
 use super::{ArtworkOrigin, Cover, Discovered, ScannerKind};
@@ -91,6 +92,8 @@ pub struct CatalogEntry {
 	pub application: ApplicationConfig,
 	/// Box art candidates, best first (`application.boxart` leads).
 	pub artwork: Vec<PathBuf>,
+	/// Which of them only count as the files at exactly these paths (see `Discovered`).
+	pub icons_in_place: Vec<PathBuf>,
 	pub artwork_origin: Option<ArtworkOrigin>,
 	pub state: EntryState,
 }
@@ -100,6 +103,15 @@ impl CatalogEntry {
 	/// the ID, so it survives renames as the ID does.
 	pub fn uuid(&self) -> String {
 		app_uuid(self.id)
+	}
+
+	/// The box art candidates, for [`Library::render_artwork`](super::Library::render_artwork).
+	pub(crate) fn pictures(&self) -> Vec<Picture> {
+		let picture = |path: &PathBuf| Picture {
+			in_place: self.icons_in_place.contains(path),
+			path: path.clone(),
+		};
+		self.artwork.iter().map(picture).collect()
 	}
 
 	pub fn is_manual(&self) -> bool {
@@ -290,6 +302,7 @@ fn manual_entries(manual: &[ApplicationConfig], title_icon: TitleIcon<'_>) -> Ve
 				origin: Origin::Manual { index },
 				application,
 				artwork,
+				icons_in_place: Vec::new(),
 				artwork_origin,
 				state: EntryState::Available,
 			}
@@ -353,6 +366,7 @@ fn discovered_entry(
 		},
 		application,
 		artwork,
+		icons_in_place: item.icons_in_place.clone(),
 		artwork_origin,
 		state: match unit.stale_since {
 			Some(since_ms) => EntryState::Stale { since_ms },

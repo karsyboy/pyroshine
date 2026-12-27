@@ -70,7 +70,7 @@ impl Webserver {
 		// (see `app_scanner::artwork`), never on the network runtime.
 		let rendered = match cover {
 			Some(cover) => self.library.render_cover(cover).await,
-			None => self.library.render_artwork(entry.artwork.clone()).await,
+			None => self.library.render_artwork(entry.pictures()).await,
 		};
 		let buffer = match rendered {
 			Ok(buffer) => buffer,
@@ -128,6 +128,7 @@ mod app_list_tests {
 				..Default::default()
 			},
 			artwork: Vec::new(),
+			icons_in_place: Vec::new(),
 			artwork_origin: None,
 			state,
 		}

@@ -266,6 +266,10 @@ pub(crate) struct Discovered {
 	/// or cannot be decoded.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub artwork_fallbacks: Vec<PathBuf>,
+	/// Which of these are icons of installed programs that a launcher in a console named. They are
+	/// here by their paths without links, and no other file counts for them.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub icons_in_place: Vec<PathBuf>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub artwork_origin: Option<ArtworkOrigin>,
 	/// Other identities of the same application (`lutris:id:42`), which
@@ -284,6 +288,7 @@ impl Discovered {
 			native_id: native_id.into(),
 			application,
 			artwork_fallbacks: Vec::new(),
+			icons_in_place: Vec::new(),
 			artwork_origin: None,
 			aliases: Vec::new(),
 			launches: None,

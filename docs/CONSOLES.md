@@ -159,8 +159,10 @@ the host's is used.
 A program in a console can put links into its folders and write any path into a launcher's
 files. A picture from a console is therefore shown only if the opened file is in that console's home
 folder or its other files (`app_scanner/console_pictures.rs`), or is an icon of a program installed on
-this PC. The same goes for the play times of its Steam. The names of its games are taken as its
-Steam has them.
+this PC. For such an icon the path without links is kept, and only the file at that place counts
+later. The same goes for the play times of its Steam. The names of its games are taken as its
+Steam has them. A console's Lutris database is read from a copy in memory, because SQLite would also open
+the journals beside it.
 
 A Steam scanner that the configuration runs in a console with shared games or the short view
 reads the same folders (`ConsoleFiles`), so it finds the games that the console has. In a console

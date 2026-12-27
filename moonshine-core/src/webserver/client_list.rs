@@ -130,6 +130,7 @@ impl ClientConsoles {
 						},
 					},
 					artwork: Vec::new(),
+					icons_in_place: Vec::new(),
 					artwork_origin: None,
 					state: EntryState::Available,
 				}

@@ -2,6 +2,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::super::artwork::Picture;
 use super::super::console::ConsoleFolders;
 use super::super::desktop::DesktopApplicationScannerConfig;
 use super::super::steam::tests::{config, install, steam_root};
@@ -28,7 +29,7 @@ fn steam(steam: &Path) {
 /// The color of the game's box art as a device gets it.
 async fn shown(library: &Library, catalog: &CatalogSnapshot) -> Option<[u8; 3]> {
 	let entry = catalog.find_key("steam:7001").unwrap();
-	let png = library.render_artwork(entry.artwork.clone()).await.ok()?;
+	let png = library.render_artwork(entry.pictures()).await.ok()?;
 	Some(image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(5, 5).0)
 }
 
@@ -125,26 +126,34 @@ fn a_launcher_in_a_console_names_only_its_own_pictures() {
 	let root = directory.path().canonicalize().unwrap();
 	let (home, system) = (root.join("profiles/alex"), root.join("applications"));
 	let (secret, own) = (root.join("home/secret.png"), home.join("own.png"));
+	let sams = root.join("profiles/sam/secret.png");
 	picture(&secret, HOST);
+	picture(&sams, SAM);
 	picture(&own, ALEX);
-	let entries = home.join("applications");
-	for (folder, name, icon) in [
-		(&entries, "secret", &secret),
-		(&entries, "own", &own),
+	let folder = home.join("applications");
+	for (place, name, icon) in [
+		(&folder, "secret", &secret),
+		(&folder, "own", &own),
 		(&system, "installed", &secret),
+		(&system, "sams", &sams),
 	] {
-		std::fs::create_dir_all(folder).unwrap();
+		std::fs::create_dir_all(place).unwrap();
 		let text = format!(
 			"[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\nIcon={}\n",
 			icon.display()
 		);
-		std::fs::write(folder.join(format!("{name}.desktop")), text).unwrap();
+		std::fs::write(place.join(format!("{name}.desktop")), text).unwrap();
 	}
 	let config: DesktopApplicationScannerConfig =
-		toml::from_str(&format!("directories = [{entries:?}, {system:?}]")).unwrap();
+		toml::from_str(&format!("directories = [{folder:?}, {system:?}]")).unwrap();
 	let scanner = ApplicationScannerConfig::Desktop(config);
 	let mut scan = scanner.scan(&mut super::super::icons::IconIndex::with_roots(Vec::new()));
-	keep_own(&mut scan, ScannerKind::Desktop, &home, None);
+	let owner = Owner {
+		kind: ScannerKind::Desktop,
+		home: &home,
+		layers: None,
+	};
+	keep_own(entries(&mut scan), &owner);
 	let mut found: Vec<(String, Option<PathBuf>)> = scan
 		.applications()
 		.into_iter()
@@ -157,9 +166,62 @@ fn a_launcher_in_a_console_names_only_its_own_pictures() {
 			// Installed on this PC for everybody.
 			("installed".to_string(), Some(secret)),
 			("own".to_string(), Some(own)),
+			("sams".to_string(), None),
 			("secret".to_string(), None),
 		]
 	);
+}
+
+/// A console that sees the whole disk can make links anywhere, and change them after a scan.
+#[test]
+fn an_accepted_icon_is_no_way_to_another_picture() {
+	use super::super::artwork::ArtworkCache;
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().canonicalize().unwrap();
+	let (home, icons) = (root.join("profiles/alex"), root.join("icons"));
+	let (icon, secret, named) = (
+		icons.join("game.png"),
+		root.join("home/secret.png"),
+		root.join("tmp/x.png"),
+	);
+	picture(&icon, ALEX);
+	picture(&secret, HOST);
+	link(&icon, &named);
+	let application = crate::session::application::ApplicationConfig {
+		boxart: Some(named.clone()),
+		..Default::default()
+	};
+	let mut found = vec![Discovered::new("game", application)];
+	let owner = Owner {
+		kind: ScannerKind::Heroic,
+		home: &home,
+		layers: None,
+	};
+	// Also when a scan's result is looked at again after a restart.
+	for _ in 0..2 {
+		keep_own_and(std::iter::once(("unit", &mut found)), &owner, || vec![icons.clone()]);
+	}
+	assert_eq!(found[0].application.boxart.as_ref(), Some(&icon));
+	assert_eq!(found[0].icons_in_place, std::slice::from_ref(&icon));
+
+	let cache = ArtworkCache::new(None);
+	let shown = |path: &Path| {
+		let picture = Picture {
+			path: path.into(),
+			in_place: true,
+		};
+		let png = cache.render(&[picture]).ok()?.into_bytes();
+		Some(image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(5, 5).0)
+	};
+	link(&secret, &named);
+	assert_eq!(shown(&icon), Some(ALEX), "the link has no part in it any more");
+	link(&secret, &icon);
+	assert_eq!(shown(&icon), None);
+	// A folder above it.
+	std::fs::remove_file(&icon).unwrap();
+	picture(&root.join("home/pictures/game.png"), HOST);
+	link(&root.join("home/pictures"), &icons);
+	assert_eq!(shown(&icon), None);
 }
 
 #[test]
