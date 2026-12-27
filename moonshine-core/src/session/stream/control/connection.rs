@@ -33,7 +33,7 @@ use tokio::sync::watch;
 use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
 
 use super::ControlStreamContext;
-use super::browser::BrowserControl;
+use super::browser::{BrowserControl, browser_commands};
 use super::cipher::ControlCipher;
 use super::clipboard::{ClipboardEvent, ClipboardSync};
 use super::cursor::{ClientPointer, CursorRequest, Delivery};
@@ -370,17 +370,10 @@ impl ControlLoop {
 		self.send_queued_feedback().await;
 		self.send_due_reports().await;
 
-		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
-		// ENet only serves connections to refuse, so it is polled between commands.
-		let event = if self.browser.is_some() {
-			self.serve_browser().await?;
-			self.service_enet(Duration::from_millis(1)).await?
-		} else {
-			match self.wait_for_traffic().await? {
-				Wake::Enet(event) => event,
-				Wake::Served => return Ok(()),
-				Wake::Stop => return Ok(()),
-			}
+		let event = match self.wait_for_traffic().await? {
+			Wake::Enet(event) => event,
+			Wake::Served => return Ok(()),
+			Wake::Stop => return Ok(()),
 		};
 		// A launch/resume may have completed while servicing; never attribute an
 		// event from a replaced generation's peer to the new one.
@@ -407,7 +400,8 @@ impl ControlLoop {
 		Ok(self.host.service(timeout).await?)
 	}
 
-	/// Wait for an ENet event, feedback, an HDR change or a new authorization.
+	/// Wait for an ENet event, a browser's command, feedback, an HDR change or a new
+	/// authorization.
 	///
 	/// `Host::service` takes numbered reliable commands off the peer's queue
 	/// before it awaits the socket send; dropping it there (another `select!` arm winning
@@ -418,7 +412,8 @@ impl ControlLoop {
 	/// acknowledgements. It ends when the next retransmit is due, which leaves that to the
 	/// zero timeout of the next call.
 	async fn wait_for_traffic(&mut self) -> Result<Wake, ControlEnded> {
-		if let Some(event) = self.service_enet(Duration::ZERO).await? {
+		let burst = self.browser.as_mut().is_some_and(BrowserControl::take_burst);
+		if let Some(event) = self.service_enet(Duration::from_millis(burst.into())).await? {
 			return Ok(Wake::Enet(Some(event)));
 		}
 		let attached = self.peers.active().is_some();
@@ -449,9 +444,12 @@ impl ControlLoop {
 				self.adopt_generation().await?;
 				Ok(Wake::Served)
 			},
+			(commands, left) = browser_commands(&mut self.browser) => {
+				self.serve_browser(commands, left).await?;
+				Ok(Wake::Served)
+			},
 			Some(command) = self.feedback_rx.recv() => {
-				if attached {
-					self.send_feedback(command);
+				if self.send_feedback(command) {
 					while let Ok(more) = self.feedback_rx.try_recv() {
 						self.send_feedback(more);
 					}
@@ -718,19 +716,19 @@ impl ControlLoop {
 	async fn send_queued_feedback(&mut self) {
 		let mut sent = false;
 		while let Ok(command) = self.feedback_rx.try_recv() {
-			if let Some(browser) = &self.browser {
-				browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
-			} else {
-				sent |= self.send_feedback(command);
-			}
+			sent |= self.send_feedback(command);
 		}
 		if sent {
 			let _ = self.host.flush().await;
 		}
 	}
 
-	/// Queue feedback for the active peer; false without one.
+	/// Send feedback to the browser or queue it for the active peer; false when nothing is queued.
 	fn send_feedback(&mut self, command: FeedbackCommand) -> bool {
+		if let Some(browser) = &self.browser {
+			browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
+			return false;
+		}
 		if self.peers.active().is_none() {
 			return false;
 		}
@@ -843,11 +841,7 @@ impl ControlLoop {
 	}
 
 	/// Serve the browser's queued commands.
-	async fn serve_browser(&mut self) -> Result<(), ControlEnded> {
-		let Some(browser) = self.browser.as_mut() else {
-			return Ok(());
-		};
-		let (commands, left) = browser.next_commands().await;
+	async fn serve_browser(&mut self, commands: Vec<BrowserCommand>, left: bool) -> Result<(), ControlEnded> {
 		for command in commands {
 			match command {
 				BrowserCommand::Start => self.start_streams(),
