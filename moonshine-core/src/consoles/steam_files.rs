@@ -1,10 +1,28 @@
-//! Small changes to Steam's text files in a console: the list of its library folders, and the
-//! manifest of a shared game. What Steam or a newer version of it wrote stays as it is.
+//! Steam's files in a console: reading them, and small changes to the list of library folders
+//! and the manifest of a shared game. What Steam or a newer version of it wrote stays as it is.
 //!
-//! The format is Valve's KeyValues: quoted names, each with a quoted value or a block in braces.
+//! The text format is Valve's KeyValues: quoted names, each with a quoted value or a block in
+//! braces. A game can write anything into these files, so each step of reading them goes on in
+//! the text or ends, and there are limits to what is read.
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::PathBuf;
+
+/// The longest manifest that is read, in bytes. Usual ones have a few KiB.
+pub(crate) const LONGEST_MANIFEST: u64 = 1 << 20;
+/// The same for the list of library folders, which names every app.
+pub(crate) const LONGEST_LIST: u64 = 4 << 20;
+/// The same for the list of non-Steam games.
+pub(crate) const LONGEST_SHORTCUTS: u64 = 16 << 20;
+
+/// The most apps that are read of one library.
+pub(crate) const MOST_APPS: usize = 20_000;
+
+/// The app whose manifest is called `name`.
+pub(crate) fn app_of(name: &str) -> Option<u32> {
+	name.strip_prefix("appmanifest_")?.strip_suffix(".acf")?.parse().ok()
+}
 
 /// A name in a block, by its place in the text.
 #[derive(Clone, Debug)]
@@ -33,13 +51,13 @@ enum Token {
 fn token(text: &str, mut at: usize) -> Option<(Token, Range<usize>)> {
 	let bytes = text.as_bytes();
 	loop {
-		match bytes.get(at)? {
-			b'/' if bytes.get(at + 1) == Some(&b'/') => {
+		match text[at..].chars().next()? {
+			'/' if bytes.get(at + 1) == Some(&b'/') => {
 				at += text[at..].find('\n')?;
 			},
-			b'{' => return Some((Token::Open, at..at + 1)),
-			b'}' => return Some((Token::Close, at..at + 1)),
-			b'"' => {
+			'{' => return Some((Token::Open, at..at + 1)),
+			'}' => return Some((Token::Close, at..at + 1)),
+			'"' => {
 				let start = at + 1;
 				let mut end = start;
 				while *bytes.get(end)? != b'"' {
@@ -47,7 +65,8 @@ fn token(text: &str, mut at: usize) -> Option<(Token, Range<usize>)> {
 				}
 				return Some((Token::Text(start..end), at..end + 1));
 			},
-			byte if byte.is_ascii_whitespace() => at += 1,
+			space if space.is_whitespace() => at += space.len_utf8(),
+			// Neither a space nor a sign, so the word has at least this character.
 			_ => {
 				let length = text[at..].find(|c: char| c.is_whitespace() || "{}\"".contains(c));
 				let end = length.map_or(text.len(), |length| at + length);
@@ -59,6 +78,8 @@ fn token(text: &str, mut at: usize) -> Option<(Token, Range<usize>)> {
 
 /// Steam's files have a handful of blocks inside each other.
 const DEEPEST: usize = 16;
+/// The most entries of one block. The largest is the list of a library's apps.
+const MOST_ENTRIES: usize = 100_000;
 
 /// The entries from `at` to the end of their block, and where that is. `None` when the text is
 /// not complete.
@@ -69,6 +90,9 @@ fn entries(text: &str, at: usize) -> Option<(Vec<Entry>, usize)> {
 fn block(text: &str, mut at: usize, deeper: usize) -> Option<(Vec<Entry>, usize)> {
 	let mut entries = Vec::new();
 	loop {
+		if entries.len() == MOST_ENTRIES {
+			return None;
+		}
 		let (name, place) = match token(text, at) {
 			Some((Token::Text(name), place)) => (name, place),
 			Some((Token::Close, place)) => return Some((entries, place.start)),
@@ -144,6 +168,132 @@ fn libraries(text: &str) -> Option<(Vec<(Entry, String)>, usize)> {
 		libraries.push((entry, path?));
 	}
 	Some((libraries, end))
+}
+
+/// The paths in a `libraryfolders.vdf`, as Steam knows them. `None` when the text is not such a
+/// file.
+pub(crate) fn library_paths(text: &str) -> Option<Vec<PathBuf>> {
+	let (libraries, _) = libraries(text)?;
+	Some(libraries.into_iter().map(|(_, path)| path.into()).collect())
+}
+
+/// What a manifest says about an installed app.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Manifest {
+	pub name: Option<String>,
+	/// The name of its folder in `common`.
+	pub folder: String,
+	pub flags: u64,
+	pub build: u64,
+	pub size: Option<u64>,
+	pub to_download: Option<u64>,
+	pub downloaded: Option<u64>,
+	/// The parts that are installed, with their versions, by ID.
+	pub depots: Vec<(u64, u64)>,
+}
+
+impl Manifest {
+	/// The longest name of a game. Clients show them.
+	const LONGEST_NAME: usize = 512;
+
+	/// `None` when `text` is not a manifest.
+	pub fn read(text: &str) -> Option<Self> {
+		let (fields, _) = file(text)?;
+		let named = |field: &Entry, name: &str| text[field.name.clone()].eq_ignore_ascii_case(name);
+		let value = |name: &str| {
+			fields.iter().find_map(|field| match &field.value {
+				Value::Text(value) if named(field, name) => Some(unescaped(&text[value.clone()])),
+				_ => None,
+			})
+		};
+		let number = |name: &str| value(name)?.parse().ok();
+		let mut depots = Vec::new();
+		let installed = fields.iter().find(|field| named(field, "InstalledDepots"));
+		if let Some(Value::Block(block)) = installed.map(|field| &field.value) {
+			for depot in entries(text, block.start)?.0 {
+				let (Ok(id), Value::Block(block)) = (text[depot.name.clone()].parse(), &depot.value) else {
+					continue;
+				};
+				let (parts, _) = entries(text, block.start)?;
+				depots.extend(parts.iter().find_map(|part| match &part.value {
+					Value::Text(value) if named(part, "manifest") => Some((id, text[value.clone()].parse().ok()?)),
+					_ => None,
+				}));
+			}
+			depots.sort_unstable();
+		}
+		let name = value("name").map(Cow::into_owned);
+		if name.as_ref().is_some_and(|name| name.len() > Self::LONGEST_NAME) {
+			return None;
+		}
+		Some(Self {
+			name,
+			folder: value("installdir")?.into_owned(),
+			flags: number("StateFlags").unwrap_or_default(),
+			build: number("buildid").unwrap_or_default(),
+			size: number("SizeOnDisk"),
+			to_download: number("BytesToDownload"),
+			downloaded: number("BytesDownloaded"),
+			depots,
+		})
+	}
+}
+
+/// The non-Steam games in a `shortcuts.vdf`: the ID and name of each. `None` when the bytes are
+/// not such a file. It has the same structure as the text files, in binary.
+pub(crate) fn shortcuts(bytes: &[u8]) -> Option<Vec<(u32, String)>> {
+	const BLOCK: u8 = 0;
+	const TEXT: u8 = 1;
+	const NUMBER: u8 = 2;
+	const LONG: u8 = 7;
+	const END: u8 = 8;
+	fn text<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+		let end = memchr::memchr(0, rest)?;
+		let (text, after) = rest.split_at(end);
+		*rest = &after[1..];
+		Some(text)
+	}
+	let mut rest = bytes;
+	let (mut depth, mut shortcuts) = (0, Vec::new());
+	let (mut id, mut name) = (None, None);
+	while let Some((&kind, after)) = rest.split_first() {
+		rest = after;
+		if kind == END {
+			// Every shortcut is a block in the one block of the file.
+			if depth == 2
+				&& let (Some(id), Some(name)) = (id.take(), name.take())
+			{
+				shortcuts.push((id, name));
+			}
+			depth = usize::checked_sub(depth, 1).unwrap_or_default();
+			continue;
+		}
+		let field = text(&mut rest)?;
+		match kind {
+			BLOCK => {
+				depth += 1;
+				if depth == 2 {
+					(id, name) = (None, None);
+				}
+			},
+			TEXT => {
+				let value = text(&mut rest)?;
+				if depth == 2 && field.eq_ignore_ascii_case(b"appname") {
+					name = Some(String::from_utf8_lossy(value).into_owned());
+				}
+			},
+			NUMBER => {
+				let (value, after) = rest.split_first_chunk()?;
+				rest = after;
+				if depth == 2 && field.eq_ignore_ascii_case(b"appid") {
+					id = Some(u32::from_le_bytes(*value));
+				}
+			},
+			LONG => rest = rest.get(8..)?,
+			_ => return None,
+		}
+	}
+	(depth == 0).then_some(shortcuts)
 }
 
 fn library_entry(number: usize, path: &str) -> String {
@@ -299,6 +449,43 @@ mod tests {
 		}
 		let deep = format!("\"a\" {}", "{ \"0\" ".repeat(100_000));
 		assert_eq!(change_library_list(&deep, &[], &[]), None);
+	}
+
+	/// Games can write these files. Whatever is in them, reading them ends, and soon.
+	#[test]
+	fn hostile_files_are_read_to_an_end() {
+		let mut hostile = Vec::new();
+		// White space that is no ASCII white space, or none for Rust.
+		for space in ["\u{a0}", "\u{0b}", "\u{85}", "\u{2003}", "\u{feff}", "\0"] {
+			hostile.push(format!("\"libraryfolders\" {{ {space} }}"));
+			hostile.push(format!(
+				"{space}\"libraryfolders\"{space}{{{space}\"0\"{space}{{{space}"
+			));
+			hostile.push(format!("a{space}{{ b{space}c{space}}}"));
+		}
+		hostile.push("{".repeat(1_000_000));
+		hostile.push("}".repeat(1_000_000));
+		hostile.push(format!("\"a\" {{ {}", "\"b\" { ".repeat(300_000)));
+		hostile.push(format!("\"a\" {{ {} }}", "b c ".repeat(500_000)));
+		hostile.push(format!(
+			"\"a\" {{ \"0\" {{ \"path\" \"{}\" }} }}",
+			"x".repeat(3_000_000)
+		));
+		hostile.push("x".repeat(3_000_000));
+		hostile.push(format!("\"{}", "\\".repeat(3_000_001)));
+		hostile.push("/".repeat(1_000_000));
+		hostile.push("\"a\" { // no end".into());
+		let (done, finished) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			for text in hostile {
+				let _ = change_library_list(&text, &["/mnt/a".into()], &["/mnt/b".into()]);
+				let _ = settled(&text);
+			}
+			done.send(())
+		});
+		finished
+			.recv_timeout(std::time::Duration::from_secs(20))
+			.expect("every one of them ends");
 	}
 
 	#[test]

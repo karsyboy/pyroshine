@@ -6,7 +6,6 @@
 //! client's request reads them, and only again once a file changed.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +14,6 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
 use super::console::ConsoleFolders;
-use super::console_pictures::open_in;
 use super::{ApplicationScannerConfig, expand_path_for};
 
 /// Larger files are not what is expected here.
@@ -105,9 +103,8 @@ enum Source {
 		/// `localconfig.vdf` of the account that Steam ran with last.
 		played: PathBuf,
 		collections: PathBuf,
-		/// The console's home, where the files have to be: a link in it could lead to another
-		/// account's.
-		home: Option<PathBuf>,
+		/// Whose files they are, unless they are the host's.
+		console: Option<ConsoleFolders>,
 	},
 	Lutris(PathBuf),
 	Heroic(PathBuf),
@@ -126,7 +123,7 @@ impl Source {
 				Some(Self::Steam {
 					played: config.join("localconfig.vdf"),
 					collections: config.join("cloudstorage/cloud-storage-namespace-1.json"),
-					home: console.map(|console| console.home.clone()),
+					console: console.cloned(),
 				})
 			},
 			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris(expand_path_for(
@@ -160,12 +157,16 @@ impl Source {
 			Self::Steam {
 				played,
 				collections,
-				home,
+				console,
 			} => {
-				if let Some(text) = read_text(played, home.as_ref()) {
+				let read = |path: &Path| match console {
+					Some(console) => Some(String::from_utf8_lossy(&console.read(path, MAX_FILE)?).into_owned()),
+					None => read_text(path),
+				};
+				if let Some(text) = read(played) {
 					steam_play_times(&text, records);
 				}
-				if let Some(text) = read_text(collections, home.as_ref()) {
+				if let Some(text) = read(collections) {
 					steam_collections(&text, records);
 				}
 			},
@@ -177,9 +178,7 @@ impl Source {
 				}
 			},
 			Self::Heroic(times) => {
-				if let Some(Value::Object(games)) =
-					read_text(times, None).and_then(|text| serde_json::from_str(&text).ok())
-				{
+				if let Some(Value::Object(games)) = read_text(times).and_then(|text| serde_json::from_str(&text).ok()) {
 					heroic_play_times("heroic:", &games, records);
 				}
 			},
@@ -187,19 +186,9 @@ impl Source {
 	}
 }
 
-/// The text at `path`, if that is a file, and if it is in the folder `within`, if there is one.
-fn read_text(path: &Path, within: Option<&PathBuf>) -> Option<String> {
-	// Opening anything else, such as a pipe, could wait forever.
-	if !std::fs::metadata(path).ok()?.is_file() {
-		return None;
-	}
-	let mut bytes = Vec::new();
-	let file = match within {
-		Some(folder) => open_in(path, std::slice::from_ref(folder)).ok()?,
-		None => std::fs::File::open(path).ok()?,
-	};
-	file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
-	(bytes.len() as u64 <= MAX_FILE).then(|| String::from_utf8_lossy(&bytes).into_owned())
+fn read_text(path: &Path) -> Option<String> {
+	let bytes = crate::untrusted::read_file(path, MAX_FILE).ok()?;
+	Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The `config` directory of the account whose settings changed last.
@@ -387,6 +376,7 @@ fn steam_collections(text: &str, records: &mut PlayRecords) {
 
 /// `lastplayed` (seconds) and `playtime` (hours) in Lutris' database.
 fn lutris_play_times(database: &Path, records: &mut PlayRecords) -> rusqlite::Result<()> {
+	super::lutris::refuse_special(database)?;
 	let connection = Connection::open_with_flags(
 		database,
 		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

@@ -167,11 +167,13 @@ impl Layers {
 		for (index, mount) in self.mounts.iter().enumerate() {
 			// By descriptor, so that no path needs the mount options' escapes for `,` and `:` or can
 			// exceed their length. Opened here, because the kernel wants folders of this namespace.
-			let open =
-				|path: &CString, step: u8| open_folder(path).inspect_err(|error| self.tell(step, index as u8, error));
-			let shared = open(&mount.shared, OPEN_SHARED)?;
-			let own = open(&mount.own, OPEN_OWN)?;
-			let work = open(&mount.work, OPEN_WORK)?;
+			// The application's own folders are no links, which could lead to files that are not its.
+			let open = |path: &CString, flags: libc::c_int, step: u8| {
+				open_folder(path, flags).inspect_err(|error| self.tell(step, index as u8, error))
+			};
+			let shared = open(&mount.shared, 0, OPEN_SHARED)?;
+			let own = open(&mount.own, libc::O_NOFOLLOW, OPEN_OWN)?;
+			let work = open(&mount.work, libc::O_NOFOLLOW, OPEN_WORK)?;
 			let mut options = Text::default();
 			options.push(b"userxattr,lowerdir=/proc/self/fd/");
 			options.push_number(shared.as_raw_fd());
@@ -299,9 +301,10 @@ fn check(result: libc::c_int) -> io::Result<()> {
 	}
 }
 
-fn open_folder(path: &CString) -> io::Result<OwnedFd> {
+fn open_folder(path: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
+	let flags = flags | libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
 	// SAFETY: a valid path.
-	let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+	let fd = unsafe { libc::open(path.as_ptr(), flags) };
 	check(fd)?;
 	// SAFETY: a new fd.
 	Ok(unsafe { OwnedFd::from_raw_fd(fd) })

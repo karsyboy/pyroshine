@@ -244,14 +244,19 @@ fn a_reset_empties_the_home_and_keeps_the_games_unless_told() {
 	let game = fixture
 		.folder("profiles/alex/.local/share/Steam/steamapps/common")
 		.join("game");
-	let layer = fixture.folder("consoles/alex/layers").join("change");
+	// In a shared library outside the home: a game that the console installed, and a save.
+	let library = "consoles/alex/layers/games-1/steamapps";
+	let layer = fixture.folder(&format!("{library}/common/Harbor")).join("game");
+	let manifest = "\"AppState\" { \"installdir\" \"Harbor\" \"StateFlags\" \"4\" }";
+	std::fs::write(fixture.folder(library).join("appmanifest_30.acf"), manifest).unwrap();
+	let other_save = fixture.folder(&format!("{library}/compatdata/30")).join("save");
 	let sync = fixture.consoles.sync_record("alex");
-	let write = || [&save, &game, &layer, &sync].map(|path| std::fs::write(path, "x").unwrap());
+	let write = || [&save, &other_save, &game, &layer, &sync].map(|path| std::fs::write(path, "x").unwrap());
 	write();
 	fixture.consoles.reset("alex", false).unwrap().delete();
 	assert_eq!(
-		[&save, &game, &layer, &sync].map(|path| path.exists()),
-		[false, true, true, true]
+		[&save, &other_save, &game, &layer, &sync].map(|path| path.exists()),
+		[false, false, true, true, true]
 	);
 
 	fixture.consoles.reset("alex", true).unwrap().delete();
@@ -337,9 +342,11 @@ fn sizes_tell_the_home_from_the_games() {
 	std::fs::write(fixture.folder("profiles/alex/.config").join("save"), vec![1; 10_000]).unwrap();
 	let common = fixture.folder("profiles/alex/.local/share/Steam/steamapps/common");
 	std::fs::write(common.join("game"), vec![1; 100_000]).unwrap();
-	std::fs::write(fixture.folder("consoles/alex/layers").join("change"), vec![1; 100_000]).unwrap();
+	// What a reset deletes counts as the home's, wherever it is.
+	let saves = fixture.folder("consoles/alex/layers/games-1/steamapps/compatdata");
+	std::fs::write(saves.join("save"), vec![1; 50_000]).unwrap();
 	let (home, games) = fixture.consoles.measure("alex", &|| false).unwrap();
-	assert!((10_000..100_000).contains(&home) && games >= 200_000, "{home} {games}");
+	assert!((60_000..100_000).contains(&home) && games >= 100_000, "{home} {games}");
 	assert_eq!(fixture.consoles.measure("alex", &|| true), None);
 }
 

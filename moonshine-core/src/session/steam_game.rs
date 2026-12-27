@@ -18,7 +18,6 @@
 //! as often for nothing. It owns no session resources, holds no shutdown
 //! token and ends with the session; nothing here touches a media path.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -243,7 +242,7 @@ impl LogTail {
 			return Vec::new();
 		}
 		let mut chunk = Vec::new();
-		let read = File::open(&self.path).and_then(|mut file| {
+		let read = crate::untrusted::open_regular(&self.path).and_then(|mut file| {
 			file.seek(SeekFrom::Start(self.offset))?;
 			file.take(MAX_READ_BYTES).read_to_end(&mut chunk)
 		});

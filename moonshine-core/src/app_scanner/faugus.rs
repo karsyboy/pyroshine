@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FaugusApplicationScannerConfig {
@@ -181,7 +182,7 @@ pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
 	let games_json = data_dir.join(GAMES_JSON);
 	let key = games_json.display().to_string();
 
-	let contents = match std::fs::read_to_string(&games_json) {
+	let contents = match read_text(&games_json, LAUNCHER_FILE) {
 		Ok(contents) => contents,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			tracing::debug!(

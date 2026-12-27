@@ -1,8 +1,9 @@
 //! Consoles over the management interface: the document for `GetConsoles` and the operations,
 //! which keep out of a running session's way.
 //!
-//! Resetting and deleting hold the authorization gate, so that no client's launch falls between
-//! the check for a session and the moment the console's files are out of the way. The files
+//! Resetting and deleting hold the authorization gate, so that no launch, by a client or in the
+//! browser, falls between the check for a session and the moment the console's files are out of
+//! the way. The files
 //! themselves are deleted afterwards, by a thread that nobody waits for: what a restart
 //! interrupts goes at the next start.
 //!
@@ -44,6 +45,17 @@ impl Sharing {
 		self.tried_at
 			.is_none_or(|tried_at| self.unavailable.is_some() && now.saturating_duration_since(tried_at) >= SHARING_AGE)
 	}
+}
+
+/// How long a reset or delete waits for a sync of a console, which gives way where it can.
+const TURN_PATIENCE: Duration = Duration::from_secs(20);
+/// How long it then waits for the requests of clients. They wait, too, meanwhile.
+const GATE_PATIENCE: Duration = Duration::from_secs(2);
+
+/// While it exists, nothing starts in a console and nothing changes its files.
+struct AtRest {
+	_gate: OwnedRwLockWriteGuard<()>,
+	_turn: crate::consoles::Turn,
 }
 
 /// The consoles and what the management interface remembers about them.
@@ -226,18 +238,41 @@ impl Management {
 		self.console(id)
 	}
 
-	/// Keep launches out until the guard is gone, if no session runs in the console.
-	async fn console_at_rest(&self, id: &str) -> Result<OwnedRwLockWriteGuard<()>, ManagementError> {
-		let gate = self.clients.authorization_gate.clone().write_owned().await;
-		match self.sessions.get_session_context().await {
-			Some(session) if session.application.profile.as_deref() == Some(id) => Err(ManagementError::Conflict(
-				"A session runs in this console. End it first.".into(),
-			)),
+	/// Keep launches and everything else that changes a console's files out until the result is
+	/// gone, if no session runs in the console.
+	///
+	/// The turn comes first: whoever has it may take a while, and nobody may wait for it with the
+	/// authorization gate, which every request of a client needs. A launch does it the other way
+	/// round, so the gate is asked for only for a moment.
+	async fn console_at_rest(&self, id: &str) -> Result<AtRest, ManagementError> {
+		let in_session = || ManagementError::Conflict("A session runs in this console. End it first.".into());
+		let runs_here = async || {
+			let session = self.sessions.get_session_context().await;
+			session.map(|session| session.application.profile.as_deref() == Some(id))
+		};
+		if runs_here().await == Some(true) {
+			return Err(in_session());
+		}
+		let turn = tokio::time::timeout(TURN_PATIENCE, self.consoles.registry.turn())
+			.await
+			.map_err(|_| {
+				ManagementError::Conflict("The games of a console are being prepared. Try again in a moment.".into())
+			})?;
+		let gate = tokio::time::timeout(GATE_PATIENCE, self.clients.authorization_gate.clone().write_owned())
+			.await
+			.map_err(|_| {
+				ManagementError::Conflict("A session is starting or stopping. Try again in a moment.".into())
+			})?;
+		match runs_here().await {
+			Some(true) => Err(in_session()),
 			// Its application may still be writing.
 			None if !self.sessions.is_idle() => Err(ManagementError::Conflict(
 				"A session is still stopping. Try again in a moment.".into(),
 			)),
-			_ => Ok(gate),
+			_ => Ok(AtRest {
+				_gate: gate,
+				_turn: turn,
+			}),
 		}
 	}
 
@@ -279,7 +314,7 @@ impl Management {
 	async fn remove_files(
 		&self,
 		id: &str,
-		at_rest: OwnedRwLockWriteGuard<()>,
+		at_rest: AtRest,
 		work: impl FnOnce(&str) -> Result<crate::consoles::Removed, ConsoleError> + Send + 'static,
 	) -> Result<(), ManagementError> {
 		let console = id.to_string();
@@ -360,6 +395,10 @@ pub(super) async fn follow_consoles(management: &Management) {
 
 #[cfg(test)]
 impl Management {
+	pub(super) async fn turn_of_consoles(&self) -> crate::consoles::Turn {
+		self.consoles.registry.turn().await
+	}
+
 	/// As if the last attempt to share games were long ago.
 	pub(super) fn sharing_was_tried_long_ago(&self) {
 		self.consoles.sharing.lock().unwrap().tried_at = Some(Instant::now() - SHARING_AGE);

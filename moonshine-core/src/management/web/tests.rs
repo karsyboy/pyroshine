@@ -560,6 +560,38 @@ async fn sharing_games_is_tried_again_after_it_failed() {
 	panic!("not tried again");
 }
 
+/// A sync that takes long keeps a reset waiting, but no client's request.
+#[tokio::test]
+async fn a_reset_does_not_wait_for_a_sync_with_the_authorization_gate() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let turn = server.management.turn_of_consoles().await;
+	let reset = tokio::spawn({
+		let management = server.management.clone();
+		async move { management.op_reset_console("alex", false, "test").await }
+	});
+	for _ in 0..10 {
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		let gate = server.clients.authorization_gate.clone();
+		let free = tokio::time::timeout(std::time::Duration::from_millis(500), gate.read_owned());
+		assert!(free.await.is_ok(), "requests of clients wait for the sync");
+	}
+	assert!(!reset.is_finished());
+	drop(turn);
+	reset.await.unwrap().unwrap();
+
+	// A launch has the gate, and may wait for the turn: neither waits for the other for long.
+	let launch = server.clients.authorization_gate.clone().read_owned().await;
+	let refused = server.management.op_reset_console("alex", false, "test").await;
+	assert!(matches!(
+		refused,
+		Err(moonshine_management::ManagementError::Conflict(_))
+	));
+	drop((server.management.turn_of_consoles().await, launch));
+}
+
 #[tokio::test]
 async fn consoles_are_made_changed_reset_and_deleted() {
 	let server = start().await;

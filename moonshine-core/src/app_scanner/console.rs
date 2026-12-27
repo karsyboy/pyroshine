@@ -7,7 +7,6 @@
 use std::path::{Component, Path, PathBuf};
 
 use moonshine_management::dto::{ConsoleSettings, ConsoleView, SharedGames};
-use steamlocate::SteamDir;
 
 use super::steam::{self, SteamApplicationScannerConfig};
 use super::watch::WatchTarget;
@@ -15,6 +14,7 @@ use super::{ApplicationScannerConfig, SourceScan, UnitError, expand_path};
 use crate::consoles::ConsolesConfig;
 use crate::session::application::ApplicationConfig;
 use crate::session::steam_instance::runs_steam;
+use crate::untrusted::Folder;
 
 /// In the home folder: where Steam installs itself.
 const STEAM: &str = ".local/share/Steam";
@@ -146,7 +146,7 @@ impl ConsoleFolders {
 		let root = self.locate(&steam);
 		let mut failure = None;
 		let listed = if root.join("steamapps/libraryfolders.vdf").exists() {
-			let listed = SteamDir::from_dir(&root).and_then(|steam| steam.library_paths());
+			let listed = steam::Reader::Console(&|path| self.open(path)).library_paths(&root);
 			listed.unwrap_or_else(|error| {
 				failure = Some(UnitError::Corrupt(format!(
 					"Cannot read the list of library folders of the console {}: {error}",
@@ -196,6 +196,25 @@ impl ConsoleFolders {
 		}
 	}
 
+	/// The folder at `path`, if it is the console's or one that it sees. The console may be on, so
+	/// links are not followed on the way from its own folders, which its programs cannot replace.
+	fn open(&self, path: &Path) -> Option<Folder> {
+		let own = [Some(&self.home), self.layers.as_ref()];
+		let visible = self.visible.iter().flatten();
+		for base in own.into_iter().flatten().chain(visible) {
+			if let Ok(inside) = path.strip_prefix(base) {
+				return Folder::open(base).ok()?.walk(inside).ok()?;
+			}
+		}
+		// It sees the whole disk.
+		self.visible.is_none().then(|| Folder::open(path).ok()).flatten()
+	}
+
+	/// The content of a file of the console's Steam. `None` when it cannot be read.
+	pub(super) fn read(&self, path: &Path, limit: u64) -> Option<Vec<u8>> {
+		self.open(path.parent()?)?.read(path.file_name()?, limit).ok()?
+	}
+
 	/// Everything that [`Self::scan`] reads.
 	pub(super) fn watch_targets(
 		&self,
@@ -212,7 +231,8 @@ impl ConsoleFolders {
 		if let Some(failure) = steam.failure {
 			return SourceScan::failed(failure);
 		}
-		steam::scan_libraries(config, &steam.root, &steam.libraries)
+		let open = |path: &Path| self.open(path);
+		steam::scan_libraries(config, steam::Reader::Console(&open), &steam.root, &steam.libraries)
 	}
 
 	/// The root of the console's Steam in the place of the one that `config` reads.
