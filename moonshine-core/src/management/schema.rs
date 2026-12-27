@@ -554,11 +554,9 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			section,
 			"Console",
 			&if scanner {
-				"Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.".to_string()
+				"Find the applications of this console, and always run them in it, for example the games of a second Steam account.".to_string()
 			} else {
-				format!(
-					"Always run {of} in this console, by its ID: with a home folder of its own (~/.local/share/moonshine/profiles/<ID>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only."
-				)
+				format!("Always run {of} in this console, for example for a second Steam account.")
 			},
 			text(true, Some("none"), &[]),
 		)

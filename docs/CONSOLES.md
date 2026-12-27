@@ -319,9 +319,9 @@ transports have in common.
 Sizes are measured off the request path: asking for the consoles starts it when they are missing
 or older than ten minutes, and `ConsolesChanged` brings them. Reading the attributes of every file
 would disturb a game, so nothing is measured while a session runs. Whether this PC can layer
-folders is tried then too, once, and only if a console has shared games:
-`shared_games_unavailable` has the reason when it cannot. The health check reports the same as
-**Shared games**.
+folders is tried then too, only if a console has shared games: once if it works, and at most
+every 30 seconds while it does not. `shared_games_unavailable` then has the reason for the
+administrator; the log has the technical one. The health check reports the same as **Shared games**.
 
 The running session (`SessionDetails::console`) and the session history
 (`HistoryEntry::console`) name the console by id and by the name it had then. A settings backup

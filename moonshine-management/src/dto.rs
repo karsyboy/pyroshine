@@ -624,8 +624,8 @@ impl From<NewConsole> for ConsoleSettings {
 pub struct ConsolesSnapshot {
 	/// By name.
 	pub consoles: Vec<Console>,
-	/// Why this PC cannot give consoles the shared games. `None`: it can, or that has not
-	/// been checked.
+	/// Why this PC cannot give consoles the shared games, and what to do, in sentences for the
+	/// administrator. `None`: it can, or that has not been checked.
 	pub shared_games_unavailable: Option<String>,
 }
 

@@ -262,8 +262,8 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const chosen = consoles.find((console) => console.id === dialog?.id);
 
   // Asking for the consoles makes the server measure sizes that are missing or old; they arrive with
-  // the live state. It measures only while nothing streams. The same question makes it try, once,
-  // whether this PC can share its games, as soon as a console wants them.
+  // the live state. It measures only while nothing streams. The same question makes it try
+  // whether this PC can share its games, as soon as a console wants them, and again after it could not.
   const unmeasured = consoles.filter((console) => !console.sizes).map((console) => console.id).join("/");
   const sharing = consoles.some((console) => console.shared_games !== "none");
   useEffect(() => {
@@ -283,7 +283,7 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
           <AlertTitle>This PC cannot share its games with consoles</AlertTitle>
           <Hint text={unavailable} />
           <Typography variant="body2" sx={{ mt: 0.5 }}>
-            Once that is solved, restart Pyroshine. Until then, a console works only with its shared games set to None: change it, and it can
+            Once that is solved, open this page again. Until then, a console works only with its shared games set to None: change it, and it can
             install its own.
           </Typography>
         </Alert>

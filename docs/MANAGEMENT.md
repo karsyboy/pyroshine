@@ -302,7 +302,7 @@ deleted only after you change that entry under **Applications** and restart Pyro
 
 | Problem | What to do |
 | --- | --- |
-| **This PC cannot share its games with consoles** | The message says why. Once that is solved, restart Pyroshine. Until then, set the console's shared games to **None** and install games in its own Steam |
+| **This PC cannot share its games with consoles** | The message says why. Once that is solved, open the page again. Until then, set the console's shared games to **None** and install games in its own Steam |
 | A console does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
 | A device lists no Steam games | Its console does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
 | A console you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |

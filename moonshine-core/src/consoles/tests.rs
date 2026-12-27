@@ -354,6 +354,33 @@ fn layers_go_where_the_configuration_says() {
 }
 
 #[test]
+fn the_reason_that_games_cannot_be_shared_is_for_everybody() {
+	for obstacle in [
+		Obstacle::Folder,
+		Obstacle::FileSystem,
+		Obstacle::Permission,
+		Obstacle::Kernel,
+		Obstacle::Other,
+	] {
+		for own in [true, false] {
+			let text = explain(obstacle, Path::new("/srv/games"), own);
+			assert!(text.starts_with("Consoles cannot use the games"), "{text}");
+			for word in ["overlay", "layer", "mount", "namespace", "kernel", "sandbox"] {
+				assert!(!text.to_lowercase().contains(word), "{word}: {text}");
+			}
+		}
+	}
+	// What was tried is not named, but the folder that is wrong is.
+	let folder = tempfile::tempdir().unwrap();
+	let file = folder.path().join("file");
+	std::fs::write(&file, "").unwrap();
+	let reason = try_layers(folder.path(), &file.join("changed")).unwrap_err();
+	assert!(reason.contains("the folder for changed games"), "{reason}");
+	assert!(reason.contains(&file.join("changed").display().to_string()), "{reason}");
+	assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn the_health_check_tries_layers_only_for_a_console_with_shared_games() {
 	let config = ConsolesConfig::default();
 	for (state, tried) in [

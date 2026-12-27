@@ -9,8 +9,8 @@
 //! Sizes are measured by [`follow_consoles`], only on request and only while no session runs.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
@@ -28,13 +28,30 @@ use crate::state::StateError;
 /// Older sizes are measured again when somebody asks for the consoles.
 const SIZES_AGE: Duration = Duration::from_secs(10 * 60);
 
+/// How soon an attempt to share games that failed is repeated when somebody asks for the consoles.
+const SHARING_AGE: Duration = Duration::from_secs(30);
+
+/// Whether this PC can give consoles the shared games, as it was last tried.
+#[derive(Default)]
+struct Sharing {
+	tried_at: Option<Instant>,
+	unavailable: Option<String>,
+}
+
+impl Sharing {
+	/// Never tried, or it failed a while ago: the operator may have solved it.
+	fn is_due(&self, now: Instant) -> bool {
+		self.tried_at
+			.is_none_or(|tried_at| self.unavailable.is_some() && now.saturating_duration_since(tried_at) >= SHARING_AGE)
+	}
+}
+
 /// The consoles and what the management interface remembers about them.
 pub(super) struct ConsoleManagement {
 	pub(super) registry: Consoles,
 	sizes: Mutex<HashMap<String, ConsoleSizes>>,
-	/// Why this PC cannot layer the shared games. `None` until that was tried, which happens
-	/// once, when somebody asks for the consoles and one of them has shared games.
-	layers: OnceLock<Result<(), String>>,
+	/// Whether this PC can give consoles the shared games.
+	sharing: Mutex<Sharing>,
 	/// Wakes [`follow_consoles`].
 	measure: Notify,
 	/// What was last published.
@@ -46,7 +63,7 @@ impl ConsoleManagement {
 		Self {
 			registry,
 			sizes: Default::default(),
-			layers: OnceLock::new(),
+			sharing: Default::default(),
 			measure: Notify::new(),
 			published: watch::channel(Default::default()).0,
 		}
@@ -139,7 +156,7 @@ impl Management {
 			.collect();
 		Ok(ConsolesSnapshot {
 			consoles,
-			shared_games_unavailable: self.consoles.layers.get().and_then(|tried| tried.clone().err()),
+			shared_games_unavailable: self.consoles.sharing.lock().unwrap().unavailable.clone(),
 		})
 	}
 
@@ -173,7 +190,7 @@ impl Management {
 			.consoles
 			.iter()
 			.any(|console| self.consoles.needs_measuring(&console.id, now))
-			|| self.consoles.layers.get().is_none()
+			|| self.consoles.sharing.lock().unwrap().is_due(Instant::now())
 				&& snapshot
 					.consoles
 					.iter()
@@ -301,7 +318,8 @@ pub(super) async fn follow_consoles(management: &Management) {
 		let Ok(consoles) = management.consoles.registry.list() else {
 			continue;
 		};
-		if management.consoles.layers.get().is_none()
+		let is_due = management.consoles.sharing.lock().unwrap().is_due(Instant::now());
+		if is_due
 			&& consoles
 				.iter()
 				.any(|console| consoles::has_shared_games(&console.settings))
@@ -309,7 +327,10 @@ pub(super) async fn follow_consoles(management: &Management) {
 			let registry = management.consoles.registry.clone();
 			let tried = tokio::task::spawn_blocking(move || registry.try_layers()).await;
 			if let Ok(tried) = tried {
-				let _ = management.consoles.layers.set(tried);
+				*management.consoles.sharing.lock().unwrap() = Sharing {
+					tried_at: Some(Instant::now()),
+					unavailable: tried.err(),
+				};
 			}
 		}
 		for ConsoleRecord { id, .. } in consoles {
@@ -338,8 +359,28 @@ pub(super) async fn follow_consoles(management: &Management) {
 }
 
 #[cfg(test)]
+impl Management {
+	/// As if the last attempt to share games were long ago.
+	pub(super) fn sharing_was_tried_long_ago(&self) {
+		self.consoles.sharing.lock().unwrap().tried_at = Some(Instant::now() - SHARING_AGE);
+	}
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn sharing_is_tried_again_only_after_a_failure_and_a_while() {
+		let now = Instant::now();
+		let mut sharing = Sharing::default();
+		assert!(sharing.is_due(now));
+		sharing.tried_at = Some(now);
+		assert!(!sharing.is_due(now + 100 * SHARING_AGE), "it worked");
+		sharing.unavailable = Some("no".into());
+		assert!(!sharing.is_due(now + SHARING_AGE / 2));
+		assert!(sharing.is_due(now + SHARING_AGE));
+	}
 	use moonshine_management::dto::{ConsoleView, SharedGames};
 
 	/// The web interface's tests read these documents from a file, which must be what the

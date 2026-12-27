@@ -320,6 +320,50 @@ fn write_file(path: &std::ffi::CStr, content: &[u8]) -> io::Result<()> {
 	Ok(())
 }
 
+/// What keeps this computer from layering folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Obstacle {
+	/// The folder cannot be written.
+	Folder,
+	/// The file system that the folder is on.
+	FileSystem,
+	/// Linux allows no namespace, for example because of AppArmor.
+	Permission,
+	/// Linux is too old or was built without the overlay file system.
+	Kernel,
+	Other,
+}
+
+/// Why folders cannot be layered.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{detail}")]
+pub struct Unsupported {
+	pub obstacle: Obstacle,
+	/// For somebody who knows Linux.
+	pub detail: String,
+}
+
+impl Unsupported {
+	fn new(obstacle: Obstacle, detail: String) -> Self {
+		Self { obstacle, detail }
+	}
+}
+
+impl LayerError {
+	fn obstacle(&self) -> Obstacle {
+		match self {
+			Self::Create { .. } | Self::Open { .. } => Obstacle::Folder,
+			Self::Namespace(_) => Obstacle::Permission,
+			Self::Mount { error, .. } => match error.raw_os_error() {
+				Some(libc::ENODEV | libc::EPERM) => Obstacle::Kernel,
+				Some(libc::EINVAL | libc::EXDEV | libc::EOPNOTSUPP) => Obstacle::FileSystem,
+				_ => Obstacle::Other,
+			},
+			Self::Relative(_) | Self::SharedMissing(_) | Self::Other(_) => Obstacle::Other,
+		}
+	}
+}
+
 /// Whether this computer can layer folders for an application, and the reason when it cannot. Tried
 /// once, in Pyroshine's data folder, where the consoles are. Blocking.
 pub fn supported() -> Result<(), String> {
@@ -330,18 +374,19 @@ pub fn supported() -> Result<(), String> {
 				.ok_or_else(|| "Cannot find the data folder ($XDG_DATA_HOME or ~/.local/share).".to_string())?
 				.join("moonshine");
 			std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-			supported_in(&dir)
+			supported_in(&dir).map_err(|e| e.detail)
 		})
 		.clone()
 }
 
 /// Whether a folder in `dir` can be layered: mounts one, and changes and deletes a shared file
 /// through it. Blocking.
-pub fn supported_in(dir: &Path) -> Result<(), String> {
+pub fn supported_in(dir: &Path) -> Result<(), Unsupported> {
+	let unusable = |detail| Unsupported::new(Obstacle::Folder, detail);
 	let folder = tempfile::Builder::new()
 		.prefix(".layer-test-")
 		.tempdir_in(dir)
-		.map_err(|e| format!("Cannot create a folder in {}: {e}", dir.display()))?;
+		.map_err(|e| unusable(format!("Cannot create a folder in {}: {e}", dir.display())))?;
 	let path = |name: &str| folder.path().join(name);
 	let layer = LayerMount {
 		shared: path("shared"),
@@ -350,28 +395,37 @@ pub fn supported_in(dir: &Path) -> Result<(), String> {
 		at: path("own"),
 	};
 	let result = try_layer(&layer);
-	remove_work_folder(&layer.work).map_err(|e| format!("Cannot remove {}: {e}", layer.work.display()))?;
+	remove_work_folder(&layer.work).map_err(|e| unusable(format!("Cannot remove {}: {e}", layer.work.display())))?;
 	result
 }
 
-fn try_layer(layer: &LayerMount) -> Result<(), String> {
+fn try_layer(layer: &LayerMount) -> Result<(), Unsupported> {
 	let files = || -> io::Result<()> {
 		std::fs::create_dir(&layer.shared)?;
 		std::fs::write(layer.shared.join("changed"), "shared")?;
 		std::fs::write(layer.shared.join("deleted"), "shared")
 	};
-	files().map_err(|e| format!("Cannot write to {}: {e}", layer.shared.display()))?;
-	let output =
-		run_in(layer, "echo own >> changed && rm deleted").map_err(|e| format!("Folders cannot be layered: {e}."))?;
+	files().map_err(|e| {
+		Unsupported::new(
+			Obstacle::Folder,
+			format!("Cannot write to {}: {e}", layer.shared.display()),
+		)
+	})?;
+	let output = run_in(layer, "echo own >> changed && rm deleted")
+		.map_err(|e| Unsupported::new(e.obstacle(), format!("Folders cannot be layered: {e}.")))?;
 	let untouched = || {
 		["changed", "deleted"]
 			.iter()
 			.all(|name| std::fs::read(layer.shared.join(name)).is_ok_and(|content| content == b"shared"))
 	};
 	if !output.status.success() || !untouched() || !layer.own.join("changed").is_file() {
-		return Err(format!(
-			"Folders can be layered, but a shared file cannot be changed or deleted: {}",
-			String::from_utf8_lossy(&output.stderr).trim()
+		let error = String::from_utf8_lossy(&output.stderr);
+		return Err(Unsupported::new(
+			Obstacle::FileSystem,
+			format!(
+				"Folders can be layered, but a shared file cannot be changed or deleted: {}",
+				error.trim()
+			),
 		));
 	}
 	Ok(())
