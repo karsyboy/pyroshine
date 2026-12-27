@@ -42,6 +42,11 @@
       "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
     },
+    "consoles": {
+      "extra_folders": [],
+      "layers_dir": "",
+      "shared_libraries": "auto"
+    },
     "desktop": {
       "audio": true,
       "disconnect_grace_secs": 30,
@@ -1753,6 +1758,54 @@
         "applies_when": [],
         "caution": null,
         "heading": null,
+        "help": "Steam library folders whose games every console can play without installing them again. Automatic: the libraries of this PC's own Steam. An empty list shares no games.",
+        "kind": {
+          "automatic": true,
+          "expands": true,
+          "type": "path_list"
+        },
+        "label": "Shared games",
+        "path": "consoles.shared_libraries",
+        "required": false,
+        "section": "consoles"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "More folders that consoles with the short folder list see, for example /srv/mods. They can only read them; end the path with :rw to let them write too.",
+        "kind": {
+          "placeholder": "/srv/mods:rw",
+          "type": "text_list"
+        },
+        "label": "Extra folders",
+        "path": "consoles.extra_folders",
+        "required": false,
+        "section": "consoles"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": "What consoles keep in the former folder is not moved.",
+        "heading": null,
+        "help": "Where consoles keep their updates and additions to shared games outside the home folder, for example on the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
+        "kind": {
+          "directory": true,
+          "expands": true,
+          "optional": false,
+          "type": "path"
+        },
+        "label": "Folder for changed games",
+        "path": "consoles.layers_dir",
+        "required": false,
+        "section": "consoles"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
         "help": "Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
         "kind": {
           "type": "bool"
@@ -2846,15 +2899,15 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Run the application with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only.",
+              "help": "Always run the application in this console, by its ID: with a home folder of its own (~/.local/share/moonshine/profiles/<ID>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only.",
               "kind": {
                 "optional": true,
                 "placeholder": "none",
                 "suggestions": [],
                 "type": "text"
               },
-              "label": "Profile",
-              "path": "profile",
+              "label": "Console",
+              "path": "console",
               "required": false,
               "section": "applications"
             },
@@ -3743,15 +3796,15 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Override the launch profile without changing discovery. Clear it to use the normal home.",
+              "help": "Override the console without changing discovery. Clear it to use the normal home.",
               "kind": {
                 "optional": true,
                 "placeholder": "none",
                 "suggestions": [],
                 "type": "text"
               },
-              "label": "Profile",
-              "path": "profile",
+              "label": "Console",
+              "path": "console",
               "required": false,
               "section": "applications"
             },
@@ -4204,7 +4257,7 @@
               "heading": null,
               "help": "Explicitly remove inherited optional values. A field cannot be set and cleared together.",
               "kind": {
-                "placeholder": "profile",
+                "placeholder": "console",
                 "type": "text_list"
               },
               "label": "Clear optional settings",
@@ -4483,15 +4536,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -4738,15 +4791,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -4994,15 +5047,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5272,15 +5325,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5547,15 +5600,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5816,15 +5869,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -6080,15 +6133,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Console of the discovered applications, by its ID: they start with its home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Profile",
-                  "path": "profile",
+                  "label": "Console",
+                  "path": "console",
                   "required": false,
                   "section": "scanners"
                 }
@@ -6166,6 +6219,12 @@
         "group": "Games & desktop",
         "id": "game_mode",
         "title": "Game Mode"
+      },
+      {
+        "description": "What consoles, each with a home folder and a Steam of its own, share with this PC.",
+        "group": "Games & desktop",
+        "id": "consoles",
+        "title": "Consoles"
       },
       {
         "description": "Stream your logged-in desktop as its own entry.",

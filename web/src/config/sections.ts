@@ -74,6 +74,7 @@ export function valueText(field: FieldSpec, value: unknown): string | null {
     case "path":
       return value == null || value === "" ? "empty" : String(value);
     default:
+      if (value === "auto") return "Automatic";
       return Array.isArray(value) && value.length === 0 ? "empty" : null;
   }
 }

@@ -34,6 +34,8 @@ pub(crate) enum EventKind {
 	PairingResolved,
 	/// [`moonshine_management::dto::ClientsSnapshot`].
 	Clients,
+	/// [`moonshine_management::dto::ConsolesSnapshot`].
+	Consoles,
 	/// [`moonshine_management::dto::ConfigSaved`].
 	ConfigSaved,
 	/// [`moonshine_management::dto::StreamStats`] (only while observed).
@@ -59,6 +61,7 @@ impl EventKind {
 			Self::PairingRequested => "pairing-requested",
 			Self::PairingResolved => "pairing-resolved",
 			Self::Clients => "clients",
+			Self::Consoles => "consoles",
 			Self::ConfigSaved => "config-saved",
 			Self::Stats => "stats",
 			Self::ServerEvent => "server-event",

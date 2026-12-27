@@ -13,7 +13,7 @@ const client: PairedClient = {
   last_seen_ms: null,
   last_address: null,
   permissions: { launch: true, other_sessions: false, keyboard: true, pointer: true, controllers: true, microphone: false, power: false, approve_devices: false, commands: false, clipboard: false },
-  settings: { max_bitrate_kbps: 20000, adaptive_bitrate: null, frame_limit: { fps: 90 }, night_mode: true, headphone_surround: false, steam_profile: "alice" },
+  settings: { max_bitrate_kbps: 20000, adaptive_bitrate: null, frame_limit: { fps: 90 }, night_mode: true, headphone_surround: false, console: "alice", console_choices: [], console_only: false },
 };
 
 describe("client permissions", () => {

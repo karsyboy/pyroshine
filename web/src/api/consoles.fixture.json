@@ -1,0 +1,63 @@
+{
+  "consoles": [
+    {
+      "id": "alex",
+      "name": "Alex",
+      "color": "#3f7fd0",
+      "view": "short",
+      "shared_games": "all",
+      "created_at_ms": 1766772000000,
+      "home": "/home/user/.local/share/moonshine/profiles/alex",
+      "sizes": {
+        "home_bytes": 5368709120,
+        "games_bytes": 1073741824,
+        "measured_at_ms": 1766775600000
+      },
+      "clients": [
+        {
+          "fingerprint": "abababababababababababababababababababababababababababababababab",
+          "label": "Handheld",
+          "current": true
+        },
+        {
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "label": "TV",
+          "current": false
+        }
+      ],
+      "applications": [],
+      "in_session": true
+    },
+    {
+      "id": "family",
+      "name": "family",
+      "color": null,
+      "view": "whole",
+      "shared_games": "none",
+      "created_at_ms": null,
+      "home": "/home/user/.local/share/moonshine/profiles/family",
+      "sizes": null,
+      "clients": [],
+      "applications": ["“Family games”"],
+      "in_session": false
+    },
+    {
+      "id": "sam",
+      "name": "Sam",
+      "color": "#d05a3f",
+      "view": "short",
+      "shared_games": [100, 200],
+      "created_at_ms": 1766772600000,
+      "home": "/home/user/.local/share/moonshine/profiles/sam",
+      "sizes": {
+        "home_bytes": 0,
+        "games_bytes": 0,
+        "measured_at_ms": 1766775600000
+      },
+      "clients": [],
+      "applications": [],
+      "in_session": false
+    }
+  ],
+  "shared_games_unavailable": null
+}

@@ -577,8 +577,8 @@ settings.
 A backup has no passwords, keys or certificates, so it pairs no devices: pair them with
 the other PC first, and then restore. It does hold the commands you configured, so
 restore only files that you made. Each PC keeps its own certificate files and web
-interface folder. A device's Steam profile is in the backup by name only: its folder with
-the sign-in and games stays on this PC.
+interface folder. A console is in the backup with its name and settings only: its files, with
+the sign-in, saves and games, stay on this PC.
 
 The settings from before a restore stay on this PC, in
 `~/.local/share/moonshine/backups/` (the newest five). Restore such a file the same way

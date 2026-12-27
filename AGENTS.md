@@ -56,6 +56,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `clients/`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, permissions and stream settings (`settings.rs`), pairing links (`invitation.rs`), approval by other clients (`approval.rs`) and pairing over SPAKE2 (`pake.rs`), durable `state.toml`, atomic private writes, TLS identity, AES helpers |
+| `consoles.rs`, `consoles/` | Consoles, a home folder of its own per person: records, files, `[consoles]` settings (`config.rs`) |
 | `webserver/`, `power.rs` | GameStream HTTP/HTTPS API, Rubylight's native API (`native_api.rs`), sleep and shutdown through logind (`power.rs` in both), approval of new clients (`device_approval.rs`), operator pairing, PyroWave bandwidth probe, network test (`path_test.rs`) |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
@@ -103,6 +104,7 @@ Other areas:
 | Components, data flow, invariants | `docs/ARCHITECTURE.md` |
 | Session states, negotiation, authorization, teardown | `docs/SESSION_LIFECYCLE.md`; reconnects: `docs/reconnect-validation.md` |
 | Application discovery and IDs | `docs/APPLICATION_CATALOG.md` |
+| Consoles, their files and which one an application runs in | `docs/CONSOLES.md` |
 | Web interface, management API, tray | `docs/MANAGEMENT_ARCHITECTURE.md`, `docs/MANAGEMENT.md`, `web/README.md`; security: `docs/SECURITY_ADMINISTRATION.md` |
 | Client-facing protocol extensions | `docs/CLIENT_INTEGRATION.md` |
 | Configuration fields and defaults | `docs/CONFIGURATION.md` and the owning Rust config types |

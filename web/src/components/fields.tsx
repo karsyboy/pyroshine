@@ -527,7 +527,19 @@ export function FieldControl(props: ControlProps) {
     case "path_list":
       return (
         <>
-          <PathListEditor value={(value as string[]) ?? []} disabled={disabled} onChange={onChange} />
+          {kind.automatic && (
+            <TextField
+              select
+              value={value === "auto" ? "auto" : "chosen"}
+              disabled={disabled}
+              onChange={(event) => onChange(event.target.value === "auto" ? "auto" : [])}
+              slotProps={{ htmlInput: { "aria-label": spec.label } }}
+            >
+              <MenuItem value="auto">Automatic</MenuItem>
+              <MenuItem value="chosen">These folders</MenuItem>
+            </TextField>
+          )}
+          {value !== "auto" && <PathListEditor value={(value as string[]) ?? []} disabled={disabled} onChange={onChange} />}
           {error && <FormHelperText error>{error}</FormHelperText>}
         </>
       );

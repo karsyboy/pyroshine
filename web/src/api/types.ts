@@ -37,6 +37,13 @@ export interface SessionDetails {
   audio: AudioDetails | null;
   /** What the session streams; absent from older daemons and before capture runs. */
   capture?: CaptureDetails | null;
+  /** The console it runs in; absent when it runs in this PC's own account. */
+  console?: SessionConsole | null;
+}
+
+export interface SessionConsole {
+  id: string;
+  name: string;
 }
 
 export interface CaptureDetails {
@@ -232,6 +239,9 @@ export interface ClientPermissions {
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
 
+/// Stands for this PC's own account in a list of console ids.
+export const HOST_CONSOLE = "@host";
+
 /// How a client's streams differ from the settings; `null` is as they say.
 export interface ClientSettings {
   /** The most it gets of what it asks for. */
@@ -240,8 +250,12 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
-  /** The sandbox profile in which Steam runs for it. */
-  steam_profile: string | null;
+  /** The id of the console in which Steam runs for it; `null` is this PC's own Steam. */
+  console: string | null;
+  /** The consoles it may switch between from its list of games, by id or `HOST_CONSOLE`. */
+  console_choices: string[];
+  /** Its list holds only what runs in its console: nothing of this PC's own, no Desktop Mode. */
+  console_only: boolean;
 }
 
 export interface PairedClient {
@@ -270,6 +284,8 @@ export interface RestorePlan {
   changed_paths: string[];
   /** Paired clients that change, by name. */
   clients: string[];
+  /** Consoles that are added or change, by name. */
+  consoles: string[];
   /** Clients in the backup that are not paired with this PC. */
   unknown_clients: number;
   /** Applications that become hidden or visible. */
@@ -285,6 +301,77 @@ export interface Restored {
 export interface ClientsSnapshot {
   clients: PairedClient[];
   legacy_client_ids: string[];
+}
+
+/// How much of this PC a console sees: everything but the home folder, or only the system, its own
+/// home folder and the folders that `consoles.extra_folders` adds.
+export type ConsoleView = "whole" | "short";
+
+/// The games of the shared Steam libraries that a console has; a list holds Steam app IDs.
+export type SharedGames = "all" | "none" | number[];
+
+/// What a change of a console sends, complete.
+export interface ConsoleSettings {
+  /** 1 to 40 characters; two consoles cannot have the same. */
+  name: string;
+  /** `#rrggbb`. */
+  color: string | null;
+  view: ConsoleView;
+  shared_games: SharedGames;
+}
+
+/// A console to create. The server makes its id, and chooses `short` and `all` unless told.
+export type NewConsole = Pick<ConsoleSettings, "name"> & Partial<ConsoleSettings>;
+
+export interface Console extends ConsoleSettings {
+  /** Never changes; `ClientSettings.console` and an application's `console` refer to it. */
+  id: string;
+  /** Null for a home folder from before there were consoles. */
+  created_at_ms: number | null;
+  /** Its home folder on this PC, which its first session makes. */
+  home: string;
+  /** Null until measured. Loading the consoles starts that, and a `consoles` event brings it. */
+  sizes: ConsoleSizes | null;
+  /** The devices that use it or may switch to it. */
+  clients: ConsoleClient[];
+  /** What the settings always run in it. While there is any, it cannot be deleted. */
+  applications: string[];
+  /** A session runs in it: it can be neither reset nor deleted. */
+  in_session: boolean;
+}
+
+export interface ConsoleSizes {
+  /** Settings, saves and the launchers themselves: what a reset deletes. */
+  home_bytes: number;
+  /** Games it installed and its changes to shared ones: what a reset keeps unless told. */
+  games_bytes: number;
+  measured_at_ms: number;
+}
+
+export interface ConsoleClient {
+  fingerprint: string;
+  label: string | null;
+  /** It uses this console now; otherwise it only may switch to it. */
+  current: boolean;
+}
+
+export interface ConsolesSnapshot {
+  /** By name. */
+  consoles: Console[];
+  /** Why this PC cannot give consoles the shared games; null when it can or that was not checked. */
+  shared_games_unavailable: string | null;
+}
+
+/// The games that consoles can share, by title.
+export interface SharedGamesSnapshot {
+  games: SharedGame[];
+}
+
+export interface SharedGame {
+  /** What a list in `SharedGames` holds. */
+  app_id: number;
+  title: string;
+  size_bytes: number | null;
 }
 
 export interface StageStats {
@@ -442,6 +529,7 @@ export interface Overview {
   session: SessionSnapshot | null;
   pairing: PairingSnapshot | null;
   clients: ClientsSnapshot | null;
+  consoles: ConsolesSnapshot | null;
   stats: StreamStats | null;
   /** The web interface itself: its address and the version its files were built for. */
   web?: { url: string | null; assets_version?: string | null } | null;
@@ -505,7 +593,12 @@ export type FieldKind =
   | { type: "command_list" }
   | { type: "prep_command_list" }
   | { type: "named_command_list" }
-  | { type: "path_list"; expands: boolean }
+  | {
+      type: "path_list";
+      expands: boolean;
+      /** The string "auto" is a value too: Pyroshine finds the paths itself. */
+      automatic?: boolean;
+    }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }
   | { type: "applications"; item: FieldSpec[] }
@@ -608,6 +701,8 @@ export interface HistoryEntry {
   foreground_application?: string | null;
   client_address?: string | null;
   client_label?: string | null;
+  /** The console it ran in, by the name it had then; absent when it ran in this PC's own account. */
+  console?: SessionConsole | null;
   started_at_ms: number;
   ended_at_ms?: number | null;
   requested?: { width: number; height: number; refresh_rate: number; hdr: boolean } | null;

@@ -531,6 +531,7 @@ impl Recorder {
 							foreground_application: None,
 							client_address: None,
 							client_label: None,
+							console: details.console.clone(),
 							started_at_ms: details.started_at_ms,
 							ended_at_ms: None,
 							requested: None,
@@ -1107,7 +1108,8 @@ fn writer(
 #[cfg(test)]
 mod tests {
 	use moonshine_management::dto::{
-		ApplicationSummary, EncoderDetails, Finding, GpuStats, LastStop, RequestedMode, StageStats, VideoDetails,
+		ApplicationSummary, EncoderDetails, Finding, GpuStats, LastStop, RequestedMode, SessionConsole, StageStats,
+		VideoDetails,
 	};
 
 	use super::*;
@@ -1121,6 +1123,7 @@ mod tests {
 			},
 			foreground_application: None,
 			steam_game: None,
+			console: None,
 			capture: None,
 			client_address: "192.168.1.50".into(),
 			started_at_ms: 1_000,
@@ -1300,6 +1303,26 @@ mod tests {
 		assert_eq!(performance.gpu_busy_avg_percent, Some(50.0));
 		assert_eq!(performance.gpu_temperature_max_c, Some(60.0));
 		assert_eq!(performance.findings[0].windows, 2);
+	}
+
+	#[test]
+	fn a_record_names_the_console_and_nothing_for_the_host() {
+		let mut recorder = Recorder::new(true);
+		let console = SessionConsole {
+			id: "alex".into(),
+			name: "Alex".into(),
+		};
+		let mut in_console = details(1, false);
+		in_console.console = Some(console.clone());
+		let started = snapshot(SessionPhase::Starting, Some(in_console), None);
+		let writes = recorder.observe(&started, 1_000, no_label);
+		assert_eq!(writes[0].entry.console, Some(console));
+
+		let on_host = snapshot(SessionPhase::Starting, Some(details(2, false)), None);
+		let writes = recorder.observe(&on_host, 2_000, no_label);
+		let entry = &writes.last().unwrap().entry;
+		assert_eq!((entry.epoch, &entry.console), (2, &None));
+		assert!(!serde_json::to_string(entry).unwrap().contains("console"));
 	}
 
 	#[test]

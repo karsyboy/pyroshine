@@ -244,8 +244,9 @@ of the games it starts, choose how it starts to listen, and give it a Steam acco
 DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
 first, except above its highest bitrate, which also bounds `GET /bitrate`.
 
-The Steam profile applies when the client launches Steam or a Steam game. The reply to a
-`/resume` of one that runs in another profile than it would for this client carries
+That account is in a [console](CONSOLES.md), which applies when the client launches Steam or a
+Steam game. The reply to a `/resume` of one that runs in another console than it would for this
+client carries
 `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which Nightjar
 shows once the stream runs. No other reply has these elements.
 

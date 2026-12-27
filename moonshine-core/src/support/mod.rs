@@ -400,9 +400,10 @@ mod tests {
 		let state_path = directory.path().join("state.toml");
 		std::fs::write(
 			&state_path,
-			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nsteam_profile = \"alice\"\n",
+			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nsteam_profile = \"alice\"\n\n[consoles.quentin]\nname = \"Quentin's console\"\n",
 		)
 		.unwrap();
+		std::fs::create_dir_all(directory.path().join("profiles/robin")).unwrap();
 		let history = vec![
 			serde_json::from_value::<StreamStats>(serde_json::json!({
 				"epoch": 1, "at_ms": 0, "window_ms": 1000, "frames": 60, "fps": 60.0, "key_frames": 0,
@@ -423,6 +424,7 @@ mod tests {
 			notes: vec![
 				"report.json: Alice's Tower at 192.168.4.2 is not running".into(),
 				"Steam runs in ~/.local/share/moonshine/profiles/alice".into(),
+				"Quentin's console (quentin) and profiles/robin".into(),
 			],
 		};
 		let bundle = build(sources, SystemTime::UNIX_EPOCH);
@@ -457,6 +459,9 @@ mod tests {
 				"0123456789ABCDEF",
 				"Living room TV",
 				"alice",
+				"Quentin",
+				"quentin",
+				"robin",
 			] {
 				assert!(!text.contains(secret), "{secret} leaked");
 			}
