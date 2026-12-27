@@ -760,8 +760,9 @@ async fn lock_files_of_x_servers_may_go_away_during_a_launch() {
 		let stop = stop.clone();
 		move || {
 			while !stop.load(Ordering::Relaxed) {
-				(1..50).for_each(|number| std::fs::write(lock(number), "  12345678\n").unwrap());
-				(1..50).for_each(|number| std::fs::remove_file(lock(number)).unwrap());
+				// Another Pyroshine on this PC can be in the way of a single file.
+				(1..50).for_each(|number| drop(std::fs::write(lock(number), "  12345678\n")));
+				(1..50).for_each(|number| drop(std::fs::remove_file(lock(number))));
 			}
 		}
 	});
