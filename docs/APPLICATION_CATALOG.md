@@ -111,7 +111,8 @@ theme icon named like the title). `/appasset` renders the first one that
 decodes on a blocking thread, at most two at a time, letterboxed to Moonlight's
 tile, and caches the PNG keyed by the source's path, size, mtime and inode
 (128 MiB / 2,048 files, least recently used first). Undecodable sources are
-skipped until they change. Nothing is fetched from the network.
+skipped until they change. Nothing is fetched from the network. A picture in a
+[console's](CONSOLES.md#what-a-client-is-offered) folder that leads out of it is not used.
 
 ## Play times and collections
 

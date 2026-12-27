@@ -15,6 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
 use super::console::ConsoleFolders;
+use super::console_pictures::open_in;
 use super::{ApplicationScannerConfig, expand_path_for};
 
 /// Larger files are not what is expected here.
@@ -104,6 +105,9 @@ enum Source {
 		/// `localconfig.vdf` of the account that Steam ran with last.
 		played: PathBuf,
 		collections: PathBuf,
+		/// The console's home, where the files have to be: a link in it could lead to another
+		/// account's.
+		home: Option<PathBuf>,
 	},
 	Lutris(PathBuf),
 	Heroic(PathBuf),
@@ -113,7 +117,8 @@ impl Source {
 	fn of(scanner: &ApplicationScannerConfig, console: Option<&ConsoleFolders>) -> Option<Self> {
 		match scanner {
 			ApplicationScannerConfig::Steam(config) => {
-				let root = match console.filter(|_| config.profile.is_none()) {
+				let console = console.filter(|_| config.profile.is_none());
+				let root = match console {
 					Some(console) => console.steam(config),
 					None => expand_path_for(&config.library, config.profile.as_deref())?,
 				};
@@ -121,6 +126,7 @@ impl Source {
 				Some(Self::Steam {
 					played: config.join("localconfig.vdf"),
 					collections: config.join("cloudstorage/cloud-storage-namespace-1.json"),
+					home: console.map(|console| console.home.clone()),
 				})
 			},
 			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris(expand_path_for(
@@ -137,7 +143,9 @@ impl Source {
 
 	fn files(&self) -> Vec<PathBuf> {
 		match self {
-			Self::Steam { played, collections } => vec![played.clone(), collections.clone()],
+			Self::Steam {
+				played, collections, ..
+			} => vec![played.clone(), collections.clone()],
 			Self::Lutris(database) => {
 				let mut journal = database.clone().into_os_string();
 				journal.push("-wal");
@@ -149,11 +157,15 @@ impl Source {
 
 	fn read(&self, records: &mut PlayRecords) {
 		match self {
-			Self::Steam { played, collections } => {
-				if let Some(text) = read_text(played) {
+			Self::Steam {
+				played,
+				collections,
+				home,
+			} => {
+				if let Some(text) = read_text(played, home.as_ref()) {
 					steam_play_times(&text, records);
 				}
-				if let Some(text) = read_text(collections) {
+				if let Some(text) = read_text(collections, home.as_ref()) {
 					steam_collections(&text, records);
 				}
 			},
@@ -165,7 +177,9 @@ impl Source {
 				}
 			},
 			Self::Heroic(times) => {
-				if let Some(Value::Object(games)) = read_text(times).and_then(|text| serde_json::from_str(&text).ok()) {
+				if let Some(Value::Object(games)) =
+					read_text(times, None).and_then(|text| serde_json::from_str(&text).ok())
+				{
 					heroic_play_times("heroic:", &games, records);
 				}
 			},
@@ -173,13 +187,17 @@ impl Source {
 	}
 }
 
-fn read_text(path: &Path) -> Option<String> {
+/// The text at `path`, if that is a file, and if it is in the folder `within`, if there is one.
+fn read_text(path: &Path, within: Option<&PathBuf>) -> Option<String> {
 	// Opening anything else, such as a pipe, could wait forever.
 	if !std::fs::metadata(path).ok()?.is_file() {
 		return None;
 	}
 	let mut bytes = Vec::new();
-	let file = std::fs::File::open(path).ok()?;
+	let file = match within {
+		Some(folder) => open_in(path, std::slice::from_ref(folder)).ok()?,
+		None => std::fs::File::open(path).ok()?,
+	};
 	file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
 	(bytes.len() as u64 <= MAX_FILE).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -471,6 +489,35 @@ mod tests {
 		steam_collections("[[1, 2], 3", &mut records);
 		steam_collections("[[1, 2], 3, null]", &mut records);
 		assert_eq!(records.len(), 1);
+	}
+
+	#[test]
+	fn a_link_in_a_console_tells_nothing_of_another_account() {
+		let directory = tempfile::tempdir().unwrap();
+		let root = directory.path();
+		let folders = ConsoleFolders {
+			id: "alex".into(),
+			host_home: root.join("home"),
+			home: root.join("alex"),
+			layers: None,
+			shared: None,
+			visible: None,
+		};
+		let steam = |home: &str| root.join(home).join(".local/share/Steam/userdata/1/config");
+		for home in ["home", "alex"] {
+			std::fs::create_dir_all(steam(home)).unwrap();
+			std::fs::write(steam(home).join("localconfig.vdf"), LOCAL_CONFIG).unwrap();
+		}
+		let scanner = ApplicationScannerConfig::Steam(config(&root.join("home/.local/share/Steam")));
+		let reader = || PlayDataReader::new(std::slice::from_ref(&scanner)).in_console(folders.clone());
+		assert_eq!(reader().read()["steam:620"].minutes, Some(5412));
+		std::fs::remove_file(steam("alex").join("localconfig.vdf")).unwrap();
+		std::os::unix::fs::symlink(
+			steam("home").join("localconfig.vdf"),
+			steam("alex").join("localconfig.vdf"),
+		)
+		.unwrap();
+		assert!(reader().read().is_empty());
 	}
 
 	#[test]

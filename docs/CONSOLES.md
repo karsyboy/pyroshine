@@ -145,6 +145,12 @@ outside the home folder that Steam lists, a shared one is read from the console'
 another one only if the console sees it. Until Steam has downloaded a game's art in the console,
 the host's is used.
 
+A program in a console can put links into its folders and write any path into a launcher's
+files. A picture from a console is therefore shown only if the opened file is in that console's home
+folder or its other files (`app_scanner/console_pictures.rs`), or is an icon of a program installed on
+this PC. The same goes for the play times of its Steam. The names of its games are taken as its
+Steam has them.
+
 A Steam scanner that the configuration runs in a console with shared games or the short view
 reads the same folders (`ConsoleFiles`), so it finds the games that the console has. In a console
 without either it reads the home folder as a profile's.
