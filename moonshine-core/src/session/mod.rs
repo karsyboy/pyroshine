@@ -26,6 +26,7 @@ pub(crate) mod status;
 pub(crate) mod steam_game;
 pub(crate) mod steam_instance;
 pub mod stream;
+pub(crate) mod x11_display;
 
 /// Timeout in seconds for the HTTP launch endpoint to wait for the session to launch.
 ///

@@ -289,6 +289,26 @@ inside a shared folder are not part of it. The kernel leaves a folder without
 permissions in the work folder; `layers::remove_work_folder` deletes both.
 `layers::supported` tries a layer once and gives the reason when it cannot be made.
 
+### The sockets of other sessions
+
+An application is not trusted with other sessions, and it runs as the same user in the same
+network. What keeps it from their sockets, in every view:
+
+| Socket | Kept apart by |
+| --- | --- |
+| X server | `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server. X clients then use the file |
+| Wayland, sound | The runtime folder is the sandbox's own, with its session's Wayland socket and sound folder. What an application left in the sound folder is removed, without following it, before the next session uses it |
+| Management | It is in the runtime folder too, and is not shown |
+| uinput proxy, keyboard and mouse relay | A sandbox gets no node that creates devices but its session's proxy (`sandbox/hostdev.rs`) |
+| Video, sound, control and microphone ports | They are bound without `SO_REUSEADDR` and `SO_REUSEPORT`, with which another program could bind them too and receive the datagrams |
+
+In the place of every other X socket is `/dev/null`: an X server that the application starts, such as
+Gamescope's, must not take a display number that is in use.
+
+Not kept apart are the abstract
+sockets that the desktop and the applications open themselves, shared memory of the System V kind (the
+X server needs it), and ports on the loopback address.
+
 ## Session lifecycle and negotiation
 
 `session/manager.rs` owns the single optional session; `session/system.rs` builds

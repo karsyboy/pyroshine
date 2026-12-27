@@ -126,6 +126,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 ### Security
 
 - **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
+- **Other programs cannot take over a stream's input.** A program of the same account on the PC could take the control connection of a running stream, which cut off its keyboard, mouse and controllers. The windows of a stream's X applications are now also out of reach for the applications of any other stream on the PC.
 
 ## [v0.26.0] - 2026-12-22
 

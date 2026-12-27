@@ -6,6 +6,9 @@ use super::tests::hook_spec;
 use super::*;
 use crate::sandbox::TestGamepad;
 use crate::sandbox::view::ExtraFolder;
+use crate::session::x11_display::HeldName;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 
 /// A profile's home, and a shared folder with one game, in a temporary folder.
 struct Console {
@@ -499,5 +502,115 @@ async fn every_view_gets_the_pads_of_its_session() {
 		tokio::task::spawn_blocking(move || drop(pad)).await.unwrap();
 		assert!(shows(nodes.clone(), false).await, "{nodes:?} stays ({kind})");
 		stop_named(&name).await.unwrap();
+	}
+}
+
+/// The sockets of a session, or of the desktop, where the real ones are. Removed when this drops.
+struct Sockets {
+	tag: String,
+	display: u32,
+	name: Option<HeldName>,
+	listeners: Vec<UnixListener>,
+	paths: Vec<PathBuf>,
+}
+
+impl Sockets {
+	/// `held`: hold the X display's abstract name, as a session does, and do not listen there.
+	fn new(display: u32, held: bool) -> Self {
+		let tag = format!("socket-test-{display}");
+		let runtime = dirs::runtime_dir().unwrap();
+		std::fs::create_dir_all(runtime.join(&tag).join("pulse")).unwrap();
+		let paths = vec![
+			format!("/tmp/.X11-unix/X{display}").into(),
+			runtime.join(format!("wayland-{tag}")),
+			runtime.join(&tag).join("pulse/native"),
+			runtime.join(format!("bus-{tag}")),
+		];
+		let mut listeners: Vec<_> = paths.iter().map(|path| UnixListener::bind(path).unwrap()).collect();
+		let name = held.then(|| HeldName::take(display).unwrap());
+		if !held {
+			let address = format!("/tmp/.X11-unix/X{display}");
+			listeners.push(UnixListener::bind_addr(&SocketAddr::from_abstract_name(address).unwrap()).unwrap());
+		}
+		Self {
+			tag,
+			display,
+			name,
+			listeners,
+			paths,
+		}
+	}
+}
+
+impl Drop for Sockets {
+	fn drop(&mut self) {
+		self.name.take();
+		self.listeners.clear();
+		for path in &self.paths {
+			let _ = std::fs::remove_file(path);
+		}
+		let _ = std::fs::remove_dir_all(dirs::runtime_dir().unwrap().join(&self.tag));
+	}
+}
+
+/// Prints every socket of the displays in its arguments that it can connect to, wherever that is.
+const CONNECT: &str = r#"
+import os, socket, sys
+found = [f"\0/tmp/.X11-unix/X{display}" for display in sys.argv[1:]]
+for root in ("/tmp", "/run", "/var/run", "/dev", "/var/tmp"):
+    for folder, _, names in os.walk(root):
+        paths = [os.path.join(folder, name) for name in names]
+        found += [path for path in paths if any(display in path for display in sys.argv[1:])]
+for address in found:
+    try:
+        socket.socket(socket.AF_UNIX).connect(address)
+    except OSError:
+        continue
+    print(address.replace("\0", "@"))
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap, python3 and MOONSHINE_TEST_SANDBOX=1"]
+async fn an_application_reaches_the_sockets_of_its_own_session_only() {
+	require_sandbox();
+	let first = 1_000_000 + std::process::id() * 10;
+	let (own, other, desktop) = (
+		Sockets::new(first, true),
+		Sockets::new(first + 1, true),
+		Sockets::new(first + 2, false),
+	);
+	for (profile, short) in [(false, false), (true, false), (true, true)] {
+		let console = Console::new();
+		let mut spec = console.spec(short, false, "");
+		if !profile {
+			spec.profile_home = None;
+		}
+		spec.session_name = own.tag.clone();
+		spec.x11_display = Some(own.display);
+		spec.envs.push(format!("WAYLAND_DISPLAY=wayland-{}", own.tag));
+		spec.command = vec!["python3".into(), "-c".into(), CONNECT.into()];
+		spec.command
+			.extend([&own, &other, &desktop].map(|sockets| sockets.display.to_string()));
+		let output = console.finish(spec).await;
+		let reached: std::collections::BTreeSet<_> = output.lines().map(PathBuf::from).collect();
+
+		let mut expected: std::collections::BTreeSet<_> = own.paths[..3].iter().cloned().collect();
+		// The desktop's X server listens at its abstract name itself: only it can change that.
+		expected.insert(format!("@/tmp/.X11-unix/X{}", desktop.display).into());
+		// The runtime folder is also shown at the usual path, when it is another one.
+		let runtime = dirs::runtime_dir().unwrap();
+		let conventional = crate::runtime::logind_runtime_dir();
+		let reached: std::collections::BTreeSet<_> = reached
+			.into_iter()
+			.map(|path| {
+				path.strip_prefix("/var")
+					.map_or(path.clone(), |path| Path::new("/").join(path))
+			})
+			.map(|path| {
+				path.strip_prefix(&conventional)
+					.map_or(path.clone(), |path| runtime.join(path))
+			})
+			.collect();
+		assert_eq!(reached, expected, "profile {profile}, short {short}");
 	}
 }

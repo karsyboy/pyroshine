@@ -267,6 +267,9 @@ pub async fn run_test_sandbox(
 		device_name: session_name.to_string(),
 		command: test.command,
 		envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
+		x11_display: std::env::var("DISPLAY")
+			.ok()
+			.and_then(|display| display.strip_prefix(':')?.split('.').next()?.parse().ok()),
 		working_directory: None,
 		pre_commands: test.pre_commands,
 		post_commands: test.post_commands,

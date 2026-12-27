@@ -156,6 +156,7 @@ impl Application {
 			device_name: context.device_name,
 			command: config.command.clone(),
 			envs,
+			x11_display: Some(context.xdisplay),
 			working_directory,
 			pre_commands: config.pre_command.clone(),
 			post_commands: config.post_command.clone(),

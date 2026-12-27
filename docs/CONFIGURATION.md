@@ -936,6 +936,8 @@ sees your files (outside a console) and other host resources. Its runtime and se
   your own controllers): its `/dev/input` starts empty, and the session's pads
   are added while it runs. The package's udev rule keeps the stream's pads from
   your desktop, so desktop games do not take them;
+- shows the application only its own stream's X, Wayland and sound sockets, not those of another
+  stream;
 - runs the application in its own PID namespace, so stopping the session stops
   every process it started, also ones that went to the background;
 - gives it a systemd user manager and session bus of its own, so programs that

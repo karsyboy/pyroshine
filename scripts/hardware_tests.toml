@@ -130,6 +130,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "sandbox::launcher::view_tests::an_application_reaches_the_sockets_of_its_own_session_only"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::every_view_gets_the_pads_of_its_session"
 requires = ["sandbox", "input-devices", "pad-access"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
@@ -251,6 +257,11 @@ timeout = 120
 name = "session::compositor::xwayland_tests::steam_input_method_types_without_keymap_changes"
 requires = ["render-node", "xwayland"]
 timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::x_clients_find_the_server_at_its_file_only"
+requires = ["render-node", "xwayland"]
+timeout = 60
 
 [[test]]
 name = "session::compositor::xwayland_tests::a_client_that_draws_the_pointer_follows_the_application"

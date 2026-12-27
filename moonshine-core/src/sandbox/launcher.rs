@@ -95,6 +95,8 @@ pub(crate) struct LaunchSpec {
 	pub command: Vec<String>,
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
+	/// The display of the session's X server. The application does not see other sessions'.
+	pub x11_display: Option<u32>,
 	/// The expanded, absolute working directory.
 	pub working_directory: Option<String>,
 	pub pre_commands: Vec<Vec<String>>,
@@ -595,6 +597,7 @@ async fn start_sandbox(
 		})
 		.collect();
 	let sight = Sight::new(spec, home);
+	let (x11_socket, x11_covered) = x11_sockets(spec.x11_display);
 	let mut args = bwrap_args(&MountPlan {
 		short: sight.short,
 		folders: sight.folders,
@@ -610,7 +613,8 @@ async fn start_sandbox(
 		working_directory: sight.working_directory,
 		steam_helpers: spec.steam_integration,
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
-		x11_sockets: x11_sockets(),
+		x11_socket,
+		x11_covered,
 		x11_locks: x11_locks(),
 		hidden: sight.hidden,
 	});
@@ -899,6 +903,7 @@ mod tests {
 			session_name: name,
 			command: hook("exit 0"),
 			envs: vec!["PATH=/usr/bin:/bin".into()],
+			x11_display: None,
 			working_directory: Some(dir.to_string_lossy().into_owned()),
 			pre_commands: Vec::new(),
 			post_commands: Vec::new(),
@@ -1360,7 +1365,7 @@ mod tests {
 	fn the_host_x11_lock_files_cannot_be_removed_without_a_profile() {
 		let plan = MountPlan {
 			home: "/home/alice".into(),
-			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
+			x11_socket: Some("/tmp/.X11-unix/X1".into()),
 			x11_locks: vec!["/tmp/.X1-lock".into()],
 			..Default::default()
 		};
@@ -1386,7 +1391,7 @@ mod tests {
 			home: "/home/alice".into(),
 			profile_home: Some("/home/alice/.local/share/moonshine/profiles/bob".into()),
 			working_directory: Some("/home/alice/Games".into()),
-			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
+			x11_socket: Some("/tmp/.X11-unix/X1".into()),
 			x11_locks: vec!["/tmp/.X1-lock".into()],
 			..Default::default()
 		};
@@ -1402,7 +1407,7 @@ mod tests {
 			]
 		));
 		assert!(has(&a, &["--tmpfs", "/tmp"]));
-		// The sandbox's own X11 folder over the private /tmp, and the host's sockets in it.
+		// The sandbox's own X11 folder over the private /tmp, and the session's socket in it.
 		assert!(has(&a, &["--perms", "1777", "--tmpfs", "/tmp/.X11-unix"]));
 		assert!(has(&a, &["--bind", "/tmp/.X11-unix/X1", "/tmp/.X11-unix/X1"]));
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();

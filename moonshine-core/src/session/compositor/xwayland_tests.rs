@@ -123,6 +123,25 @@ fn foreground_follows_primary_focus_titles_and_window_lifetime() {
 	shut_down(stop);
 }
 
+/// The file is what a sandbox shows or hides; the abstract name is there for every program.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn x_clients_find_the_server_at_its_file_only() {
+	use crate::session::x11_display::HeldName;
+	use std::os::linux::net::SocketAddrExt;
+	use std::os::unix::net::{SocketAddr, UnixStream};
+	let (stop, _handles, launched) = launch();
+	let display = launched.ready().display.xdisplay;
+	let path = format!("/tmp/.X11-unix/X{display}");
+	let error = UnixStream::connect_addr(&SocketAddr::from_abstract_name(&path).unwrap()).unwrap_err();
+	assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+	assert!(HeldName::take(display).is_err(), "the session holds the name");
+	UnixStream::connect(&path).unwrap();
+	x11rb::connect(Some(&format!(":{display}"))).unwrap();
+	shut_down(stop);
+	assert!(HeldName::take(display).is_ok(), "the next session can have the display");
+}
+
 fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
 	let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 	tokio::runtime::Builder::new_current_thread()

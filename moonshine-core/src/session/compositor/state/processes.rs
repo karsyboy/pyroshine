@@ -3,13 +3,17 @@
 use std::sync::mpsc;
 
 use smithay::reexports::calloop::RegistrationToken;
-use smithay::reexports::wayland_server::Client;
-use smithay::xwayland::X11Wm;
+use smithay::reexports::wayland_server::{Client, DisplayHandle};
+use smithay::xwayland::{X11Wm, XWayland};
 
 use super::MoonshineCompositor;
 use crate::session::compositor::CompositorReady;
 use crate::session::compositor::x11_focus::X11Focus;
 use crate::session::compositor::xwayland_process::OwnedChild;
+use crate::session::x11_display::HeldName;
+
+/// The X displays that a session may take.
+const DISPLAYS: std::ops::Range<u32> = 0..33;
 
 /// The session's XWayland server and the compositor's connections to it.
 pub(crate) struct XWaylandSession {
@@ -22,6 +26,8 @@ pub(crate) struct XWaylandSession {
 	pub(in crate::session::compositor) process: Option<OwnedChild>,
 	client: Option<Client>,
 	source: Option<RegistrationToken>,
+	/// The display's abstract socket name, held while the server runs.
+	name: Option<HeldName>,
 	/// Tells the session thread the display number once XWayland is ready.
 	ready_tx: Option<mpsc::SyncSender<CompositorReady>>,
 	/// Connection for reading root window properties, used for Steam's focus
@@ -39,11 +45,53 @@ impl XWaylandSession {
 			process: None,
 			client: None,
 			source: None,
+			name: None,
 			ready_tx: Some(ready_tx),
 			focus: None,
 			focus_source: None,
 		}
 	}
+}
+
+/// Start XWayland on the first free display, whose abstract socket name the session holds: see
+/// [`crate::session::x11_display`]. The server listens at the socket file only.
+fn spawn_xwayland(display_handle: &DisplayHandle) -> std::io::Result<(HeldName, XWayland, Client)> {
+	// Log XWayland's output to files for debugging.
+	let log_dir = std::env::temp_dir().join("moonshine");
+	let _ = std::fs::create_dir_all(&log_dir);
+	let log = |name: &str| {
+		std::fs::File::create(log_dir.join(name))
+			.map(std::process::Stdio::from)
+			.unwrap_or_else(|_| std::process::Stdio::null())
+	};
+	for display in DISPLAYS {
+		let result = HeldName::take(display).and_then(|name| {
+			let (xwayland, client) = XWayland::spawn(
+				display_handle,
+				display,
+				std::env::var("MOONSHINE_WAYLAND_DEBUG")
+					.ok()
+					.map(|_| ("WAYLAND_DEBUG", "1")),
+				// Emulate RandR so games can change resolution: without it Xwayland
+				// accepts the request but the mode never changes, leaving games
+				// stuck. Games launched through wlroots/gamescope get this flag.
+				std::iter::once("-force-xrandr-emulation"),
+				false,
+				log("xwayland_stdout.log"),
+				log("xwayland.log"),
+				|_| (),
+			)?;
+			Ok((name, xwayland, client))
+		});
+		match result {
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {},
+			result => return result,
+		}
+	}
+	Err(std::io::Error::new(
+		std::io::ErrorKind::AddrInUse,
+		"every X display is in use",
+	))
 }
 
 impl MoonshineCompositor {
@@ -54,17 +102,7 @@ impl MoonshineCompositor {
 	/// manager is started and DISPLAY is set for child processes.
 	pub fn start_xwayland(&mut self) {
 		use smithay::wayland::compositor::CompositorHandler;
-		use smithay::xwayland::{XWayland, XWaylandEvent};
-
-		// Log XWayland stderr to a file for debugging.
-		let log_dir = std::env::temp_dir().join("moonshine");
-		let _ = std::fs::create_dir_all(&log_dir);
-		let xwayland_log_stderr = std::fs::File::create(log_dir.join("xwayland.log"))
-			.map(std::process::Stdio::from)
-			.unwrap_or_else(|_| std::process::Stdio::null());
-		let xwayland_log_stdout = std::fs::File::create(log_dir.join("xwayland_stdout.log"))
-			.map(std::process::Stdio::from)
-			.unwrap_or_else(|_| std::process::Stdio::null());
+		use smithay::xwayland::XWaylandEvent;
 
 		// Log key environment state before spawning.
 		tracing::debug!(
@@ -76,22 +114,11 @@ impl MoonshineCompositor {
 		// Smithay forks Xwayland from this thread; the before/after snapshot
 		// identifies exactly that child so teardown can own its lifetime.
 		let children_before = crate::session::compositor::xwayland_process::thread_children();
-		let (xwayland, client) = match XWayland::spawn(
-			&self.display_handle,
-			None,
-			std::env::var("MOONSHINE_WAYLAND_DEBUG")
-				.ok()
-				.map(|_| ("WAYLAND_DEBUG", "1")),
-			// Emulate RandR so games can change resolution: without it Xwayland
-			// accepts the request but the mode never changes, leaving games
-			// stuck. Games launched through wlroots/gamescope get this flag.
-			std::iter::once("-force-xrandr-emulation"),
-			true,
-			xwayland_log_stdout,
-			xwayland_log_stderr,
-			|_| (),
-		) {
-			Ok(result) => result,
+		let (xwayland, client) = match spawn_xwayland(&self.display_handle) {
+			Ok((name, xwayland, client)) => {
+				self.x11.name = Some(name);
+				(xwayland, client)
+			},
 			Err(e) => {
 				tracing::error!("Failed to spawn XWayland: {e}");
 				return;
@@ -325,6 +352,7 @@ impl MoonshineCompositor {
 		}
 		if result.is_ok() {
 			self.x11.process = None;
+			self.x11.name = None;
 		}
 		result
 	}
