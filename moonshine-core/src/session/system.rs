@@ -182,10 +182,22 @@ impl SessionBackend for SystemSession {
 	}
 }
 
-/// A stream socket could not be created. The common cause is another process
-/// (often another streaming host such as Sunshine) holding its port.
+/// A stream could not be created. The common cause is another process (often
+/// another streaming host such as Sunshine) holding its port.
 fn stream_setup_failure(stream: &str, port: u16, error: &StreamSetupError) -> SessionFailure {
 	tracing::error!(stream, port, %error, "Cannot set up a stream");
+	let port_in_use = match error {
+		StreamSetupError::Socket(e) | StreamSetupError::Control(tokio_enet::Error::Io(e)) => {
+			e.kind() == std::io::ErrorKind::AddrInUse
+		},
+		_ => false,
+	};
+	if !port_in_use {
+		return SessionFailure::see_log(
+			"stream_setup_failed",
+			format!("Pyroshine could not open the {stream} stream: {error}."),
+		);
+	}
 	SessionFailure::new(
 		"stream_setup_failed",
 		format!("Pyroshine could not open the {stream} stream on UDP port {port}."),
@@ -723,5 +735,36 @@ mod hdr_fallback_tests {
 		assert!(ok(true, false, false), "Desktop Mode streams SDR for an HDR client");
 		assert!(!ok(true, false, true), "an HDR-capable compositor must apply HDR");
 		assert!(!ok(false, true, true));
+	}
+}
+
+#[cfg(test)]
+mod stream_setup_tests {
+	use super::{StreamSetupError, stream_setup_failure};
+	use std::io::{Error, ErrorKind};
+
+	#[test]
+	fn only_a_used_port_is_reported_as_one() {
+		let used = || Error::from(ErrorKind::AddrInUse);
+		for error in [
+			StreamSetupError::Socket(used()),
+			StreamSetupError::Control(tokio_enet::Error::Io(used())),
+		] {
+			let failure = stream_setup_failure("audio", 48000, &error);
+			assert!(failure.message.contains("UDP port 48000"), "{}", failure.message);
+			assert!(failure.hint.unwrap().contains("no other program"));
+		}
+		for error in [
+			StreamSetupError::PulseSocket(used()),
+			StreamSetupError::NoRuntimeDirectory,
+			StreamSetupError::Socket(ErrorKind::AddrNotAvailable.into()),
+		] {
+			let failure = stream_setup_failure("audio", 48000, &error);
+			assert_eq!(
+				failure.message,
+				format!("Pyroshine could not open the audio stream: {error}.")
+			);
+			assert!(!failure.hint.unwrap().contains("48000"));
+		}
 	}
 }
