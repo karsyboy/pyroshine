@@ -10,6 +10,8 @@ use std::sync::Arc;
 use moonshine_management::dto::{ClientSettings, HOST_CONSOLE};
 
 use super::Webserver;
+use super::responses::Rejection;
+use super::session::unknown_application;
 use crate::app_scanner::catalog::console_entry_id;
 use crate::app_scanner::console::ConsoleFolders;
 use crate::app_scanner::play_data::PlayDataReader;
@@ -17,9 +19,9 @@ use crate::app_scanner::updates::GameUpdates;
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Cover, EntryState, Library, Origin};
 use crate::config::Config;
 use crate::consoles::{ConsoleRecord, Consoles, ConsolesConfig};
-use crate::session::SessionContext;
 use crate::session::application::ApplicationConfig;
 use crate::session::steam_instance::runs_steam;
+use crate::session::{SessionContext, SessionScope};
 use crate::state::PersistentState;
 
 /// The title of the entry for the account that runs Pyroshine.
@@ -161,6 +163,11 @@ impl Webserver {
 	/// What `client` is offered. Callers without a certificate get the catalog of this PC.
 	pub(super) async fn client_list(&self, client: Option<&str>, read: Read) -> ClientList {
 		let settings = client.map_or_else(ClientSettings::default, |client| self.client_manager.settings(client));
+		self.list_for(settings, read).await
+	}
+
+	/// What a client with these `settings` is offered.
+	async fn list_for(&self, settings: ClientSettings, read: Read) -> ClientList {
 		let ClientSettings {
 			console,
 			console_choices: choices,
@@ -216,6 +223,43 @@ impl Webserver {
 			play_data: library.play_data(),
 			console,
 		}
+	}
+
+	/// The sessions that `client` may resume or end. For one that is limited to its consoles, that
+	/// is besides its permissions only a session of an application that it could start: as its list
+	/// is now, or as it is in another of the consoles that it may open. The same game in another
+	/// console is not that application. The error is the refusal; the client may then still end a
+	/// session of its own.
+	pub(super) async fn sessions_of(&self, client: &str) -> Result<SessionScope, Rejection> {
+		let scope = self.session_scope(Some(client));
+		let settings = self.client_manager.settings(client);
+		if !settings.console_only {
+			return Ok(scope);
+		}
+		let Some(session) = self.session_manager.session_view().await else {
+			return Ok(scope);
+		};
+		let choices = settings
+			.console_choices
+			.iter()
+			.map(|choice| (choice != HOST_CONSOLE).then(|| choice.clone()));
+		let consoles = std::iter::once(settings.console.clone())
+			.chain(choices.filter(|console| *console == session.console && *console != settings.console));
+		for console in consoles {
+			let settings = ClientSettings {
+				console,
+				..settings.clone()
+			};
+			let list = self.list_for(settings, Read::Now).await;
+			let entry = list.catalog.find(session.application_id);
+			if entry.is_some_and(|entry| list.console_of(entry) == session.console) {
+				return Ok(match scope {
+					SessionScope::Any => SessionScope::Session(session.epoch),
+					scope => scope,
+				});
+			}
+		}
+		Err(unknown_application(session.application_id))
 	}
 
 	/// Whether the application of `session` would run in another console if a client had started

@@ -29,6 +29,7 @@ use crate::app_scanner::play_data::{PlayRecords, record_key};
 use crate::app_scanner::updates::{GameUpdates, UpdateState, steam_runs};
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
+use crate::session::SessionScope;
 use crate::session::error::SessionError;
 use crate::session::manager::{ClientCurtain, ClientSession, SessionOwner};
 use crate::session::pause::GamePause;
@@ -154,6 +155,16 @@ impl Webserver {
 			return self.change_listening(client, &body).await;
 		}
 		no_arguments(&body)?;
+		// What the client may do with the session, not in general.
+		let mut permissions = permissions;
+		let mut sessions = self.session_scope(Some(client));
+		if route.starts_with("session") && permissions.other_sessions {
+			sessions = self
+				.sessions_of(client)
+				.await
+				.unwrap_or_else(|_| SessionScope::OwnedBy(client.to_owned()));
+			permissions.other_sessions = !matches!(sessions, SessionScope::OwnedBy(_));
+		}
 		match (method, route.as_str()) {
 			(Method::GET, "audio") => self.listening(client).await,
 			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
@@ -178,12 +189,12 @@ impl Webserver {
 				let (_, session) = self.session_manager.client_session(client).await;
 				match session {
 					Some(session) if session.desktop && session.owner == SessionOwner::You => {
-						self.end_session(client, permissions).await
+						self.end_session(client, permissions, &sessions).await
 					},
 					_ => self.end_stream(client, permissions).await,
 				}
 			},
-			(Method::POST, "session/close-game") => self.end_session(client, permissions).await,
+			(Method::POST, "session/close-game") => self.end_session(client, permissions, &sessions).await,
 			(Method::GET, "session/suspend") => {
 				let (_, session) = self.session_manager.client_session(client).await;
 				let session = session.filter(|session| may_act(session, permissions));
@@ -244,9 +255,8 @@ impl Webserver {
 		self.native_session(client, permissions).await
 	}
 
-	async fn end_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
-		let scope = self.session_scope(Some(client));
-		match self.session_manager.stop_session_in_scope(&scope).await {
+	async fn end_session(&self, client: &str, permissions: ClientPermissions, sessions: &SessionScope) -> Answer {
+		match self.session_manager.stop_session_in_scope(sessions).await {
 			Ok(()) => self.native_session(client, permissions).await,
 			Err(SessionError::OtherOwner) => Err(Refusal::not_owner()),
 			Err(error) => {

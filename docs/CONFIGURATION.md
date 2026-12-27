@@ -961,7 +961,7 @@ sees your files (outside a console) and other host resources. Its runtime and se
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `devices` | array of paths, `[]` | More device nodes or folders to show in the sandbox's `/dev`, for example `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there. |
-| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `profile`, paths in your home folder are already out of sight. |
+| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `console`, paths in your home folder are already out of sight, except in the [`extra_folders`](#consoles) of consoles, where they are hidden too. An extra folder in a hidden one is not shown. |
 | `stop_timeout_secs` | integer seconds `0`–`30`, `5` | How long applications get to exit when a stream stops: every process in the sandbox gets SIGTERM, and SIGKILL after this time. Raise it for a game that saves when it exits. Clients wait for the application to exit before they start the next stream. |
 
 ```toml

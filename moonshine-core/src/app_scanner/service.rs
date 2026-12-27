@@ -39,6 +39,7 @@ use super::artwork::ArtworkCache;
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
 pub use super::console::ConsoleFiles;
 use super::console::ConsoleFolders;
+use super::console_pictures::{self, ConsolePlaces};
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
@@ -326,7 +327,7 @@ impl Library {
 		timing: Timing,
 	) -> Self {
 		let (publish, view) = watch::channel(Arc::new(initial_view(&manual, &scanners, &options)));
-		let mut library = Self::without_worker(view, &manual, &scanners, paths.artwork.clone());
+		let mut library = Self::without_worker(view, &manual, &scanners, &paths);
 		let wake = match Wake::new() {
 			Ok(wake) => Arc::new(wake),
 			Err(error) => {
@@ -368,12 +369,14 @@ impl Library {
 		view: watch::Receiver<Arc<LibraryView>>,
 		manual: &[ApplicationConfig],
 		scanners: &[ApplicationScannerConfig],
-		artwork: Option<PathBuf>,
+		paths: &LibraryPaths,
 	) -> Self {
+		let artwork =
+			ArtworkCache::new(paths.artwork.clone()).with_consoles(ConsolePlaces::new(paths.consoles.as_ref()));
 		Self {
 			view,
 			control: None,
-			artwork: Arc::new(ArtworkCache::new(artwork)),
+			artwork: Arc::new(artwork),
 			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
 			play_data: Arc::new(PlayDataReader::new(scanners)),
 			consoles: Default::default(),
@@ -386,7 +389,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (_, receiver) = watch::channel(Arc::new(view));
-		Self::without_worker(receiver, applications, &[], None)
+		Self::without_worker(receiver, applications, &[], &Default::default())
 	}
 
 	/// A library whose views a test publishes directly.
@@ -395,7 +398,10 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (sender, receiver) = watch::channel(Arc::new(view));
-		(Self::without_worker(receiver, applications, &[], None), sender)
+		(
+			Self::without_worker(receiver, applications, &[], &Default::default()),
+			sender,
+		)
 	}
 
 	/// Wait until the initial scan has been published, or `timeout`.
@@ -875,10 +881,20 @@ impl Worker {
 		let started = Instant::now();
 		let now_ms = unix_millis();
 		let config = &self.sources[index].config;
-		let result = match (config, console_of(config, self.console_files.as_ref())) {
+		let console = console_of(config, self.console_files.as_ref());
+		let mut result = match (config, &console) {
 			(ApplicationScannerConfig::Steam(steam), Some(console)) => console.scan(steam, &[]),
 			_ => config.scan(&mut self.icons),
 		};
+		if let Some(profile) = config.profile() {
+			let (home, layers) = match console {
+				Some(console) => (Some(console.home), console.layers),
+				None => (crate::sandbox::profiles::profile_dir(profile).ok(), None),
+			};
+			if let Some(home) = home {
+				console_pictures::keep_own(&mut result, config.kind(), &home, layers.as_deref());
+			}
+		}
 		let duration = started.elapsed();
 		tracing::debug!(
 			scanner = index,

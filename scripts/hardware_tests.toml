@@ -106,6 +106,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "sandbox::launcher::view_tests::an_extra_folder_shows_nothing_that_is_hidden"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::every_view_gets_the_pads_of_its_session"
 requires = ["sandbox", "input-devices", "pad-access"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

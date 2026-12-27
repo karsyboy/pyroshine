@@ -278,6 +278,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			SessionScope::OwnedBy(client) => self
 				.live()
 				.is_none_or(|live| live.record.owner.as_deref() == Some(client)),
+			SessionScope::Session(epoch) => self.live().is_none_or(|live| live.record.epoch == *epoch),
 		}
 	}
 

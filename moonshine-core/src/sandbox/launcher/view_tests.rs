@@ -165,6 +165,92 @@ fn hidden_paths_stay_hidden_in_a_layer_and_add_nothing_to_the_short_view() {
 	);
 }
 
+fn read_only(path: PathBuf) -> ExtraFolder {
+	ExtraFolder { path, writable: false }
+}
+
+/// What the `hide` setting names stays hidden in the folders that the administrator adds.
+#[test]
+fn hidden_paths_stay_hidden_in_extra_folders() {
+	let console = Console::new();
+	let home = console.path("user");
+	let data = console.path("data").canonicalize().unwrap_or(console.path("data"));
+	for folder in [
+		"user/Music/private",
+		"user/other",
+		"data/secret",
+		"data/pub",
+		"closed/open",
+	] {
+		std::fs::create_dir_all(console.path(folder)).unwrap();
+	}
+	std::fs::write(console.path("data/key.pem"), "").unwrap();
+	std::os::unix::fs::symlink(&data, console.path("link")).unwrap();
+	let mut spec = console.spec(true, false, "");
+	let mut sight = |hide: &[&str], extra: &[&str]| {
+		spec.sandbox.hide = hide.iter().map(|path| console.path(path)).collect();
+		spec.view = View::Short {
+			extra: extra.iter().map(|path| read_only(console.path(path))).collect(),
+		};
+		Sight::new(&spec, &home)
+	};
+	let folder = |path: &str| Hidden::Folder(console.path(path));
+
+	// In the host's home, of which the console sees a part.
+	let hide = ["user/Music/private", "user/other"];
+	assert_eq!(sight(&hide, &["user/Music"]).hidden, [folder("user/Music/private")]);
+	assert_eq!(sight(&hide, &[]).hidden, [], "its own home has none of them");
+	// Of the folder above it, the console has a home of its own on top.
+	for extra in [".", "user"] {
+		assert_eq!(sight(&hide, &[extra]).hidden, [], "mount points would go into its home");
+	}
+
+	// Added or hidden by a link: hidden where the console sees it.
+	assert_eq!(sight(&["link/secret"], &["link"]).hidden, [folder("link/secret")]);
+	assert_eq!(sight(&["data/secret"], &["link"]).hidden, [folder("link/secret")]);
+	assert_eq!(sight(&["link/secret"], &["data"]).hidden, [folder("data/secret")]);
+	assert_eq!(
+		sight(&["data/key.pem"], &["link", "data"]).hidden,
+		[
+			Hidden::File(console.path("link/key.pem")),
+			Hidden::File(console.path("data/key.pem"))
+		]
+	);
+
+	// A folder in a hidden one, or the hidden one itself, is not shown at all.
+	for (hide, extra) in [
+		("closed", "closed/open"),
+		("data", "link"),
+		("data/key.pem", "data/key.pem"),
+	] {
+		let sight = sight(&[hide], &[extra, "data/pub"]);
+		let shown: Vec<_> = sight
+			.short
+			.unwrap()
+			.extra
+			.into_iter()
+			.map(|folder| folder.path)
+			.collect();
+		assert!(!shown.contains(&console.path(extra)), "{hide}: {shown:?}");
+		assert_eq!(sight.hidden, [], "{hide}");
+	}
+}
+
+#[test]
+fn an_application_starts_in_an_extra_folder_by_its_link_but_not_in_a_hidden_one() {
+	let console = Console::new();
+	std::os::unix::fs::symlink(console.path("shared"), console.path("link")).unwrap();
+	let mut spec = console.spec(true, false, "");
+	spec.view = View::Short {
+		extra: vec![read_only(console.path("link"))],
+	};
+	let game = console.path("link/Game").to_str().unwrap().to_string();
+	spec.working_directory = Some(game.clone());
+	assert_eq!(Sight::new(&spec, &console.home).working_directory, Some(game));
+	spec.sandbox.hide = vec![console.path("shared/Game")];
+	assert_eq!(Sight::new(&spec, &console.home).working_directory, None);
+}
+
 #[tokio::test]
 async fn the_short_view_needs_a_home_of_its_own() {
 	let console = Console::new();
@@ -174,6 +260,25 @@ async fn the_short_view_needs_a_home_of_its_own() {
 		SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), console.home.clone()).await,
 		Err(LaunchError::Setup(reason)) if reason.contains("home")
 	));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn an_extra_folder_shows_nothing_that_is_hidden() {
+	require_sandbox();
+	let console = Console::new();
+	std::fs::write(console.path("shared/key"), "secret").unwrap();
+	std::os::unix::fs::symlink(console.path("shared"), console.path("link")).unwrap();
+	let script = format!(
+		"cd {root}/link || exit; cat Game/data.bin; ls -A Game/sub; cat key; ls {root}; echo end",
+		root = console.root.path().display()
+	);
+	let mut spec = console.spec(true, false, &script);
+	spec.view = View::Short {
+		extra: vec![read_only(console.path("link"))],
+	};
+	spec.sandbox.hide = vec![console.path("shared/Game/sub"), console.path("link/key")];
+	assert_eq!(console.finish(spec).await, "datalink\nend\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

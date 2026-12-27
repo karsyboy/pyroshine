@@ -80,6 +80,16 @@ impl Hidden {
 			Self::Folder(path) | Self::File(path) => path,
 		}
 	}
+
+	/// The same path where the application sees the folder `shown`, a path without links, at `at`.
+	/// `None` when it is not in that folder.
+	fn seen_at(&self, shown: &Path, at: &Path) -> Option<Self> {
+		let at = at.join(self.path().strip_prefix(shown).ok()?);
+		Some(match self {
+			Self::Folder(_) => Self::Folder(at),
+			Self::File(_) => Self::File(at),
+		})
+	}
 }
 
 /// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
@@ -293,17 +303,64 @@ impl ShortView {
 				.any(|entry| matches!(entry, Entry::Bind(path) if *path != folder.path && holds(path)))
 	}
 
-	/// Whether the application sees the host's `path`, outside its home and its own folders.
+	/// Whether the application sees the host's `path`, a path without links, among the system's files.
 	fn shows(&self, path: &Path, run_entries: &[(PathBuf, Option<PathBuf>)]) -> bool {
 		let system = self.system.iter().filter_map(|entry| match entry {
 			Entry::Bind(path) => Some(path.as_path()),
 			Entry::Symlink(..) => None,
 		});
 		system
-			.chain(self.extra.iter().map(|folder| folder.path.as_path()))
 			.chain(run_entries.iter().map(|(entry, _)| entry.as_path()))
 			.chain([Path::new("/sys"), Path::new("/dev")])
 			.any(|shown| path.starts_with(shown))
+	}
+
+	/// The `configured` paths of the `hide` setting where the application would see them. An extra
+	/// folder shows them at its own path, which may be a link or lead through one. An extra folder in
+	/// a hidden one is taken out: a cover over it would also cover what is mounted in it.
+	fn hide(
+		&mut self,
+		configured: Vec<Hidden>,
+		spec: &LaunchSpec,
+		home: &Path,
+		run_entries: &[(PathBuf, Option<PathBuf>)],
+	) -> Vec<Hidden> {
+		let mut seen = Vec::new();
+		self.extra.retain(|folder| {
+			let Ok(shown) = folder.path.canonicalize() else {
+				return false;
+			};
+			if configured.iter().any(|hidden| shown.starts_with(hidden.path())) {
+				tracing::warn!(
+					"The application does not see the folder {}, because the sandbox's hide setting covers it.",
+					folder.path.display()
+				);
+				return false;
+			}
+			// What the application has of its own in the folder is on top of it.
+			let own = [home]
+				.into_iter()
+				.chain(spec.folders.iter().map(|own| own.at.as_path()))
+				.chain(spec.layers.iter().map(|layer| layer.at.as_path()))
+				.filter(|own| own.starts_with(&folder.path));
+			let own: Vec<_> = own.collect();
+			seen.extend(
+				configured
+					.iter()
+					.filter_map(|hidden| hidden.seen_at(&shown, &folder.path))
+					.filter(|hidden| !own.iter().any(|own| hidden.path().starts_with(own))),
+			);
+			true
+		});
+		let mut hidden = configured;
+		// The home folder is the application's own.
+		hidden.retain(|hidden| !hidden.path().starts_with(home) && self.shows(hidden.path(), run_entries));
+		for path in seen {
+			if !hidden.contains(&path) {
+				hidden.push(path);
+			}
+		}
+		hidden
 	}
 }
 
@@ -320,17 +377,20 @@ pub(super) struct Sight {
 impl Sight {
 	pub fn new(spec: &LaunchSpec, home: &Path) -> Self {
 		let mut run_entries = run_entries();
-		let short = match &spec.view {
+		let mut short = match &spec.view {
 			View::Whole => None,
 			View::Short { extra } => {
 				view::keep_run_entries(&mut run_entries);
 				Some(ShortView::new(extra, home))
 			},
 		};
-		let mut hidden = hidden_paths(&spec.sandbox.hide, home, spec.profile_home.is_some());
-		if let Some(short) = &short {
-			hidden.retain(|hidden| short.shows(hidden.path(), &run_entries));
-		}
+		let mut hidden = match &mut short {
+			Some(short) => {
+				let configured = hidden_paths(&spec.sandbox.hide, home, false);
+				short.hide(configured, spec, home, &run_entries)
+			},
+			None => hidden_paths(&spec.sandbox.hide, home, spec.profile_home.is_some()),
+		};
 		for path in hidden_in_layers(spec, home) {
 			if !hidden.contains(&path) {
 				hidden.push(path);
@@ -339,11 +399,14 @@ impl Sight {
 		let working_directory = start_directory(spec, home).filter(|directory| {
 			let directory = Path::new(directory);
 			let shown = short.as_ref().is_none_or(|short| {
+				let in_extra = |directory: &Path| short.extra.iter().any(|folder| directory.starts_with(&folder.path));
+				let covered = || hidden.iter().any(|hidden| directory.starts_with(hidden.path()));
 				directory.starts_with(home)
 					|| in_own_folders(spec, directory).is_some()
+					|| (in_extra(directory) && !covered())
 					|| directory
 						.canonicalize()
-						.is_ok_and(|directory| short.shows(&directory, &run_entries))
+						.is_ok_and(|real| (short.shows(&real, &run_entries) || in_extra(&real)) && !covered())
 			});
 			if !shown {
 				tracing::info!(
@@ -396,13 +459,7 @@ fn hidden_in_layers(spec: &LaunchSpec, home: &Path) -> Vec<Hidden> {
 		.flat_map(|(layer, shared)| {
 			hidden
 				.iter()
-				.filter_map(move |hidden| {
-					let at = layer.at.join(hidden.path().strip_prefix(&shared).ok()?);
-					Some(match hidden {
-						Hidden::Folder(_) => Hidden::Folder(at),
-						Hidden::File(_) => Hidden::File(at),
-					})
-				})
+				.filter_map(move |hidden| hidden.seen_at(&shared, &layer.at))
 				.collect::<Vec<_>>()
 		})
 		.collect()

@@ -262,7 +262,9 @@ so it works with every client:
 - Launching such an entry opens Steam in that console, and the next list has that console's
   games. Entries and games keep their IDs, so a client's saved settings stay valid.
 - `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
-  an application that is not in it, when another client started it.
+  an application that is not in it, when another client started it. The operator can limit a client
+  to its consoles; `/resume` and `/cancel` then answer such a session with the status 400, as
+  `/launch` answers an unknown application.
 - See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
 
 ## Sound on the PC too

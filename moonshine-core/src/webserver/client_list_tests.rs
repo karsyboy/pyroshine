@@ -10,7 +10,9 @@ use super::security_tests::{Fixture, caller, exchange, fixture, launch_params, s
 use super::{Caller, WebLimits};
 use crate::app_scanner::steam::tests::{config, install, steam_root};
 use crate::app_scanner::{ApplicationScannerConfig, Library, LibraryConfig, app_uuid};
+use crate::session::SessionScope;
 use crate::session::application::{ApplicationConfig, SessionMode};
+use crate::session::ids::SessionEpoch;
 
 const PEER: &str = "192.168.1.50:50000";
 
@@ -407,4 +409,133 @@ async fn a_resumed_session_in_another_console_is_told() {
 		assert!(server.resume_warning("phone").await.is_none(), "{key}");
 		server.session_manager.stop_session().await.unwrap();
 	}
+}
+
+/// A session of the entry `key` of the list of a client with `settings`, started by the client
+/// `phone`.
+async fn play(host: &Fixture, settings: ClientSettings, key: &str) -> impl Sized {
+	let server = &host.server;
+	let _ = server.client_manager.persistent_state().add_paired_cert("phone".into());
+	server.client_manager.set_settings("phone", &settings).unwrap();
+	let list = server.client_list(Some("phone"), Read::Now).await;
+	let entry = list.catalog.find_key(key).unwrap();
+	let mut context = session_context("192.168.1.60".parse().unwrap());
+	context.application_id = entry.id;
+	context.client_identity = Some("phone".into());
+	context.launch_metadata.set_application(entry);
+	context.application = ApplicationConfig {
+		profile: list.console_of(entry),
+		..entry.application.clone()
+	};
+	server.session_manager.reporting_session_for_test(context).await
+}
+
+impl Fixture {
+	async fn resume(&self) -> String {
+		self.read("/resume?rikey=00112233445566778899aabbccddeeff&rikeyid=1&corever=0")
+			.await
+			.1
+	}
+
+	async fn runs(&self) -> bool {
+		self.server.session_manager.session_view().await.is_some()
+	}
+}
+
+/// A client limited to its consoles neither joins nor ends what runs elsewhere, whoever it is
+/// allowed to take sessions from.
+#[tokio::test]
+async fn a_client_limited_to_consoles_joins_only_their_sessions() {
+	let (host, _folder) = host_with_consoles().await;
+	let sessions = &host.server.session_manager;
+	let phone = |console| settings(console, &["alex", "sam", "@host"], false);
+	let limited = |choices: &[&str]| settings(Some("alex"), choices, true);
+	for (key, console, tv, joins) in [
+		// This PC's own Steam, a game with the ID that it has in the console, and Desktop Mode.
+		("manual:0", None, limited(&["alex", "sam"]), false),
+		("steam:7002", None, limited(&["alex"]), false),
+		("manual:4", None, limited(&["alex", "@host"]), false),
+		("manual:2", None, limited(&["alex", "@host"]), false),
+		// The same game in both consoles.
+		("steam:7003", Some("sam"), limited(&[]), false),
+		("steam:7003", Some("sam"), limited(&["alex"]), false),
+		("steam:7003", Some("sam"), limited(&["alex", "sam"]), true),
+		("steam:7003", Some("alex"), limited(&[]), true),
+		("manual:0", Some("alex"), limited(&[]), true),
+		("console:sam", None, limited(&["alex"]), false),
+		("console:sam", None, limited(&["alex", "sam"]), true),
+		("console:@host", None, limited(&["alex"]), false),
+		("console:@host", None, limited(&["alex", "@host"]), true),
+		// Without a console, and with damaged settings.
+		("manual:0", Some("alex"), settings(None, &[], true), false),
+		("console:sam", None, settings(None, &["sam"], true), true),
+		// Everybody else as before.
+		(
+			"steam:7003",
+			Some("sam"),
+			settings(Some("alex"), &["alex"], false),
+			true,
+		),
+		("manual:4", None, settings(None, &[], false), true),
+	] {
+		let case = format!("{key} in {console:?} for {tv:?}");
+		let _foreground = play(&host, phone(console), key).await;
+		host.set(tv);
+		let id = sessions.session_view().await.unwrap().application_id;
+		let refusal = format!("Couldn't find application with ID {id}.").replace('\'', "&apos;");
+
+		let view = host.get("tv", "session").await;
+		assert_eq!(view["app"] != Value::Null, joins, "{case}: {view}");
+		assert_eq!(view["owner"], if joins { "unknown" } else { "other_device" }, "{case}");
+		let pause = host.native(Some("tv"), "POST", "session/suspend", "", "").await.body;
+		assert_eq!(pause["reason"] == "not_owner", !joins, "{case}: {pause}");
+		let moved = host.native(Some("tv"), "POST", "session/continue-here", "", "").await;
+		assert_eq!(moved.status, if joins { 200 } else { 403 }, "{case}");
+		assert_eq!(
+			host.get("phone", "session").await.get("moved_to").is_some(),
+			joins,
+			"{case}"
+		);
+
+		let resumed = host.resume().await;
+		assert_eq!(resumed.contains(&refusal), !joins, "{case}: {resumed}");
+		assert!(joins || resumed.contains("status_code=\"400\""), "{case}: {resumed}");
+		if !joins {
+			let closed = host.native(Some("tv"), "POST", "session/close-game", "", "").await;
+			assert_eq!(closed.status, 409, "{case}");
+			let cancelled = host.read("/cancel").await.1;
+			assert!(cancelled.contains(&refusal), "{case}: {cancelled}");
+			assert!(host.runs().await, "{case}");
+			sessions.stop_session().await.unwrap();
+		} else {
+			assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"), "{case}");
+			assert!(!host.runs().await, "{case}");
+		}
+	}
+
+	// Another session took the place of the one that was looked at.
+	let _foreground = play(&host, phone(Some("alex")), "steam:7003").await;
+	let scope = host.server.sessions_of("tv").await.unwrap();
+	let replaced = SessionScope::Session(SessionEpoch::new(99));
+	assert!(!sessions.admits_scope(&replaced).await);
+	host.set(limited(&[]));
+	assert_eq!(
+		host.server.sessions_of("tv").await.unwrap(),
+		SessionScope::Session(SessionEpoch::new(1))
+	);
+	assert_eq!(scope, SessionScope::Any, "a client without the limit");
+	sessions.stop_session().await.unwrap();
+
+	// With nothing to protect, the answers are the usual ones.
+	host.set(limited(&[]));
+	assert!(host.resume().await.contains("No running app to resume"));
+	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
+
+	// What it started itself before it was limited, it can still end.
+	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+	context.client_identity = Some("tv".into());
+	let _foreground = sessions.reporting_session_for_test(context).await;
+	assert!(host.resume().await.contains("find application with ID"));
+	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
+	assert!(!host.runs().await);
 }

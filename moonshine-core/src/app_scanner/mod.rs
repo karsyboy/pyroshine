@@ -31,6 +31,7 @@ pub(crate) mod artwork;
 pub mod bottles;
 pub mod catalog;
 pub(crate) mod console;
+mod console_pictures;
 pub mod cover;
 pub mod desktop;
 pub mod epic;

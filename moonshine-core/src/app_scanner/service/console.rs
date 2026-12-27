@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use super::super::catalog::{CatalogSnapshot, Origin, SourceInput, UnitInput, reconcile_in_console};
 use super::super::console::ConsoleFolders;
+use super::super::console_pictures::keep_own;
 use super::super::play_data::PlayDataReader;
 use super::super::updates::GameUpdates;
 use super::super::watch::fingerprint;
@@ -126,7 +127,9 @@ impl Worker {
 			if *read == Some(current) {
 				continue;
 			}
-			let result = state.folders.scan(config, &host_libraries);
+			let mut result = state.folders.scan(config, &host_libraries);
+			let (home, layers) = (&state.folders.home, state.folders.layers.as_deref());
+			keep_own(&mut result, ScannerKind::Steam, home, layers);
 			if let Some(error) = &result.failure {
 				tracing::warn!(console = state.folders.id, "{}", error.message());
 			}
