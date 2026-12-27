@@ -60,6 +60,11 @@ const STEAM_ACCOUNT_KEPT: ClientWarning = ClientWarning {
 	),
 };
 
+/// The answer to a request for an application that is not in the client's list.
+pub(super) fn unknown_application(id: i32) -> Rejection {
+	Rejection::invalid(format!("Couldn't find application with ID {id}."))
+}
+
 /// The answer to a request for a session that the client may not touch.
 fn other_owner() -> Rejection {
 	Rejection::new(403, "Another device is using this PC")
@@ -268,7 +273,7 @@ impl Webserver {
 		let entry = list
 			.catalog
 			.find(application_id)
-			.ok_or_else(|| Rejection::invalid(format!("Couldn't find application with ID {application_id}.")))?;
+			.ok_or_else(|| unknown_application(application_id))?;
 		let mut application = entry.application.clone();
 		let profile = list.console_of(entry);
 		if application.profile != profile {
@@ -463,6 +468,9 @@ impl Webserver {
 		if !self.session_manager.admits_scope(&request.scope).await {
 			return Err(other_owner());
 		}
+		if let Some(client) = request.client_identity.as_deref() {
+			request.scope = self.sessions_of(client).await?;
+		}
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
 		// A session that ended meanwhile is reported below.
@@ -484,12 +492,15 @@ impl Webserver {
 	}
 
 	/// End the session, if it is the client's own or its permissions cover
-	/// other clients' sessions.
+	/// other clients' sessions and it is one of [`Self::sessions_of`].
 	pub(super) async fn cancel(&self, client: &str) -> Response<Full<Bytes>> {
-		let scope = self.session_scope(Some(client));
+		let (scope, refusal) = match self.sessions_of(client).await {
+			Ok(scope) => (scope, other_owner()),
+			Err(refusal) => (SessionScope::OwnedBy(client.to_owned()), refusal),
+		};
 		if let Err(error) = self.session_manager.stop_session_in_scope(&scope).await {
 			if matches!(error, SessionError::OtherOwner) {
-				return other_owner().response();
+				return refusal.response();
 			}
 			let message = "Failed to stop session".to_string();
 			tracing::warn!(%error, "{message}");

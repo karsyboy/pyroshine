@@ -136,6 +136,17 @@ replaces another application, and the check for a Steam that is already open app
 application runs, the console becomes the client's `console`, if it is still one of its choices. A
 launch that fails changes nothing, and neither does resuming a session of a console entry.
 
+A client with `console_only` also touches no other session (`Webserver::sessions_of`). It may
+resume or end a session, take it over, pause it, or see what it plays only if it could start that
+application in that console: from its list as it is at that moment, or from the one that it
+would have in another of its `console_choices`. The same game in a console that it may not open is not
+that application, and neither is one of the host, even if `@host` is a choice: that is
+the entry "This PC" only. `/resume` and `/cancel` refuse it like a launch of an application that is
+not in the list; the native API as if another client had the session and this one no permission for it.
+It can still end a session that it started itself. The permission to use other clients' sessions
+is needed as before. A launch may still replace any session that this permission covers, so
+that a limited client can play at all when something else was left running.
+
 The games are read when a client asks for its list or launches (`app_scanner/console.rs`,
 `app_scanner/service/console.rs`): the manifests, shortcuts and art in the console's home folder,
 and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a
