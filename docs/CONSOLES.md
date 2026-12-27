@@ -161,12 +161,19 @@ another one only if the console sees it. Until Steam has downloaded a game's art
 the host's is used.
 
 A program in a console can put links into its folders and write any path into a launcher's
-files. A picture from a console is therefore shown only if the opened file is in that console's home
-folder or its other files (`app_scanner/console_pictures.rs`), or is an icon of a program installed on
-this PC. For such an icon the path without links is kept, and only the file at that place counts
-later. The same goes for the play times of its Steam. The names of its games are taken as its
-Steam has them. A console's Lutris database is read from a copy in memory, because SQLite would also open
-the journals beside it.
+files. So a picture that they lead to is shown only if the file is in one of these places
+(`app_scanner/console_pictures.rs`):
+
+| Place | Rule |
+| --- | --- |
+| The console's home folder and its other files | The opened file must be in them |
+| Icons and programs of this PC, such as `/usr`, icon themes and Flatpak's | Kept by its path without links; only the file at that place counts later |
+| Elsewhere, such as a launcher's folder on another disk | The same, and the console must see it: with the whole view anything, with the short view `extra_folders` and the folder that the configuration names for the scanner |
+| The host's home folder or another console, by whatever way | Never, except the icon themes and Lutris covers there |
+
+The play times of its Steam are read only from the console's own files. The names of its games are taken as
+its Steam has them. A console's Lutris database is read from a copy in memory, because SQLite would also
+open the journals beside it.
 
 A Steam scanner that the configuration runs in a console with shared games or the short view
 reads the same folders (`ConsoleFiles`), so it finds the games that the console has. In a console

@@ -129,9 +129,11 @@ impl Worker {
 			}
 			let mut result = state.folders.scan(config, &host_libraries);
 			let owner = Owner {
-				kind: ScannerKind::Steam,
-				home: &state.folders.home,
-				layers: state.folders.layers.as_deref(),
+				host_home: Some(state.folders.host_home.clone()),
+				home: state.folders.home.clone(),
+				layers: state.folders.layers.clone(),
+				visible: state.folders.visible.clone(),
+				data: Vec::new(),
 			};
 			keep_own(entries(&mut result), &owner);
 			if let Some(error) = &result.failure {

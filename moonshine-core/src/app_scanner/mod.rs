@@ -218,6 +218,25 @@ impl ApplicationScannerConfig {
 		}
 	}
 
+	/// The folders in which the launcher keeps what this scanner reads, as they are on the disk.
+	pub(crate) fn folders(&self) -> Vec<PathBuf> {
+		let folders: Vec<&std::path::Path> = match self {
+			Self::Steam(config) => vec![&config.library],
+			Self::Desktop(config) => config.directories.iter().map(PathBuf::as_path).collect(),
+			Self::Lutris(config) => vec![crate::durable::directory(&config.pga_db)],
+			Self::Heroic(config) => vec![&config.config_dir],
+			Self::Epic(config) => std::iter::once(config.data_dir.as_path())
+				.chain(config.cache_dir.as_deref())
+				.collect(),
+			Self::Bottles(config) => vec![&config.data_dir],
+			Self::Faugus(config) => vec![&config.data_dir],
+		};
+		let folders = folders.into_iter();
+		folders
+			.filter_map(|folder| expand_path_for(folder, self.profile()))
+			.collect()
+	}
+
 	/// Run the scanner. Blocking: call it from the library worker only.
 	pub(crate) fn scan(&self, icons: &mut icons::IconIndex) -> SourceScan {
 		match self {
