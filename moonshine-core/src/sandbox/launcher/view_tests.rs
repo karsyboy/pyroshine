@@ -614,3 +614,79 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 		assert_eq!(reached, expected, "profile {profile}, short {short}");
 	}
 }
+
+/// Makes the shell seem to be a Steam client, and leaves it running.
+const STEAM: &str = "printf steam > /proc/self/comm; sleep 60; true";
+
+/// The PIDs of the processes whose command line has `tag`, once one of them is called `steam`, as
+/// links to their `/proc` folders in a folder of their own: a real Steam may run on this PC.
+fn steam_processes(tag: &str) -> Option<tempfile::TempDir> {
+	let deadline = std::time::Instant::now() + Duration::from_secs(10);
+	loop {
+		for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+			let is_steam = std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|name| name == "steam\n")
+				&& std::fs::read_to_string(entry.path().join("cmdline")).is_ok_and(|line| line.contains(tag));
+			if is_steam {
+				let root = tempfile::tempdir().unwrap();
+				std::os::unix::fs::symlink(entry.path(), root.path().join(entry.file_name())).unwrap();
+				return Some(root);
+			}
+		}
+		if std::time::Instant::now() >= deadline {
+			return None;
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap and MOONSHINE_TEST_SANDBOX=1"]
+async fn only_a_steam_in_a_console_leaves_the_hosts_folders_alone() {
+	use crate::session::steam_instance::find_steam_client;
+	require_sandbox();
+	let uid = crate::runtime::uid();
+	let conflicts = |tag: &str| {
+		steam_processes(tag).map(|processes| find_steam_client(processes.path(), uid, &console_namespaces()).is_some())
+	};
+	// As Flatpak does, and Steam's own containers.
+	let in_container = ["unshare", "--user", "--pid", "--fork", "--kill-child"];
+	let command = |container: bool, tag: &str| -> Vec<String> {
+		let shell = ["bash", "-c", STEAM, tag];
+		let container: &[&str] = if container { &in_container } else { &[] };
+		container.iter().chain(&shell).map(|part| part.to_string()).collect()
+	};
+	let console = Console::new();
+	let mut sandboxes = Vec::new();
+	let mut tags = Vec::new();
+	for (profile, short) in [(false, false), (true, false), (true, true)] {
+		for container in [false, true] {
+			let tag = format!("steam-{profile}-{short}-{container}-{}", std::process::id());
+			let mut spec = console.spec(short, false, "");
+			if !profile {
+				spec.profile_home = None;
+			}
+			spec.command = command(container, &tag);
+			sandboxes.push(spec.registry_name.clone());
+			SandboxedApplication::spawn(spec).await.unwrap();
+			tags.push((tag, Some(!profile)));
+		}
+	}
+	let mut desktop = Vec::new();
+	for container in [false, true] {
+		let tag = format!("steam-desktop-{container}-{}", std::process::id());
+		let command = command(container, &tag);
+		let mut child = std::process::Command::new(&command[0]);
+		desktop.push(child.args(&command[1..]).process_group(0).spawn().unwrap());
+		tags.push((tag, Some(true)));
+	}
+	let found: Vec<_> = tags.iter().map(|(tag, _)| (tag.clone(), conflicts(tag))).collect();
+	for mut child in desktop {
+		// SAFETY: the process group of a child that was not waited for.
+		unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+		let _ = child.wait();
+	}
+	for name in sandboxes {
+		stop_named(&name).await.unwrap();
+	}
+	assert_eq!(found, tags);
+}

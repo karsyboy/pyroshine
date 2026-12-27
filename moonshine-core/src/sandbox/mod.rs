@@ -41,8 +41,8 @@ pub mod view;
 
 pub(crate) use freezer::FreezeError;
 pub(crate) use launcher::{
-	ExitOutcome, LaunchError, LaunchSpec, STOP_DEADLINE, SandboxedApplication, StopError, gets_real_uinput, init_pid,
-	is_running, pausable, pause, resume, stop_named,
+	ConsoleNamespaces, ExitOutcome, LaunchError, LaunchSpec, STOP_DEADLINE, SandboxedApplication, StopError,
+	console_namespaces, gets_real_uinput, init_pid, is_running, pausable, pause, resume, stop_named,
 };
 
 /// Join a stopped host worker without waiting indefinitely on an unresponsive kernel or helper.

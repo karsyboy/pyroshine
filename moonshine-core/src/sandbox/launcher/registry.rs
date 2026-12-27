@@ -5,8 +5,12 @@ use crate::sandbox::freezer::{FreezeError, Freezer};
 use crate::sandbox::uinput_proxy::UinputProxy;
 use crate::sandbox::user_manager::SandboxCgroup;
 use std::collections::HashMap;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::{KILL_WAIT, STOP_DEADLINE, StopError};
@@ -14,6 +18,8 @@ use super::{KILL_WAIT, STOP_DEADLINE, StopError};
 /// One owner is registered before any host command runs. It is not replaced until cleanup succeeds.
 pub(super) struct Running {
 	pub(super) init_pid: AtomicU32,
+	/// The PID namespace of a sandbox with a home folder of its own.
+	pub(super) console: OnceLock<Arc<File>>,
 	pub(super) freezer: Freezer,
 	pub(super) stop: tokio::sync::watch::Sender<bool>,
 	pub(super) done: tokio::sync::watch::Receiver<Option<Result<(), StopError>>>,
@@ -103,6 +109,55 @@ pub(crate) fn init_pid(name: &str) -> Option<u32> {
 		.and_then(|running| running.get(name))
 		.map(|running| running.init_pid.load(Ordering::Acquire))
 		.filter(|pid| *pid != 0)
+}
+
+/// The PID namespaces of the sandboxes that have a home folder of their own.
+///
+/// A process stays in the PID namespace it was born in, or in one below it, whatever it does. So
+/// no program can seem to run in one of these sandboxes, or make another program seem to.
+#[derive(Default)]
+pub(crate) struct ConsoleNamespaces(Vec<Arc<File>>);
+
+pub(crate) fn console_namespaces() -> ConsoleNamespaces {
+	let registry = registry();
+	let running = registry.iter().flat_map(HashMap::values);
+	ConsoleNamespaces(running.filter_map(|running| running.console.get().cloned()).collect())
+}
+
+impl ConsoleNamespaces {
+	/// Whether the process of the `/proc` folder `process` runs in one of the sandboxes, also in a
+	/// container inside of it. `false` when that cannot be told.
+	pub(crate) fn hold(&self, process: &Path) -> bool {
+		if self.0.is_empty() {
+			return false;
+		}
+		let mut namespace = File::open(process.join("ns/pid")).ok();
+		while let Some(current) = namespace {
+			if self.0.iter().any(|console| same_file(console, &current)) {
+				return true;
+			}
+			namespace = parent_namespace(&current);
+		}
+		false
+	}
+}
+
+fn same_file(a: &File, b: &File) -> bool {
+	match (a.metadata(), b.metadata()) {
+		(Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+		_ => false,
+	}
+}
+
+/// The PID namespace around `namespace`. `None` for the one that Pyroshine itself is in, and those
+/// beside or around it.
+fn parent_namespace(namespace: &File) -> Option<File> {
+	/// `_IO(0xb7, 0x2)`, see `ioctl_nsfs(2)`.
+	const NS_GET_PARENT: libc::c_ulong = 0xb702;
+	// SAFETY: this ioctl takes no argument, and returns a new descriptor or -1.
+	let parent = unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_PARENT as _) };
+	// SAFETY: a new descriptor that nothing else owns.
+	(parent >= 0).then(|| unsafe { File::from_raw_fd(parent) })
 }
 
 fn find(name: &str) -> Result<Arc<Running>, FreezeError> {

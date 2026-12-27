@@ -51,8 +51,10 @@ use self::mounts::{
 pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
 use self::process_io::{describe_exit, dup_to_fixed, open_own_executable, pipe, read_child_pid, read_ready, write_all};
+pub(crate) use self::registry::{
+	ConsoleNamespaces, console_namespaces, init_pid, is_running, pausable, pause, resume, stop_named,
+};
 use self::registry::{Resources, Running, registry, unregister};
-pub(crate) use self::registry::{init_pid, is_running, pausable, pause, resume, stop_named};
 
 /// How much longer than the init's own budget (the stop timeout) Pyroshine waits for the sandbox
 /// to stop, before it sends SIGKILL to the init.
@@ -225,6 +227,7 @@ impl SandboxedApplication {
 		let (done_tx, done) = tokio::sync::watch::channel(None);
 		let owner = Arc::new(Running {
 			init_pid: AtomicU32::new(0),
+			console: Default::default(),
 			freezer: Default::default(),
 			stop,
 			done,
@@ -687,6 +690,15 @@ async fn start_sandbox(
 		Ok(true)
 	) {
 		return Err(LaunchError::Setup("The sandbox's init did not start.".into()));
+	}
+	if spec.profile_home.is_some() {
+		// Kept open, so that the namespace's number names no other one while it is compared.
+		match std::fs::File::open(format!("/proc/{init_pid}/ns/pid")) {
+			Ok(namespace) => {
+				let _ = owner.console.set(Arc::new(namespace));
+			},
+			Err(e) => tracing::warn!("A Steam in this console will count as one of the host: {e}"),
+		}
 	}
 	check_stop(stop)?;
 	let helper_socket = start_device_helper(init_pid, &mut process.resources.helper)

@@ -9,7 +9,10 @@
 //! takes over a Steam it did not start.
 //!
 //! The check runs once per launch, after the previous session's unit has been
-//! stopped, so a Steam still running belongs to someone else. It reads `/proc`
+//! stopped, so a Steam still running belongs to someone else. One inside a
+//! console's sandbox does not count: it works in that console's own folders and
+//! never sees the launch. A process proves that by its PID namespace, which it
+//! cannot change; when it cannot be told, the Steam counts. The check reads `/proc`
 //! (one directory listing and a few small files per process of the service's
 //! user); it is never on a media path.
 //!
@@ -23,6 +26,7 @@ use std::path::Path;
 
 use super::application::ApplicationConfig;
 use super::failure::SessionFailure;
+use crate::sandbox::{ConsoleNamespaces, console_namespaces};
 
 /// A running Steam client found by [`find_steam_client`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,13 +60,14 @@ pub(crate) fn runs_steam(command: &[String]) -> bool {
 	launches_steam(command) || command.iter().any(|argument| argument.contains("steam://"))
 }
 
-/// The first live process named `steam` owned by `uid` under `proc_root`.
+/// The first live process named `steam` owned by `uid` under `proc_root` that does not run in one of
+/// the `consoles`, which have a Steam of their own.
 ///
 /// `/proc/<pid>` is owned by the process's effective user, so other users'
 /// processes are skipped without reading them. The main client process is
 /// called `steam` both natively and inside the Flatpak; zombies (already
 /// exited, waiting for their parent) are not running clients.
-pub(crate) fn find_steam_client(proc_root: &Path, uid: u32) -> Option<SteamClient> {
+pub(crate) fn find_steam_client(proc_root: &Path, uid: u32, consoles: &ConsoleNamespaces) -> Option<SteamClient> {
 	let entries = std::fs::read_dir(proc_root).ok()?;
 	let mut pids: Vec<u32> = entries
 		.flatten()
@@ -82,17 +87,22 @@ pub(crate) fn find_steam_client(proc_root: &Path, uid: u32) -> Option<SteamClien
 		let stat = std::fs::read_to_string(directory.join("stat")).ok()?;
 		// `pid (comm) state ...`: the state follows the last parenthesis.
 		let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
-		(state != "Z" && state != "X").then_some(SteamClient { pid })
+		(state != "Z" && state != "X" && !consoles.hold(&directory)).then_some(SteamClient { pid })
 	})
 }
 
 /// The launch failure for `config` when a Steam client of this user is
-/// already running, or `None` when the launch may proceed.
-pub(crate) fn check(config: &ApplicationConfig, proc_root: &Path, uid: u32) -> Option<SessionFailure> {
+/// already running outside of the `consoles`, or `None` when the launch may proceed.
+pub(crate) fn check(
+	config: &ApplicationConfig,
+	proc_root: &Path,
+	uid: u32,
+	consoles: &ConsoleNamespaces,
+) -> Option<SessionFailure> {
 	if !config.mode.is_game() || !config.pre_command.is_empty() || !launches_steam(&config.command) {
 		return None;
 	}
-	let client = find_steam_client(proc_root, uid)?;
+	let client = find_steam_client(proc_root, uid, consoles)?;
 	tracing::warn!(
 		pid = client.pid,
 		title = config.title,
@@ -122,7 +132,7 @@ pub(crate) async fn check_current_user(config: &ApplicationConfig) -> Option<Ses
 	let config = config.clone();
 	// SAFETY: geteuid has no preconditions and cannot fail.
 	let uid = unsafe { libc::geteuid() };
-	tokio::task::spawn_blocking(move || check(&config, Path::new("/proc"), uid))
+	tokio::task::spawn_blocking(move || check(&config, Path::new("/proc"), uid, &console_namespaces()))
 		.await
 		.unwrap_or_else(|error| {
 			// The check is advisory: a failed scan must not block launches.
@@ -154,6 +164,10 @@ mod tests {
 
 	fn uid(root: &Path) -> u32 {
 		fs::metadata(root).unwrap().uid()
+	}
+
+	fn none() -> ConsoleNamespaces {
+		ConsoleNamespaces::default()
 	}
 
 	fn steam_game() -> ApplicationConfig {
@@ -220,11 +234,14 @@ mod tests {
 		process(root, 40, "steamwebhelper", "S");
 		process(root, 41, "steam", "Z");
 		fs::create_dir_all(root.join("self")).unwrap();
-		assert_eq!(find_steam_client(root, uid(root)), None);
+		assert_eq!(find_steam_client(root, uid(root), &none()), None);
 
 		process(root, 900, "steam", "S");
 		process(root, 77, "steam", "R");
-		assert_eq!(find_steam_client(root, uid(root)), Some(SteamClient { pid: 77 }));
+		assert_eq!(
+			find_steam_client(root, uid(root), &none()),
+			Some(SteamClient { pid: 77 })
+		);
 	}
 
 	#[test]
@@ -232,7 +249,7 @@ mod tests {
 		let directory = tempfile::tempdir().unwrap();
 		let root = directory.path();
 		process(root, 77, "steam", "S");
-		assert_eq!(find_steam_client(root, uid(root).wrapping_add(1)), None);
+		assert_eq!(find_steam_client(root, uid(root).wrapping_add(1), &none()), None);
 	}
 
 	#[test]
@@ -241,7 +258,7 @@ mod tests {
 		let root = directory.path();
 		process(root, 1234, "steam", "S");
 
-		let failure = check(&steam_game(), root, uid(root)).expect("conflict");
+		let failure = check(&steam_game(), root, uid(root), &none()).expect("conflict");
 		assert_eq!(failure.code, "steam_already_running");
 		assert!(failure.message.contains("process 1234"), "{}", failure.message);
 		assert!(failure.message.contains("Valheim"), "{}", failure.message);
@@ -252,7 +269,7 @@ mod tests {
 	fn launches_without_a_running_client_or_outside_steam_proceed() {
 		let directory = tempfile::tempdir().unwrap();
 		let root = directory.path();
-		assert_eq!(check(&steam_game(), root, uid(root)), None);
+		assert_eq!(check(&steam_game(), root, uid(root), &none()), None);
 
 		process(root, 1234, "steam", "S");
 		let lutris = ApplicationConfig {
@@ -260,7 +277,7 @@ mod tests {
 			command: command(&["/usr/bin/lutris", "lutris:rungameid/42"]),
 			..Default::default()
 		};
-		assert_eq!(check(&lutris, root, uid(root)), None);
+		assert_eq!(check(&lutris, root, uid(root), &none()), None);
 	}
 
 	/// A hook may be what closes the desktop Steam (TIPS.md), and Desktop
@@ -273,10 +290,10 @@ mod tests {
 
 		let mut hooked = steam_game();
 		hooked.pre_command = vec![command(&["/usr/bin/true"])];
-		assert_eq!(check(&hooked, root, uid(root)), None);
+		assert_eq!(check(&hooked, root, uid(root), &none()), None);
 
 		let mut desktop = steam_game();
 		desktop.mode = crate::session::application::SessionMode::Desktop;
-		assert_eq!(check(&desktop, root, uid(root)), None);
+		assert_eq!(check(&desktop, root, uid(root), &none()), None);
 	}
 }

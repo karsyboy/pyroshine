@@ -227,7 +227,8 @@ sequenceDiagram
    `PULSE_SERVER` and a `PIPEWIRE_REMOTE` that never exists (see
    [audio path](#audio-path)).
    A Steam command without `pre_command` hooks is refused first while another
-   Steam client of the user runs (`session/steam_instance.rs`), since Steam's
+   Steam client of the user runs outside of the consoles' sandboxes
+   (`session/steam_instance.rs`), since Steam's
    single-instance hand-off would open the game on the host's desktop. For a
    Steam game, `session/steam_game.rs` then follows Steam's logs for the
    game's state (launching, updating, running, exited) for the management
