@@ -311,9 +311,11 @@ fn a_console_names_only_what_it_sees() {
 	let whole = alex(&root);
 	let short = Owner {
 		visible: Some(vec![root.join("extra")]),
-		data: vec![root.join("disk/data")],
+		data: vec![root.join("disk/data"), root.join("profiles/alex/apps")],
 		..alex(&root)
 	};
+	// A program in the console made a link of its own scanned folder.
+	link(&root.join("disk/photos"), &root.join("profiles/alex/apps"));
 	// As Flatpak exports the icon of a program.
 	picture(&root.join("flatpak/app/game/files/icon.png"), ALEX);
 	link(
