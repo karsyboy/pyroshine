@@ -180,12 +180,17 @@ else was left running.
 
 The games are read when a client asks for its list or launches (`app_scanner/console.rs`,
 `app_scanner/service/console.rs`): the manifests, shortcuts and art in the console's home folder,
-and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a
-few file attributes. A console's Steam knows its home folder by the path of the host's, so
-paths and links from its files are translated first (`ConsoleFolders::locate`). Of the libraries
-outside the home folder that Steam lists, a shared one is read from the console's layers, and
-another one only if the console sees it. Until Steam has downloaded a game's art in the console,
-the host's is used.
+and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a few
+file attributes. A console's Steam knows its home folder by the path of the host's, so paths and
+links from its files are translated first (`ConsoleFolders::locate`). Its Steam is where the Steam
+that starts there installs itself, which need not be the folder that the scanner reads on the host.
+So that folder and the usual ones (`STEAM_FOLDERS`) are all looked at (`ConsoleFolders::steams`). A
+Steam belongs to the scanner that reads its folder, and its games start with that scanner's command;
+one that no scanner reads belongs to the first scanner for its kind, native or Flatpak, else to the
+first one. If a scanner has several, art, shortcuts and play times come from the one with a list of
+libraries. Of the libraries outside the home folder that Steam lists, a shared one is read from the
+console's layers, and another one only if the console sees it. Until Steam has downloaded a game's
+art in the console, the host's is used.
 
 A program in a console can put links into its folders and write any path into a launcher's
 files. So a picture that they lead to is shown only if the file is in one of these places

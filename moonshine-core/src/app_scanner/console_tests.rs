@@ -138,6 +138,185 @@ fn a_steam_that_is_not_in_the_usual_place_is_found_where_it_is() {
 	assert_eq!(root("Games/Steam"), place.folders.home.join(STEAM));
 }
 
+/// The scanner reads the host's Steam at `scanned`, whose library is also shared, and the console's own
+/// Steam is at `own`. Every game of the console is listed, wherever it is.
+#[test]
+fn every_steam_of_a_console_is_read() {
+	const DEBIAN: &str = ".steam/debian-installation";
+	const FLATPAK: &str = ".var/app/com.valvesoftware.Steam/.local/share/Steam";
+	for (scanned, own) in [
+		(STEAM, STEAM),
+		// A folder that the host's usual place links to, and one that is only on this PC.
+		("Games/Steam", STEAM),
+		("Games/Steam", DEBIAN),
+		(DEBIAN, DEBIAN),
+		(FLATPAK, FLATPAK),
+		// The host has it as a Flatpak, and the console starts the PC's own.
+		(FLATPAK, STEAM),
+		("../disk/Steam", STEAM),
+		("../disk/Steam", DEBIAN),
+	] {
+		let case = format!("{scanned}, {own}");
+		let mut place = place();
+		let (host, home) = (place.folders.host_home.clone(), place.folders.home.clone());
+		let library = plain(&host.join(scanned));
+		place.folders.shared = Some(vec![library.clone()]);
+		let titles = |place: &Place| {
+			let scan = place.folders.scan(&config(&library), &[]);
+			assert!(scan.failure.is_none(), "{case}: {:?}", scan.failure);
+			let mut titles: Vec<_> = scan.applications().into_iter().map(|game| game.title).collect();
+			titles.sort();
+			titles
+		};
+		// What the sync makes before the first start: the console's part of the shared library.
+		let part = match library.strip_prefix(&host) {
+			Ok(inside) => home.join(inside),
+			Err(_) => place.path("consoles/alex/layers/Steam-1"),
+		};
+		fs::create_dir_all(part.join("steamapps")).unwrap();
+		install(&part, 1, "Shared Game");
+		assert_eq!(titles(&place), ["Shared Game"], "{case}");
+
+		// Then Steam's own folder, with a list by the paths that the console knows.
+		let scratch = place.path("scratch");
+		steam_root(&scratch, &[&host.join(own), &library]);
+		fs::create_dir_all(home.join(own).join("steamapps")).unwrap();
+		let list = home.join(own).join("steamapps/libraryfolders.vdf");
+		fs::rename(scratch.join("steamapps/libraryfolders.vdf"), &list).unwrap();
+		install(&home.join(own), 2, "Own Game");
+		install(&part, 3, "Installed in the Shared Library");
+		assert_eq!(
+			titles(&place),
+			["Installed in the Shared Library", "Own Game", "Shared Game"],
+			"{case}"
+		);
+		assert_eq!(
+			place.folders.steam(&config(&library)),
+			home.join(own),
+			"{case}: art and play times"
+		);
+		let targets = place.folders.watch_targets(&config(&library), &[]);
+		assert!(
+			targets
+				.iter()
+				.any(|target| target.path == home.join(own).join("steamapps")
+					&& target
+						.filter
+						.is_some_and(|filter| filter.matches("libraryfolders.vdf".as_ref()))),
+			"{case}: changes of the list are noticed"
+		);
+	}
+}
+
+/// A console can have a native Steam and a Flatpak one, and the configuration a scanner for each. A game
+/// only starts with the command of the scanner that reads its Steam.
+#[test]
+fn each_steam_of_a_console_belongs_to_one_scanner() {
+	const DEBIAN: &str = ".steam/debian-installation";
+	const FLATPAK: &str = ".var/app/com.valvesoftware.Steam/.local/share/Steam";
+	let place = place();
+	let host = |folder: &str| plain(&place.folders.host_home.join(folder));
+	let scanner = |folder: &str, command: &[&str]| SteamApplicationScannerConfig {
+		command: command.iter().map(|part| part.to_string()).collect(),
+		..config(&host(folder))
+	};
+	let native = |folder| scanner(folder, &["steam", "steam://rungameid/{game_id}"]);
+	let flatpak = |folder| {
+		scanner(
+			folder,
+			&[
+				"flatpak",
+				"run",
+				"com.valvesoftware.Steam",
+				"steam://rungameid/{game_id}",
+			],
+		)
+	};
+	// The games that each scanner finds in the console, in the order of the configuration.
+	let found = |scanners: &[SteamApplicationScannerConfig]| -> Vec<Vec<String>> {
+		let beside: Vec<_> = scanners.iter().collect();
+		let scan = |config| {
+			place.folders.scan(
+				Scanner {
+					config,
+					beside: &beside,
+				},
+				&[],
+			)
+		};
+		let titles = |scan: SourceScan| scan.applications().into_iter().map(|game| game.title).collect();
+		beside.iter().map(|config| titles(scan(config))).collect()
+	};
+	let layer = place.path("consoles/alex/layers/shared-1");
+	fs::create_dir_all(layer.join("steamapps")).unwrap();
+	install(&layer, 3, "Shared Game");
+	// Only the native one, whose list also has the folder of the other one.
+	let make = |folder: &str, id: u32, title: &str| {
+		let scratch = place.path("scratch");
+		steam_root(&scratch, &[&host(folder), &host(FLATPAK)]);
+		let steamapps = place.folders.home.join(folder).join("steamapps");
+		fs::create_dir_all(&steamapps).unwrap();
+		let list = steamapps.join("libraryfolders.vdf");
+		fs::rename(scratch.join("steamapps/libraryfolders.vdf"), list).unwrap();
+		install(&place.folders.home.join(folder), id, title);
+	};
+	make(STEAM, 1, "Native Game");
+	shortcuts(
+		&place.folders.home.join(STEAM),
+		"1",
+		&[(0xf123_4567, "Native Shortcut")],
+	);
+	let own = ["Native Game", "Shared Game", "Native Shortcut"]
+		.map(String::from)
+		.to_vec();
+	assert_eq!(found(&[flatpak(FLATPAK), native(STEAM)]), [Vec::new(), own.clone()]);
+
+	make(FLATPAK, 2, "Flatpak Game");
+	let with = |games: &[&str]| -> Vec<String> { games.iter().map(|game| game.to_string()).collect() };
+	let other = with(&["Flatpak Game", "Shared Game"]);
+	assert_eq!(found(&[native(STEAM), flatpak(FLATPAK)]), [own.clone(), other.clone()]);
+	assert_eq!(found(&[flatpak(FLATPAK), native(STEAM)]), [other.clone(), own.clone()]);
+	// No scanner reads the one in the usual place: it goes to one that starts such a Steam.
+	assert_eq!(found(&[flatpak(FLATPAK), native("Games/Steam")]), [other, own.clone()]);
+	assert_eq!(
+		found(&[native("../a/Steam"), flatpak("../b/Steam")]),
+		[own.clone(), with(&["Flatpak Game", "Shared Game"])]
+	);
+	// Without one, the first reads it, so that no game is lost.
+	let every = with(&["Native Game", "Flatpak Game", "Shared Game", "Native Shortcut"]);
+	let one = [native(STEAM)];
+	assert_eq!(found(&one), std::slice::from_ref(&every));
+	assert_eq!(found(&[native(STEAM), native("../a/Steam")]), [every, Vec::new()]);
+
+	make(DEBIAN, 4, "Debian Game");
+	let found = found(&[flatpak(FLATPAK), native(STEAM), native(DEBIAN)]);
+	assert!(found[2].contains(&"Debian Game".to_string()), "{found:?}");
+	assert!(!found[1].contains(&"Debian Game".to_string()), "{found:?}");
+}
+
+/// What is left of another Steam in the console does not hide the games of the one in use.
+#[test]
+fn a_broken_list_of_another_steam_is_passed_over() {
+	let place = place();
+	let steam = place.folders.home.join(STEAM);
+	fs::create_dir_all(steam.join("steamapps")).unwrap();
+	install(&steam, 1, "Own Game");
+	let list = place.path("scratch");
+	steam_root(&list, &[&place.folders.host_home.join(STEAM)]);
+	fs::rename(
+		list.join("steamapps/libraryfolders.vdf"),
+		steam.join("steamapps/libraryfolders.vdf"),
+	)
+	.unwrap();
+	let other = place
+		.folders
+		.home
+		.join("snap/steam/common/.local/share/Steam/steamapps");
+	fs::create_dir_all(&other).unwrap();
+	fs::write(other.join("libraryfolders.vdf"), "\"libraryfolders\"\n{").unwrap();
+	assert_eq!(place.titles(), ["Own Game"]);
+}
+
 /// The host's Steam may be anywhere; the console's is where Steam installs itself.
 #[test]
 fn a_steam_outside_the_home_folder_is_the_hosts() {

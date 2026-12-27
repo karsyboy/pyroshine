@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-use super::console::ConsoleFolders;
+use super::console::{ConsoleFolders, Scanner, steam_scanners};
+use super::steam::SteamApplicationScannerConfig;
 use super::{ApplicationScannerConfig, expand_path_for};
 
 /// Larger files are not what is expected here.
@@ -72,10 +73,11 @@ impl PlayDataReader {
 	/// The current records. Reads files. One that cannot be read counts as empty:
 	/// clients then show nothing about its games.
 	pub(crate) fn read(&self) -> Arc<PlayRecords> {
+		let beside = steam_scanners(self.scanners.iter(), None);
 		let sources: Vec<Source> = self
 			.scanners
 			.iter()
-			.filter_map(|scanner| Source::of(scanner, self.console.as_ref()))
+			.filter_map(|scanner| Source::of(scanner, self.console.as_ref(), &beside))
 			.collect();
 		let stamps: Vec<Stamp> = sources.iter().flat_map(Source::files).map(stamp).collect();
 		let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -113,12 +115,16 @@ enum Source {
 }
 
 impl Source {
-	fn of(scanner: &ApplicationScannerConfig, console: Option<&ConsoleFolders>) -> Option<Self> {
+	fn of(
+		scanner: &ApplicationScannerConfig,
+		console: Option<&ConsoleFolders>,
+		beside: &[&SteamApplicationScannerConfig],
+	) -> Option<Self> {
 		match scanner {
 			ApplicationScannerConfig::Steam(config) => {
 				let console = console.filter(|_| config.profile.is_none());
 				let root = match console {
-					Some(console) => console.steam(config),
+					Some(console) => console.steam(Scanner { config, beside }),
 					None => expand_path_for(&config.library, config.profile.as_deref())?,
 				};
 				let config = last_used_account(&root)?;

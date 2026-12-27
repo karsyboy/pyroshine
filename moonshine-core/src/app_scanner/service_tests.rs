@@ -952,6 +952,38 @@ async fn a_clients_own_console_comes_before_a_scanners() {
 	assert_eq!(id_of(&library, "Shared Game"), found.find_key("steam:7001").unwrap().id);
 }
 
+#[tokio::test]
+async fn games_of_two_steams_in_a_console_start_with_their_own_command() {
+	let directory = tempfile::tempdir().unwrap();
+	let alex = console(directory.path(), "alex");
+	let mut scanners = Vec::new();
+	for (id, folder, command) in [
+		(7001, ".local/share/Steam", "steam"),
+		(7002, ".var/app/com.valvesoftware.Steam/.local/share/Steam", "flatpak"),
+	] {
+		let host = alex.host_home.join(folder);
+		steam_root(&host, &[&host]);
+		let own = alex.home.join(folder);
+		std::fs::create_dir_all(own.join("steamapps")).unwrap();
+		let list = "steamapps/libraryfolders.vdf";
+		std::fs::copy(host.join(list), own.join(list)).unwrap();
+		install(&own, id, &format!("A {command} game"));
+		scanners.push(ApplicationScannerConfig::Steam(
+			crate::app_scanner::steam::SteamApplicationScannerConfig {
+				command: vec![command.into(), "{game_id}".into()],
+				..steam_config(&host)
+			},
+		));
+	}
+	let library = start(directory.path(), scanners, LibraryConfig::default());
+	assert!(library.ready(WAIT).await);
+	let found = library.console(alex).await.catalog;
+	let command = |key: &str| found.find_key(key).unwrap().application.command.clone();
+	assert_eq!(command("steam:7001"), ["steam", "7001"]);
+	assert_eq!(command("steam:7002"), ["flatpak", "7002"]);
+	assert_eq!(titles(&found), ["A flatpak game", "A steam game", "Steam"]);
+}
+
 /// Without a worker to ask, a console's client gets everything but the host's Steam games.
 #[tokio::test]
 async fn an_unread_console_offers_none_of_the_hosts_games() {
