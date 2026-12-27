@@ -21,9 +21,10 @@ import ArrowBack from "@mui/icons-material/ArrowBack";
 import DeleteSweepOutlined from "@mui/icons-material/DeleteSweepOutlined";
 import Refresh from "@mui/icons-material/Refresh";
 import { api, errorMessage } from "../api/client";
-import type { HistoryEntry, HistoryPage } from "../api/types";
+import type { Console, HistoryEntry, HistoryPage } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { SessionCharts, timelineWindows } from "../components/LiveCharts";
+import { consoleLabel } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { withEnded, withNewest, withOlder } from "../state/history";
 import { bitrate, channels, duration, micros, percent, relative } from "../util/format";
@@ -65,7 +66,7 @@ export function StopChip({ entry }: { entry: HistoryEntry }) {
   );
 }
 
-function Row({ entry, onOpen }: { entry: HistoryEntry; onOpen: () => void }) {
+function Row({ entry, consoles, onOpen }: { entry: HistoryEntry; consoles?: Console[]; onOpen: () => void }) {
   const now = Date.now();
   return (
     <ButtonBase onClick={onOpen} sx={{ display: "block", textAlign: "left", width: "100%", px: { xs: 2, sm: 3 }, py: 1.75 }}>
@@ -81,7 +82,8 @@ function Row({ entry, onOpen }: { entry: HistoryEntry; onOpen: () => void }) {
             )}
           </Typography>
           <Typography variant="body2" color="text.secondary" noWrap>
-            {client(entry)} · {relative(entry.started_at_ms, now)} · {length(entry)}
+            {client(entry)} · {entry.console && `${consoleLabel(entry.console, consoles)} · `}
+            {relative(entry.started_at_ms, now)} · {length(entry)}
           </Typography>
         </Box>
         <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap", alignItems: "center" }}>
@@ -184,7 +186,7 @@ function networkRows(entry: HistoryEntry): [string, string][] {
   ];
 }
 
-export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previous?: HistoryEntry }) {
+export function SessionDetail({ entry, previous, consoles }: { entry: HistoryEntry; previous?: HistoryEntry; consoles?: Console[] }) {
   const performance = entry.performance;
   const video = entry.video;
   const transport = video?.transport;
@@ -196,6 +198,7 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
         rows={[
           ["Application", entry.foreground_application ? `${entry.foreground_application} (launched as ${entry.application})` : entry.application],
           ["Client", entry.client_label ? `${entry.client_label} (${entry.client_address ?? "address not recorded"})` : client(entry)],
+          ...(entry.console ? [["Console", consoleLabel(entry.console, consoles)] as [string, string]] : []),
           ["Started", when(entry.started_at_ms)],
           ["Ended", entry.ended_at_ms ? when(entry.ended_at_ms) : "Still running"],
           ["Length", length(entry)],
@@ -340,7 +343,8 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
 }
 
 export function HistoryPageView({ selected, navigate }: { selected: number | null; navigate: (to: string) => void }) {
-  const { connected, lastHistoryEntry, notify } = useDaemon();
+  const { connected, consoles: snapshot, lastHistoryEntry, notify } = useDaemon();
+  const consoles = snapshot?.consoles;
   const [page, setPage] = useState<HistoryPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -474,7 +478,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
         />
         <Card>
           <CardContent sx={{ p: { xs: 2, sm: 3 } }}>
-            <SessionDetail entry={detail} previous={previous} />
+            <SessionDetail entry={detail} previous={previous} consoles={consoles} />
           </CardContent>
         </Card>
         {detail.stop?.unexpected && (
@@ -546,7 +550,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
             entries.map((entry, index) => (
               <Box key={entry.id}>
                 {index > 0 && <Divider />}
-                <Row entry={entry} onOpen={() => navigate(`history?session=${entry.id}`)} />
+                <Row entry={entry} consoles={consoles} onOpen={() => navigate(`history?session=${entry.id}`)} />
               </Box>
             ))
           )}
