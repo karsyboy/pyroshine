@@ -16,7 +16,7 @@ use crate::app_scanner::steam::is_tool;
 use crate::untrusted::{Folder, is_inside, read_file};
 
 /// Where Steam may live in a home folder, the usual place first.
-const STEAM_FOLDERS: [&str; 6] = [
+pub(crate) const STEAM_FOLDERS: [&str; 6] = [
 	super::files::STEAM,
 	// Debian's own package.
 	".steam/debian-installation",

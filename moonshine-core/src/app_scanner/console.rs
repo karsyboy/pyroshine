@@ -9,9 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use moonshine_management::dto::{ConsoleSettings, ConsoleView, SharedGames};
 
 use super::steam::{self, SteamApplicationScannerConfig};
-use super::watch::WatchTarget;
+use super::watch::{Filter, WatchTarget};
 use super::{ApplicationScannerConfig, SourceScan, UnitError, expand_path};
-use crate::consoles::ConsolesConfig;
+use crate::consoles::{ConsolesConfig, STEAM_FOLDERS};
 use crate::session::application::ApplicationConfig;
 use crate::session::steam_instance::runs_steam;
 use crate::untrusted::Folder;
@@ -42,6 +42,8 @@ pub(crate) struct ConsoleFolders {
 /// A console's Steam and its library folders on this PC.
 struct Installation {
 	root: PathBuf,
+	/// Other folders of a Steam, whose games are listed too.
+	others: Vec<PathBuf>,
 	libraries: Vec<PathBuf>,
 	/// Its list of libraries could not be read.
 	failure: Option<UnitError>,
@@ -135,39 +137,71 @@ impl ConsoleFolders {
 		path
 	}
 
+	/// The folders in which the console has a Steam, and whether there is a list of libraries in it.
+	/// The one in use is first.
+	///
+	/// `scanned` is where the scanner finds the host's. The console's may be elsewhere, because it is
+	/// where the Steam that starts there installs itself. The folder can still be there, as the
+	/// console's part of a shared library.
+	fn steams(&self, scanned: Option<&Path>) -> Vec<(PathBuf, bool)> {
+		let usual = STEAM_FOLDERS.map(|folder| self.host_home.join(folder));
+		let mut steams: Vec<(PathBuf, bool)> = Vec::new();
+		for path in scanned.into_iter().chain(usual.iter().map(PathBuf::as_path)) {
+			let root = self.locate(path);
+			if steams.iter().any(|(known, _)| *known == root) {
+				continue;
+			}
+			if let Some(steamapps) = self.open(&root.join("steamapps")) {
+				let list = steamapps.find(std::ffi::OsStr::new("libraryfolders.vdf"));
+				steams.push((root, list.is_ok_and(|list| list.is_some())));
+			}
+		}
+		steams.sort_by_key(|(_, has_list)| !has_list);
+		steams
+	}
+
 	/// The console's Steam in the place of the one that `config` reads. `host_libraries` are the
 	/// library folders of the host's Steam.
 	fn installation(&self, config: &SteamApplicationScannerConfig, host_libraries: &[PathBuf]) -> Installation {
-		let steam = expand_path(&config.library)
+		let scanned = expand_path(&config.library)
 			// The console's own folder, typed out.
 			.map(|path| match path.strip_prefix(&self.home) {
 				Ok(inside) => self.host_home.join(inside),
 				Err(_) => path,
 			})
-			// The host's Steam may be elsewhere, or not have been installed in the usual way.
-			.filter(|path| path.starts_with(&self.host_home) && self.locate(path).is_dir())
-			.unwrap_or_else(|| self.host_home.join(STEAM));
-		let root = self.locate(&steam);
-		let mut failure = None;
-		let has_list = self.open(&root.join("steamapps")).is_some_and(|steamapps| {
-			let list = steamapps.find(std::ffi::OsStr::new("libraryfolders.vdf"));
-			list.is_ok_and(|list| list.is_some())
-		});
-		let listed = if has_list {
-			let listed = steam::Reader::Console(&|path| self.open(path)).library_paths(&root);
-			listed.unwrap_or_else(|error| {
-				failure = Some(UnitError::Corrupt(format!(
-					"Cannot read the list of library folders of the console {}: {error}",
-					self.id
-				)));
-				Vec::new()
-			})
-		} else {
+			// The host's Steam may be elsewhere.
+			.filter(|path| path.starts_with(&self.host_home));
+		let steams = self.steams(scanned.as_deref());
+		let root = steams.first().map(|(root, _)| root.clone()).unwrap_or_else(|| {
 			// Steam did not run in the console yet.
-			vec![steam]
-		};
+			let scanned = scanned.map(|path| self.locate(&path)).filter(|path| path.is_dir());
+			scanned.unwrap_or_else(|| self.locate(&self.host_home.join(STEAM)))
+		});
+		let mut failure = None;
+		let mut listed = Vec::new();
+		for (steam, _) in steams.iter().filter(|(_, has_list)| *has_list) {
+			match steam::Reader::Console(&|path| self.open(path)).library_paths(steam) {
+				Ok(paths) => listed.extend(paths),
+				Err(error) if *steam == root => {
+					failure = Some(UnitError::Corrupt(format!(
+						"Cannot read the list of library folders of the console {}: {error}",
+						self.id
+					)));
+				},
+				Err(error) => tracing::debug!(
+					console = self.id,
+					"Ignoring the library folders of another Steam: {error}"
+				),
+			}
+		}
+		let others: Vec<_> = steams
+			.into_iter()
+			.map(|(steam, _)| steam)
+			.filter(|steam| *steam != root)
+			.collect();
 		let shared = self.shared.as_deref().unwrap_or(host_libraries);
-		let mut libraries: Vec<PathBuf> = Vec::new();
+		let mut libraries = vec![root.clone()];
+		libraries.extend(others.iter().cloned());
 		for path in listed {
 			if path.starts_with(&self.host_home) {
 				libraries.push(self.locate(&path));
@@ -200,6 +234,7 @@ impl ConsoleFolders {
 		libraries.retain(|path| known.insert(path.clone()));
 		Installation {
 			root,
+			others,
 			libraries,
 			failure,
 		}
@@ -266,6 +301,8 @@ impl ConsoleFolders {
 	) -> Vec<WatchTarget> {
 		let steam = self.installation(config, host_libraries);
 		let mut targets = steam::library_targets(&steam.root, &steam.libraries);
+		let lists = steam.others.iter().map(|other| other.join("steamapps"));
+		targets.extend(lists.map(|folder| WatchTarget::directory(folder, Filter::Names(&["libraryfolders.vdf"]))));
 		for target in &mut targets {
 			target.path = self.resolve(&target.path);
 		}

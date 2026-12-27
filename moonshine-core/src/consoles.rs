@@ -36,6 +36,7 @@ mod upkeep;
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
+pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
