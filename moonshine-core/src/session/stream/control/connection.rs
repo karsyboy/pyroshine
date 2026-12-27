@@ -414,18 +414,20 @@ impl ControlLoop {
 	/// while the send is blocked) would lose a numbered command and stall the client's
 	/// reliable channel. A zero timeout runs ENet's timeouts, pings, retransmits and sends
 	/// to completion without reading the socket, so the raced call starts in the
-	/// cancel-safe `recv_from` and later sends only what a received datagram adds
-	/// (acknowledgements, and retransmits, which ENet spaces at least 5 s apart).
+	/// cancel-safe `recv_from` and later sends only what a received datagram adds, mostly
+	/// acknowledgements. It ends when the next retransmit is due, which leaves that to the
+	/// zero timeout of the next call.
 	async fn wait_for_traffic(&mut self) -> Result<Wake, ControlEnded> {
 		if let Some(event) = self.service_enet(Duration::ZERO).await? {
 			return Ok(Wake::Enet(Some(event)));
 		}
 		let attached = self.peers.active().is_some();
 		// Feedback, authorization, HDR metadata and shutdown all wake the `select!` below
-		// immediately, so ENet only needs periodic service for keepalive pings (500 ms) and
-		// reliable retransmits. Without an active peer there is nothing to send, and
-		// incoming UDP connections still wake `recv_from`.
+		// immediately, so ENet only needs periodic service for keepalive pings (500 ms), and
+		// for retransmits when they are due. Without an active peer there is nothing else to
+		// send, and incoming UDP connections still wake `recv_from`.
 		let timeout = Duration::from_millis(if attached { 100 } else { 250 });
+		let timeout = self.host.next_resend().map_or(timeout, |due| timeout.min(due));
 		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
 			timeout.min(deadline.saturating_duration_since(Instant::now()))
 		});
