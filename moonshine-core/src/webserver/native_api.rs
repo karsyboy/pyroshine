@@ -312,7 +312,7 @@ impl Webserver {
 		let library = tokio::task::spawn_blocking(move || {
 			let view = games.view();
 			let updates = updates_now(&view.updates, steam_runs);
-			library(&view.catalog, &games.play_data(), &updates, running)
+			library(&view.catalog, &games.play_data().read(), &updates, running)
 		})
 		.await
 		.map_err(|error| {
