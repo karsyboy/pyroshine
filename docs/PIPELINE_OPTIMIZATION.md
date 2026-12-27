@@ -167,6 +167,11 @@ Completed scanout holds must be released and resulting Wayland events flushed
 before static-screen skipping. A clean screen can mean the game is waiting for
 its swapchain buffers, not that client lifecycle work is unnecessary.
 
+Work no capture depends on runs after the capture and its callbacks, on every
+tick: freeing destroyed buffers from the GLES cache, releasing idle capture
+slots, reading timer queries and writing the `log_stats` summaries. The buffer
+counts in those summaries therefore include the capture just taken.
+
 ## Direct export and composition
 
 Direct export requires complete-scene eligibility from
