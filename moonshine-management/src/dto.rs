@@ -79,6 +79,9 @@ pub struct SessionDetails {
 	/// Steam game (`steam://rungameid/<id>`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub steam_game: Option<SteamGameDetails>,
+	/// Absent when it runs in the account that runs Pyroshine.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub console: Option<SessionConsole>,
 }
 
 /// Steam's own state of the game a session launched, read from Steam's logs.
@@ -548,6 +551,147 @@ pub struct ClientSettings {
 	/// applications of the account that runs Pyroshine, and no Desktop Mode. Without a
 	/// console it holds only the entries of [`Self::console_choices`].
 	pub console_only: bool,
+}
+
+/// How much of this PC a console sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsoleView {
+	/// Everything, except that its home folder takes the place of the host's.
+	Whole,
+	/// The system, its own home folder and the folders that the configuration adds.
+	Short,
+}
+
+/// The games of the shared Steam libraries that a console has: `"all"`, `"none"` or a list of
+/// Steam app IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedGames {
+	All,
+	None,
+	#[serde(untagged)]
+	Only(Vec<u32>),
+}
+
+/// What the operator sets for a console. A change names every field but `color`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleSettings {
+	/// Shown to people: 1 to 40 characters, different from the other consoles'.
+	pub name: String,
+	/// `#rrggbb`.
+	#[serde(default)]
+	pub color: Option<String>,
+	pub view: ConsoleView,
+	pub shared_games: SharedGames,
+}
+
+/// A console to create. Pyroshine makes its id from the name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewConsole {
+	pub name: String,
+	#[serde(default)]
+	pub color: Option<String>,
+	#[serde(default = "NewConsole::view")]
+	pub view: ConsoleView,
+	#[serde(default = "NewConsole::shared_games")]
+	pub shared_games: SharedGames,
+}
+
+impl NewConsole {
+	fn view() -> ConsoleView {
+		ConsoleView::Short
+	}
+
+	fn shared_games() -> SharedGames {
+		SharedGames::All
+	}
+}
+
+impl From<NewConsole> for ConsoleSettings {
+	fn from(new: NewConsole) -> Self {
+		Self {
+			name: new.name,
+			color: new.color,
+			view: new.view,
+			shared_games: new.shared_games,
+		}
+	}
+}
+
+/// The consoles of this PC, sent by `GetConsoles` and `ConsolesChanged`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolesSnapshot {
+	/// By name.
+	pub consoles: Vec<Console>,
+	/// Why this PC cannot give consoles the shared games. `None`: it can, or that has not
+	/// been checked.
+	pub shared_games_unavailable: Option<String>,
+}
+
+/// One console.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Console {
+	/// Names its folders and never changes. [`ClientSettings::console`] and an application's
+	/// `console` refer to it.
+	pub id: String,
+	#[serde(flatten)]
+	pub settings: ConsoleSettings,
+	/// Absent for a home folder from before there were consoles.
+	pub created_at_ms: Option<u64>,
+	/// Its home folder on this PC, which its first launch makes.
+	pub home: String,
+	/// Absent until measured, which starts when somebody asks for the consoles and no session
+	/// runs; `ConsolesChanged` follows.
+	pub sizes: Option<ConsoleSizes>,
+	/// The paired clients that use it or may switch to it.
+	pub clients: Vec<ConsoleClient>,
+	/// The configured applications and scanners that always run in it. While there are any,
+	/// it cannot be deleted.
+	pub applications: Vec<String>,
+	/// A session runs in it. It can be neither reset nor deleted.
+	pub in_session: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleSizes {
+	/// Settings, saves and the launchers themselves: what a reset deletes.
+	pub home_bytes: u64,
+	/// Games that it installed, and its changes to shared ones: what a reset keeps.
+	pub games_bytes: u64,
+	pub measured_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleClient {
+	pub fingerprint: String,
+	pub label: Option<String>,
+	/// It is the client's [`ClientSettings::console`]. Otherwise only one of its
+	/// [`ClientSettings::console_choices`].
+	pub current: bool,
+}
+
+/// The games of the shared Steam libraries, sent by `GetSharedGames`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedGamesSnapshot {
+	/// By title.
+	pub games: Vec<SharedGame>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedGame {
+	/// What [`SharedGames::Only`] lists.
+	pub app_id: u32,
+	pub title: String,
+	/// The space it uses, once, for all consoles.
+	pub size_bytes: Option<u64>,
+}
+
+/// The console a session runs in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConsole {
+	pub id: String,
+	pub name: String,
 }
 
 /// Stands for the account that runs Pyroshine where a list of consoles needs it. No console

@@ -18,6 +18,9 @@
 //! | `GET pairing`, `POST pairing/approve`, `POST pairing/reject` | Exact request token required |
 //! | `GET clients`, `POST clients/rename`, `POST clients/revoke` | |
 //! | `POST clients/permissions`, `POST clients/settings` | What a client may do; how its streams differ |
+//! | `GET consoles`, `POST consoles`, `POST consoles/change` | The consoles; add one; change its settings |
+//! | `POST consoles/reset`, `POST consoles/delete` | Empty or delete a console no session runs in |
+//! | `GET consoles/games` | The games that consoles can share |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
 //! | `GET backup`, `POST backup/check`, `POST backup/restore` | The settings in one file; a restore needs the revision that the check named |
 //! | `GET library`, `GET library/artwork?key=`, `POST library/rescan`, `POST library/hidden` | |
@@ -32,7 +35,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, NewConsole};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -92,6 +95,26 @@ struct PermissionsRequest {
 struct SettingsRequest {
 	fingerprint: String,
 	settings: ClientSettings,
+}
+
+#[derive(Deserialize)]
+struct ConsoleRequest {
+	id: String,
+	settings: ConsoleSettings,
+}
+
+#[derive(Deserialize)]
+struct ResetConsoleRequest {
+	id: String,
+	#[serde(default)]
+	remove_games: bool,
+}
+
+#[derive(Deserialize)]
+struct DeleteConsoleRequest {
+	id: String,
+	#[serde(default)]
+	clear_clients: bool,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +379,13 @@ impl SignedIn<'_> {
 			(&Method::POST, "clients/settings") => self.set_client_settings(request).await,
 			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
 
+			(&Method::GET, "consoles") => Ok(json(&management.op_consoles()?)),
+			(&Method::GET, "consoles/games") => Ok(json(&management.op_shared_games())),
+			(&Method::POST, "consoles") => self.create_console(request).await,
+			(&Method::POST, "consoles/change") => self.change_console(request).await,
+			(&Method::POST, "consoles/reset") => self.reset_console(request).await,
+			(&Method::POST, "consoles/delete") => self.delete_console(request).await,
+
 			(&Method::GET, "config") => Ok(json(&json!({
 				"document": management.op_config()?,
 				"schema": management.op_config_schema(),
@@ -473,6 +503,7 @@ impl SignedIn<'_> {
 			"session": management.op_session(),
 			"pairing": management.op_pairing(),
 			"clients": management.op_clients().ok(),
+			"consoles": management.consoles_snapshot().ok(),
 			"stats": management.op_stats(),
 			"web": {
 				"url": management.web_url(),
@@ -547,6 +578,45 @@ impl SignedIn<'_> {
 		audit!(self, "revoke_client");
 		self.management
 			.op_revoke_client(&revoke.fingerprint, &self.actor)
+			.await?;
+		Ok(no_content())
+	}
+
+	async fn create_console(&self, request: Request<Incoming>) -> Answer {
+		let new: NewConsole = read_json(request, SMALL_BODY).await?;
+		audit!(self, "create_console");
+		Ok(json(&self.management.op_create_console(new, &self.actor)?))
+	}
+
+	async fn change_console(&self, request: Request<Incoming>) -> Answer {
+		// Its list of games can be long.
+		let change: ConsoleRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "change_console", console = change.id);
+		let changed = self
+			.management
+			.op_change_console(&change.id, change.settings, &self.actor)?;
+		Ok(json(&changed))
+	}
+
+	async fn reset_console(&self, request: Request<Incoming>) -> Answer {
+		let reset: ResetConsoleRequest = read_json(request, SMALL_BODY).await?;
+		audit!(
+			self,
+			"reset_console",
+			console = reset.id,
+			remove_games = reset.remove_games
+		);
+		self.management
+			.op_reset_console(&reset.id, reset.remove_games, &self.actor)
+			.await?;
+		Ok(no_content())
+	}
+
+	async fn delete_console(&self, request: Request<Incoming>) -> Answer {
+		let delete: DeleteConsoleRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "delete_console", console = delete.id);
+		self.management
+			.op_delete_console(&delete.id, delete.clear_clients, &self.actor)
 			.await?;
 		Ok(no_content())
 	}
@@ -634,6 +704,11 @@ fn is_known(route: &str) -> bool {
 		"backup",
 		"backup/check",
 		"backup/restore",
+		"consoles",
+		"consoles/change",
+		"consoles/delete",
+		"consoles/games",
+		"consoles/reset",
 		"config",
 		"config/validate",
 		"library",

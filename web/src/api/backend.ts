@@ -13,10 +13,15 @@ import type {
   ConfigDocument,
   ConfigSchema,
   ConfigValues,
+  Console,
+  ConsoleSettings,
+  ConsolesSnapshot,
   HealthReport,
   HistoryEntry,
   HistoryPage,
   LibrarySnapshot,
+  NewConsole,
+  SharedGamesSnapshot,
   StreamToken,
   Overview,
   PairingLink,
@@ -40,6 +45,7 @@ export interface StreamEvents {
   "pairing-requested": unknown;
   "pairing-resolved": PairingResolution;
   clients: ClientsSnapshot;
+  consoles: ConsolesSnapshot;
   "config-saved": { revision: string; restart_required: boolean };
   stats: StreamStats;
   "server-event": ServerEvent;
@@ -89,6 +95,18 @@ export interface Backend {
   checkBackup(backup: unknown): Promise<RestorePlan>;
   restoreBackup(backup: unknown, revision: string): Promise<Restored>;
   revokeClient(fingerprint: string): Promise<void>;
+
+  /** The consoles. Sizes that are missing or old follow with a `consoles` event. */
+  consoles(): Promise<ConsolesSnapshot>;
+  createConsole(console: NewConsole): Promise<Console>;
+  /** Applies from the console's next session. */
+  changeConsole(id: string, settings: ConsoleSettings): Promise<Console>;
+  /** Delete its settings, sign-ins and saves, and with `removeGames` its games too. */
+  resetConsole(id: string, removeGames: boolean): Promise<void>;
+  /** Delete it with its files. Fails while devices name it, unless `clearClients`. */
+  deleteConsole(id: string, clearClients: boolean): Promise<void>;
+  /** The games that consoles can share. */
+  sharedGames(): Promise<SharedGamesSnapshot>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;
   validateConfig(values: ConfigValues): Promise<ValidationReport>;

@@ -46,6 +46,25 @@ pub trait Management {
 	/// [`crate::dto::ClientSettings`] as JSON.
 	fn set_client_settings(&self, fingerprint: &str, settings: &str) -> zbus::Result<()>;
 
+	/// [`crate::dto::ConsolesSnapshot`].
+	fn get_consoles(&self) -> zbus::Result<String>;
+	/// Add the console that `console`, a [`crate::dto::NewConsole`] as JSON, describes; returns
+	/// its [`crate::dto::Console`]. Fails with `Conflict` if its name is taken.
+	fn create_console(&self, console: &str) -> zbus::Result<String>;
+	/// Set a console's [`crate::dto::ConsoleSettings`], as JSON, for its next session; returns
+	/// its [`crate::dto::Console`].
+	fn change_console(&self, id: &str, settings: &str) -> zbus::Result<String>;
+	/// Delete the settings, sign-ins and saves in a console, and with `remove_games` also the
+	/// games that it installed and its changes to shared ones. Fails with `Conflict` while a
+	/// session runs in it.
+	fn reset_console(&self, id: &str, remove_games: bool) -> zbus::Result<()>;
+	/// Delete a console with its files. Fails with `Conflict` while a session runs in it, while
+	/// the configuration names it and, unless `clear_clients` takes it out of their settings,
+	/// while clients name it.
+	fn delete_console(&self, id: &str, clear_clients: bool) -> zbus::Result<()>;
+	/// [`crate::dto::SharedGamesSnapshot`].
+	fn get_shared_games(&self) -> zbus::Result<String>;
+
 	/// [`crate::dto::ConfigDocument`].
 	fn get_config(&self) -> zbus::Result<String>;
 	/// [`crate::dto::ConfigSchema`].
@@ -101,6 +120,10 @@ pub trait Management {
 	fn pairing_resolved(&self, resolution: String) -> zbus::Result<()>;
 	#[zbus(signal)]
 	fn clients_changed(&self, snapshot: String) -> zbus::Result<()>;
+	/// A new [`crate::dto::ConsolesSnapshot`]: a console, its clients, its sizes or whether a
+	/// session runs in it changed.
+	#[zbus(signal)]
+	fn consoles_changed(&self, snapshot: String) -> zbus::Result<()>;
 	#[zbus(signal)]
 	fn config_saved(&self, saved: String) -> zbus::Result<()>;
 	#[zbus(signal)]

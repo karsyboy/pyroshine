@@ -17,7 +17,8 @@ const MAX_CONSOLE_CHOICES: usize = 32;
 /// The name of `console` before Pyroshine had consoles.
 const FORMER_CONSOLE: &str = "steam_profile";
 
-/// Check what the settings say by themselves. A console that they name may not exist.
+/// Check what the settings say by themselves. Whether their consoles exist is up to
+/// [`crate::consoles`]: a backup may name ones that this PC gets later.
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 	if settings
 		.max_bitrate_kbps
@@ -91,6 +92,11 @@ pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Resu
 			.filter(|(name, value)| defaults.get(name) != Some(value)),
 	);
 	Ok(())
+}
+
+/// Whether the client uses the console `id` or may switch to it.
+pub(crate) fn names_console(settings: &ClientSettings, id: &str) -> bool {
+	settings.console.as_deref() == Some(id) || settings.console_choices.iter().any(|choice| choice == id)
 }
 
 /// As much of `bitrate`, in bit/s, as the client may get.

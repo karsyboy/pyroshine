@@ -83,6 +83,7 @@ flowchart LR
 | `session/system.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
 | `session/application.rs`, `session/application/` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
 | `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles; a registry by name for the teardown | Session lifecycle |
+| `consoles.rs`, `consoles/` | [Consoles](CONSOLES.md): their records, home folders and other files | Launching applications; the running session |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
@@ -492,6 +493,7 @@ Input routing on the host is separate from virtual-device delivery. See
 | Server configuration | `config.toml` (`$XDG_CONFIG_HOME/moonshine/` by default), read once at startup | `config.rs` and the owning subsystem's config type |
 | TLS identity | `cert.pem`, `key.pem` (default `~/.config/moonshine/`) | `tls.rs` |
 | Server UUID and paired-client trust | `state.toml` in the data directory (default `~/.local/share/moonshine/`) | `state.rs`, `clients.rs`; atomic replacement through `durable.rs` |
+| [Consoles](CONSOLES.md) | Records in `state.toml`; files in `profiles/` and `consoles/` beside it | `consoles.rs` |
 | Application IDs and visibility choices | `library.toml` beside `state.toml` | `app_scanner/identity.rs`; atomic replacement through `durable.rs` |
 | Last successful scan results, rendered box art | `library-cache.json` and `boxart/` in `$XDG_CACHE_HOME/moonshine/` (regenerable) | `app_scanner/service.rs`, `app_scanner/artwork.rs` |
 | Negotiated stream properties | RTSP ANNOUNCE, per stream epoch | `rtsp/announce.rs`, session manager |

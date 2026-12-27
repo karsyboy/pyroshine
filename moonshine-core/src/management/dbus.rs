@@ -48,6 +48,10 @@ async fn authorize(connection: &zbus::Connection, header: &Header<'_>) -> Result
 	Ok(())
 }
 
+fn parse_console<T: serde::de::DeserializeOwned>(document: &str) -> Result<T, ManagementError> {
+	serde_json::from_str(document).map_err(|error| ManagementError::Invalid(format!("Invalid console: {error}.")))
+}
+
 /// Run `work` on the server's Tokio runtime and wait for it from zbus's executor.
 async fn on_runtime<T: Send + 'static>(
 	management: &Arc<Management>,
@@ -245,6 +249,83 @@ impl ManagementInterface {
 		self.management.op_set_client_settings(fingerprint, settings, ACTOR)
 	}
 
+	async fn get_consoles(
+		&self,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_consoles().map(|consoles| json(&consoles))
+	}
+
+	async fn create_console(
+		&self,
+		console: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		let console = parse_console(console)?;
+		self.management
+			.op_create_console(console, ACTOR)
+			.map(|console| json(&console))
+	}
+
+	async fn change_console(
+		&self,
+		id: &str,
+		settings: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		let settings = parse_console(settings)?;
+		self.management
+			.op_change_console(id, settings, ACTOR)
+			.map(|console| json(&console))
+	}
+
+	async fn reset_console(
+		&self,
+		id: &str,
+		remove_games: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		let id = id.to_string();
+		on_runtime(&self.management, async move {
+			management.op_reset_console(&id, remove_games, ACTOR).await
+		})
+		.await
+	}
+
+	async fn delete_console(
+		&self,
+		id: &str,
+		clear_clients: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		let id = id.to_string();
+		on_runtime(&self.management, async move {
+			management.op_delete_console(&id, clear_clients, ACTOR).await
+		})
+		.await
+	}
+
+	async fn get_shared_games(
+		&self,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		Ok(json(&self.management.op_shared_games()))
+	}
+
 	async fn get_config(
 		&self,
 		#[zbus(connection)] connection: &zbus::Connection,
@@ -419,6 +500,8 @@ impl ManagementInterface {
 	#[zbus(signal)]
 	pub(super) async fn clients_changed(emitter: &SignalEmitter<'_>, snapshot: &str) -> zbus::Result<()>;
 	#[zbus(signal)]
+	pub(super) async fn consoles_changed(emitter: &SignalEmitter<'_>, snapshot: &str) -> zbus::Result<()>;
+	#[zbus(signal)]
 	pub(super) async fn config_saved(emitter: &SignalEmitter<'_>, saved: &str) -> zbus::Result<()>;
 	#[zbus(signal)]
 	pub(super) async fn stats_updated(emitter: &SignalEmitter<'_>, stats: &str) -> zbus::Result<()>;
@@ -532,6 +615,7 @@ async fn forward(mut events: broadcast::Receiver<super::hub::Event>, emitter: &S
 			EventKind::PairingRequested => ManagementInterface::pairing_requested(emitter, json).await,
 			EventKind::PairingResolved => ManagementInterface::pairing_resolved(emitter, json).await,
 			EventKind::Clients => ManagementInterface::clients_changed(emitter, json).await,
+			EventKind::Consoles => ManagementInterface::consoles_changed(emitter, json).await,
 			EventKind::ConfigSaved => ManagementInterface::config_saved(emitter, json).await,
 			EventKind::Stats => ManagementInterface::stats_updated(emitter, json).await,
 			EventKind::ServerEvent => ManagementInterface::server_event(emitter, json).await,

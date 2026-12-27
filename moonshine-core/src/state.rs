@@ -32,6 +32,10 @@ struct StateData {
 	/// table so that one that cannot be read costs no client its trust.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	client_settings: BTreeMap<String, toml::Table>,
+	/// Per console id, what [`crate::consoles`] keeps of it. Tables for the same reason, and
+	/// so that names this version does not know stay.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	consoles: BTreeMap<String, toml::Table>,
 }
 
 type PermissionOverrides = BTreeMap<String, bool>;
@@ -87,7 +91,29 @@ impl StateData {
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
 			client_settings: Default::default(),
+			consoles: Default::default(),
 		}
+	}
+
+	/// Change the stream settings of a paired certificate; returns whether that made a difference.
+	fn change_client_settings(
+		&mut self,
+		fingerprint: &str,
+		change: impl FnOnce(&mut ClientSettings),
+	) -> Result<bool, StateError> {
+		if !self.paired_certs.contains(fingerprint) {
+			return Err(StateError::UnknownClient);
+		}
+		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
+		let mut settings = settings::read(Some(&before));
+		change(&mut settings);
+		let mut stored = before.clone();
+		settings::write(&mut stored, &settings)?;
+		let changed = stored != before;
+		if !stored.is_empty() {
+			self.client_settings.insert(fingerprint.to_string(), stored);
+		}
+		Ok(changed)
 	}
 }
 
@@ -110,7 +136,7 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 
 /// Values in the state file that identify this host or its clients, with
 /// the placeholder a support report shows instead: the server ID, client IDs,
-/// operator-assigned client names and the ids of consoles. Reads the
+/// operator-assigned client names, and the ids and names of consoles. Reads the
 /// file without locking or rewriting it, so it is safe while the server runs.
 pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)> {
 	let Some(data) = std::fs::read_to_string(path)
@@ -149,15 +175,18 @@ pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)
 			settings.console.into_iter().chain(settings.console_choices)
 		})
 		.filter(|id| id != HOST_CONSOLE)
+		.chain(data.consoles.keys().cloned())
+		.chain(crate::consoles::folders_beside(path))
 		.collect();
 	consoles.sort();
 	consoles.dedup();
-	values.extend(
-		consoles
-			.into_iter()
-			.enumerate()
-			.map(|(index, id)| (id, format!("<console-{}>", index + 1))),
-	);
+	let mut names = Vec::new();
+	for (index, id) in consoles.into_iter().enumerate() {
+		let name = data.consoles.get(&id).and_then(|record| record.get("name")?.as_str());
+		names.extend(name.map(|name| (name.to_string(), format!("<console-name-{}>", index + 1))));
+		values.push((id, format!("<console-{}>", index + 1)));
+	}
+	values.extend(names);
 	values
 }
 
@@ -459,17 +488,65 @@ impl PersistentState {
 	}
 
 	/// Fails for an unknown certificate.
+	#[cfg(test)]
 	pub(crate) fn set_client_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<bool, StateError> {
+		self.change_client_settings(fingerprint, |current| current.clone_from(settings))
+	}
+
+	/// Change some of the settings without losing another change to them. Fails for an
+	/// unknown certificate.
+	pub(crate) fn change_client_settings(
+		&self,
+		fingerprint: &str,
+		change: impl FnOnce(&mut ClientSettings),
+	) -> Result<bool, StateError> {
+		self.transaction(|data| data.change_client_settings(fingerprint, change))
+	}
+
+	/// What is recorded of each console, by id.
+	pub(crate) fn consoles(&self) -> Result<BTreeMap<String, toml::Table>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.consoles.clone())
+	}
+
+	pub(crate) fn console(&self, id: &str) -> Result<Option<toml::Table>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.consoles.get(id).cloned())
+	}
+
+	/// Change what is recorded of the console `id`, which is nothing for a new one.
+	pub(crate) fn change_console(
+		&self,
+		id: &str,
+		change: impl FnOnce(&mut toml::Table) -> Result<(), toml::ser::Error>,
+	) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			if !data.paired_certs.contains(fingerprint) {
-				return Err(StateError::UnknownClient);
-			}
-			let before = data.client_settings.remove(fingerprint).unwrap_or_default();
-			let mut stored = before.clone();
-			settings::write(&mut stored, settings)?;
-			let changed = stored != before;
-			if !stored.is_empty() {
-				data.client_settings.insert(fingerprint.to_string(), stored);
+			let before = data.consoles.get(id).cloned();
+			let mut record = before.clone().unwrap_or_default();
+			change(&mut record)?;
+			let changed = before.as_ref() != Some(&record);
+			data.consoles.insert(id.to_string(), record);
+			Ok(changed)
+		})
+	}
+
+	/// Forget the console `id`, also in the settings of the clients that name it.
+	pub(crate) fn remove_console(&self, id: &str) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			let mut changed = data.consoles.remove(id).is_some();
+			let naming: Vec<_> = data
+				.client_settings
+				.iter()
+				.filter(|(client, stored)| {
+					data.paired_certs.contains(*client) && settings::names_console(&settings::read(Some(stored)), id)
+				})
+				.map(|(client, _)| client.clone())
+				.collect();
+			for fingerprint in naming {
+				changed |= data.change_client_settings(&fingerprint, |settings| {
+					settings.console.take_if(|console| console == id);
+					settings.console_choices.retain(|choice| choice != id);
+				})?;
 			}
 			Ok(changed)
 		})

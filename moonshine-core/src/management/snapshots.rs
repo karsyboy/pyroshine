@@ -17,7 +17,8 @@ use crate::session::stream::video::{
 use crate::state::StateError;
 use moonshine_management::dto::{
 	self, ApplicationSummary, AudioDetails, ClientsSnapshot, EncoderDetails, LastStop, PairedClient, PairingSnapshot,
-	PendingPairing, RequestedMode, SessionDetails, SessionPhase, SessionSnapshot, TransportDetails, VideoDetails,
+	PendingPairing, RequestedMode, SessionConsole, SessionDetails, SessionPhase, SessionSnapshot, TransportDetails,
+	VideoDetails,
 };
 use std::net::IpAddr;
 use std::time::Instant;
@@ -32,7 +33,12 @@ impl Management {
 			_ => {
 				let gpu = self.server.lock().unwrap().capabilities.gpu.clone();
 				self.sessions.session_view().await.map(|view| {
-					session_details(view, &gpu, &self.running_config.stream.video, &self.host.encoder_table)
+					let console = view.console.clone().map(|id| self.session_console(id));
+					let video = &self.running_config.stream.video;
+					SessionDetails {
+						console,
+						..session_details(view, &gpu, video, &self.host.encoder_table)
+					}
 				})
 			},
 		};
@@ -52,6 +58,14 @@ impl Management {
 					hint: stop.cause.as_ref().and_then(|cause| cause.hint.clone()),
 				}
 			}),
+		}
+	}
+
+	fn session_console(&self, id: String) -> SessionConsole {
+		let record = self.consoles.registry.record(&id);
+		SessionConsole {
+			name: record.map_or_else(|_| id.clone(), |record| record.settings.name),
+			id,
 		}
 	}
 
@@ -202,6 +216,7 @@ fn session_details(
 				title: application.title,
 			}),
 		steam_game: view.steam_game.map(steam_game_details),
+		console: None,
 		capture: view.capture.map(capture_details),
 		client_address: display_address(view.client_ip),
 		started_at_ms: unix_millis(view.started_at),

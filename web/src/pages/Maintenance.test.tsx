@@ -9,6 +9,7 @@ const plan: RestorePlan = {
   revision: "r",
   changed_paths: ["name", "stream.port"],
   clients: ["TV"],
+  consoles: ["Alex"],
   unknown_clients: 1,
   applications: 1,
 };
@@ -16,13 +17,13 @@ const plan: RestorePlan = {
 describe("restore summary", () => {
   it("names everything that changes", () => {
     const html = renderToStaticMarkup(<RestoreSummary plan={plan} />);
-    for (const text of ["2 settings change", "stream.port", "change for: TV", "One application is", "One device in the backup is not paired"]) {
+    for (const text of ["2 settings change", "stream.port", "change for: TV", "consoles are added or change: Alex", "One application is", "One device in the backup is not paired"]) {
       expect(html).toContain(text);
     }
   });
 
   it("says when nothing changes", () => {
-    const html = renderToStaticMarkup(<RestoreSummary plan={{ ...plan, changed_paths: [], clients: [], applications: 0, unknown_clients: 0 }} />);
+    const html = renderToStaticMarkup(<RestoreSummary plan={{ ...plan, changed_paths: [], clients: [], consoles: [], applications: 0, unknown_clients: 0 }} />);
     expect(html).toContain("already has these settings");
   });
 });

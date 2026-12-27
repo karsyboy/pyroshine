@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use moonshine_management::dto::{
-	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome,
-	PairingResolution, PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo, SessionPhase, SessionSnapshot,
+	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, Console,
+	ConsolesSnapshot, PairingOutcome, PairingResolution, PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo,
+	SessionPhase, SessionSnapshot,
 };
 use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
@@ -573,6 +574,8 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 		"{\"steam_profile\":\"\"}",
 		"{\"steam_profile\":\"a\\u0000\"}",
 		"{\"steam_profile\":\"../../etc\"}",
+		"{\"console\":\"nobody\"}",
+		"{\"console_choices\":[\"nobody\"]}",
 	] {
 		assert_eq!(
 			error_kind(proxy.set_client_settings(&fingerprint, refused).await.unwrap_err()),
@@ -594,6 +597,57 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	assert_eq!(
 		error_kind(proxy.revoke_client("not-a-fingerprint").await.unwrap_err()),
 		"invalid"
+	);
+}
+
+#[tokio::test]
+async fn consoles_are_managed_and_announced() {
+	let harness = Harness::start().await;
+	let proxy = &harness.proxy;
+	let mut changed = proxy
+		.receive_consoles_changed()
+		.await
+		.unwrap()
+		.map(|signal| signal.args().unwrap().snapshot().clone());
+	let list = async || serde_json::from_str::<ConsolesSnapshot>(&proxy.get_consoles().await.unwrap()).unwrap();
+	assert_eq!(list().await, ConsolesSnapshot::default());
+
+	let alex: Console = serde_json::from_str(&proxy.create_console("{\"name\":\"Alex\"}").await.unwrap()).unwrap();
+	assert_eq!(alex.id, "alex");
+	assert_eq!(
+		next::<ConsolesSnapshot>(&mut changed).await.consoles,
+		vec![alex.clone()]
+	);
+	// Asking for the consoles measures them.
+	assert_eq!(list().await.consoles, [alex]);
+	let measured: ConsolesSnapshot = next(&mut changed).await;
+	assert_eq!(measured.consoles[0].sizes.unwrap().home_bytes, 0);
+
+	let settings = "{\"name\":\"Sam\",\"view\":\"whole\",\"shared_games\":\"none\"}";
+	let sam: Console = serde_json::from_str(&proxy.change_console("alex", settings).await.unwrap()).unwrap();
+	assert_eq!((sam.id.as_str(), sam.settings.name.as_str()), ("alex", "Sam"));
+	assert_eq!(next::<ConsolesSnapshot>(&mut changed).await.consoles, [sam]);
+	assert_eq!(
+		error_kind(proxy.change_console("alex", "{\"name\":\"Sam\"}").await.unwrap_err()),
+		"invalid"
+	);
+	assert_eq!(
+		error_kind(proxy.create_console("{\"name\":\"sam\"}").await.unwrap_err()),
+		"conflict"
+	);
+	assert_eq!(
+		error_kind(proxy.reset_console("nobody", false).await.unwrap_err()),
+		"not_found"
+	);
+	assert_eq!(proxy.get_shared_games().await.unwrap(), "{\"games\":[]}");
+
+	proxy.reset_console("alex", true).await.unwrap();
+	proxy.delete_console("alex", false).await.unwrap();
+	let gone = async { while !next::<ConsolesSnapshot>(&mut changed).await.consoles.is_empty() {} };
+	tokio::time::timeout(Duration::from_secs(5), gone).await.unwrap();
+	assert_eq!(
+		error_kind(proxy.delete_console("alex", false).await.unwrap_err()),
+		"not_found"
 	);
 }
 

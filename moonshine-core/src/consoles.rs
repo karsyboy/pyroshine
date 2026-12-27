@@ -1,11 +1,498 @@
-//! Consoles: a home folder of its own per person, for example with their own Steam.
+//! Consoles: a small machine of its own for a person, inside this PC.
+//!
+//! A console is a home folder that takes the place of the host's in the application sandbox (a
+//! sandbox profile), with a record in the state file: its name, how much of this PC it sees and
+//! which shared games it has. A home folder without a record is a console too, with the
+//! behavior that profiles always had; so is an id that a client or the configuration names,
+//! whose folder its first launch makes. Without any of these nothing here has an effect.
+//!
+//! `Consoles` reads and changes the records and the files. It does not know the running
+//! session: whoever resets or removes a console checks that none runs in it, and keeps new ones
+//! from starting meanwhile (see `management/consoles.rs`).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use moonshine_management::dto::{ClientSettings, ConsoleSettings, ConsoleView, NewConsole, SharedGames};
+use serde::de::DeserializeOwned;
+
+use crate::config::Config;
+use crate::state::{PersistentState, StateError};
 
 pub(crate) mod config;
+mod files;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
+pub(crate) use self::files::Removed;
+
+/// The longest name of a console, in characters.
+const MAX_NAME: usize = 40;
+/// The longest id made from a name, which leaves room for a number behind it.
+const MAX_NEW_ID: usize = 32;
+/// The most games in a console's list.
+const MAX_GAMES: usize = 10_000;
+/// Beside the state file: the consoles' home folders, by id. The sandbox's profiles
+/// ([`crate::sandbox::profiles::profiles_dir`]) are the same folder.
+const HOMES: &str = "profiles";
+/// Beside the state file: the consoles' other files, by id.
+const FILES: &str = "consoles";
+/// In a console's other files: what it changed in shared libraries.
+const LAYERS: &str = "layers";
+/// In a console's other files: what the last sync with the shared libraries did.
+const SYNC_RECORD: &str = "shared.toml";
 
 /// Check a console's id. It names the console's folder, so the rules are the ones of a sandbox
 /// profile. The error is a sentence.
 pub(crate) fn validate_id(id: &str) -> Result<(), String> {
 	crate::sandbox::profiles::validate_name(id).map_err(|error| error.replacen("profile name", "console ID", 1))
 }
+
+/// Why a console cannot be read or changed. Each is a sentence for the operator.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConsoleError {
+	#[error("{0}")]
+	Invalid(String),
+	#[error("There is no console with the ID {0:?}.")]
+	Unknown(String),
+	#[error("Another console is called {0:?}.")]
+	NameTaken(String),
+	/// Clients, by name, use the console or may switch to it.
+	#[error("{} still use{} this console.", .0.join(", "), if .0.len() == 1 { "s" } else { "" })]
+	UsedByClients(Vec<String>),
+	#[error("The configuration runs {0} in this console. Change that first.")]
+	UsedByConfiguration(String),
+	#[error("{} is a link. Pyroshine deletes only what it made; remove the link yourself.", .0.display())]
+	Linked(PathBuf),
+	#[error("Cannot {action} {}: {source}.", path.display())]
+	Files {
+		action: &'static str,
+		path: PathBuf,
+		source: std::io::Error,
+	},
+	#[error("The consoles are unavailable: {0}.")]
+	State(#[from] StateError),
+}
+
+/// A console as this PC knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConsoleRecord {
+	pub id: String,
+	pub settings: ConsoleSettings,
+	/// In seconds since 1970. `None` for a home folder from before there were consoles.
+	pub created_at: Option<u64>,
+}
+
+/// An application or a scanner that always runs in one console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pinned {
+	pub console: String,
+	/// What the operator knows it by.
+	pub application: String,
+}
+
+/// The consoles of this PC. A clone is the same registry.
+#[derive(Clone)]
+pub(crate) struct Consoles {
+	state: PersistentState,
+	homes: PathBuf,
+	files: PathBuf,
+	pinned: Arc<[Pinned]>,
+	/// Held while a name or id is checked and then taken.
+	changes: Arc<Mutex<()>>,
+}
+
+impl Consoles {
+	/// The consoles in `state`, with the checked configuration that the server runs with.
+	pub(crate) fn open(state: &PersistentState, config: &Config) -> Self {
+		let data = crate::durable::directory(state.path());
+		let files = config.consoles.layers_dir().ok().flatten();
+		Self {
+			state: state.clone(),
+			homes: data.join(HOMES),
+			files: files.unwrap_or_else(|| data.join(FILES)),
+			pinned: pinned(config).into(),
+			changes: Default::default(),
+		}
+	}
+
+	/// The home folder of a console, which may not exist yet. The id must be valid.
+	pub(crate) fn home(&self, id: &str) -> PathBuf {
+		self.homes.join(id)
+	}
+
+	/// Where a console keeps its changes to the shared libraries outside the home folder. Reset
+	/// with the games, and deleted with the console, are this folder and [`Self::sync_record`]
+	/// only: `[consoles] layers_dir` may hold other files beside them.
+	pub(crate) fn layers(&self, id: &str) -> PathBuf {
+		self.files.join(id).join(LAYERS)
+	}
+
+	/// The record of the last sync with the shared libraries.
+	pub(crate) fn sync_record(&self, id: &str) -> PathBuf {
+		self.files.join(id).join(SYNC_RECORD)
+	}
+
+	/// The console `id` with its settings, or if nothing is recorded of it the ones of a
+	/// profile. This is what a launch in it goes by, whether it exists or not.
+	pub(crate) fn record(&self, id: &str) -> Result<ConsoleRecord, StateError> {
+		Ok(read(id, self.state.console(id)?.as_ref()))
+	}
+
+	/// The console `id`, if this PC has it.
+	pub(crate) fn get(&self, id: &str) -> Result<Option<ConsoleRecord>, StateError> {
+		let record = self.state.console(id)?;
+		if record.is_none() && !self.known()?.contains(id) {
+			return Ok(None);
+		}
+		Ok(Some(read(id, record.as_ref())))
+	}
+
+	/// Every console, by name.
+	pub(crate) fn list(&self) -> Result<Vec<ConsoleRecord>, StateError> {
+		let records = self.state.consoles()?;
+		let mut consoles: Vec<_> = self.known()?.iter().map(|id| read(id, records.get(id))).collect();
+		consoles.sort_by_cached_key(|console| (console.settings.name.to_lowercase(), console.id.clone()));
+		Ok(consoles)
+	}
+
+	/// What the configuration runs in a console.
+	pub(crate) fn pinned(&self) -> &[Pinned] {
+		&self.pinned
+	}
+
+	/// The ids of all consoles: the recorded ones, the home folders, and the ones that a
+	/// client uses or the configuration names.
+	fn known(&self) -> Result<BTreeSet<String>, StateError> {
+		let (clients, _) = self.state.paired_credentials()?;
+		let used = clients.into_iter().filter_map(|client| client.settings.console);
+		let mut known: BTreeSet<_> = self.state.consoles()?.into_keys().chain(used).collect();
+		known.extend(folders(&self.homes));
+		known.extend(self.pinned.iter().map(|pinned| pinned.console.clone()));
+		known.retain(|id| validate_id(id).is_ok());
+		Ok(known)
+	}
+
+	/// Whether a client may get `new` settings instead of its `current` ones: every console
+	/// that they name anew must exist.
+	pub(crate) fn check_client_settings(
+		&self,
+		new: &ClientSettings,
+		current: &ClientSettings,
+	) -> Result<(), ConsoleError> {
+		let named = new.console.iter().chain(&new.console_choices);
+		let mut added = named
+			.filter(|id| *id != moonshine_management::dto::HOST_CONSOLE)
+			.filter(|id| !crate::clients::settings::names_console(current, id))
+			.peekable();
+		if added.peek().is_none() {
+			return Ok(());
+		}
+		let known = self.known()?;
+		match added.find(|id| !known.contains(*id)) {
+			Some(id) => Err(ConsoleError::Unknown(id.clone())),
+			None => Ok(()),
+		}
+	}
+
+	/// Add a console. Its folder follows with its first launch.
+	pub(crate) fn create(&self, new: NewConsole) -> Result<ConsoleRecord, ConsoleError> {
+		let settings = checked(new.into()).map_err(ConsoleError::Invalid)?;
+		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		self.refuse_taken_name(&settings.name, None)?;
+		let id = self.new_id(&settings.name)?;
+		let created_at = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.map(|time| time.as_secs())
+			.ok();
+		self.write(&id, &settings, created_at)?;
+		Ok(ConsoleRecord {
+			id,
+			settings,
+			created_at,
+		})
+	}
+
+	/// Set what the operator decides about the console `id`. A running session keeps what it
+	/// started with.
+	pub(crate) fn change(&self, id: &str, settings: ConsoleSettings) -> Result<ConsoleRecord, ConsoleError> {
+		let settings = checked(settings).map_err(ConsoleError::Invalid)?;
+		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		let console = self.existing(id)?;
+		self.refuse_taken_name(&settings.name, Some(id))?;
+		self.write(id, &settings, console.created_at)?;
+		Ok(ConsoleRecord { settings, ..console })
+	}
+
+	/// Record the console `id` as a backup has it, whether this PC knows it or not. Its name
+	/// may then be another console's too.
+	pub(crate) fn restore(
+		&self,
+		id: &str,
+		settings: &ConsoleSettings,
+		created_at: Option<u64>,
+	) -> Result<(), ConsoleError> {
+		validate_id(id).map_err(ConsoleError::Invalid)?;
+		let settings = checked(settings.clone()).map_err(ConsoleError::Invalid)?;
+		self.write(id, &settings, created_at)
+	}
+
+	/// Empty the console's home folder: settings, sign-ins and saves. The games that it
+	/// installed and its changes to shared ones stay, unless `remove_games`.
+	///
+	/// No session may run in the console. The old files are out of the way when this returns;
+	/// [`Removed::delete`] deletes them.
+	pub(crate) fn reset(&self, id: &str, remove_games: bool) -> Result<Removed, ConsoleError> {
+		self.existing(id)?;
+		let home = self.home(id);
+		let mut removed = Removed::default();
+		let keep = if remove_games {
+			BTreeSet::new()
+		} else {
+			files::games(&home, dirs::home_dir().as_deref())
+		};
+		files::empty_home(&home, &keep, &mut removed)?;
+		if remove_games {
+			self.set_layers_aside(id, &mut removed)?;
+		}
+		Ok(removed)
+	}
+
+	/// Delete the console with its files. While clients name it, that needs `clear_clients`,
+	/// which takes it out of their settings. One limited to its console stays limited and is
+	/// offered nothing until it gets another.
+	///
+	/// No session may run in the console. The files are out of the way when this returns;
+	/// [`Removed::delete`] deletes them.
+	pub(crate) fn remove(&self, id: &str, clear_clients: bool) -> Result<Removed, ConsoleError> {
+		self.existing(id)?;
+		if let Some(pinned) = self.pinned.iter().find(|pinned| pinned.console == id) {
+			return Err(ConsoleError::UsedByConfiguration(pinned.application.clone()));
+		}
+		if !clear_clients {
+			let (clients, _) = self.state.paired_credentials()?;
+			let users: Vec<_> = clients
+				.into_iter()
+				.filter(|client| crate::clients::settings::names_console(&client.settings, id))
+				.map(|client| client.label.unwrap_or_else(|| "A device without a name".into()))
+				.collect();
+			if !users.is_empty() {
+				return Err(ConsoleError::UsedByClients(users));
+			}
+		}
+		let home = self.home(id);
+		files::refuse_link(&home)?;
+		let mut removed = Removed::default();
+		removed.set_aside(&home)?;
+		self.set_layers_aside(id, &mut removed)?;
+		self.state.remove_console(id)?;
+		Ok(removed)
+	}
+
+	fn set_layers_aside(&self, id: &str, removed: &mut Removed) -> Result<(), ConsoleError> {
+		removed.set_aside(&self.layers(id))?;
+		removed.set_aside(&self.sync_record(id))?;
+		removed.also_if_empty(self.files.join(id));
+		Ok(())
+	}
+
+	/// The files that an earlier run could not finish deleting.
+	pub(crate) fn leftovers(&self) -> Vec<Removed> {
+		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
+		std::iter::once(self.homes.clone())
+			.chain(others.map(|entry| entry.path()))
+			.map(|folder| Removed::left_in(&folder))
+			.filter(|left| !left.is_empty())
+			.collect()
+	}
+
+	/// The space that a reset frees and the space of the games that it keeps, in bytes. `None`
+	/// once `cancelled`. Blocking, and slow for many files.
+	pub(crate) fn measure(&self, id: &str, cancelled: &dyn Fn() -> bool) -> Option<(u64, u64)> {
+		// A home that is a link counts as what it leads to.
+		let home = self.home(id);
+		let home = std::fs::canonicalize(&home).unwrap_or(home);
+		let mut games: Vec<_> = files::games(&home, dirs::home_dir().as_deref())
+			.into_iter()
+			.map(|path| home.join(path))
+			.collect();
+		let except = games.iter().cloned().collect();
+		games.push(self.layers(id));
+		Some((
+			files::disk_usage(&[home], &except, cancelled)?,
+			files::disk_usage(&games, &HashSet::new(), cancelled)?,
+		))
+	}
+
+	fn existing(&self, id: &str) -> Result<ConsoleRecord, ConsoleError> {
+		self.get(id)?.ok_or_else(|| ConsoleError::Unknown(id.to_string()))
+	}
+
+	fn write(&self, id: &str, settings: &ConsoleSettings, created_at: Option<u64>) -> Result<(), ConsoleError> {
+		self.state.change_console(id, |record| {
+			record.remove("color");
+			record.extend(toml::Table::try_from(settings)?);
+			if let Some(created_at) = created_at {
+				record.insert("created_at".into(), toml::Value::Integer(created_at as i64));
+			}
+			Ok(())
+		})?;
+		Ok(())
+	}
+
+	fn refuse_taken_name(&self, name: &str, own: Option<&str>) -> Result<(), ConsoleError> {
+		let wanted = name.to_lowercase();
+		let taken = self
+			.list()?
+			.iter()
+			.any(|console| Some(console.id.as_str()) != own && console.settings.name.to_lowercase() == wanted);
+		if taken {
+			return Err(ConsoleError::NameTaken(name.to_string()));
+		}
+		Ok(())
+	}
+
+	/// An id from `name` that nothing on this PC has, whatever its capital letters.
+	fn new_id(&self, name: &str) -> Result<String, ConsoleError> {
+		let mut base = String::new();
+		for c in name.to_lowercase().chars() {
+			if c.is_ascii_alphanumeric() {
+				base.push(c);
+			} else if !base.is_empty() && !base.ends_with('-') {
+				base.push('-');
+			}
+		}
+		base.truncate(MAX_NEW_ID);
+		let base = match base.trim_end_matches('-') {
+			"" => "console",
+			base => base,
+		};
+		let known: HashSet<_> = self.known()?.iter().map(|id| id.to_lowercase()).collect();
+		let free = |id: &String| !known.contains(id) && !exists(&self.home(id)) && !exists(&self.files.join(id));
+		Ok(std::iter::once(base.to_string())
+			.chain((2..).map(|number| format!("{base}-{number}")))
+			.find(free)
+			.expect("there is always another number"))
+	}
+}
+
+fn exists(path: &Path) -> bool {
+	std::fs::symlink_metadata(path).is_ok()
+}
+
+/// The folders in `parent` whose names are valid ids. A link to a folder is one too.
+fn folders(parent: &Path) -> Vec<String> {
+	std::fs::read_dir(parent)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter(|entry| entry.path().is_dir())
+		.filter_map(|entry| entry.file_name().into_string().ok())
+		.filter(|name| validate_id(name).is_ok())
+		.collect()
+}
+
+/// The ids of the consoles that have a home folder, for the state file at `state`.
+pub(crate) fn folders_beside(state: &Path) -> Vec<String> {
+	folders(&crate::durable::directory(state).join(HOMES))
+}
+
+fn pinned(config: &Config) -> Vec<Pinned> {
+	let applications = config.applications.iter().filter_map(|application| {
+		Some(Pinned {
+			console: application.profile.clone()?,
+			application: format!("“{}”", application.title),
+		})
+	});
+	let scanners = config.application_scanners.iter().filter_map(|scanner| {
+		Some(Pinned {
+			console: scanner.profile()?.to_string(),
+			application: format!("the games of the {} scanner", scanner.kind().label()),
+		})
+	});
+	let overrides = config.application_overrides.iter().filter_map(|entry| {
+		Some(Pinned {
+			console: entry.profile.clone()?,
+			application: entry
+				.title
+				.as_ref()
+				.map_or_else(|| entry.key.clone(), |title| format!("“{title}”")),
+		})
+	});
+	applications.chain(scanners).chain(overrides).collect()
+}
+
+/// The console `id` from its record. What the record lacks, or has in a form that this version
+/// cannot read, is as for a home folder from before there were consoles.
+fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
+	fn field<T: DeserializeOwned>(id: &str, record: Option<&toml::Table>, name: &str) -> Option<T> {
+		let value = record?.get(name)?.clone();
+		value
+			.try_into()
+			.map_err(|error| tracing::warn!(console = id, name, %error, "Ignoring an unreadable setting of a console"))
+			.ok()
+	}
+	ConsoleRecord {
+		id: id.to_string(),
+		settings: ConsoleSettings {
+			name: field(id, record, "name").unwrap_or_else(|| id.to_string()),
+			color: field(id, record, "color"),
+			view: field(id, record, "view").unwrap_or(ConsoleView::Whole),
+			shared_games: field(id, record, "shared_games").unwrap_or(SharedGames::None),
+		},
+		created_at: field(id, record, "created_at"),
+	}
+}
+
+/// `settings` as they are stored, if they are valid.
+pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, String> {
+	let name = settings.name.trim();
+	if name.is_empty() {
+		return Err("A console needs a name.".into());
+	}
+	if name.chars().count() > MAX_NAME {
+		return Err(format!("A console's name is limited to {MAX_NAME} characters."));
+	}
+	if name.chars().any(char::is_control) {
+		return Err("A console's name cannot contain control characters.".into());
+	}
+	let is_color = |color: &String| {
+		let digits = color.strip_prefix('#').unwrap_or_default();
+		digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+	};
+	let color = settings.color.map(|color| color.to_ascii_lowercase());
+	if color.as_ref().is_some_and(|color| !is_color(color)) {
+		return Err("A console's color must be like #3f7fd0.".into());
+	}
+	let shared_games = match settings.shared_games {
+		SharedGames::Only(mut games) => {
+			games.sort_unstable();
+			games.dedup();
+			if games.len() > MAX_GAMES {
+				return Err(format!("A console's list is limited to {MAX_GAMES} games."));
+			}
+			SharedGames::Only(games)
+		},
+		all_or_none => all_or_none,
+	};
+	Ok(ConsoleSettings {
+		name: name.to_string(),
+		color,
+		view: settings.view,
+		shared_games,
+	})
+}
+
+/// What is recorded of the consoles, for a backup. Home folders without a record are left out.
+pub(crate) fn recorded(state: &PersistentState) -> Result<BTreeMap<String, ConsoleRecord>, StateError> {
+	let records = state.consoles()?;
+	Ok(records
+		.iter()
+		.filter(|(id, _)| validate_id(id).is_ok())
+		.map(|(id, record)| (id.clone(), read(id, Some(record))))
+		.collect())
+}
+
+#[cfg(test)]
+mod tests;

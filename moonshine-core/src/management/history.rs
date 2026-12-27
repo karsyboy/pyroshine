@@ -1121,6 +1121,7 @@ mod tests {
 			},
 			foreground_application: None,
 			steam_game: None,
+			console: None,
 			capture: None,
 			client_address: "192.168.1.50".into(),
 			started_at_ms: 1_000,
