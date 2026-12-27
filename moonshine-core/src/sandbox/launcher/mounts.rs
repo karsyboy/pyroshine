@@ -344,3 +344,71 @@ pub(super) fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
 	entries.sort();
 	entries
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Everything that a launch can put in the plan.
+	fn full_plan(profile: bool) -> MountPlan {
+		let runtime = crate::runtime::logind_runtime_dir();
+		MountPlan {
+			devices: vec![
+				Entry::Bind("/dev/dri".into()),
+				Entry::Symlink("/dev/log".into(), "/run/systemd/journal/dev-log".into()),
+			],
+			uinput: Some("/dev/moonshine-uinput-test".into()),
+			run_entries: vec![
+				("/run/dbus".into(), None),
+				("/run/lock".into(), Some("/var/lock".into())),
+				("/run/user".into(), None),
+			],
+			home: "/home/alex".into(),
+			profile_home: profile.then(|| "/data/profiles/sam".into()),
+			working_directory: Some("/home/alex/Games".into()),
+			steam_helpers: true,
+			private_runtime: Some(PrivateRuntime {
+				binds: vec![runtime.join("wayland-1")],
+				dir: runtime,
+			}),
+			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
+			x11_locks: vec!["/tmp/.X1-lock".into()],
+			hidden: vec![Hidden::Folder("/srv/a".into()), Hidden::File("/srv/b".into())],
+		}
+	}
+
+	/// The arguments of an application outside a console, written out: any change to what it sees
+	/// has to change this test.
+	#[test]
+	fn the_whole_view_has_exactly_these_arguments() {
+		for profile in [false, true] {
+			let runtime = crate::runtime::logind_runtime_dir();
+			let runtime = runtime.to_str().unwrap();
+			let (home, shm, lock) = if profile {
+				(" --bind /data/profiles/sam /home/alex --tmpfs /tmp", "", "")
+			} else {
+				(
+					"",
+					" --bind /dev/shm /dev/shm",
+					" --ro-bind /tmp/.X1-lock /tmp/.X1-lock",
+				)
+			};
+			let expected = format!(
+				"--die-with-parent --unshare-user --unshare-pid --as-pid-1 --info-fd 3 --bind / /{home} \
+				 --dev /dev --dir /dev/input{shm} --dev-bind /dev/dri /dev/dri \
+				 --symlink /run/systemd/journal/dev-log /dev/log \
+				 --dev-bind /dev/moonshine-uinput-test /dev/uinput --proc /proc --tmpfs /run \
+				 --bind /run/dbus /run/dbus --symlink /var/lock /run/lock --dir /run/user \
+				 --perms 0700 --tmpfs {runtime} --bind {runtime}/wayland-1 {runtime}/wayland-1 \
+				 --perms 0755 --ro-bind-data 8 /run/moonshine/bin/steamos-session-select \
+				 --perms 1777 --tmpfs /tmp/.X11-unix --bind /tmp/.X11-unix/X1 /tmp/.X11-unix/X1{lock} \
+				 --tmpfs /srv/a --ro-bind /dev/null /srv/b \
+				 --ro-bind-data 6 /run/host/container-manager --ro-bind-fd 5 /run/.moonshine-init \
+				 --dev-bind /dev /run/.moonshine-hostdev --chdir /home/alex/Games"
+			);
+			let arguments = bwrap_args(&full_plan(profile));
+			let arguments: Vec<&str> = arguments.iter().map(|a| a.to_str().unwrap()).collect();
+			assert_eq!(arguments, expected.split(' ').collect::<Vec<_>>(), "profile: {profile}");
+		}
+	}
+}
