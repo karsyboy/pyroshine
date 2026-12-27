@@ -185,6 +185,9 @@ pub(crate) enum SessionScope {
 	Any,
 	/// Only a session this certificate launched or last resumed.
 	OwnedBy(String),
+	/// Only this session, whoever owns it: one that the client may use was found in this state,
+	/// and another one may have replaced it.
+	Session(crate::session::ids::SessionEpoch),
 }
 
 /// Session-level values carried by the authenticated HTTP `/resume` request.

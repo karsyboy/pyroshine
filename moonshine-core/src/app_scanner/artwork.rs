@@ -13,7 +13,7 @@
 //! corrupt image falls back to other art instead of failing every request.
 
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,6 +23,8 @@ use image::ImageFormat;
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use super::console_pictures::{ConsolePlaces, open_in};
 
 /// Where an entry's box art came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -101,6 +103,7 @@ pub(crate) fn fit_to_boxart(asset: image::DynamicImage) -> image::DynamicImage {
 /// Rendered box art, cached on disk.
 pub(crate) struct ArtworkCache {
 	directory: Option<PathBuf>,
+	consoles: ConsolePlaces,
 	state: Mutex<CacheState>,
 }
 
@@ -138,8 +141,14 @@ impl ArtworkCache {
 	pub(crate) fn new(directory: Option<PathBuf>) -> Self {
 		Self {
 			directory,
+			consoles: Default::default(),
 			state: Mutex::default(),
 		}
+	}
+
+	/// Take a picture in a console's folder only if the file is that console's own.
+	pub(super) fn with_consoles(self, consoles: ConsolePlaces) -> Self {
+		Self { consoles, ..self }
 	}
 
 	/// Render the first candidate that can be decoded. Blocking (file I/O
@@ -161,7 +170,16 @@ impl ArtworkCache {
 
 	fn render_one(&self, configured: &Path) -> Result<Rendered, String> {
 		let path = super::expand_path(configured).ok_or_else(|| format!("Cannot expand {}", configured.display()))?;
-		let metadata = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+		let failed = |error| format!("{}: {error}", path.display());
+		let own = match self.consoles.folders_of(&path) {
+			Some(folders) => Some(open_in(&path, &folders).map_err(failed)?),
+			None => None,
+		};
+		let metadata = match &own {
+			Some(file) => file.metadata(),
+			None => std::fs::metadata(&path),
+		}
+		.map_err(failed)?;
 		if !metadata.is_file() {
 			return Err(format!("{} is not a file", path.display()));
 		}
@@ -188,7 +206,14 @@ impl ArtworkCache {
 			return Ok(Rendered::Cached(bytes));
 		}
 
-		let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+		let bytes = match own {
+			Some(file) => {
+				let mut bytes = Vec::new();
+				file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes).map(|_| bytes)
+			},
+			None => std::fs::read(&path),
+		}
+		.map_err(failed)?;
 		let png = match decode(&bytes) {
 			Ok(png) => png,
 			Err(error) => {

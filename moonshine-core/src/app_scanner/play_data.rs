@@ -482,6 +482,35 @@ mod tests {
 	}
 
 	#[test]
+	fn a_link_in_a_console_tells_nothing_of_another_account() {
+		let directory = tempfile::tempdir().unwrap();
+		let root = directory.path();
+		let folders = ConsoleFolders {
+			id: "alex".into(),
+			host_home: root.join("home"),
+			home: root.join("alex"),
+			layers: None,
+			shared: None,
+			visible: None,
+		};
+		let steam = |home: &str| root.join(home).join(".local/share/Steam/userdata/1/config");
+		for home in ["home", "alex"] {
+			std::fs::create_dir_all(steam(home)).unwrap();
+			std::fs::write(steam(home).join("localconfig.vdf"), LOCAL_CONFIG).unwrap();
+		}
+		let scanner = ApplicationScannerConfig::Steam(config(&root.join("home/.local/share/Steam")));
+		let reader = || PlayDataReader::new(std::slice::from_ref(&scanner)).in_console(folders.clone());
+		assert_eq!(reader().read()["steam:620"].minutes, Some(5412));
+		std::fs::remove_file(steam("alex").join("localconfig.vdf")).unwrap();
+		std::os::unix::fs::symlink(
+			steam("home").join("localconfig.vdf"),
+			steam("alex").join("localconfig.vdf"),
+		)
+		.unwrap();
+		assert!(reader().read().is_empty());
+	}
+
+	#[test]
 	fn the_account_used_last_counts_and_changes_are_noticed() {
 		let directory = tempfile::tempdir().unwrap();
 		let root = directory.path();

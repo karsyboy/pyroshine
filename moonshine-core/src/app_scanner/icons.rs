@@ -185,7 +185,7 @@ impl IconIndex {
 	}
 }
 
-fn icon_search_roots() -> Vec<PathBuf> {
+pub(super) fn icon_search_roots() -> Vec<PathBuf> {
 	let mut roots = Vec::new();
 
 	if let Some(data_home) = xdg_data_home() {
