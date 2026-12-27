@@ -154,6 +154,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "sandbox::launcher::view_tests::the_next_session_sees_nothing_of_the_last_ones_runtime_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::the_short_view_shows_the_system_and_its_own_home_only"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

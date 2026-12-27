@@ -585,7 +585,7 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 		if !profile {
 			spec.profile_home = None;
 		}
-		spec.session_name = own.tag.clone();
+		spec.runtime_folder = Some(dirs::runtime_dir().unwrap().join(&own.tag));
 		spec.x11_display = Some(own.display);
 		spec.envs.push(format!("WAYLAND_DISPLAY=wayland-{}", own.tag));
 		spec.command = vec!["python3".into(), "-c".into(), CONNECT.into()];
@@ -612,6 +612,89 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 			})
 			.collect();
 		assert_eq!(reached, expected, "profile {profile}, short {short}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap and MOONSHINE_TEST_SANDBOX=1"]
+async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
+	use crate::session::runtime_folder::RuntimeFolder;
+	use crate::session::stream::audio::{AudioSource, AudioStream, AudioStreamConfig};
+	require_sandbox();
+	let runtime = dirs::runtime_dir().unwrap();
+	let target = tempfile::tempdir().unwrap();
+	std::fs::write(target.path().join("native"), "the desktop's").unwrap();
+	// As a session does: its folder, and the sound server's socket in it.
+	let session = async || {
+		let folder = RuntimeFolder::create(&runtime).unwrap();
+		let config = AudioStreamConfig {
+			port: 0,
+			microphone: false,
+			..Default::default()
+		};
+		let (address, stop) = ("127.0.0.1".into(), async_shutdown::ShutdownManager::new());
+		let sound = AudioStream::new(config, address, AudioSource::Pulse, Some(folder.path()), stop)
+			.await
+			.expect("the session has sound");
+		(folder, sound)
+	};
+	let show = format!(
+		"cd {}; find moonshine-* -mindepth 1; [ -S \"$0/pulse/native\" ] && echo sound",
+		runtime.display()
+	);
+	for (profile, short) in [(false, false), (true, false), (true, true)] {
+		for spoil in [
+			"echo left > left".to_string(),
+			"rm pulse/native; mkdir -p pulse/native/full; chmod 000 pulse/native".into(),
+			format!("rm -r pulse; ln -s {} pulse", target.path().display()),
+			"chmod 000 .".into(),
+		] {
+			let console = Console::new();
+			let spec = |script: &str, folder: &Path| {
+				let mut spec = console.spec(short, false, "");
+				if !profile {
+					spec.profile_home = None;
+				}
+				spec.command = vec![
+					"bash".into(),
+					"-c".into(),
+					script.into(),
+					folder.to_str().unwrap().into(),
+				];
+				spec.runtime_folder = Some(folder.to_path_buf());
+				spec
+			};
+			let (folder, sound) = session().await;
+			let script = format!("cd \"$0\" && {spoil} && echo spoilt");
+			assert_eq!(
+				console.finish(spec(&script, folder.path())).await,
+				"spoilt\n",
+				"{spoil}"
+			);
+			let (next_folder, next_sound) = session().await;
+			let last = folder.path().to_path_buf();
+			drop((sound, folder));
+			let name = next_folder.path().file_name().unwrap().to_str().unwrap();
+			assert_eq!(
+				console.finish(spec(&show, next_folder.path())).await,
+				format!("{name}/pulse\n{name}/pulse/native\nsound\n"),
+				"{spoil}"
+			);
+			drop(next_sound);
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while last.symlink_metadata().is_ok() {
+				assert!(
+					std::time::Instant::now() < deadline,
+					"{} is left: {spoil}",
+					last.display()
+				);
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			assert_eq!(
+				std::fs::read_to_string(target.path().join("native")).unwrap(),
+				"the desktop's"
+			);
+		}
 	}
 }
 

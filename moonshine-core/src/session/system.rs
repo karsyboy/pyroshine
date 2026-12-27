@@ -30,6 +30,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::context::SessionContext;
+use super::runtime_folder::RuntimeFolder;
 use super::unit::{application_unit_name, pulse_runtime_subdir};
 use super::{application, application_environment, capture, failure, frame_limit, keys, status, stream};
 
@@ -182,6 +183,15 @@ impl SessionBackend for SystemSession {
 	}
 }
 
+/// The session's own folder for the sockets of its application.
+async fn create_runtime_folder() -> Result<RuntimeFolder, StreamSetupError> {
+	let runtime = dirs::runtime_dir().ok_or(StreamSetupError::NoRuntimeDirectory)?;
+	tokio::task::spawn_blocking(move || RuntimeFolder::create(&runtime))
+		.await
+		.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+		.map_err(StreamSetupError::RuntimeFolder)
+}
+
 /// A stream could not be created. The common cause is another process (often
 /// another streaming host such as Sunshine) holding its port.
 fn stream_setup_failure(stream: &str, port: u16, error: &StreamSetupError) -> SessionFailure {
@@ -221,6 +231,7 @@ pub(crate) struct InitializedSession {
 	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	/// Names the session's input devices.
 	device_name: String,
+	runtime_folder: Option<RuntimeFolder>,
 	context: SessionContext,
 	capture: CaptureSource,
 	audio_stream: AudioStream,
@@ -270,10 +281,21 @@ impl InitializedSession {
 				capture: config.desktop.audio,
 			},
 		};
-		let audio = AudioStream::new(config.audio.clone(), config.address.clone(), audio_source, stop.clone())
-			.await
-			.map_err(|error| stream_setup_failure("audio", config.audio.port, &error))?
-			.with_counters(backend.counters.clone());
+		let sound_failure = |error| stream_setup_failure("audio", config.audio.port, &error);
+		let runtime_folder = match capture_backend {
+			CaptureBackend::Isolated => Some(create_runtime_folder().await.map_err(sound_failure)?),
+			CaptureBackend::Desktop => None,
+		};
+		let audio = AudioStream::new(
+			config.audio.clone(),
+			config.address.clone(),
+			audio_source,
+			runtime_folder.as_ref().map(RuntimeFolder::path),
+			stop.clone(),
+		)
+		.await
+		.map_err(sound_failure)?
+		.with_counters(backend.counters.clone());
 		let video_stream = VideoStream::new(
 			config.video.clone(),
 			config.encoder_table.clone(),
@@ -325,6 +347,7 @@ impl InitializedSession {
 			clipboard: endpoints.clipboard,
 			seat_input,
 			device_name,
+			runtime_folder,
 			context,
 			capture,
 			audio_stream: audio,
@@ -349,6 +372,7 @@ impl InitializedSession {
 			clipboard,
 			seat_input,
 			device_name,
+			runtime_folder,
 			context,
 			capture,
 			audio_stream: mut audio,
@@ -388,6 +412,7 @@ impl InitializedSession {
 			return Ok(LaunchedSession {
 				clipboard,
 				context,
+				runtime_folder,
 				application: None,
 				video_stream,
 				capture,
@@ -412,6 +437,7 @@ impl InitializedSession {
 					device_name,
 					sandbox: config.sandbox.clone(),
 					pulse_socket_path,
+					runtime_folder: runtime_folder.as_ref().map(|folder| folder.path().to_path_buf()),
 					xdisplay: display.xdisplay,
 					wayland_display: display.wayland_display.clone(),
 					// Keep HDR-capable application paths enabled so a later reconnect can
@@ -445,6 +471,7 @@ impl InitializedSession {
 		Ok(LaunchedSession {
 			clipboard,
 			context,
+			runtime_folder,
 			application: Some(application),
 			video_stream,
 			capture,
@@ -459,6 +486,8 @@ impl InitializedSession {
 pub(crate) struct LaunchedSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	context: SessionContext,
+	/// `None` in Desktop Mode.
+	runtime_folder: Option<RuntimeFolder>,
 	/// The launched application; `None` in Desktop Mode.
 	application: Option<Application>,
 	video_stream: VideoStream,
@@ -506,6 +535,7 @@ impl LaunchedSession {
 		let Self {
 			clipboard,
 			context,
+			runtime_folder,
 			capture,
 			application,
 			audio,
@@ -583,6 +613,7 @@ impl LaunchedSession {
 			ActiveSession {
 				clipboard,
 				_application: application,
+				_runtime_folder: runtime_folder,
 				capture,
 				video_handle: video_handle_for_resume,
 				audio_handle: audio_handle_for_resume,
@@ -603,6 +634,8 @@ impl LaunchedSession {
 pub(crate) struct ActiveSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	_application: Option<Application>,
+	/// Removed with the session.
+	_runtime_folder: Option<RuntimeFolder>,
 	capture: LiveCapture,
 	video_handle: VideoStreamHandle,
 	audio_handle: stream::audio::AudioStartHandle,

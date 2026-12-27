@@ -537,10 +537,10 @@ pub(super) fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
 		.filter(|value| !value.is_empty())
 }
 
-/// The private runtime retains only the session's PulseAudio folder and the
+/// The private runtime retains only the session's own folder, with the PulseAudio socket, and the
 /// compositor's Wayland socket. It never mounts a host session bus.
 pub(super) fn private_runtime(dir: &Path, spec: &LaunchSpec) -> PrivateRuntime {
-	let mut binds = vec![dir.join(&spec.session_name)];
+	let mut binds: Vec<PathBuf> = spec.runtime_folder.iter().cloned().collect();
 	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
 		let socket = dir.join(display);
 		binds.push(PathBuf::from(format!("{}.lock", socket.display())));

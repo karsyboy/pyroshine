@@ -232,33 +232,17 @@ impl AudioStream {
 		self
 	}
 
+	/// `runtime_folder` is the session's own, where the sound server's socket goes. `None` with
+	/// [`AudioSource::Desktop`].
 	pub async fn new(
 		config: AudioStreamConfig,
 		address: String,
 		source: AudioSource,
+		runtime_folder: Option<&Path>,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
-		if let AudioSource::Desktop { .. } = source {
-			return Self::open(&config, &address, source, None, stop).await;
-		}
-		let pulse_socket_dir = dirs::runtime_dir()
-			.ok_or(StreamSetupError::NoRuntimeDirectory)?
-			// Its own per application unit: a benchmark beside the server must
-			// not replace the server's socket.
-			.join(crate::session::pulse_runtime_subdir())
-			.join("pulse");
-		Self::new_in(config, address, stop, &pulse_socket_dir).await
-	}
-
-	/// [`Self::new`] with the PulseAudio socket in `pulse_socket_dir`. Tests use
-	/// a private directory: the fixed production path may belong to a live session.
-	async fn new_in(
-		config: AudioStreamConfig,
-		address: String,
-		stop: ShutdownManager<SessionShutdownReason>,
-		pulse_socket_dir: &Path,
-	) -> Result<Self, StreamSetupError> {
-		Self::open(&config, &address, AudioSource::Pulse, Some(pulse_socket_dir), stop).await
+		let pulse_socket_dir = runtime_folder.map(|folder| folder.join("pulse"));
+		Self::open(&config, &address, source, pulse_socket_dir.as_deref(), stop).await
 	}
 
 	async fn open(
@@ -407,10 +391,8 @@ impl AudioStream {
 }
 
 fn bind_pulse_socket(directory: &Path) -> std::io::Result<(UnixListener, PathBuf)> {
-	std::fs::create_dir_all(directory)?;
+	std::fs::create_dir(directory)?;
 	let path = directory.join("native");
-	// Remove any stale socket file from a previous session.
-	let _ = std::fs::remove_file(&path);
 	Ok((UnixListener::bind(&path)?, path))
 }
 
@@ -748,7 +730,6 @@ mod tests {
 	/// endpoint; every completed stop must have released the port.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn hundred_real_audio_sessions_release_a_fixed_port() {
-		let pulse_dir = tempfile::tempdir().unwrap();
 		use crate::session::stream::test_support::{
 			construct_on_fixed_port, fixed_udp_port, udp_port_can_be_taken, udp_port_open_here,
 		};
@@ -756,16 +737,18 @@ mod tests {
 		let mut ledger = crate::session::keys::KeyLedger::default();
 		for cycle in 0..100u32 {
 			let stop = ShutdownManager::new();
+			let folder = tempfile::tempdir().unwrap();
 			let audio = construct_on_fixed_port(port, async || {
-				AudioStream::new_in(
+				AudioStream::new(
 					AudioStreamConfig {
 						port,
 						microphone: false,
 						..Default::default()
 					},
 					"127.0.0.1".into(),
+					AudioSource::Pulse,
+					Some(folder.path()),
 					stop.clone(),
-					pulse_dir.path(),
 				)
 				.await
 			})

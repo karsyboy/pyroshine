@@ -31,7 +31,7 @@ pub(crate) struct ApplicationContext {
 	/// The sandbox's registry name (see [`super::application_unit_name`]): one application
 	/// runs under it at a time, and the session's teardown stops it by this name.
 	pub unit_name: String,
-	/// Names the session's folder in `$XDG_RUNTIME_DIR`.
+	/// Names the sandbox's cgroup.
 	pub session_name: String,
 	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
 	pub device_name: String,
@@ -42,6 +42,8 @@ pub(crate) struct ApplicationContext {
 	pub seat_input: Option<calloop::channel::Sender<crate::session::capture::input::CaptureInputEvent>>,
 	/// Path to the PulseAudio socket created by the audio stream.
 	pub pulse_socket_path: PathBuf,
+	/// The session's own folder in the runtime folder, with that socket.
+	pub runtime_folder: Option<PathBuf>,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
 	pub xdisplay: u32,
 	/// Wayland socket name reported by the compositor.
@@ -153,6 +155,7 @@ impl Application {
 			registry_name: context.unit_name.clone(),
 			name: config.title.clone(),
 			session_name: context.session_name,
+			runtime_folder: context.runtime_folder,
 			device_name: context.device_name,
 			command: config.command.clone(),
 			envs,
@@ -362,6 +365,7 @@ mod tests {
 			sandbox: Default::default(),
 			seat_input: None,
 			pulse_socket_path: "/tmp/audio/socket".into(),
+			runtime_folder: None,
 			xdisplay: 5,
 			wayland_display: "wayland-pyroshine-test".into(),
 			hdr: true,
@@ -501,6 +505,7 @@ mod tests {
 				sandbox: Default::default(),
 				seat_input: None,
 				pulse_socket_path: "/tmp/pyroshine-test-audio/native".into(),
+				runtime_folder: None,
 				xdisplay: 99,
 				wayland_display: "wayland-pyroshine-test".into(),
 				hdr: false,

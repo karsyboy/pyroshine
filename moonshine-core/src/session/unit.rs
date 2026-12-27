@@ -1,4 +1,4 @@
-//! Names this process's application lifecycle and PulseAudio directory.
+//! Names this process's application lifecycle and its sessions.
 
 /// Fixed name of the application's transient user-systemd unit. Only one
 /// session exists at a time, and a replacement cannot launch until the previous
@@ -11,9 +11,8 @@ static DEFAULT_UNIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::ne
 
 /// Make `name` this process's application unit when `MOONSHINE_APPLICATION_UNIT`
 /// does not name one. A second session manager on the account (the benchmark)
-/// calls this before its first session: starting a session stops a leftover
-/// unit of the same name and replaces the PulseAudio socket, which would end a
-/// live server's session. Returns false (and changes nothing) for an invalid
+/// calls this before its first session, so that its sessions can be told from a
+/// live server's. Returns false (and changes nothing) for an invalid
 /// name, or once the name is in use.
 pub fn use_default_application_unit(name: &'static str) -> bool {
 	valid_application_unit_name(name) && DEFAULT_UNIT.set(name).is_ok()
@@ -45,9 +44,9 @@ pub fn application_running() -> bool {
 	crate::sandbox::is_running(application_unit_name())
 }
 
-/// The `$XDG_RUNTIME_DIR` subdirectory of the sessions' PulseAudio socket:
-/// `moonshine` for the server's unit, else the application unit's stem, so a
-/// benchmark or test instance does not replace the server's socket.
+/// What the names of the sessions' cgroups and input devices start with:
+/// `moonshine` for the server's unit, else the application unit's stem.
+/// (The PulseAudio socket is in a folder of each session's own.)
 pub fn pulse_runtime_subdir() -> &'static str {
 	pulse_subdir_for(application_unit_name())
 }

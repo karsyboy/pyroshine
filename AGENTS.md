@@ -62,7 +62,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
-| `session/x11_display.rs` | The X display names that sessions hold, so that no other program can use or take them |
+| `session/x11_display.rs`, `session/runtime_folder.rs` | What keeps the sockets of sessions apart: the X display names that they hold, and a runtime folder for each |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/application/`, `session/inhibit.rs` | Application launch in its sandbox, its configuration, environment and exit reports; sleep inhibition |

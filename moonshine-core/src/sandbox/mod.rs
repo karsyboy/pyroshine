@@ -264,6 +264,7 @@ pub async fn run_test_sandbox(
 		registry_name: registry_name.clone(),
 		name: session_name.to_string(),
 		session_name: session_name.to_string(),
+		runtime_folder: None,
 		device_name: session_name.to_string(),
 		command: test.command,
 		envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),

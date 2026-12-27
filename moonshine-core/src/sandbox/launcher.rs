@@ -91,7 +91,10 @@ pub(crate) struct LaunchSpec {
 	pub registry_name: String,
 	/// The application's name, for its lines in the journal.
 	pub name: String,
+	/// Names the sandbox's cgroup.
 	pub session_name: String,
+	/// The session's own folder in the runtime folder, which the application sees and may write to.
+	pub runtime_folder: Option<PathBuf>,
 	/// Tags the session's pads (see [`super::device_tag`]) and names its uinput proxy.
 	pub device_name: String,
 	pub command: Vec<String>,
@@ -913,6 +916,7 @@ mod tests {
 			name: name.clone(),
 			device_name: name.clone(),
 			session_name: name,
+			runtime_folder: None,
 			command: hook("exit 0"),
 			envs: vec!["PATH=/usr/bin:/bin".into()],
 			x11_display: None,

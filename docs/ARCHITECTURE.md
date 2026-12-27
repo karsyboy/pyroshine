@@ -298,7 +298,7 @@ network. What keeps it from their sockets, in every view:
 | Socket | Kept apart by |
 | --- | --- |
 | X server | `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server. X clients then use the file |
-| Wayland, sound | The runtime folder is the sandbox's own, with its session's Wayland socket and sound folder. What an application left in the sound folder is removed, without following it, before the next session uses it |
+| Wayland, sound | The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session, with a name of its own, and removed after it (`session/runtime_folder.rs`) |
 | Management | It is in the runtime folder too, and is not shown |
 | uinput proxy, keyboard and mouse relay | A sandbox gets no node that creates devices but its session's proxy (`sandbox/hostdev.rs`) |
 | Video, sound, control and microphone ports | They are bound without `SO_REUSEADDR` and `SO_REUSEPORT`, with which another program could bind them too and receive the datagrams |

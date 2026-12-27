@@ -836,6 +836,7 @@ async fn busy_udp_port_fails_stream_construction() {
 			audio,
 			"127.0.0.1".into(),
 			crate::session::stream::audio::AudioSource::Pulse,
+			None,
 			ShutdownManager::new(),
 		)
 		.await
