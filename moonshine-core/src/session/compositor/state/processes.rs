@@ -53,18 +53,35 @@ impl XWaylandSession {
 	}
 }
 
+/// A new, empty file at `path`, in the place of what was there. It is never opened: that could be a pipe
+/// that nobody reads, or a link to another file.
+fn new_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+	match std::fs::remove_file(path) {
+		Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+		_ => {},
+	}
+	std::fs::File::options().write(true).create_new(true).open(path)
+}
+
+/// Whether Smithay can look at the lock file of `display`. An application that shares the host's `/tmp`
+/// may have left something else there, and opening a pipe would never return.
+fn lock_file_can_be_read(display: u32) -> bool {
+	std::fs::symlink_metadata(format!("/tmp/.X{display}-lock")).map_or(true, |found| found.is_file())
+}
+
 /// Start XWayland on the first free display, whose abstract socket name the session holds: see
 /// [`crate::session::x11_display`]. The server listens at the socket file only.
 fn spawn_xwayland(display_handle: &DisplayHandle) -> std::io::Result<(HeldName, XWayland, Client)> {
-	// Log XWayland's output to files for debugging.
-	let log_dir = std::env::temp_dir().join("moonshine");
-	let _ = std::fs::create_dir_all(&log_dir);
+	// XWayland's output, for debugging.
 	let log = |name: &str| {
-		std::fs::File::create(log_dir.join(name))
-			.map(std::process::Stdio::from)
-			.unwrap_or_else(|_| std::process::Stdio::null())
+		dirs::runtime_dir()
+			.and_then(|runtime| new_file(&runtime.join(name)).ok())
+			.map_or_else(std::process::Stdio::null, std::process::Stdio::from)
 	};
 	for display in DISPLAYS {
+		if !lock_file_can_be_read(display) {
+			continue;
+		}
 		let result = HeldName::take(display).and_then(|name| {
 			let (xwayland, client) = XWayland::spawn(
 				display_handle,
@@ -77,8 +94,8 @@ fn spawn_xwayland(display_handle: &DisplayHandle) -> std::io::Result<(HeldName, 
 				// stuck. Games launched through wlroots/gamescope get this flag.
 				std::iter::once("-force-xrandr-emulation"),
 				false,
-				log("xwayland_stdout.log"),
-				log("xwayland.log"),
+				log("moonshine-xwayland-stdout.log"),
+				log("moonshine-xwayland.log"),
 				|_| (),
 			)?;
 			Ok((name, xwayland, client))
@@ -355,5 +372,34 @@ impl MoonshineCompositor {
 			self.x11.name = None;
 		}
 		result
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::new_file;
+	use std::io::Write;
+	use std::os::unix::fs::symlink;
+
+	#[test]
+	fn a_log_replaces_a_pipe_or_a_link_in_its_place() {
+		let folder = tempfile::tempdir().unwrap();
+		let (log, other) = (folder.path().join("log"), folder.path().join("other"));
+		std::fs::write(&other, "keep").unwrap();
+		symlink(&other, &log).unwrap();
+		new_file(&log).unwrap().write_all(b"first").unwrap();
+		assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+		assert_eq!(std::fs::read_to_string(&log).unwrap(), "first");
+
+		std::fs::remove_file(&log).unwrap();
+		assert!(
+			std::process::Command::new("mkfifo")
+				.arg(&log)
+				.status()
+				.unwrap()
+				.success()
+		);
+		new_file(&log).unwrap();
+		assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
 	}
 }
