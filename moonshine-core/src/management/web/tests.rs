@@ -42,6 +42,8 @@ async fn start() -> Server {
 		ClientManager::isolated_with_identity(directory.path().join("state.toml"), certificate, String::new());
 	clients.ensure_cleanup(shutdown.clone());
 	let mut config = Config::default();
+	config.consoles.shared_libraries =
+		crate::consoles::SharedLibraries::Folders(vec![directory.path().join("library")]);
 	config.webserver.enable_pairing = true;
 	let facts = ServerFacts {
 		version: "test".into(),
@@ -525,9 +527,26 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	let none = json!({ "consoles": [], "shared_games_unavailable": null });
 	assert_eq!(browser.get("/api/v1/consoles").await.json(), none);
 	assert_eq!(browser.get("/api/v1/overview").await.json()["consoles"], none);
+	let games = async |browser: &mut Browser| browser.get("/api/v1/consoles/games").await.json();
+	assert_eq!(games(&mut browser).await, json!({ "games": [] }));
+	let library = server._directory.path().join("library/steamapps");
+	std::fs::create_dir_all(library.join("common")).unwrap();
+	for (id, name, size) in [
+		(20, "Star Kitchen", "\"SizeOnDisk\" \"7000\""),
+		(10, "Meadow Racer", ""),
+		(30, "Proton 1.0", ""),
+	] {
+		let manifest = format!(
+			"\"AppState\" {{ \"appid\" \"{id}\" \"name\" \"{name}\" \"installdir\" \"{name}\" \"StateFlags\" \"4\" {size} }}"
+		);
+		std::fs::write(library.join(format!("appmanifest_{id}.acf")), manifest).unwrap();
+	}
 	assert_eq!(
-		browser.get("/api/v1/consoles/games").await.json(),
-		json!({ "games": [] })
+		games(&mut browser).await,
+		json!({ "games": [
+			{ "app_id": 10, "title": "Meadow Racer", "size_bytes": null },
+			{ "app_id": 20, "title": "Star Kitchen", "size_bytes": 7000 },
+		] })
 	);
 
 	let body = json!({ "name": "Alex" }).to_string();

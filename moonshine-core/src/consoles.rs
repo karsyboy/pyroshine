@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use moonshine_management::dto::{ClientSettings, ConsoleSettings, ConsoleView, NewConsole, SharedGames};
+use moonshine_management::dto::{ClientSettings, ConsoleSettings, ConsoleView, NewConsole, SharedGame, SharedGames};
 use serde::de::DeserializeOwned;
 
 use crate::config::Config;
@@ -339,6 +339,12 @@ impl Consoles {
 		))
 	}
 
+	/// Whether consoles can have shared games on this PC, and the reason when they cannot. Tries
+	/// it where the consoles' files are. Blocking.
+	pub(crate) fn try_layers(&self) -> Result<(), String> {
+		try_layers(crate::durable::directory(&self.homes), &self.files)
+	}
+
 	fn existing(&self, id: &str) -> Result<ConsoleRecord, ConsoleError> {
 		self.get(id)?.ok_or_else(|| ConsoleError::Unknown(id.to_string()))
 	}
@@ -496,6 +502,61 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 		view: settings.view,
 		shared_games,
 	})
+}
+
+fn try_layers(data: &Path, files: &Path) -> Result<(), String> {
+	crate::sandbox::layers::supported_in(data)?;
+	if files.starts_with(data) {
+		return Ok(());
+	}
+	std::fs::create_dir_all(files).map_err(|e| format!("Cannot create {}: {e}", files.display()))?;
+	crate::sandbox::layers::supported_in(files)
+}
+
+/// [`Consoles::try_layers`] for the health check, which runs without the server's state. `None`
+/// when no console in the state file at `state` has shared games.
+pub(crate) fn check_layers(state: &Path, config: &ConsolesConfig) -> Option<Result<(), String>> {
+	let state_file: toml::Table = std::fs::read_to_string(state).ok()?.parse().ok()?;
+	let records = state_file.get("consoles")?.as_table()?;
+	records
+		.iter()
+		.any(|(id, record)| has_shared_games(&read(id, record.as_table()).settings))
+		.then(|| {
+			let data = crate::durable::directory(state);
+			let files = config.layers_dir()?;
+			try_layers(data, &files.unwrap_or_else(|| data.join(FILES)))
+		})
+}
+
+/// Whether a console with these settings has shared games.
+pub(crate) fn has_shared_games(settings: &ConsoleSettings) -> bool {
+	sync::any_chosen(&settings.shared_games)
+}
+
+/// The games that consoles can share, by title: the ones installed in the shared libraries.
+/// Blocking.
+pub(crate) fn shared_games(config: &ConsolesConfig) -> Vec<SharedGame> {
+	dirs::home_dir().map_or_else(Vec::new, |home| shared_games_of(config, &home))
+}
+
+fn shared_games_of(config: &ConsolesConfig, home: &Path) -> Vec<SharedGame> {
+	let libraries = libraries::shared(config, home).unwrap_or_else(|error| {
+		tracing::warn!(%error, "Cannot read Steam's list of libraries");
+		Vec::new()
+	});
+	let mut games = BTreeMap::new();
+	for (id, app) in libraries.iter().filter_map(|library| library.apps()).flatten() {
+		if let Some(app) = app.filter(|app| !app.tool && app.ready) {
+			games.entry(id).or_insert(SharedGame {
+				app_id: id,
+				title: app.title,
+				size_bytes: app.size,
+			});
+		}
+	}
+	let mut games: Vec<_> = games.into_values().collect();
+	games.sort_by_cached_key(|game| game.title.to_lowercase());
+	games
 }
 
 /// What is recorded of the consoles, for a backup. Home folders without a record are left out.

@@ -134,6 +134,7 @@ impl Harness {
 		let clients = ClientManager::isolated(directory.path().join("state.toml"));
 		clients.ensure_cleanup(shutdown.clone());
 		let mut config = Config::default();
+		config.consoles.shared_libraries = crate::consoles::SharedLibraries::Folders(Vec::new());
 		config.webserver.enable_pairing = true;
 		config.stream.timeout = 60;
 		let facts = ServerFacts {

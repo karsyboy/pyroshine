@@ -352,3 +352,21 @@ fn layers_go_where_the_configuration_says() {
 		Path::new("/srv/layers/alex/shared.toml")
 	);
 }
+
+#[test]
+fn the_health_check_tries_layers_only_for_a_console_with_shared_games() {
+	let config = ConsolesConfig::default();
+	for (state, tried) in [
+		("", false),
+		("[consoles.alex]\nname = 'Alex'\n", false),
+		("[consoles.alex]\nshared_games = 'none'\n", false),
+		(
+			"[consoles.alex]\nshared_games = 'none'\n[consoles.sam]\nshared_games = [10]\n",
+			true,
+		),
+	] {
+		let fixture = fixture(state, "");
+		assert_eq!(check_layers(fixture.state.path(), &config).is_some(), tried, "{state}");
+	}
+	assert!(check_layers(Path::new("/missing/state.toml"), &config).is_none());
+}

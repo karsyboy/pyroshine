@@ -9,13 +9,12 @@
 //! Sizes are measured by [`follow_consoles`], only on request and only while no session runs.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, SharedGame,
-	SharedGamesSnapshot,
+	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, SharedGamesSnapshot,
 };
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
 
@@ -23,8 +22,7 @@ use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
-use crate::app_scanner::Origin;
-use crate::consoles::{ConsoleError, ConsoleRecord, Consoles};
+use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles};
 use crate::state::StateError;
 
 /// Older sizes are measured again when somebody asks for the consoles.
@@ -34,6 +32,9 @@ const SIZES_AGE: Duration = Duration::from_secs(10 * 60);
 pub(super) struct ConsoleManagement {
 	pub(super) registry: Consoles,
 	sizes: Mutex<HashMap<String, ConsoleSizes>>,
+	/// Why this PC cannot layer the shared games. `None` until that was tried, which happens
+	/// once, when somebody asks for the consoles and one of them has shared games.
+	layers: OnceLock<Result<(), String>>,
 	/// Wakes [`follow_consoles`].
 	measure: Notify,
 	/// What was last published.
@@ -45,6 +46,7 @@ impl ConsoleManagement {
 		Self {
 			registry,
 			sizes: Default::default(),
+			layers: OnceLock::new(),
 			measure: Notify::new(),
 			published: watch::channel(Default::default()).0,
 		}
@@ -137,7 +139,7 @@ impl Management {
 			.collect();
 		Ok(ConsolesSnapshot {
 			consoles,
-			shared_games_unavailable: None,
+			shared_games_unavailable: self.consoles.layers.get().and_then(|tried| tried.clone().err()),
 		})
 	}
 
@@ -171,6 +173,11 @@ impl Management {
 			.consoles
 			.iter()
 			.any(|console| self.consoles.needs_measuring(&console.id, now))
+			|| self.consoles.layers.get().is_none()
+				&& snapshot
+					.consoles
+					.iter()
+					.any(|console| consoles::has_shared_games(&console.settings))
 		{
 			self.consoles.measure.notify_one();
 		}
@@ -276,46 +283,13 @@ impl Management {
 		Ok(())
 	}
 
-	/// The games that consoles can share: the ones that the application scanners found in the
-	/// shared Steam libraries.
-	pub(crate) fn op_shared_games(&self) -> SharedGamesSnapshot {
-		let config = &self.running_config;
-		let folders = config.consoles.library_folders().ok().flatten();
-		let catalog = self.library.catalog();
-		let mut games: Vec<_> = catalog
-			.entries()
-			.iter()
-			.filter_map(|entry| {
-				let Origin::Discovered {
-					scanner,
-					kind: crate::app_scanner::ScannerKind::Steam,
-					native_id,
-					unit,
-				} = &entry.origin
-				else {
-					return None;
-				};
-				let of_a_console = config.application_scanners.get(*scanner)?.profile().is_some();
-				let shared = folders.as_ref().is_none_or(|folders| {
-					folders
-						.iter()
-						.any(|folder| folder.as_path() == std::path::Path::new(unit))
-				});
-				if of_a_console || !shared {
-					return None;
-				}
-				Some(SharedGame {
-					// Shortcuts have longer ones; their programs are not in a library.
-					app_id: native_id.parse().ok()?,
-					title: entry.application.title.clone(),
-					size_bytes: None,
-				})
-			})
-			.collect();
-		games.sort_by_cached_key(|game| (game.app_id, game.title.clone()));
-		games.dedup_by_key(|game| game.app_id);
-		games.sort_by_cached_key(|game| game.title.to_lowercase());
-		SharedGamesSnapshot { games }
+	/// The games that consoles can share: the ones installed in the shared Steam libraries.
+	pub(crate) async fn op_shared_games(&self) -> SharedGamesSnapshot {
+		let config = self.running_config.consoles.clone();
+		let games = tokio::task::spawn_blocking(move || consoles::shared_games(&config)).await;
+		SharedGamesSnapshot {
+			games: games.unwrap_or_default(),
+		}
 	}
 }
 
@@ -327,6 +301,17 @@ pub(super) async fn follow_consoles(management: &Management) {
 		let Ok(consoles) = management.consoles.registry.list() else {
 			continue;
 		};
+		if management.consoles.layers.get().is_none()
+			&& consoles
+				.iter()
+				.any(|console| consoles::has_shared_games(&console.settings))
+		{
+			let registry = management.consoles.registry.clone();
+			let tried = tokio::task::spawn_blocking(move || registry.try_layers()).await;
+			if let Ok(tried) = tried {
+				let _ = management.consoles.layers.set(tried);
+			}
+		}
 		for ConsoleRecord { id, .. } in consoles {
 			if !management.consoles.needs_measuring(&id, SystemTime::now()) {
 				continue;
@@ -348,6 +333,7 @@ pub(super) async fn follow_consoles(management: &Management) {
 			management.consoles.sizes.lock().unwrap().insert(id, sizes);
 			management.publish_consoles();
 		}
+		management.publish_consoles();
 	}
 }
 
