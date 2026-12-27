@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, SharedGamesSnapshot,
+	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, PlayTimesSnapshot,
+	SharedGamesSnapshot,
 };
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
 
@@ -302,8 +303,13 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let at_rest = self.console_at_rest(id).await?;
 		let registry = self.consoles.registry.clone();
-		self.remove_files(id, at_rest, move |id| registry.remove(id, clear_clients))
-			.await?;
+		let forget_play = self.history.forgetting();
+		self.remove_files(id, at_rest, move |id| {
+			let removed = registry.remove(id, clear_clients)?;
+			forget_play(id);
+			Ok(removed)
+		})
+		.await?;
 		tracing::info!(actor, console = id, "Console deleted");
 		self.clients.announce_settings();
 		Ok(())
@@ -333,6 +339,19 @@ impl Management {
 			consoles.consoles_changed();
 		}
 		Ok(())
+	}
+
+	/// How long the consoles were played, from the session history.
+	pub(crate) async fn op_play_times(&self) -> Result<PlayTimesSnapshot, ManagementError> {
+		let consoles = self.consoles.registry.list().map_err(ConsoleError::from)?;
+		let created_at_ms = |seconds: Option<u64>| seconds.map_or(0, |seconds| seconds.saturating_mul(1000));
+		self.history
+			.play_times(
+				consoles
+					.into_iter()
+					.map(|console| (console.id, created_at_ms(console.created_at))),
+			)
+			.await
 	}
 
 	/// The games that consoles can share: the ones installed in the shared Steam libraries.

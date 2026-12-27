@@ -249,6 +249,7 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		"/api/v1/config",
 		"/api/v1/consoles",
 		"/api/v1/consoles/games",
+		"/api/v1/consoles/played",
 		"/api/v1/diagnostics/report",
 		"/api/v1/stream",
 		"/api/v1/auth/sessions",
@@ -748,6 +749,57 @@ async fn a_running_sessions_console_is_left_alone() {
 	sessions.stop_session().await.unwrap();
 	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "alex" })).await;
 	assert_eq!(deleted.status, 204, "{}", deleted.body);
+}
+
+#[tokio::test]
+async fn play_times_are_those_of_the_consoles_that_exist() {
+	use moonshine_management::dto::{SessionConsole, SessionPhase, SessionSnapshot, StreamStats};
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let history = &server.management.history;
+	let played = async |browser: &mut Browser| browser.get("/api/v1/consoles/played").await.json();
+	let none = json!({ "recent_days": 7, "days": 30, "consoles": [] });
+	assert_eq!(played(&mut browser).await, none);
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	assert_eq!(played(&mut browser).await, none);
+
+	let mut fixture: Value =
+		serde_json::from_str(include_str!("../../../../web/src/api/session.fixture.json")).unwrap();
+	let now = crate::management::telemetry::unix_millis(std::time::SystemTime::now());
+	fixture["session"]["started_at_ms"] = json!(now + 1000);
+	let mut snapshot: SessionSnapshot = serde_json::from_value(fixture).unwrap();
+	snapshot.phase = SessionPhase::Streaming;
+	let session = snapshot.session.as_mut().unwrap();
+	session.console = Some(SessionConsole {
+		id: "alex".into(),
+		name: "Alex".into(),
+	});
+	let epoch = session.epoch;
+	// The history opens its database in the background.
+	while browser.get("/api/v1/history").await.json()["available"] != true {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	history.observe(&snapshot, |_| None);
+	let window: StreamStats = serde_json::from_value(json!({
+		"epoch": epoch, "at_ms": now, "window_ms": 90_000, "frames": 0, "fps": 0.0, "key_frames": 0,
+		"encoded_bitrate_bps": 0.0, "wire_bitrate_bps": 0.0, "transport_overhead_percent": null, "packets": 0,
+		"failed_packets": 0, "discarded_packets": 0, "stale_frames_dropped": 0, "samples_dropped": 0,
+		"stages": [], "findings": [], "gpu": null,
+	}))
+	.unwrap();
+	history.observe_stats(&window, false);
+	let alex = json!({ "id": "alex", "recent_ms": 90_000, "played_ms": 90_000, "games": [] });
+	assert_eq!(played(&mut browser).await["consoles"], json!([alex]));
+
+	// A new console with the same id was not played.
+	(snapshot.phase, snapshot.session) = (SessionPhase::Idle, None);
+	history.observe(&snapshot, |_| None);
+	assert_eq!(played(&mut browser).await["consoles"], json!([alex]));
+	browser.post("/api/v1/consoles/delete", json!({ "id": "alex" })).await;
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	assert_eq!(played(&mut browser).await, none);
+	assert_eq!(browser.get("/api/v1/history").await.json()["total"], 1);
 }
 
 #[tokio::test]

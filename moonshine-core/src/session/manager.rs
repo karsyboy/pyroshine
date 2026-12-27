@@ -340,6 +340,11 @@ impl SessionManager {
 		self.core.subscribe_steam_game().await
 	}
 
+	/// Whether the application of the live session is paused.
+	pub(crate) async fn subscribe_pause(&self) -> Option<watch::Receiver<Option<super::pause::Paused>>> {
+		self.core.subscribe_pause().await
+	}
+
 	/// Read-only view of the live session, if any.
 	pub(crate) async fn session_view(&self) -> Option<SessionView> {
 		self.core.session_view().await

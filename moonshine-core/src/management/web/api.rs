@@ -21,6 +21,7 @@
 //! | `GET consoles`, `POST consoles`, `POST consoles/change` | The consoles; add one; change its settings |
 //! | `POST consoles/reset`, `POST consoles/delete` | Empty or delete a console no session runs in |
 //! | `GET consoles/games` | The games that consoles can share |
+//! | `GET consoles/played` | How long each console was played, and its most played games |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
 //! | `GET backup`, `POST backup/check`, `POST backup/restore` | The settings in one file; a restore needs the revision that the check named |
 //! | `GET library`, `GET library/artwork?key=`, `POST library/rescan`, `POST library/hidden` | |
@@ -381,6 +382,7 @@ impl SignedIn<'_> {
 
 			(&Method::GET, "consoles") => Ok(json(&management.op_consoles()?)),
 			(&Method::GET, "consoles/games") => Ok(json(&management.op_shared_games().await)),
+			(&Method::GET, "consoles/played") => Ok(json(&management.op_play_times().await?)),
 			(&Method::POST, "consoles") => self.create_console(request).await,
 			(&Method::POST, "consoles/change") => self.change_console(request).await,
 			(&Method::POST, "consoles/reset") => self.reset_console(request).await,
@@ -708,6 +710,7 @@ fn is_known(route: &str) -> bool {
 		"consoles/change",
 		"consoles/delete",
 		"consoles/games",
+		"consoles/played",
 		"consoles/reset",
 		"config",
 		"config/validate",

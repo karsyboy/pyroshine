@@ -320,6 +320,21 @@ page. An entry names the [console](CONSOLES.md) its session ran in. Only host
 measurements are stored; client addresses and labels only when
 `record_client_address` is on.
 
+### Play times
+
+`history/play.rs` records how long a [console](CONSOLES.md) was played. An entry alone cannot
+tell: its start and end include the time without a client, its streaming time includes
+pauses, and its last foreground window may be Steam's own. So the statistics windows
+of a session in a console, except those while the application is paused, are also added up by hour and
+by game. The game is the launched one while Steam says that it runs, otherwise the one whose Steam app
+ID the foreground window has. IDs tell games apart, since a window can change its title.
+
+This is kept in a `play` column, which, with its index, is made with the first session in a
+console and keeps `user_version`; pages never read it. The index covers the query, so that adding up does not read
+records and timelines. The writer thread does it, for at most the 20,000 newest sessions.
+A session has at most 32 games, 100 characters per title and 2,000 hours and games, because
+a program in the console chooses its windows. The recorder adds the session that runs.
+
 ## Release notifications
 
 `updates.rs` fetches GitHub's release list over

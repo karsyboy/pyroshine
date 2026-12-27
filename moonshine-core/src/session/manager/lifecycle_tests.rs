@@ -875,6 +875,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 		sender.send_replace(Some(ForegroundApplication {
 			title: title.into(),
 			steam: false,
+			app_id: 0,
 		}));
 		changes.changed().await.unwrap();
 		changes.borrow_and_update();
@@ -890,6 +891,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	sender.send_replace(Some(ForegroundApplication {
 		title: "Grim Dawn".into(),
 		steam: false,
+		app_id: 0,
 	}));
 	h.core
 		.resume_session(keys(), ResumeRequest::default(), h.client)
@@ -920,6 +922,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	sender.send_replace(Some(ForegroundApplication {
 		title: "Old game".into(),
 		steam: false,
+		app_id: 0,
 	}));
 	assert!(h.core.session_view().await.unwrap().foreground_application.is_none());
 	h.core.stop(SessionShutdownReason::UserStopped).await.unwrap();

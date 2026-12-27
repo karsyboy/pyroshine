@@ -134,6 +134,8 @@ pub(crate) struct ForegroundApplication {
 	pub title: String,
 	/// A window of Steam itself, not of a game.
 	pub steam: bool,
+	/// The Steam app that the window belongs to, or 0.
+	pub app_id: u32,
 }
 
 /// Control-stream ownership of the current generation.
