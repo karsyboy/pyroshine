@@ -28,8 +28,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -37,14 +37,19 @@ use tokio::sync::watch;
 
 use super::artwork::ArtworkCache;
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
+use super::console::ConsoleFolders;
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
-use super::play_data::{PlayDataReader, PlayRecords};
+use super::play_data::PlayDataReader;
 use super::updates::GameUpdates;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
-use super::{ApplicationScannerConfig, Discovered, ScannerKind, UnitError};
+use super::{ApplicationScannerConfig, Discovered, ScannerKind, SourceScan, UnitError};
 use crate::session::application::ApplicationConfig;
+
+mod console;
+
+pub(crate) use self::console::ConsoleLibrary;
 
 /// Quiet period that ends a burst of metadata changes.
 pub const QUIET: Duration = Duration::from_secs(2);
@@ -163,6 +168,10 @@ enum Request {
 		applications: Vec<HiddenApplication>,
 		reply: tokio::sync::oneshot::Sender<Result<(), LibraryError>>,
 	},
+	Console {
+		folders: ConsoleFolders,
+		reply: tokio::sync::oneshot::Sender<ConsoleLibrary>,
+	},
 	Stop,
 }
 
@@ -210,6 +219,9 @@ pub struct Library {
 	artwork: Arc<ArtworkCache>,
 	renders: Arc<tokio::sync::Semaphore>,
 	play_data: Arc<PlayDataReader>,
+	/// The last answer about each console.
+	consoles: Arc<Mutex<HashMap<String, ConsoleLibrary>>>,
+	big_picture: Arc<ApplicationConfig>,
 }
 
 fn unix_millis() -> u64 {
@@ -306,22 +318,14 @@ impl Library {
 		timing: Timing,
 	) -> Self {
 		let (publish, view) = watch::channel(Arc::new(initial_view(&manual, &scanners, &options)));
-		let artwork = Arc::new(ArtworkCache::new(paths.artwork.clone()));
-		let renders = Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS));
-		let play_data = Arc::new(PlayDataReader::new(&scanners));
+		let mut library = Self::without_worker(view, &manual, &scanners, paths.artwork.clone());
 		let wake = match Wake::new() {
 			Ok(wake) => Arc::new(wake),
 			Err(error) => {
 				tracing::error!(
 					"Cannot start the application library worker: {error}; the catalog stays as configured"
 				);
-				return Self {
-					view,
-					control: None,
-					artwork,
-					renders,
-					play_data,
-				};
+				return library;
 			},
 		};
 		let (requests, receiver) = crossbeam_channel::unbounded();
@@ -346,20 +350,26 @@ impl Library {
 		});
 		if let Err(error) = spawned {
 			tracing::error!("Cannot start the application library worker: {error}; the catalog stays as configured");
-			return Self {
-				view,
-				control: None,
-				artwork,
-				renders,
-				play_data,
-			};
+			return library;
 		}
+		library.control = Some(Arc::new(Control { requests, wake, stop }));
+		library
+	}
+
+	fn without_worker(
+		view: watch::Receiver<Arc<LibraryView>>,
+		manual: &[ApplicationConfig],
+		scanners: &[ApplicationScannerConfig],
+		artwork: Option<PathBuf>,
+	) -> Self {
 		Self {
 			view,
-			control: Some(Arc::new(Control { requests, wake, stop })),
-			artwork,
-			renders,
-			play_data,
+			control: None,
+			artwork: Arc::new(ArtworkCache::new(artwork)),
+			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
+			play_data: Arc::new(PlayDataReader::new(scanners)),
+			consoles: Default::default(),
+			big_picture: Arc::new(super::console::big_picture(manual, scanners)),
 		}
 	}
 
@@ -368,13 +378,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (_, receiver) = watch::channel(Arc::new(view));
-		Self {
-			view: receiver,
-			control: None,
-			artwork: Arc::new(ArtworkCache::new(None)),
-			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
-			play_data: Default::default(),
-		}
+		Self::without_worker(receiver, applications, &[], None)
 	}
 
 	/// A library whose views a test publishes directly.
@@ -383,16 +387,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (sender, receiver) = watch::channel(Arc::new(view));
-		(
-			Self {
-				view: receiver,
-				control: None,
-				artwork: Arc::new(ArtworkCache::new(None)),
-				renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
-				play_data: Default::default(),
-			},
-			sender,
-		)
+		(Self::without_worker(receiver, applications, &[], None), sender)
 	}
 
 	/// Wait until the initial scan has been published, or `timeout`.
@@ -407,9 +402,9 @@ impl Library {
 		.is_ok_and(|result| result.is_ok())
 	}
 
-	/// When and how long games were played, by catalog key. Reads files.
-	pub(crate) fn play_data(&self) -> Arc<PlayRecords> {
-		self.play_data.read()
+	/// Reads when and how long games were played.
+	pub(crate) fn play_data(&self) -> Arc<PlayDataReader> {
+		self.play_data.clone()
 	}
 
 	/// The current catalog.
@@ -484,6 +479,13 @@ impl Library {
 		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
 		let artwork = self.artwork.clone();
 		tokio::task::spawn_blocking(move || artwork.render(&candidates).map(|rendered| rendered.into_bytes()))
+			.await
+			.map_err(|error| error.to_string())?
+	}
+
+	pub(crate) async fn render_cover(&self, cover: super::Cover) -> Result<Vec<u8>, String> {
+		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
+		tokio::task::spawn_blocking(move || cover.render())
 			.await
 			.map_err(|error| error.to_string())?
 	}
@@ -594,6 +596,10 @@ struct Worker {
 	last_poll: Instant,
 	notice: Option<String>,
 	last_refresh_ms: Option<u64>,
+	/// Counts the times that the catalog was built.
+	builds: u64,
+	/// What was found in the consoles that a client asked for.
+	consoles: HashMap<String, console::ConsoleState>,
 }
 
 /// What the catalog is built from.
@@ -676,6 +682,8 @@ impl Worker {
 			last_poll: Instant::now(),
 			notice: None,
 			last_refresh_ms: None,
+			builds: 0,
+			consoles: HashMap::new(),
 		}
 	}
 
@@ -726,6 +734,12 @@ impl Worker {
 					},
 					Ok(Request::RestoreHidden { applications, reply }) => {
 						let _ = reply.send(self.restore_hidden(applications));
+					},
+					Ok(Request::Console { folders, reply }) => {
+						// The client may have given up while this waited.
+						if !reply.is_closed() {
+							let _ = reply.send(self.console(folders));
+						}
 					},
 					Err(crossbeam_channel::TryRecvError::Empty) => break,
 				}
@@ -851,95 +865,13 @@ impl Worker {
 				.map(|retained| retained.units)
 				.unwrap_or_default()
 		};
-		let retention = STALE_RETENTION.as_millis() as u64;
-		let keep = |previous: Option<&UnitState>, error: UnitError| -> UnitState {
-			match previous {
-				Some(previous) if !previous.entries.is_empty() => {
-					let since = previous.stale_since.unwrap_or(now_ms);
-					if now_ms.saturating_sub(since) >= retention {
-						tracing::info!(unit = previous.key, "Dropping entries unavailable for a week");
-						UnitState {
-							key: previous.key.clone(),
-							entries: Vec::new(),
-							stale_since: None,
-							error: Some(error),
-							updates: GameUpdates::new(),
-						}
-					} else {
-						UnitState {
-							key: previous.key.clone(),
-							entries: previous.entries.clone(),
-							stale_since: Some(since),
-							error: Some(error),
-							updates: GameUpdates::new(),
-						}
-					}
-				},
-				_ => UnitState {
-					key: previous.map_or_else(String::new, |previous| previous.key.clone()),
-					entries: Vec::new(),
-					stale_since: None,
-					error: Some(error),
-					updates: GameUpdates::new(),
-				},
-			}
-		};
-		let mut retry = false;
 		source.failure = result.failure.clone();
-		let units: Vec<UnitState> = match result.failure {
-			Some(error) => {
-				retry |= matches!(error, UnitError::Corrupt(_));
-				tracing::warn!(scanner = index, "{}", error.message());
-				previous.iter().map(|unit| keep(Some(unit), error.clone())).collect()
-			},
-			None => result
-				.units
-				.into_iter()
-				.map(|unit| {
-					let earlier = previous.iter().find(|previous| previous.key == unit.key);
-					match unit.result {
-						Ok(mut entries) => {
-							let mut error = None;
-							if !unit.retain.is_empty() {
-								retry = true;
-								error = Some(UnitError::Corrupt(format!(
-									"{} item(s) could not be read: {}",
-									unit.retain.len(),
-									unit.retain.join(", ")
-								)));
-								if let Some(earlier) = earlier {
-									entries.extend(
-										earlier
-											.entries
-											.iter()
-											.filter(|entry| unit.retain.contains(&entry.native_id))
-											.cloned(),
-									);
-								}
-							}
-							UnitState {
-								key: unit.key,
-								entries,
-								stale_since: None,
-								error,
-								updates: unit.updates,
-							}
-						},
-						Err(error) => {
-							retry |= matches!(error, UnitError::Corrupt(_));
-							let mut state = keep(earlier, error);
-							state.key = unit.key;
-							state
-						},
-					}
-				})
-				.collect(),
-		};
+		if let Some(error) = &result.failure {
+			tracing::warn!(scanner = index, "{}", error.message());
+		}
+		let (units, retry) = merge(&previous, result, now_ms);
 
-		let content_changed = units.len() != previous.len()
-			|| units.iter().zip(&previous).any(|(unit, previous)| {
-				unit.key != previous.key || unit.entries != previous.entries || unit.stale_since != previous.stale_since
-			});
+		let content_changed = differs(&units, &previous);
 		self.retained_dirty |= content_changed || source.last_scan.is_none();
 		source.units = units;
 		source.last_scan = Some(Instant::now());
@@ -1004,6 +936,7 @@ impl Worker {
 
 	/// Reconcile and publish the catalog, and persist what changed.
 	fn rebuild(&mut self) {
+		self.builds += 1;
 		let now_ms = unix_millis();
 		let mut titles: Vec<String> = self
 			.manual
@@ -1088,21 +1021,8 @@ impl Worker {
 	/// Steam libraries, the first one's. None when scans do not follow changes, since
 	/// they would be shown forever.
 	fn updates(&self) -> GameUpdates {
-		let mut found = HashMap::new();
-		for source in self.sources.iter().filter(|_| self.options.auto_refresh) {
-			for unit in &source.units {
-				for entry in &unit.entries {
-					let key = format!("{}:{}", source.config.kind().id(), entry.native_id);
-					found
-						.entry(key)
-						.or_insert_with(|| unit.updates.get(&entry.native_id).copied());
-				}
-			}
-		}
-		found
-			.into_iter()
-			.filter_map(|(key, update)| Some((key, update?)))
-			.collect()
+		let sources = self.sources.iter().filter(|_| self.options.auto_refresh);
+		updates(sources.flat_map(|source| source.units.iter().map(|unit| (source.config.kind(), unit))))
 	}
 
 	fn save_retained(&mut self) {
@@ -1164,6 +1084,117 @@ impl Worker {
 			changed
 		});
 	}
+}
+
+/// What the first unit with each entry says about its update.
+fn updates<'a>(units: impl Iterator<Item = (ScannerKind, &'a UnitState)>) -> GameUpdates {
+	let mut found = HashMap::new();
+	for (kind, unit) in units {
+		for entry in &unit.entries {
+			found
+				.entry(format!("{}:{}", kind.id(), entry.native_id))
+				.or_insert_with(|| unit.updates.get(&entry.native_id).copied());
+		}
+	}
+	found
+		.into_iter()
+		.filter_map(|(key, update)| Some((key, update?)))
+		.collect()
+}
+
+fn differs(units: &[UnitState], previous: &[UnitState]) -> bool {
+	units.len() != previous.len()
+		|| units.iter().zip(previous).any(|(unit, previous)| {
+			unit.key != previous.key || unit.entries != previous.entries || unit.stale_since != previous.stale_since
+		})
+}
+
+/// The units after a scan, and whether one that did not parse should be scanned again soon. What
+/// could not be read keeps its entries of the `previous` scan.
+fn merge(previous: &[UnitState], result: SourceScan, now_ms: u64) -> (Vec<UnitState>, bool) {
+	let retention = STALE_RETENTION.as_millis() as u64;
+	let keep = |previous: Option<&UnitState>, error: UnitError| -> UnitState {
+		match previous {
+			Some(previous) if !previous.entries.is_empty() => {
+				let since = previous.stale_since.unwrap_or(now_ms);
+				if now_ms.saturating_sub(since) >= retention {
+					tracing::info!(unit = previous.key, "Dropping entries unavailable for a week");
+					UnitState {
+						key: previous.key.clone(),
+						entries: Vec::new(),
+						stale_since: None,
+						error: Some(error),
+						updates: GameUpdates::new(),
+					}
+				} else {
+					UnitState {
+						key: previous.key.clone(),
+						entries: previous.entries.clone(),
+						stale_since: Some(since),
+						error: Some(error),
+						updates: GameUpdates::new(),
+					}
+				}
+			},
+			_ => UnitState {
+				key: previous.map_or_else(String::new, |previous| previous.key.clone()),
+				entries: Vec::new(),
+				stale_since: None,
+				error: Some(error),
+				updates: GameUpdates::new(),
+			},
+		}
+	};
+	let mut retry = false;
+	let units: Vec<UnitState> = match result.failure {
+		Some(error) => {
+			retry |= matches!(error, UnitError::Corrupt(_));
+			previous.iter().map(|unit| keep(Some(unit), error.clone())).collect()
+		},
+		None => result
+			.units
+			.into_iter()
+			.map(|unit| {
+				let earlier = previous.iter().find(|previous| previous.key == unit.key);
+				match unit.result {
+					Ok(mut entries) => {
+						let mut error = None;
+						if !unit.retain.is_empty() {
+							retry = true;
+							error = Some(UnitError::Corrupt(format!(
+								"{} item(s) could not be read: {}",
+								unit.retain.len(),
+								unit.retain.join(", ")
+							)));
+							if let Some(earlier) = earlier {
+								entries.extend(
+									earlier
+										.entries
+										.iter()
+										.filter(|entry| unit.retain.contains(&entry.native_id))
+										.cloned(),
+								);
+							}
+						}
+						UnitState {
+							key: unit.key,
+							entries,
+							stale_since: None,
+							error,
+							updates: unit.updates,
+						}
+					},
+					Err(error) => {
+						retry |= matches!(error, UnitError::Corrupt(_));
+						let mut state = keep(earlier, error);
+						state.key = unit.key;
+						state
+					},
+				}
+			})
+			.collect(),
+	};
+	(units, retry)
 }
 
 /// Summarize a source after a scan.

@@ -1,8 +1,9 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
+use crate::app_scanner::Origin;
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
-	application::{ApplicationConfig, SessionMode},
+	application::SessionMode,
 	error::SessionError,
 	failure::{Problem, SessionFailure},
 	keys::RtspKeyError,
@@ -16,12 +17,14 @@ use hyper::{
 	body::Bytes,
 	header::{self, HeaderValue},
 };
+use moonshine_management::dto::HOST_CONSOLE;
 use std::{
 	collections::HashMap,
 	net::{IpAddr, SocketAddr},
 };
 
 use super::Webserver;
+use super::client_list::Read;
 use super::parameters::{LaunchRequest, request_keys, resume_parameters};
 use super::replacement::REPLACEMENT_CONFIRMATION;
 use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
@@ -92,23 +95,12 @@ impl Webserver {
 		options
 	}
 
-	/// The sandbox profile in which `application`, as the catalog has it, runs
-	/// for `client`: its own, else for Steam the one in the client's settings.
-	pub(super) fn profile_for(&self, application: &ApplicationConfig, client: Option<&str>) -> Option<String> {
-		let own = application.profile.clone();
-		own.or_else(|| {
-			let client = client.filter(|_| application.mode.is_game() && runs_steam(&application.command))?;
-			self.client_manager.settings(client).console
-		})
-	}
-
 	/// What `client`, which resumed the session, should know: Steam runs with
 	/// another account than if this client had started it.
 	pub(super) async fn resume_warning(&self, client: &str) -> Option<ClientWarning> {
 		let session = self.session_manager.get_session_context().await?;
-		let catalog = self.library.catalog();
-		let entry = catalog.find(session.application_id)?;
-		let differs = self.profile_for(&entry.application, Some(client)) != session.application.profile;
+		let list = self.client_list(Some(client), Read::Last).await;
+		let differs = self.starts_elsewhere(&list, &session);
 		(differs && runs_steam(&session.application.command)).then_some(STEAM_ACCOUNT_KEPT)
 	}
 
@@ -256,14 +248,15 @@ impl Webserver {
 		let application_id = request.application_id;
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
-		let catalog = self.library.catalog();
-		let entry = catalog
+		let list = self.client_list(client_identity.as_deref(), Read::Now).await;
+		let entry = list
+			.catalog
 			.find(application_id)
 			.ok_or_else(|| Rejection::invalid(format!("Couldn't find application with ID {application_id}.")))?;
 		let mut application = entry.application.clone();
-		let profile = self.profile_for(&application, client_identity.as_deref());
+		let profile = list.console_of(entry);
 		if application.profile != profile {
-			tracing::info!(profile, "Steam runs in the profile that this client's settings name");
+			tracing::info!(console = profile, "Steam runs in this client's console");
 			application.profile = profile;
 		}
 		let mut launch_metadata = request.metadata;
@@ -302,6 +295,11 @@ impl Webserver {
 			tracing::info!("Desktop Mode streams SDR content; the client's HDR request falls back to SDR");
 		}
 
+		// What the client changes to once this runs.
+		let opened = match (&entry.origin, client_identity.clone()) {
+			(Origin::Console { id, .. }, Some(client)) => Some((client, id.clone())),
+			_ => None,
+		};
 		let title = application.title.clone();
 		let failed = |failure| LaunchError::Failed {
 			title: title.clone(),
@@ -348,7 +346,26 @@ impl Webserver {
 			let _ = self.session_manager.stop_session().await;
 			return Err(failed(failure));
 		}
+		if let Some((client, console)) = opened {
+			self.enter_console(&client, console);
+		}
 		Ok(())
+	}
+
+	/// Make `console`, or the account that runs Pyroshine, the one of a client that opened it from
+	/// its list.
+	pub(super) fn enter_console(&self, client: &str, console: Option<String>) {
+		let changed = self.client_manager.change_settings(client, |settings| {
+			let choice = console.as_deref().unwrap_or(HOST_CONSOLE);
+			// The operator may have taken the choice away meanwhile.
+			if settings.console_choices.iter().any(|offered| offered == choice) {
+				settings.console = console;
+			}
+		});
+		if let Err(error) = changed {
+			// It plays all the same; only its list stays that of the console before.
+			tracing::error!(%error, "Cannot save which console a client changed to");
+		}
 	}
 
 	/// The running application a launch of `application_id` replaces, if any.

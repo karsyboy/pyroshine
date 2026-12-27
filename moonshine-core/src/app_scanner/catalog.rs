@@ -30,7 +30,7 @@ use std::path::PathBuf;
 
 use super::identity::{IdentityStore, app_uuid, derived_id, legacy_id, title_key};
 use super::overrides::{ApplicationOverride, ClearField};
-use super::{ArtworkOrigin, Discovered, ScannerKind};
+use super::{ArtworkOrigin, Cover, Discovered, ScannerKind};
 use crate::session::application::ApplicationConfig;
 
 /// Where an entry comes from.
@@ -47,6 +47,9 @@ pub enum Origin {
 		/// The unit (library folder, file, directory) it was found in.
 		unit: String,
 	},
+	/// Opens a console, or without an id the account that runs Pyroshine, and makes it the
+	/// client's. No catalog has these: they are put in the list of a client that has a choice.
+	Console { id: Option<String>, cover: Cover },
 }
 
 /// Whether and why an entry is offered to clients.
@@ -160,6 +163,15 @@ impl CatalogSnapshot {
 	}
 }
 
+/// The ID of the entry that opens a console: always the same one for its `key`, and none that an
+/// entry of `catalog` has.
+pub(crate) fn console_entry_id(key: &str, catalog: &CatalogSnapshot) -> i32 {
+	(0..)
+		.map(|attempt| derived_id(key, attempt))
+		.find(|id| catalog.entries.iter().all(|entry| entry.id != *id))
+		.expect("there is always another ID")
+}
+
 /// One unit's current entries.
 pub(crate) struct UnitInput<'a> {
 	pub key: &'a str,
@@ -191,6 +203,42 @@ pub(crate) fn reconcile(
 	title_icon: TitleIcon<'_>,
 	now_ms: u64,
 ) -> Vec<CatalogEntry> {
+	reconcile_with(
+		manual,
+		sources,
+		overrides,
+		identity,
+		IdentityStore::assign,
+		title_icon,
+		now_ms,
+	)
+}
+
+/// [`reconcile`] for what a console has.
+pub(super) fn reconcile_in_console(
+	manual: &[ApplicationConfig],
+	sources: &[SourceInput<'_>],
+	overrides: &[ApplicationOverride],
+	identity: &mut IdentityStore,
+	title_icon: TitleIcon<'_>,
+	now_ms: u64,
+) -> Vec<CatalogEntry> {
+	let assign = IdentityStore::assign_in_console;
+	reconcile_with(manual, sources, overrides, identity, assign, title_icon, now_ms)
+}
+
+/// Gives the present applications (key and title) their IDs, none of which is a reserved one.
+type AssignIds = fn(&mut IdentityStore, &[(String, String)], &HashSet<i32>, u64) -> HashMap<String, i32>;
+
+fn reconcile_with(
+	manual: &[ApplicationConfig],
+	sources: &[SourceInput<'_>],
+	overrides: &[ApplicationOverride],
+	identity: &mut IdentityStore,
+	assign: AssignIds,
+	title_icon: TitleIcon<'_>,
+	now_ms: u64,
+) -> Vec<CatalogEntry> {
 	let mut entries = manual_entries(manual, title_icon);
 	let reserved: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
 	let mut manual_titles: HashMap<String, String> = HashMap::new();
@@ -202,7 +250,7 @@ pub(crate) fn reconcile(
 
 	let mut discovered = discovered_entries(sources, title_icon);
 	mark_duplicates(&mut discovered, &manual_titles);
-	assign_ids(&mut discovered, identity, &reserved, now_ms);
+	assign_ids(&mut discovered, identity, assign, &reserved, now_ms);
 	// Identity assignment and title shadowing use the original discovery
 	// metadata. Apply sparse overrides only to the canonical entries, after
 	// deduplication and visibility, before generating the displayed titles.
@@ -345,13 +393,19 @@ fn mark_duplicates(discovered: &mut [Candidate<'_>], manual_titles: &HashMap<Str
 }
 
 /// Give offered entries their stable IDs, and hide those the user hid.
-fn assign_ids(discovered: &mut [Candidate<'_>], identity: &mut IdentityStore, reserved: &HashSet<i32>, now_ms: u64) {
+fn assign_ids(
+	discovered: &mut [Candidate<'_>],
+	identity: &mut IdentityStore,
+	assign: AssignIds,
+	reserved: &HashSet<i32>,
+	now_ms: u64,
+) {
 	let present: Vec<(String, String)> = discovered
 		.iter()
 		.filter(|(entry, _)| entry.state.offered())
 		.map(|(entry, _)| (entry.key.clone(), entry.application.title.clone()))
 		.collect();
-	let ids = identity.assign(&present, reserved, now_ms);
+	let ids = assign(identity, &present, reserved, now_ms);
 	for (entry, _) in discovered {
 		match ids.get(&entry.key) {
 			Some(id) => {
@@ -403,7 +457,7 @@ fn distinguish_titles(discovered: &mut [Candidate<'_>], manual_titles: &HashMap<
 		}
 		let origin = |entry: &CatalogEntry| match &entry.origin {
 			Origin::Discovered { kind, native_id, .. } => (*kind, native_id.clone()),
-			Origin::Manual { .. } => unreachable!("only discovered entries"),
+			_ => unreachable!("only discovered entries"),
 		};
 		let kinds: Vec<ScannerKind> = indices.iter().map(|&index| origin(&discovered[index].0).0).collect();
 		for &index in &indices {

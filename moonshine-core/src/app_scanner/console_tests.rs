@@ -1,0 +1,192 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+
+use super::*;
+use crate::app_scanner::steam::tests::{config, install, steam_root};
+
+/// A console beside a home folder, both in a temporary folder.
+struct Place {
+	directory: tempfile::TempDir,
+	folders: ConsoleFolders,
+}
+
+fn place() -> Place {
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path();
+	let folders = ConsoleFolders {
+		id: "alex".into(),
+		host_home: root.join("home"),
+		home: root.join("profiles/alex"),
+		layers: Some(root.join("consoles/alex/layers")),
+		shared: Some(vec![root.join("shared")]),
+		visible: Some(vec![root.join("extra")]),
+	};
+	Place { directory, folders }
+}
+
+impl Place {
+	fn path(&self, path: &str) -> PathBuf {
+		self.directory.path().join(path)
+	}
+
+	/// The scanner of the host's Steam.
+	fn config(&self) -> SteamApplicationScannerConfig {
+		config(&self.folders.host_home.join(STEAM))
+	}
+
+	fn titles(&self) -> Vec<String> {
+		let scan = self.folders.scan(&self.config(), &[]);
+		assert!(scan.failure.is_none(), "{:?}", scan.failure);
+		scan.applications().into_iter().map(|game| game.title).collect()
+	}
+}
+
+#[test]
+fn paths_and_links_lead_to_where_they_lead_in_the_console() {
+	let place = place();
+	let (host, home) = (&place.folders.host_home, &place.folders.home);
+	fs::create_dir_all(home.join(".steam")).unwrap();
+	// As Steam makes them: by the path that the console knows.
+	symlink(host.join(".local/share/Steam"), home.join(".steam/steam")).unwrap();
+	symlink("../.steam/steam/steamapps", home.join(".steam/apps")).unwrap();
+	symlink("/srv/mods", home.join("mods")).unwrap();
+	symlink("circle", home.join("circle")).unwrap();
+	let locate = |path: &str| place.folders.locate(&host.join(path));
+	assert_eq!(locate(""), *home);
+	assert_eq!(locate(".local/share/Steam"), home.join(".local/share/Steam"));
+	assert_eq!(
+		locate(".steam/steam/userdata"),
+		home.join(".local/share/Steam/userdata")
+	);
+	assert_eq!(locate(".steam/apps/x"), home.join(".local/share/Steam/steamapps/x"));
+	assert_eq!(locate("mods/a"), Path::new("/srv/mods/a"));
+	assert_eq!(place.folders.locate(Path::new("/srv/games")), Path::new("/srv/games"));
+	locate("circle");
+}
+
+#[test]
+fn a_console_has_the_games_of_its_home_and_its_layers() {
+	let place = place();
+	let host_steam = place.folders.host_home.join(STEAM);
+	let steam = place.folders.home.join(STEAM);
+	assert!(place.titles().is_empty(), "never started, and that is no failure");
+
+	// The host's games are the host's, though both know the folder by the same path.
+	steam_root(&host_steam, &[&host_steam]);
+	install(&host_steam, 1, "Host's Game");
+	let (shared, extra, hidden) = (place.path("shared"), place.path("extra/games"), place.path("hidden"));
+	for (library, id, title) in [
+		(&shared, 2, "Not Chosen"),
+		(&extra, 3, "Visible"),
+		(&hidden, 4, "Not Visible"),
+	] {
+		fs::create_dir_all(library.join("steamapps")).unwrap();
+		install(library, id, title);
+	}
+	// Manifests that are there before Steam runs for the first time.
+	fs::create_dir_all(steam.join("steamapps")).unwrap();
+	install(&steam, 5, "Own Game");
+	assert_eq!(place.titles(), ["Own Game"]);
+
+	fs::write(
+		steam.join("steamapps/libraryfolders.vdf"),
+		fs::read(host_steam.join("steamapps/libraryfolders.vdf")).unwrap(),
+	)
+	.unwrap();
+	let list = |libraries: &[&Path]| {
+		let scratch = place.path("scratch");
+		steam_root(&scratch, libraries);
+		let from = scratch.join("steamapps/libraryfolders.vdf");
+		fs::rename(from, steam.join("steamapps/libraryfolders.vdf")).unwrap();
+	};
+	list(&[&host_steam, &shared, &extra, &hidden]);
+	let layer = place.path("consoles/alex/layers/shared-1/");
+	fs::create_dir_all(layer.join("steamapps")).unwrap();
+	install(&layer, 6, "Chosen");
+	assert_eq!(place.titles(), ["Own Game", "Visible", "Chosen"]);
+
+	// One that sees the whole disk and has no shared games has what its Steam lists.
+	let whole = ConsoleFolders {
+		layers: None,
+		visible: None,
+		..place.folders.clone()
+	};
+	let scan = whole.scan(&place.config(), &[]);
+	let titles: Vec<_> = scan.applications().into_iter().map(|game| game.title).collect();
+	assert_eq!(titles, ["Own Game", "Not Chosen", "Visible", "Not Visible"]);
+
+	fs::write(
+		steam.join("steamapps/libraryfolders.vdf"),
+		"\"libraryfolders\"\n{\n\t\"0\"",
+	)
+	.unwrap();
+	let failure = place.folders.scan(&place.config(), &[]).failure;
+	assert!(
+		matches!(failure, Some(UnitError::Corrupt(_))),
+		"Steam is writing it: {failure:?}"
+	);
+}
+
+#[test]
+fn a_steam_that_is_not_in_the_usual_place_is_found_where_it_is() {
+	let place = place();
+	let root = |path: &str| place.folders.steam(&config(&place.folders.host_home.join(path)));
+	let flatpak = ".var/app/com.valvesoftware.Steam/.local/share/Steam";
+	assert_eq!(root(flatpak), place.folders.home.join(STEAM), "nothing is there yet");
+	fs::create_dir_all(place.folders.home.join(flatpak)).unwrap();
+	assert_eq!(root(flatpak), place.folders.home.join(flatpak));
+	assert_eq!(root("Games/Steam"), place.folders.home.join(STEAM));
+}
+
+/// The host's Steam may be anywhere; the console's is where Steam installs itself.
+#[test]
+fn a_steam_outside_the_home_folder_is_the_hosts() {
+	let place = place();
+	let elsewhere = place.path("disk/Steam");
+	steam_root(&elsewhere, &[&elsewhere]);
+	install(&elsewhere, 1, "Host's Game");
+	assert_eq!(place.folders.steam(&config(&elsewhere)), place.folders.home.join(STEAM));
+	assert!(place.folders.scan(&config(&elsewhere), &[]).applications().is_empty());
+}
+
+#[test]
+fn a_console_starts_steam_as_the_configuration_does() {
+	let application = |title: &str, command: &[&str], profile: Option<&str>| ApplicationConfig {
+		title: title.into(),
+		command: command.iter().map(|part| part.to_string()).collect(),
+		profile: profile.map(str::to_owned),
+		..Default::default()
+	};
+	let steam = ApplicationConfig {
+		pre_command: vec![vec!["prepare".into()]],
+		..application("My Steam", &["steam", "-gamepadui"], None)
+	};
+	let manual = [
+		application("Browser", &["firefox"], None),
+		application("Family", &["steam"], Some("family")),
+		application("Lantern", &["steam", "steam://rungameid/7001"], None),
+		steam.clone(),
+	];
+	assert_eq!(big_picture(&manual, &[]), steam);
+
+	let mut flatpak = config(Path::new("/x"));
+	flatpak.command = [
+		"flatpak",
+		"run",
+		"com.valvesoftware.Steam",
+		"steam://rungameid/{game_id}",
+	]
+	.map(String::from)
+	.to_vec();
+	let family = SteamApplicationScannerConfig {
+		profile: Some("family".into()),
+		..config(Path::new("/x"))
+	};
+	let scanners = [family, flatpak].map(ApplicationScannerConfig::Steam);
+	assert_eq!(
+		big_picture(&manual[..3], &scanners).command,
+		["flatpak", "run", "com.valvesoftware.Steam", "steam://open/bigpicture"]
+	);
+	let default = crate::config::Config::default().applications.remove(0);
+	assert_eq!(big_picture(&[], &[]), default);
+}

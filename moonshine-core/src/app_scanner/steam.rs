@@ -5,7 +5,7 @@ use steamlocate::{Library, SteamDir};
 
 use super::updates::GameUpdate;
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,7 +96,23 @@ pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 			)));
 		},
 	};
-	let art = ArtLocations::new(&root);
+	scan_libraries(config, &root, &on_disk(library_paths, config))
+}
+
+/// The library folders `paths`, as Steam lists them, outside the sandbox: in a profile, Steam
+/// knows its home folder by the path of the host's.
+fn on_disk(paths: Vec<PathBuf>, config: &SteamApplicationScannerConfig) -> Vec<PathBuf> {
+	let profile = config.profile.as_deref();
+	paths.into_iter().filter_map(|path| path_for(path, profile)).collect()
+}
+
+/// Scan `library_paths` and the non-Steam shortcuts of the Steam at `root`.
+pub(super) fn scan_libraries(
+	config: &SteamApplicationScannerConfig,
+	root: &Path,
+	library_paths: &[PathBuf],
+) -> SourceScan {
+	let art = ArtLocations::new(root);
 
 	let mut units: Vec<Unit> = library_paths
 		.iter()
@@ -144,7 +160,9 @@ pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 			unit
 		})
 		.collect();
-	if let Some(unit) = scan_shortcuts(config, &steam_dir, &art) {
+	if let Ok(steam_dir) = SteamDir::from_dir(root)
+		&& let Some(unit) = scan_shortcuts(config, &steam_dir, &art)
+	{
 		units.push(unit);
 	}
 
@@ -158,17 +176,25 @@ fn discovered(
 	art_id: u32,
 	art: &ArtLocations,
 ) -> Discovered {
-	let application = ApplicationConfig {
+	let application = application(config, title, |argument| argument.replace("{game_id}", &game_id));
+	let (candidates, origin) = art.find(art_id);
+	Discovered::new(game_id, application).with_artwork(candidates, origin)
+}
+
+/// An application that starts as `config` says, with every argument of its command as `argument`
+/// gives it.
+pub(super) fn application(
+	config: &SteamApplicationScannerConfig,
+	title: String,
+	argument: impl Fn(&str) -> String,
+) -> ApplicationConfig {
+	ApplicationConfig {
 		title,
 		mode: crate::session::application::SessionMode::Game,
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),
 		prep_command: config.prep_command.clone(),
-		command: config
-			.command
-			.iter()
-			.map(|cmd| cmd.replace("{game_id}", &game_id))
-			.collect(),
+		command: config.command.iter().map(|part| argument(part)).collect(),
 		output_scale: None,
 		working_directory: None,
 		boxart: None,
@@ -180,9 +206,7 @@ fn discovered(
 		env: config.env.clone(),
 		profile: config.profile.clone(),
 		host_gamepads: false,
-	};
-	let (candidates, origin) = art.find(art_id);
-	Discovered::new(game_id, application).with_artwork(candidates, origin)
+	}
 }
 
 /// What `steam://rungameid/` takes for a non-Steam shortcut.
@@ -229,20 +253,26 @@ pub(crate) fn watch_targets(config: &SteamApplicationScannerConfig) -> Vec<Watch
 	let Some(root) = expand_path_for(&config.library, config.profile.as_deref()) else {
 		return Vec::new();
 	};
+	let library_paths = SteamDir::from_dir(&root)
+		.and_then(|steam_dir| steam_dir.library_paths())
+		.unwrap_or_default();
+	library_targets(&root, &on_disk(library_paths, config))
+}
+
+/// What [`scan_libraries`] reads.
+pub(super) fn library_targets(root: &Path, library_paths: &[PathBuf]) -> Vec<WatchTarget> {
 	let mut targets = vec![WatchTarget::directory(
 		root.join("steamapps"),
 		Filter::Manifests(&["libraryfolders.vdf"], ".acf"),
 	)];
-	if let Ok(paths) = SteamDir::from_dir(&root).and_then(|steam_dir| steam_dir.library_paths()) {
-		for path in paths {
-			let steamapps = path.join("steamapps");
-			if steamapps != root.join("steamapps") {
-				targets.push(WatchTarget::directory(steamapps, Filter::Suffix(".acf")));
-			}
+	for path in library_paths {
+		let steamapps = path.join("steamapps");
+		if steamapps != root.join("steamapps") {
+			targets.push(WatchTarget::directory(steamapps, Filter::Suffix(".acf")));
 		}
 	}
 	let userdata = root.join("userdata");
-	targets.push(WatchTarget::directory(root.clone(), Filter::Names(&["userdata"])));
+	targets.push(WatchTarget::directory(root.to_path_buf(), Filter::Names(&["userdata"])));
 	targets.push(WatchTarget::directory(userdata.clone(), Filter::Names(&[])).with_subdirectories());
 	if let Ok(users) = std::fs::read_dir(userdata) {
 		let mut users: Vec<_> = users.flatten().map(|user| user.path()).collect();
@@ -258,7 +288,7 @@ pub(crate) fn watch_targets(config: &SteamApplicationScannerConfig) -> Vec<Watch
 	// Steam downloads art when the library first shows a game; the periodic
 	// check notices a new per-app directory or custom grid image.
 	targets.push(WatchTarget::probe(root.join("appcache/librarycache")));
-	for grid in ArtLocations::new(&root).grids {
+	for grid in ArtLocations::new(root).grids {
 		targets.push(WatchTarget::probe(grid));
 	}
 	targets
@@ -467,6 +497,21 @@ pub(crate) mod tests {
 		assert_eq!(
 			super::super::launcher_target(&entry.application.command),
 			Some(format!("steam:{game_id}"))
+		);
+	}
+
+	/// A profile's Steam lists its home folder by the path of the host's, whose games are others.
+	#[test]
+	fn a_profiles_libraries_are_the_ones_in_the_profile() {
+		let steam = dirs::home_dir().unwrap().join(".local/share/Steam");
+		let listed = vec![steam.clone(), PathBuf::from("/mnt/games")];
+		let mut config = config(&steam);
+		assert_eq!(on_disk(listed.clone(), &config), listed);
+		config.profile = Some("alex".into());
+		let profile = crate::sandbox::profiles::profile_dir("alex").unwrap();
+		assert_eq!(
+			on_disk(listed, &config),
+			[profile.join(".local/share/Steam"), PathBuf::from("/mnt/games")]
 		);
 	}
 

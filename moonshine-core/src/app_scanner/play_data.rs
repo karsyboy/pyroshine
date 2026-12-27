@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
+use super::console::ConsoleFolders;
 use super::{ApplicationScannerConfig, expand_path_for};
 
 /// Larger files are not what is expected here.
@@ -48,6 +49,8 @@ type Stamp = (PathBuf, Option<(u64, Option<SystemTime>)>);
 #[derive(Default)]
 pub(crate) struct PlayDataReader {
 	scanners: Vec<ApplicationScannerConfig>,
+	/// The console whose Steam is read instead of the host's.
+	console: Option<ConsoleFolders>,
 	last: Mutex<(Vec<Stamp>, Arc<PlayRecords>)>,
 }
 
@@ -55,6 +58,15 @@ impl PlayDataReader {
 	pub(crate) fn new(scanners: &[ApplicationScannerConfig]) -> Self {
 		Self {
 			scanners: scanners.to_vec(),
+			..Default::default()
+		}
+	}
+
+	/// The records of a console: those of its Steam, and of the other launchers here.
+	pub(crate) fn in_console(&self, console: ConsoleFolders) -> Self {
+		Self {
+			scanners: self.scanners.clone(),
+			console: Some(console),
 			last: Default::default(),
 		}
 	}
@@ -62,7 +74,11 @@ impl PlayDataReader {
 	/// The current records. Reads files. One that cannot be read counts as empty:
 	/// clients then show nothing about its games.
 	pub(crate) fn read(&self) -> Arc<PlayRecords> {
-		let sources: Vec<Source> = self.scanners.iter().filter_map(Source::of).collect();
+		let sources: Vec<Source> = self
+			.scanners
+			.iter()
+			.filter_map(|scanner| Source::of(scanner, self.console.as_ref()))
+			.collect();
 		let stamps: Vec<Stamp> = sources.iter().flat_map(Source::files).map(stamp).collect();
 		let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
 		if last.0 != stamps {
@@ -94,10 +110,13 @@ enum Source {
 }
 
 impl Source {
-	fn of(scanner: &ApplicationScannerConfig) -> Option<Self> {
+	fn of(scanner: &ApplicationScannerConfig, console: Option<&ConsoleFolders>) -> Option<Self> {
 		match scanner {
 			ApplicationScannerConfig::Steam(config) => {
-				let root = expand_path_for(&config.library, config.profile.as_deref())?;
+				let root = match console.filter(|_| config.profile.is_none()) {
+					Some(console) => console.steam(config),
+					None => expand_path_for(&config.library, config.profile.as_deref())?,
+				};
 				let config = last_used_account(&root)?;
 				Some(Self::Steam {
 					played: config.join("localconfig.vdf"),

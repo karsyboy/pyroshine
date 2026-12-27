@@ -64,6 +64,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Nobody can tamper with the sound or the microphone** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). With encrypted sound, Nightjar and Pyroshine now notice and drop packets that somebody changed on the way, and microphone packets that somebody recorded and sends again. Nightjar 7.4 and later use it by themselves.
 - **Consoles: a small PC of its own for each person** (Game Mode). A console has its own home folder on this PC, so its own Steam sign-in, saves and settings, with a name and a color. You can create, rename, reset and delete consoles, and the session history says which one a session ran in. The Steam profiles you already use are consoles now and work as before. In `config.toml` an application's or scanner's `profile` is now called `console`; the old name still works. The new [`[consoles]`](CONFIGURATION.md#consoles) settings hold what consoles share. Without a console, nothing changes.
 - **A Consoles page in the web interface.** It shows each console with its devices and the space it uses, and creates, changes, resets and deletes them; before it deletes anything it says what goes and what stays. Under **Clients → Stream settings** you choose a device's console from a list, which consoles it may switch between, and whether it is offered only what runs in its console. **Home** and **Session history** name the console of a session. See [consoles](MANAGEMENT.md#consoles).
+- **Choose who plays from the device's application list** (Game Mode). Allow a device several consoles, for example the TV, and its list in Nightjar or Moonlight begins with an entry for each of them. Starting one opens Steam in that console and makes it the device's, so the list then shows that console's games. A device with a console now lists the Steam games of that console instead of the PC's, and a device limited to its console sees nothing else. Devices without a console keep the list they have. See [consoles](CONSOLES.md#what-a-client-is-offered).
 
 ### Changed
 
@@ -116,6 +117,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Session history shows every session after the clock was corrected.** When the PC's clock went back between sessions, **Show older sessions** left some out and repeated others.
 - **A session that ends is no longer shown as running** in a session history that was open meanwhile, also when the page lost its connection for a while. Until now it stayed so until you refreshed the page.
 - **Changing the release channel during an update check** no longer offers a prerelease to somebody who just chose stable releases, or the other way round.
+- **A Steam scanner with a console lists that console's games.** A scanner with `console` (before: `profile`) listed the games of the PC's own Steam, because the console's Steam names its library folder by the same path.
 
 ### Security
 

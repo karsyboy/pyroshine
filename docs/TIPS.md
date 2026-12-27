@@ -443,6 +443,9 @@ Good to know:
 - Only Steam and its games run in the device's console. An application with a `console` in
   the configuration keeps that one, and the web interface's **Play** page always uses the
   PC's Steam.
+- The device lists the games of its console's Steam, not those of the PC's Steam. A console
+  that does not use the PC's installed games has none at first, so start **Steam** in it
+  first. Everything that is not a Steam game is listed as before.
 - Non-Steam games added to the PC's Steam are not in the console.
 - A running game keeps its account. When a device with another console, or with none,
   continues it, Nightjar says so. Quit the game and start it again to change the account.

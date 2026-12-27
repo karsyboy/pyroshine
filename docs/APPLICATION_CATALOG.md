@@ -26,6 +26,10 @@ launcher metadata ──inotify / periodic fingerprint──► library thread
                                                                    └─ management: GetLibrary, LibraryChanged
 ```
 
+A client with a [console](CONSOLES.md) is offered a list of its own, which the same thread makes
+from the console's files when the client asks. The published snapshot does not change by that.
+See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
+
 ## Units and failures
 
 A scanner reports results per unit (a Steam library
@@ -69,6 +73,10 @@ entries first. A file written by a newer version is used but never rewritten; a
 corrupt one is moved aside. Hiding or showing an application, or restoring those
 choices from a backup, takes effect only once it is saved: with a full disk or a
 newer version's file the request fails and the list stays as it was.
+
+A game in a console has the ID that it has or had in this PC's own catalog. One that was never here
+gets a SHA-256-derived ID, recorded like that of a removed entry, so that it is the same in every
+console and stays when the game is installed here later. Hiding a game hides it in every console.
 
 Steam non-Steam shortcuts come from `userdata/*/config/shortcuts.vdf`. Their
 identity is `steam:<64-bit rungameid>`: the saved 32-bit shortcut app ID shifted
@@ -129,7 +137,7 @@ The native API also tells which Steam games have an update to download first
 (`app_scanner/updates.rs`). It comes from `StateFlags`, `BytesToDownload` and
 `BytesDownloaded` in the manifests, which a scan reads anyway:
 
-- A request reads no manifest, so a library on a sleeping or unmounted disk does not
+- A request reads no manifest (except of a client's [console](CONSOLES.md)), so a library on a sleeping or unmounted disk does not
   delay it. What it tells is as old as the last scan: up to 25 seconds during a download.
 - The updates are published beside the catalog, not in it. A running download therefore
   changes neither the catalog nor its cache on disk.

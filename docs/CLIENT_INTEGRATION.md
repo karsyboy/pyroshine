@@ -250,6 +250,18 @@ client carries
 `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which Nightjar
 shows once the stream runs. No other reply has these elements.
 
+The operator can also let a client choose between consoles. This uses only the application list,
+so it works with every client:
+
+- `/applist` and the native library differ from client to client. They begin with an entry for each
+  console that the client may open, followed by what it can start in its current one. A client that
+  sorts by title shows them among the others.
+- Launching such an entry opens Steam in that console, and the next list has that console's
+  games. Entries and games keep their IDs, so a client's saved settings stay valid.
+- `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
+  an application that is not in it, when another client started it.
+- See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
+
 ## Sound on the PC too
 
 A client that launches or resumes with `localAudioPlayMode=1` (Nightjar's **Keep PC audio

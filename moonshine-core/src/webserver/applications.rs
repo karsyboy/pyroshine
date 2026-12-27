@@ -9,11 +9,14 @@ use hyper::{
 use std::collections::HashMap;
 
 use super::Webserver;
+use super::client_list::Read;
 use super::responses::{bad_request, escape_xml, not_found_because};
+use crate::app_scanner::Origin;
 
 impl Webserver {
-	pub(super) fn app_list(&self) -> Response<Full<Bytes>> {
-		let response = app_list_xml(&self.library.catalog(), self.hdr_supported);
+	pub(super) async fn app_list(&self, client: &str) -> Response<Full<Bytes>> {
+		let list = self.client_list(Some(client), Read::Now).await;
+		let response = app_list_xml(&list.catalog, self.hdr_supported);
 		let mut response = Response::new(Full::new(Bytes::from(response)));
 		response
 			.headers_mut()
@@ -21,7 +24,7 @@ impl Webserver {
 		response
 	}
 
-	pub(super) async fn app_asset(&self, mut params: HashMap<String, String>) -> Response<Full<Bytes>> {
+	pub(super) async fn app_asset(&self, mut params: HashMap<String, String>, client: &str) -> Response<Full<Bytes>> {
 		let application_id = match params.remove("appid") {
 			Some(application_id) => application_id,
 			None => {
@@ -39,7 +42,8 @@ impl Webserver {
 			},
 		};
 
-		let catalog = self.library.catalog();
+		// Clients ask for the art of many entries at once, after they read the list.
+		let catalog = self.client_list(Some(client), Read::Last).await.catalog;
 		let entry = match catalog.find(application_id) {
 			Some(entry) => entry,
 			None => {
@@ -50,7 +54,11 @@ impl Webserver {
 				return not_found_because(message);
 			},
 		};
-		if entry.artwork.is_empty() {
+		let cover = match entry.origin {
+			Origin::Console { cover, .. } => Some(cover),
+			_ => None,
+		};
+		if cover.is_none() && entry.artwork.is_empty() {
 			// 404, as hosts answer for an app without art: Nightjar shows the title
 			// or a cover from elsewhere for it, and retries a 400 as a failed load.
 			let message = format!("No boxart defined for app '{}'.", entry.application.title);
@@ -60,7 +68,11 @@ impl Webserver {
 
 		// Decoding and resizing run on a blocking thread, bounded and cached
 		// (see `app_scanner::artwork`), never on the network runtime.
-		let buffer = match self.library.render_artwork(entry.artwork.clone()).await {
+		let rendered = match cover {
+			Some(cover) => self.library.render_cover(cover).await,
+			None => self.library.render_artwork(entry.artwork.clone()).await,
+		};
+		let buffer = match rendered {
 			Ok(buffer) => buffer,
 			Err(reason) => {
 				let message = format!("No usable boxart for app '{}': {reason}", entry.application.title);
