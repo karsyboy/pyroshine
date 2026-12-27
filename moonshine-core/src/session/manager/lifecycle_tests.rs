@@ -689,6 +689,52 @@ async fn a_session_whose_client_stays_away_ends() {
 	h.assert_released().await;
 }
 
+/// The deadline's task sees only the newest presence. A client that came and went
+/// before it looked was a client that left, too.
+#[tokio::test]
+async fn a_client_that_leaves_at_once_starts_the_wait() {
+	use crate::session::status::{ClientPresence, LifecycleStatus};
+	use std::time::Instant;
+	let patience = Duration::from_millis(200);
+	let h = Harness::new();
+	let (presence, seen) = watch::channel(ClientPresence::default());
+	super::away::spawn_away_deadline(h.core.clone(), seen, patience);
+	let grant = h.active().await;
+	// This runtime has one thread, and nothing here yields to the task.
+	let came_and_went = |generation| {
+		let attached = ClientPresence {
+			generation,
+			attached: true,
+			was_attached: true,
+			..Default::default()
+		};
+		presence.send_replace(attached);
+		let left_at = Instant::now();
+		presence.send_replace(ClientPresence {
+			attached: false,
+			left_at: Some(left_at),
+			..attached
+		});
+		left_at
+	};
+	came_and_went(grant.generation());
+	tokio::time::sleep(patience / 4).await;
+	let left_at = came_and_went(grant.generation());
+
+	let mut status = h.core.subscribe_status();
+	tokio::time::timeout(
+		Duration::from_secs(5),
+		status.wait_for(|status| status.lifecycle == LifecycleStatus::Idle),
+	)
+	.await
+	.expect("the session ends")
+	.unwrap();
+	assert!(left_at.elapsed() >= patience, "the second visit starts the wait again");
+	let stop = status.borrow().last_stop.clone().unwrap();
+	assert_eq!(stop.reason, SessionShutdownReason::ClientStayedAway);
+	h.assert_released().await;
+}
+
 #[tokio::test]
 async fn capture_pacing_follows_each_generations_vrr_request() {
 	let h = Harness::new();

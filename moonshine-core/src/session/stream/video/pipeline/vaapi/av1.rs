@@ -515,6 +515,7 @@ fn leb128(out: &mut Vec<u8>, mut value: u32, bytes: Option<usize>) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::stream::video::encode_caps::RateMode;
 	use pixelforge::ColorDescription;
 
 	fn setup(width: u32, height: u32, bit_depth: u32) -> Setup {
@@ -525,6 +526,7 @@ mod tests {
 			coded_height: height.next_multiple_of(16),
 			fps: 60,
 			bitrate: 20_000_000,
+			rate_mode: RateMode::Constant,
 			max_references: 1,
 			chroma_444: false,
 			bit_depth,

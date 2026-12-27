@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../api/schema.fixture.json";
-import type { ConfigSchema, FieldKind } from "../api/types";
-import { changedFields, equal, getPath, issueField, move, setPath } from "./draft";
+import type { ConfigDocument, ConfigSchema, FieldKind } from "../api/types";
+import { changedFields, draftAfterReload, equal, getPath, issueField, move, setPath } from "./draft";
 import { renderedKinds } from "./kinds";
 
 const schema = fixture.schema as ConfigSchema;
@@ -40,6 +40,46 @@ describe("draft helpers", () => {
     expect(issueField("application[2].command")).toBe("application");
     expect(issueField("stream.video.port")).toBe("stream.video.port");
     expect(issueField(null)).toBeNull();
+  });
+});
+
+describe("reading the file again", () => {
+  const document = (revision: string, values = defaults): ConfigDocument => ({
+    path: "config.toml",
+    revision,
+    writable: true,
+    read_only_reason: null,
+    restart_required: false,
+    values,
+    defaults,
+  });
+  const open = { document: document("a"), draft: setPath(defaults, "name", "Edited") };
+  const elsewhere = document("b", setPath(defaults, "name", "Elsewhere"));
+
+  it("shows the file while nothing is edited", () => {
+    expect(draftAfterReload(schema.fields, null, elsewhere)).toBe(elsewhere.values);
+    expect(draftAfterReload(schema.fields, { document: open.document, draft: defaults }, elsewhere)).toBe(elsewhere.values);
+  });
+
+  it("keeps unsaved edits, also unfinished ones, while the file is the same", () => {
+    expect(draftAfterReload(schema.fields, open, document("a"))).toEqual(open.draft);
+    const blank = setPath(defaults, "application", [{ title: "Game", command: [""] }]);
+    expect(draftAfterReload(schema.fields, { ...open, draft: blank }, document("a"))).toEqual(blank);
+  });
+
+  it("takes new defaults of an updated server around the edits", () => {
+    const updated = document("a", setPath(defaults, "stream.audio.port", 1));
+    expect(draftAfterReload(schema.fields, open, updated)).toEqual(setPath(updated.values, "name", "Edited"));
+  });
+
+  it("leaves a file that changed under the edits to the user", () => {
+    expect(draftAfterReload(schema.fields, open, elsewhere)).toBeNull();
+    expect(draftAfterReload(schema.fields, open, document("b"))).toBeNull();
+  });
+
+  it("recognizes a save whose answer was lost", () => {
+    const saved = document("b", open.draft);
+    expect(draftAfterReload(schema.fields, open, saved)).toBe(saved.values);
   });
 });
 

@@ -214,7 +214,9 @@ impl PyroWaveEncoder {
 		Ok(bytes.saturating_mul(8).saturating_mul(fps as usize))
 	}
 
-	pub(crate) fn import_cache_len(&self) -> usize {
+	/// Images kept because an encode failed without telling whether the GPU
+	/// still reads them. All others are dropped after their encode.
+	pub(crate) fn retained_imports(&self) -> usize {
 		self.retained_on_unknown.len()
 	}
 

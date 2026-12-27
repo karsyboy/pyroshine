@@ -183,7 +183,9 @@ allowed_hosts = ["streambox.lan"]
 
 Startup logs **Web management interface not started** with the reason when
 the listener cannot start (invalid settings, port in use, unreadable
-certificate); streaming still works. The administrator password is not a
+certificate); streaming still works. An address that the PC does not have yet,
+such as a VPN's at boot, is no error: the log says so, and the interface can be
+reached as soon as the address is there. The administrator password is not a
 setting: set it with `pyroshine web setup`.
 
 ## `[history]`
@@ -266,7 +268,7 @@ encrypted or authenticated.
 | `fec_max_percentage` | integer (0–255), `25` | Upper bound for auto FEC. Use a value at least as large as the minimum; the controller raises a smaller maximum to the minimum. |
 | `adaptive_bitrate` | boolean, `false` | Lower the video bitrate while the network to the client cannot carry it, and raise it again afterwards. Needs a client that reports when packets arrive (Nightjar), which then stops doing so itself. A bitrate chosen during the stream ends it for that stream. See [adapting to the network](CLIENT_INTEGRATION.md#adapting-the-bitrate-to-the-network). |
 | `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` and `"graphics"` select graphics at normal (`MEDIUM`) priority. `"compute"` requests the async compute queue at `HIGH` global priority, which needs `CAP_SYS_NICE` on AMD; without it, compute runs at normal priority, and the library falls back to graphics when compute is unavailable. |
-| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Both send at the pace that Nightjar's **PyroWave pace calibration** measured, once you ran it. Use `"bitrate"` if a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
+| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Both send at the pace that Nightjar's **PyroWave pace calibration** measured, once you ran it. If a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames, they slow down to its speed by themselves; `"bitrate"` avoids the few damaged pictures until then. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. Desktop Mode has its own setting, [`desktop.encoder`](#desktop). See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
 | `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
@@ -289,6 +291,8 @@ encoding, capture cadence, bitrate, FEC, or transport behavior.
 Auto FEC clamps its initial `fec_percentage` to the configured minimum/maximum.
 A client may [choose its own error correction](CLIENT_INTEGRATION.md#error-correction-chosen-by-the-client)
 for H.264, HEVC and AV1.
+[Play in the browser](MANAGEMENT.md#play-in-the-browser) follows `fec_mode` too, but the browser reports no losses:
+with `auto` it gets that initial percentage for the whole stream, taken off the bitrate once.
 FEC adds bandwidth overhead; it does not replace a reliable network connection.
 
 `max_packet_size` is a stream size, not an interface MTU. The UDP payload has

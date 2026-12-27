@@ -267,3 +267,77 @@ impl Drop for Current<'_> {
 		unsafe { (self.0.cuda.ctx_pop)(&mut popped) };
 	}
 }
+
+#[cfg(test)]
+impl Cuda {
+	/// A stand-in for tests: every other call succeeds and does nothing.
+	pub(super) fn fake(
+		ctx_push: unsafe extern "C" fn(CUcontext) -> CUresult,
+		mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+	) -> Self {
+		unsafe extern "C" fn init(_: u32) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn count(_: *mut c_int) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn device(_: *mut CUdevice, _: c_int) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn uuid(_: *mut CUuuid, _: CUdevice) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn retain(_: *mut CUcontext, _: CUdevice) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn release(_: CUdevice) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn pop(_: *mut CUcontext) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn import(_: *mut CUexternalMemory, _: *const CUDA_EXTERNAL_MEMORY_HANDLE_DESC) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn mapped(
+			_: *mut CUdeviceptr,
+			_: CUexternalMemory,
+			_: *const CUDA_EXTERNAL_MEMORY_BUFFER_DESC,
+		) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn destroy(_: CUexternalMemory) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn error_name(_: CUresult, _: *mut *const c_char) -> CUresult {
+			CUDA_SUCCESS
+		}
+		Self {
+			_library: libloading::os::unix::Library::this().into(),
+			init,
+			device_get_count: count,
+			device_get: device,
+			device_get_uuid: uuid,
+			primary_ctx_retain: retain,
+			primary_ctx_release: release,
+			ctx_push,
+			ctx_pop: pop,
+			import_external_memory: import,
+			external_memory_get_mapped_buffer: mapped,
+			destroy_external_memory: destroy,
+			mem_free,
+			get_error_name: error_name,
+		}
+	}
+}
+
+#[cfg(test)]
+impl CudaContext {
+	pub(super) fn fake(cuda: &'static Cuda, context: CUcontext) -> Self {
+		Self {
+			cuda,
+			device: 0,
+			context,
+		}
+	}
+}

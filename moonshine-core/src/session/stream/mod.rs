@@ -171,7 +171,10 @@ impl ReadableUdpSocket {
 	pub(crate) fn from_tokio(socket: tokio::net::UdpSocket) -> std::io::Result<Self> {
 		let std_socket = socket.into_std()?;
 		std_socket.set_nonblocking(true)?;
-		let inner = tokio::io::unix::AsyncFd::with_interest(std_socket, tokio::io::Interest::READABLE)?;
+		// SAFETY: `inner` owns the socket for as long as it is registered and is
+		// only ever borrowed immutably, so the descriptor is never closed or replaced.
+		let inner =
+			unsafe { tokio::io::unix::AsyncFd::register_with_interest(std_socket, tokio::io::Interest::READABLE)? };
 		Ok(Self { inner })
 	}
 
@@ -204,7 +207,8 @@ impl ReadableUdpSocket {
 	/// is removed as soon as the rare `WouldBlock` stall clears.
 	pub(crate) async fn async_write_io<R>(&self, mut send: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R> {
 		let dup = self.inner.get_ref().try_clone()?;
-		let writable = tokio::io::unix::AsyncFd::with_interest(dup, tokio::io::Interest::WRITABLE)?;
+		// SAFETY: `writable` owns the duplicate until this function returns.
+		let writable = unsafe { tokio::io::unix::AsyncFd::register_with_interest(dup, tokio::io::Interest::WRITABLE)? };
 		writable.async_io(tokio::io::Interest::WRITABLE, |_| send()).await
 	}
 }

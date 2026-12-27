@@ -404,8 +404,9 @@ where
 			pulse::SampleFormat::U8 => self.inner.read_u8().ok().map(Sample::from_sample),
 			pulse::SampleFormat::S32Le => self.inner.read_i32::<LE>().ok().map(Sample::from_sample),
 			pulse::SampleFormat::S32Be => self.inner.read_i32::<BE>().ok().map(Sample::from_sample),
-			pulse::SampleFormat::S24Le => self.inner.read_i24::<LE>().ok().map(Sample::from_sample),
-			pulse::SampleFormat::S24Be => self.inner.read_i24::<BE>().ok().map(Sample::from_sample),
+			// 24 bits in an i32, whose full scale `from_sample` assumes.
+			pulse::SampleFormat::S24Le => self.inner.read_i24::<LE>().ok().map(|s| (s << 8).to_sample()),
+			pulse::SampleFormat::S24Be => self.inner.read_i24::<BE>().ok().map(|s| (s << 8).to_sample()),
 			_ => unreachable!("unsupported sample format {:?}", self.sample_spec.format),
 		}
 	}
@@ -687,6 +688,36 @@ mod epoch_tests {
 			"only the tail's frames are mixed"
 		);
 		assert!(buffer.drain_and_mix(240, &mut tick, &[1.0, 1.0], true));
+	}
+
+	/// Full scale is the same in every format: packed 24-bit samples are as loud
+	/// as the same samples in 16 and 32 bits.
+	#[test]
+	fn packed_24_bit_samples_keep_their_loudness() {
+		use pulse::SampleFormat::*;
+		let samples = [0x4000_0000i32, i32::MIN];
+		for format in [S16Le, S16Be, S24Le, S24Be, S32Le, S32Be] {
+			let payload: Vec<u8> = samples
+				.iter()
+				.flat_map(|sample| {
+					let bytes = format.bytes_per_sample();
+					match format {
+						S16Be | S24Be | S32Be => sample.to_be_bytes()[..bytes].to_vec(),
+						_ => sample.to_le_bytes()[4 - bytes..].to_vec(),
+					}
+				})
+				.collect();
+			let mut buffer = PlaybackBuffer::<[f32; 2]>::new(
+				spec(format, 48_000),
+				pulse::ChannelMap::stereo(),
+				spec(Float32Le, 48_000),
+			)
+			.unwrap();
+			buffer.write(&payload);
+			let mut output = [0.0; 2];
+			assert!(buffer.drain_and_mix(1, &mut output, &[1.0, 1.0], false));
+			assert_eq!(output, [0.5, -1.0], "{format:?}");
+		}
 	}
 
 	/// Every rate the Pulse server accepts (1 Hz to `PA_RATE_MAX`) can be

@@ -117,7 +117,9 @@ sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;
 the XWayland tests start private
 compositors. The device test creates virtual controllers through
 `/dev/uhid`. To check one by hand in a game or `evtest`, `moonshine-pad-test`
-creates a pad and moves its sticks, buttons and touchpad.
+creates a pad and moves its sticks, buttons and touchpad. See
+[drive a virtual pad without a client](NATIVE_CONTROLLERS.md#drive-a-virtual-pad-without-a-client),
+also for the access it needs.
 
 ## Lifecycle cycles on real hardware
 

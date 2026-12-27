@@ -125,17 +125,20 @@ pub(super) fn write_all(fd: OwnedFd, data: &[u8]) -> Result<(), String> {
 
 /// In the child, between fork and exec: put each fd at its fixed number. The sources are moved
 /// above the targets first, so a source that already sits on a target number is not overwritten.
-pub(super) fn dup_to_fixed(fds: &[(RawFd, RawFd)]) -> std::io::Result<()> {
-	let mut moved = Vec::with_capacity(fds.len());
-	for &(source, target) in fds {
+///
+/// The child of a process with threads must not allocate: another thread may have held the
+/// allocator's lock at the fork. The array's size is therefore part of the type.
+pub(super) fn dup_to_fixed<const N: usize>(fds: &[Option<(RawFd, RawFd)>; N]) -> std::io::Result<()> {
+	let mut moved = [None; N];
+	for (moved, &(source, target)) in moved.iter_mut().zip(fds.iter().flatten()) {
 		// SAFETY: async-signal-safe syscall.
 		let high = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 100) };
 		if high < 0 {
 			return Err(std::io::Error::last_os_error());
 		}
-		moved.push((high, target));
+		*moved = Some((high, target));
 	}
-	for (high, target) in moved {
+	for (high, target) in moved.into_iter().flatten() {
 		// SAFETY: async-signal-safe syscall. dup2 clears close-on-exec on the target.
 		if unsafe { libc::dup2(high, target) } < 0 {
 			return Err(std::io::Error::last_os_error());
@@ -179,4 +182,80 @@ pub(super) async fn read_child_pid(info: OwnedFd) -> Option<i32> {
 pub(in crate::sandbox) fn parse_child_pid(info: &str) -> Option<i32> {
 	let value: serde_json::Value = serde_json::from_str(info.trim()).ok()?;
 	value.get("child-pid")?.as_i64().map(|pid| pid as i32)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::stream::video::measurement_allocator;
+	use std::os::fd::AsRawFd;
+	use std::os::unix::process::CommandExt;
+
+	/// The number of the first target.
+	const FIRST: RawFd = 3;
+
+	/// Start a shell with `dup_to_fixed(fds)` in its forked child, as the launcher starts bwrap, and
+	/// return what it reads from the targets 3 to 8. With `swapped`, the child first moves each
+	/// source onto a target number: source `i` to `3 + i`.
+	fn read_targets<const N: usize>(mut fds: [Option<(RawFd, RawFd)>; N], swapped: bool) -> std::io::Result<String> {
+		let mut command = std::process::Command::new("sh");
+		command.args([
+			"-c",
+			"for fd in 3 4 5 6 7 8; do cat <&$fd; done 2>/dev/null
+			for fd in /proc/$$/fd/*; do [ ${fd##*/} -lt 100 ] || echo \" leaked $fd\"; done",
+		]);
+		// SAFETY: only async-signal-safe calls between fork and exec.
+		unsafe {
+			command.pre_exec(move || {
+				// What this process inherited, as from a CI runner, is not a leak of ours.
+				for fd in 100..1024 {
+					libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+				}
+				if swapped {
+					for (source, _) in fds.iter_mut().flatten() {
+						*source = libc::fcntl(*source, libc::F_DUPFD_CLOEXEC, 200);
+					}
+					for (index, (source, _)) in fds.iter_mut().flatten().enumerate() {
+						*source = libc::dup2(*source, FIRST + index as RawFd);
+					}
+				}
+				measurement_allocator::reset();
+				let result = dup_to_fixed(&fds);
+				if measurement_allocator::counts()[0] != 0 {
+					return Err(std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
+				}
+				result
+			});
+		}
+		let output = command.output()?;
+		assert!(output.status.success(), "{:?}", output.status);
+		Ok(String::from_utf8(output.stdout).unwrap())
+	}
+
+	/// Pipes that hold "a", "b", ...
+	fn sources<const N: usize>() -> [OwnedFd; N] {
+		std::array::from_fn(|index| pipe_with(&[b'a' + index as u8]).unwrap())
+	}
+
+	#[test]
+	fn descriptors_reach_their_numbers_without_an_allocation_in_the_child() {
+		let six = sources::<6>();
+		// Each source sits on another one's target.
+		let rotated =
+			std::array::from_fn::<_, 6, _>(|index| Some((six[index].as_raw_fd(), FIRST + (index as RawFd + 1) % 6)));
+		assert_eq!(read_targets(rotated, true).unwrap(), "fabcde");
+
+		let five = sources::<5>();
+		let mut without_last =
+			std::array::from_fn::<_, 6, _>(|index| five.get(index).map(|fd| (fd.as_raw_fd(), FIRST + index as RawFd)));
+		assert_eq!(read_targets(without_last, false).unwrap(), "abcde");
+
+		let [one] = sources();
+		assert_eq!(read_targets([Some((one.as_raw_fd(), FIRST))], false).unwrap(), "a");
+
+		// A descriptor that cannot be duplicated fails the start with its error.
+		without_last[4] = Some((-1, FIRST + 4));
+		let error = read_targets(without_last, false).unwrap_err();
+		assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+	}
 }

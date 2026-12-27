@@ -15,9 +15,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, Source, StreamColor};
+use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, RateControl, Source, StreamColor};
 
 use super::convert::{ConvertFormat, Target};
+use super::encode_caps::RateMode;
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 /// Which encoder implementations may encode conventional profiles.
@@ -158,7 +159,7 @@ pub(crate) struct NativeFormat {
 	pub width: u32,
 	pub height: u32,
 	pub fps: u32,
-	/// Constant bitrate in bits per second.
+	/// The stream's bitrate in bits per second.
 	pub bitrate: u32,
 	pub color: ColorDescription,
 }
@@ -349,7 +350,17 @@ impl ConventionalEncoder {
 
 	pub(crate) fn set_bitrate(&mut self, requested: u32) -> Result<u32, EncodeError> {
 		match self {
-			Self::Vulkan(encoder) => encoder.set_bitrate(requested).map_err(EncodeError::Vulkan),
+			Self::Vulkan(encoder) => match encoder.config().rate_control {
+				// Pixelforge changes only a constant bitrate by itself.
+				RateControl::Vbr { max, .. } => {
+					let accepted = bounded_bitrate(requested, max)?;
+					encoder
+						.set_rate_control(RateMode::Variable.at(accepted))
+						.map(|()| accepted)
+				},
+				_ => encoder.set_bitrate(requested),
+			}
+			.map_err(EncodeError::Vulkan),
 			Self::Vaapi(encoder) => encoder.set_bitrate(requested),
 			Self::Nvenc(encoder) => encoder.set_bitrate(requested),
 		}
@@ -420,6 +431,10 @@ impl ConventionalEncoder {
 		target: Target,
 		waits: &[pixelforge::TimelinePoint],
 	) -> Result<PacketFuture, EncodeError> {
+		#[cfg(test)]
+		if let Some(failed) = super::replacement_tests::broken_encode() {
+			return failed;
+		}
 		match self {
 			Self::Vulkan(encoder) => encoder.encode_after(target, waits),
 			Self::Vaapi(encoder) => encoder.encode(target),
@@ -464,6 +479,10 @@ impl EncoderInput for ConventionalEncoder {
 	}
 
 	fn encode(&mut self, target: Target) -> Result<PacketFuture, EncodeError> {
+		#[cfg(test)]
+		if let Some(failed) = super::replacement_tests::broken_encode() {
+			return failed;
+		}
 		match self {
 			Self::Vulkan(encoder) => encoder.encode(target),
 			Self::Vaapi(encoder) => encoder.encode(target),

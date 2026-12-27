@@ -169,11 +169,18 @@ impl PlaybackStream {
 
 	/// Use other buffer sizes. `missing` is seeded again for the new target
 	/// (buffered + credit + missing = target), so the next request has the
-	/// right size.
-	pub(super) fn set_buffer_attr(&mut self, mut attr: pulse::stream::BufferAttr) {
+	/// right size. A prebuffering stream waits for what the new prebuffer still
+	/// lacks, like `pa_memblockq_set_prebuf`: the rest of the old one may not fit
+	/// in the new buffer. Returns whether that starts playback.
+	pub(super) fn set_buffer_attr(&mut self, mut attr: pulse::stream::BufferAttr) -> bool {
 		configure_buffer(&mut attr, &self.buffer.sample_spec());
 		self.buffer_attr = attr;
 		self.missing = i64::from(attr.target_length) - self.buffer.len_bytes() as i64 - self.requested;
+		if !self.is_prebuffering() {
+			return false;
+		}
+		self.await_prebuffer();
+		self.state == StreamState::Playing
 	}
 
 	/// Audio the client wrote.
@@ -313,11 +320,15 @@ impl PlaybackStream {
 		if !self.drains.is_empty() {
 			return;
 		}
-		let pre_buffering = u64::from(self.buffer_attr.pre_buffering);
-		if pre_buffering == 0 {
+		if self.buffer_attr.pre_buffering == 0 {
 			return;
 		}
-		let needed = pre_buffering.saturating_sub(self.buffer.len_bytes() as u64);
+		self.await_prebuffer();
+	}
+
+	/// Wait for what the prebuffer lacks; play if it lacks nothing.
+	fn await_prebuffer(&mut self) {
+		let needed = u64::from(self.buffer_attr.pre_buffering).saturating_sub(self.buffer.len_bytes() as u64);
 		self.state = if needed > 0 {
 			StreamState::Prebuffering(needed)
 		} else {
@@ -385,4 +396,131 @@ pub(super) fn configure_buffer(attr: &mut pulse::stream::BufferAttr, spec: &puls
 	attr.minimum_request_length = narrow(minimum_request_length);
 	attr.target_length = narrow(target_length);
 	attr.pre_buffering = narrow(pre_buffering);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 10 ms of 48 kHz S16 stereo.
+	const BLOCK: usize = 1920;
+
+	fn attr(size: usize, pre_buffering: usize) -> pulse::stream::BufferAttr {
+		pulse::stream::BufferAttr {
+			max_length: size as u32,
+			target_length: size as u32,
+			pre_buffering: pre_buffering as u32,
+			minimum_request_length: 960,
+			fragment_size: u32::MAX,
+		}
+	}
+
+	/// A stream as `CreatePlaybackStream` makes it, with its first request granted.
+	fn stream(mut buffer_attr: pulse::stream::BufferAttr) -> PlaybackStream {
+		let spec = pulse::SampleSpec {
+			format: pulse::SampleFormat::S16Le,
+			channels: 2,
+			sample_rate: 48_000,
+		};
+		configure_buffer(&mut buffer_attr, &spec);
+		let mut stream = PlaybackStream {
+			stream_index: 0,
+			state: StreamState::Prebuffering(buffer_attr.pre_buffering.into()),
+			buffer_attr,
+			buffer: DynPlaybackBuffer::new(spec, pulse::ChannelMap::stereo(), spec).unwrap(),
+			volume: vec![1.0; 2],
+			muted: false,
+			missing: i64::from(buffer_attr.target_length),
+			requested: 0,
+			played_bytes: 0,
+			write_offset: 0,
+			read_offset: 0,
+			drains: Vec::new(),
+			underrun: false,
+		};
+		stream.take_request(false);
+		stream
+	}
+
+	fn write(stream: &mut PlaybackStream, bytes: usize) {
+		let payload = 0x4000i16.to_le_bytes().repeat(bytes / 2);
+		let desc = pulse::Descriptor {
+			length: bytes as u32,
+			channel: 0,
+			offset: 0,
+			flags: pulse::DescriptorFlags::empty(),
+		};
+		let mut outgoing = BytesMut::new();
+		stream
+			.write(&mut outgoing, pulse::MAX_VERSION, &desc, &payload)
+			.unwrap();
+	}
+
+	/// Whether one 5 ms tick plays audio.
+	fn audible(stream: &mut PlaybackStream) -> bool {
+		let mut mix = [0.0; 480];
+		stream
+			.tick(&mut BytesMut::new(), pulse::MAX_VERSION, 0, 240, &mut mix, || {})
+			.unwrap();
+		mix.iter().all(|sample| *sample == 0.5)
+	}
+
+	#[test]
+	fn a_buffer_shrunk_to_what_it_holds_plays() {
+		for pre_buffering in [2 * BLOCK, BLOCK, 0] {
+			let mut stream = stream(attr(6 * BLOCK, 6 * BLOCK));
+			write(&mut stream, 2 * BLOCK);
+			assert!(!audible(&mut stream));
+			// The new buffer is full, so no further write could start it.
+			assert!(
+				stream.set_buffer_attr(attr(2 * BLOCK, pre_buffering)),
+				"{pre_buffering}"
+			);
+			assert!(audible(&mut stream), "{pre_buffering}");
+			assert!(!stream.set_buffer_attr(attr(2 * BLOCK, pre_buffering)), "starts once");
+		}
+	}
+
+	#[test]
+	fn a_resized_prebuffer_counts_what_is_buffered() {
+		// Smaller, but still short of the threshold.
+		let mut shrunk = stream(attr(8 * BLOCK, 8 * BLOCK));
+		write(&mut shrunk, BLOCK);
+		assert!(!shrunk.set_buffer_attr(attr(6 * BLOCK, 3 * BLOCK)));
+		assert_eq!(shrunk.state, StreamState::Prebuffering(2 * BLOCK as u64));
+		// The client's credit covers the rest of the new target.
+		assert_eq!(shrunk.requested, 7 * BLOCK as i64);
+		assert_eq!(shrunk.missing, -2 * BLOCK as i64);
+		write(&mut shrunk, 2 * BLOCK);
+		assert!(audible(&mut shrunk));
+
+		// Larger: it waits for the new threshold, not for the rest of the old one.
+		let mut grown = stream(attr(6 * BLOCK, 2 * BLOCK));
+		write(&mut grown, BLOCK);
+		assert!(!grown.set_buffer_attr(attr(8 * BLOCK, 4 * BLOCK)));
+		assert_eq!(grown.missing, 2 * BLOCK as i64);
+		write(&mut grown, BLOCK);
+		assert!(!audible(&mut grown));
+		write(&mut grown, 2 * BLOCK);
+		assert!(audible(&mut grown));
+	}
+
+	#[test]
+	fn a_resize_neither_uncorks_nor_stops_a_stream() {
+		let mut corked = stream(attr(6 * BLOCK, 6 * BLOCK));
+		write(&mut corked, 2 * BLOCK);
+		corked.cork();
+		assert!(!corked.set_buffer_attr(attr(2 * BLOCK, 2 * BLOCK)));
+		assert_eq!(corked.state, StreamState::Corked);
+		corked.uncork();
+		assert!(audible(&mut corked));
+
+		// Playing, triggered or draining: a larger prebuffer applies to the next refill.
+		let mut playing = stream(attr(6 * BLOCK, 6 * BLOCK));
+		write(&mut playing, 2 * BLOCK);
+		playing.drains.push(1);
+		playing.trigger();
+		assert!(!playing.set_buffer_attr(attr(8 * BLOCK, 8 * BLOCK)));
+		assert!(audible(&mut playing));
+	}
 }
