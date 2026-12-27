@@ -43,9 +43,28 @@ const LIST_ATTEMPTS: usize = 3;
 /// is one session at a time, too.
 #[derive(Default)]
 pub(super) struct Turns {
-	files: Mutex<()>,
+	files: Arc<tokio::sync::Mutex<()>>,
 	/// How many wait and must not wait long.
 	waiting: AtomicUsize,
+}
+
+/// Whoever has it may change files of consoles.
+pub(crate) type Turn = tokio::sync::OwnedMutexGuard<()>;
+
+/// Counts one who waits, also if that is given up.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+	fn new(count: &'a AtomicUsize) -> Self {
+		count.fetch_add(1, Ordering::AcqRel);
+		Self(count)
+	}
+}
+
+impl Drop for Waiting<'_> {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::AcqRel);
+	}
 }
 
 impl Turns {
@@ -62,12 +81,10 @@ impl Turns {
 		turns
 	}
 
-	/// Wait for the turn to change the files of a console that is not on. Blocking.
-	pub fn wait(&self) -> MutexGuard<'_, ()> {
-		self.waiting.fetch_add(1, Ordering::AcqRel);
-		let turn = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-		self.waiting.fetch_sub(1, Ordering::AcqRel);
-		turn
+	/// Wait for the turn to change the files of a console that is not on.
+	pub async fn take(&self) -> Turn {
+		let _waiting = Waiting::new(&self.waiting);
+		self.files.clone().lock_owned().await
 	}
 }
 
@@ -164,10 +181,11 @@ impl ConsoleUpkeep {
 			});
 		}
 		let started = std::time::Instant::now();
+		let turn = self.0.consoles.turn().await;
 		let synced = tokio::task::spawn_blocking({
 			let (upkeep, id) = (self.clone(), id.to_string());
 			move || {
-				let _turn = upkeep.0.consoles.turns.wait();
+				let _turn = turn;
 				let synced = upkeep.sync(&id, &settings.shared_games)?;
 				if let Some(folders) = upkeep.folders(&id).filter(|_| !synced.layers.is_empty()) {
 					folders.begin()?;
@@ -393,7 +411,7 @@ impl ConsoleUpkeep {
 			let (console, was_used) = (id.clone(), used.contains(&id));
 			let finished = tokio::task::spawn_blocking(move || {
 				let turns = &upkeep.0.consoles.turns;
-				let _turn = turns.files.try_lock().ok()?;
+				let _turn = turns.files.clone().try_lock_owned().ok()?;
 				// Only now: a launch that began before waits for its turn, or had it.
 				let busy = || {
 					turns.waiting.load(Ordering::Acquire) > 0 || !sessions.is_idle() || shutdown.is_shutdown_triggered()

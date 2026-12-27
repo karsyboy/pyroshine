@@ -12,6 +12,7 @@ use super::icons::IconIndex;
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, expand_path_for, launcher_target};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 fn default_true() -> bool {
 	true
@@ -312,7 +313,7 @@ struct DesktopEntry {
 
 impl DesktopEntry {
 	fn load(path: &Path) -> std::io::Result<Option<Self>> {
-		let contents = fs::read_to_string(path)?;
+		let contents = read_text(path, LAUNCHER_FILE)?;
 		let mut entry = DesktopEntry::default();
 		let mut in_desktop_entry = false;
 		let mut found_desktop_entry = false;

@@ -2,14 +2,18 @@
 //! are only ever read.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt::Write;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use steamlocate::{Library, SteamDir};
+use steamlocate::SteamDir;
 
 use super::ConsolesConfig;
+use super::steam_files::{LONGEST_MANIFEST, MOST_APPS, Manifest, app_of};
 use crate::app_scanner::steam::is_tool;
+use crate::untrusted::{Folder, read_file};
 
 /// Where Steam may live in a home folder, the usual place first.
 const STEAM_FOLDERS: [&str; 6] = [
@@ -22,8 +26,12 @@ const STEAM_FOLDERS: [&str; 6] = [
 	"snap/steam/common/.local/share/Steam",
 ];
 
+/// What Proton versions and Steam's runtimes have in their folder.
+const TOOL_MANIFEST: &str = "toolmanifest.vdf";
+/// The longest of [`TOOL_FILES`] that is read, in bytes.
+const LONGEST_TOOL_FILE: u64 = 1 << 20;
 /// Of the custom Proton versions in Steam's folder, what tells one version from another.
-pub(super) const TOOL_FILES: [&str; 3] = ["version", "compatibilitytool.vdf", "toolmanifest.vdf"];
+pub(super) const TOOL_FILES: [&str; 3] = ["version", "compatibilitytool.vdf", TOOL_MANIFEST];
 /// Custom Proton versions, beside `steamapps` in Steam's own folder.
 pub(super) const TOOLS: &str = "compatibilitytools.d";
 
@@ -100,24 +108,39 @@ pub(super) fn has_tools(steam: &Path) -> bool {
 	std::fs::read_dir(steam.join(TOOLS)).is_ok_and(|entries| entries.flatten().any(|entry| entry.path().is_dir()))
 }
 
-/// The custom Proton versions in Steam's folder `steam`, by the names of their folders, with
-/// what tells one version from another.
-pub(super) fn tools(steam: &Path) -> BTreeMap<String, String> {
+/// The custom Proton versions in this PC's Steam folder `steam`, by the names of their folders,
+/// with what tells one version from another.
+fn tools(steam: &Path) -> BTreeMap<String, String> {
 	std::fs::read_dir(steam.join(TOOLS))
 		.into_iter()
 		.flatten()
 		.flatten()
 		.filter(|entry| entry.path().is_dir())
 		.filter_map(|entry| {
-			let mut files = String::new();
-			for name in TOOL_FILES {
-				if let Ok(content) = std::fs::read(entry.path().join(name)) {
-					let _ = write!(files, "{name} {};", hex::encode(Sha256::digest(content)));
-				}
-			}
-			Some((entry.file_name().into_string().ok()?, digest(&files)))
+			let version = version_of_tool(|name| read_file(&entry.path().join(name), LONGEST_TOOL_FILE).ok());
+			Some((entry.file_name().into_string().ok()?, version))
 		})
 		.collect()
+}
+
+/// What tells the version of a custom Proton version, with a function that reads its files.
+fn version_of_tool(read: impl Fn(&str) -> Option<Vec<u8>>) -> String {
+	let mut files = String::new();
+	for name in TOOL_FILES {
+		if let Some(content) = read(name) {
+			let _ = write!(files, "{name} {};", hex::encode(Sha256::digest(content)));
+		}
+	}
+	digest(&files)
+}
+
+/// The version of the tool `name` that a person has in a console's `tools`. `None` when there is
+/// none, or only some files of one.
+pub(super) fn own_tool(tools: &Folder, name: &str) -> Option<String> {
+	let folder = tools.folder(OsStr::new(name)).ok()??;
+	let read = |name: &str| folder.read(OsStr::new(name), LONGEST_TOOL_FILE).ok()?;
+	let complete = TOOL_FILES[1..].iter().all(|name| read(name).is_some());
+	complete.then(|| version_of_tool(read))
 }
 
 /// 16 hex digits that stand for `text`, in every version of Pyroshine.
@@ -174,43 +197,90 @@ pub(super) fn steam_folder(home: &Path, host_home: Option<&Path>) -> &'static Pa
 	)
 }
 
-/// What is installed in the library at `library`. `None` when it cannot be read.
+/// What is installed in the library of this PC at `library`. `None` when it cannot be read.
 pub(super) fn apps(library: &Path) -> Option<Apps> {
-	let found = Library::from_dir(library).ok()?;
-	let read = |id: u32| {
-		let app = found.app(id)?.ok()?;
-		let folder = PathBuf::from(&app.install_dir);
-		let inside = folder.components().all(|part| matches!(part, Component::Normal(_)));
-		if folder.as_os_str().is_empty() || !inside {
-			tracing::warn!(app = id, folder = %folder.display(), "Ignoring a Steam app with an unusable folder");
-			return None;
-		}
-		let title = app.name.clone().unwrap_or_else(|| id.to_string());
-		let flags = app.state_flags.map_or(0, |flags| flags.0);
-		let mut depots = String::new();
-		for (depot, installed) in &app.installed_depots {
-			let _ = write!(depots, "{depot}:{};", installed.manifest);
-		}
-		Some(App {
-			tool: is_tool(&title)
-				|| found
-					.path()
-					.join("steamapps/common")
-					.join(&folder)
-					.join("toolmanifest.vdf")
-					.is_file(),
-			title,
-			folder,
-			version: Version {
-				build: app.build_id.unwrap_or_default(),
-				depots: digest(&depots),
-			},
-			size: app.size_on_disk,
-			ready: is_ready(flags),
-			updating: flags & (UPDATE_RUNNING | UPDATE_STARTED) != 0,
-		})
+	let steamapps = library.join("steamapps");
+	let read = |name: &OsStr| read_file(&steamapps.join(name), LONGEST_MANIFEST);
+	let is_tool = |folder: &Path| steamapps.join("common").join(folder).join(TOOL_MANIFEST).is_file();
+	apps_in(&Folder::open(&steamapps).ok()?, &read, &is_tool)
+}
+
+/// What is installed in a library of a console, whose `steamapps` folder this is.
+pub(super) fn own_apps(steamapps: &Folder) -> Option<Apps> {
+	let read = |name: &OsStr| Ok(steamapps.read(name, LONGEST_MANIFEST)?.unwrap_or_default());
+	let is_tool = |folder: &Path| {
+		let folder = steamapps.walk(&Path::new("common").join(folder)).ok().flatten();
+		let found = folder.and_then(|folder| folder.find(OsStr::new(TOOL_MANIFEST)).ok()?);
+		found.is_some_and(|found| found.is_file())
 	};
-	Some(found.app_ids().iter().map(|&id| (id, read(id))).collect())
+	let mut apps = apps_in(steamapps, &read, &is_tool)?;
+	for app in apps.values_mut() {
+		// As Steam writes it. More would lead to places that are not the game's.
+		app.take_if(|app| app.folder.components().count() != 1);
+	}
+	Some(apps)
+}
+
+fn apps_in(
+	steamapps: &Folder,
+	read: &dyn Fn(&OsStr) -> io::Result<Vec<u8>>,
+	has_tool_manifest: &dyn Fn(&Path) -> bool,
+) -> Option<Apps> {
+	let mut apps = Apps::new();
+	let mut unreadable = Vec::new();
+	for name in steamapps.names().ok()? {
+		let name = name.ok()?;
+		let id = name.to_str().and_then(app_of);
+		let Some(id) = id else {
+			continue;
+		};
+		if apps.len() == MOST_APPS {
+			tracing::warn!("Ignoring the rest of a Steam library with more than {MOST_APPS} apps");
+			break;
+		}
+		let manifest = match read(&name) {
+			Ok(content) => String::from_utf8(content).ok().and_then(|text| Manifest::read(&text)),
+			Err(error) => {
+				unreadable.push((id, error));
+				None
+			},
+		};
+		apps.insert(id, manifest.and_then(|manifest| app(id, manifest, has_tool_manifest)));
+	}
+	if let Some((id, error)) = unreadable.first() {
+		tracing::warn!(
+			app = id,
+			count = unreadable.len(),
+			"Cannot read manifests of Steam apps: {error}"
+		);
+	}
+	Some(apps)
+}
+
+fn app(id: u32, manifest: Manifest, has_tool_manifest: &dyn Fn(&Path) -> bool) -> Option<App> {
+	let folder = PathBuf::from(&manifest.folder);
+	let inside = folder.components().all(|part| matches!(part, Component::Normal(_)));
+	if folder.as_os_str().is_empty() || !inside {
+		tracing::debug!(app = id, folder = %folder.display(), "Ignoring a Steam app with an unusable folder");
+		return None;
+	}
+	let title = manifest.name.unwrap_or_else(|| id.to_string());
+	let mut depots = String::new();
+	for (depot, version) in manifest.depots {
+		let _ = write!(depots, "{depot}:{version};");
+	}
+	Some(App {
+		tool: is_tool(&title) || has_tool_manifest(&folder),
+		title,
+		folder,
+		version: Version {
+			build: manifest.build,
+			depots: digest(&depots),
+		},
+		size: manifest.size,
+		ready: is_ready(manifest.flags),
+		updating: manifest.flags & (UPDATE_RUNNING | UPDATE_STARTED) != 0,
+	})
 }
 
 const UPDATE_RUNNING: u64 = 1 << 8;
@@ -294,6 +364,10 @@ mod tests {
 		assert!(apps[&11].as_ref().unwrap().tool);
 		assert!(apps[&12].is_none(), "its folder would be outside");
 		assert!(apps[&13].is_none(), "half written");
+		// The console's own ones are read the same way.
+		let own = own_apps(&Folder::open(&library.steamapps()).unwrap()).unwrap();
+		assert_eq!(own[&10].as_ref().unwrap().version, game.version);
+		assert!(own[&11].as_ref().unwrap().tool && own[&12].is_none() && own[&13].is_none());
 	}
 
 	#[test]

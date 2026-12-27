@@ -168,7 +168,16 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 	}
 }
 
+/// SQLite would wait for the other end of a pipe, which a game in a console may have put there.
+pub(super) fn refuse_special(database: &Path) -> rusqlite::Result<()> {
+	if database.exists() && crate::untrusted::open_regular(database).is_err() {
+		return Err(rusqlite::Error::InvalidPath(database.to_path_buf()));
+	}
+	Ok(())
+}
+
 fn read_games(db_path: &Path) -> rusqlite::Result<Vec<(i64, String, String)>> {
+	refuse_special(db_path)?;
 	// Read-only: never take a write lock or create files beside Lutris's database.
 	let conn = Connection::open_with_flags(
 		db_path,
@@ -252,6 +261,15 @@ impl ArtLocations {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_pipe_is_no_database() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("pga.db");
+		let mode = rustix::fs::Mode::from_raw_mode(0o600);
+		rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+		assert!(matches!(read_games(&path), Err(rusqlite::Error::InvalidPath(_))));
+	}
 
 	fn database(path: &Path, games: &[(i64, &str, &str, bool)]) {
 		let conn = Connection::open(path).unwrap();

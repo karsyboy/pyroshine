@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeroicApplicationScannerConfig {
@@ -364,7 +365,7 @@ pub(crate) fn watch_targets(config: &HeroicApplicationScannerConfig) -> Vec<Watc
 }
 
 fn read_library(path: &Path) -> Result<Vec<HeroicGame>, UnitError> {
-	let contents = std::fs::read_to_string(path).map_err(|e| {
+	let contents = read_text(path, LAUNCHER_FILE).map_err(|e| {
 		tracing::warn!("Failed to read Heroic library {:?}: {e}", path);
 		UnitError::io(path.display(), &e)
 	})?;
@@ -384,7 +385,7 @@ fn read_library(path: &Path) -> Result<Vec<HeroicGame>, UnitError> {
 /// but cannot be read or parsed is an error: treating it as empty would
 /// uninstall every game of that store from the catalog.
 fn read_installed(path: &Path) -> Result<HashMap<String, bool>, UnitError> {
-	let contents = match std::fs::read_to_string(path) {
+	let contents = match read_text(path, LAUNCHER_FILE) {
 		Ok(contents) => contents,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			tracing::debug!("Heroic installed games manifest {:?} not found, skipping.", path);

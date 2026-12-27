@@ -7,9 +7,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::ConsoleError;
+use crate::untrusted::Folder;
 
 const REMOVED: &str = ".pyroshine-removed-";
 /// Where Steam usually lives in a home folder, and its first library.
@@ -55,9 +56,9 @@ impl Removed {
 	/// Delete them. Blocking, and slow for a home with many files.
 	pub(crate) fn delete(self) {
 		for path in self.paths {
-			if let Err(error) = remove_tree(&path)
-				&& error.kind() != std::io::ErrorKind::NotFound
-			{
+			let name = path.file_name().unwrap_or_default();
+			let removed = Folder::open(crate::durable::directory(&path)).and_then(|folder| folder.remove_all(name));
+			if let Err(error) = removed {
 				tracing::warn!(path = %path.display(), %error, "Cannot delete a console's old files; trying again at the next start");
 			}
 		}
@@ -79,98 +80,32 @@ impl Removed {
 	}
 }
 
-/// Delete `path` and everything in it, following no links.
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-	if !std::fs::symlink_metadata(path)?.is_dir() {
-		return std::fs::remove_file(path);
-	}
-	match std::fs::remove_dir_all(path) {
-		Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-			// Some runtimes and layered folders leave folders that nobody may write to.
-			make_folders_writable(path);
-			std::fs::remove_dir_all(path)
-		},
-		result => result,
-	}
-}
-
-fn make_folders_writable(path: &Path) {
-	use std::os::unix::fs::PermissionsExt;
-	// Contents come after their folder, so that it can be read by then.
-	for entry in walkdir::WalkDir::new(path).into_iter().filter_map(Result::ok) {
-		if entry.file_type().is_dir()
-			&& let Ok(metadata) = entry.metadata()
-		{
-			let mut permissions = metadata.permissions();
-			permissions.set_mode(permissions.mode() | 0o700);
-			let _ = std::fs::set_permissions(entry.path(), permissions);
-		}
-	}
-}
-
-/// Whether `relative` leads from `base` to a folder without passing a link.
-fn is_real_folder(base: &Path, relative: &Path) -> bool {
-	let mut path = base.to_path_buf();
-	relative.components().all(|part| {
-		path.push(part);
-		matches!(part, Component::Normal(_)) && std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir())
-	})
-}
-
-/// The installed games in a console's `home`, and the console's changes to shared ones, relative
-/// to it: what stays when the home is emptied. `host_home` is the path that the home has in the
-/// console, which its Steam knows its libraries by.
-pub(super) fn games(home: &Path, host_home: Option<&Path>) -> BTreeSet<PathBuf> {
-	let steam = super::libraries::steam_folder(home, host_home);
-	let mut libraries = BTreeSet::from([steam.to_path_buf()]);
-	if let Some(host_home) = host_home
-		&& let Ok(paths) = steamlocate::SteamDir::from_dir(&home.join(steam)).and_then(|steam| steam.library_paths())
-	{
-		let inside = paths.iter().filter_map(|path| path.strip_prefix(host_home).ok());
-		libraries.extend(inside.map(Path::to_path_buf));
-	}
-	let mut games = BTreeSet::new();
-	for library in libraries {
-		let steamapps = library.join("steamapps");
-		if !is_real_folder(home, &steamapps) {
-			continue;
-		}
-		for entry in std::fs::read_dir(home.join(&steamapps)).into_iter().flatten().flatten() {
-			let name = entry.file_name();
-			let text = name.to_string_lossy();
-			if text == "common" || text.starts_with("appmanifest_") && text.ends_with(".acf") {
-				games.insert(steamapps.join(name));
-			}
-		}
-	}
-	// The Proton versions that Steam did not install.
-	let tools = steam.join(super::libraries::TOOLS);
-	if is_real_folder(home, &tools) {
-		games.insert(tools);
-	}
-	games
-}
-
-/// Empty `home`, but for `keep`, the paths in it that stay.
-pub(super) fn empty_home(home: &Path, keep: &BTreeSet<PathBuf>, removed: &mut Removed) -> Result<(), ConsoleError> {
-	refuse_link(home)?;
-	if !removed.set_aside(home)? {
+/// Empty the folder at `path`, a home or the layers of a console, but for `keep`, the paths in it
+/// that stay.
+pub(super) fn empty(path: &Path, keep: &BTreeSet<PathBuf>, removed: &mut Removed) -> Result<(), ConsoleError> {
+	refuse_link(path)?;
+	if !removed.set_aside(path)? {
 		return Ok(());
 	}
-	let old = removed.paths.last().expect("the home was set aside").clone();
+	let old = removed.paths.last().expect("the folder was set aside").clone();
 	let failed = |action, path: &Path, source| ConsoleError::Files {
 		action,
 		path: path.to_path_buf(),
 		source,
 	};
-	std::fs::create_dir(home)
-		.and_then(|()| std::fs::set_permissions(home, std::fs::metadata(&old)?.permissions()))
-		.map_err(|error| failed("create", home, error))?;
-	for path in keep {
-		let target = home.join(path);
-		std::fs::create_dir_all(target.parent().unwrap_or(home))
-			.and_then(|()| std::fs::rename(old.join(path), &target))
-			.map_err(|error| failed("keep", &target, error))?;
+	std::fs::create_dir(path)
+		.and_then(|()| std::fs::set_permissions(path, std::fs::metadata(&old)?.permissions()))
+		.map_err(|error| failed("create", path, error))?;
+	for kept in keep {
+		let keep = || {
+			// Neither way through a link.
+			let Some((from, name)) = Folder::open(&old)?.parent_of(kept)? else {
+				return Ok(());
+			};
+			let to = Folder::open(path)?.make(kept.parent().unwrap_or(Path::new("")))?;
+			from.move_to(name, &to)
+		};
+		keep().map_err(|error| failed("keep", &path.join(kept), error))?;
 	}
 	Ok(())
 }
@@ -189,6 +124,7 @@ pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled
 	let mut bytes = 0;
 	for path in paths {
 		let entries = walkdir::WalkDir::new(path)
+			.follow_root_links(false)
 			.into_iter()
 			.filter_entry(|entry| !except.contains(entry.path()));
 		for (index, entry) in entries.filter_map(Result::ok).enumerate() {
@@ -217,72 +153,33 @@ mod tests {
 	}
 
 	#[test]
-	fn emptying_a_home_keeps_the_games_of_every_library_in_it() {
+	fn emptying_a_folder_keeps_what_it_is_told_and_follows_no_link() {
 		let folder = tempfile::tempdir().unwrap();
-		let home = folder.path().join("alex");
-		let steam = home.join(STEAM);
-		let kept = [
-			steam.join("steamapps/common/Meadow Racer/game"),
-			steam.join("steamapps/appmanifest_10.acf"),
-			steam.join("compatibilitytools.d/proton/version"),
-			home.join("More/steamapps/common/Star Kitchen/game"),
-		];
-		let gone = [
-			steam.join("steamapps/compatdata/10/save"),
-			steam.join("userdata/1/config"),
-			home.join(".config/settings"),
-			home.join("Elsewhere/steamapps/common/Unlisted/game"),
-		];
-		kept.iter().chain(&gone).for_each(|path| write(path));
-		std::fs::write(
-			steam.join("steamapps/libraryfolders.vdf"),
-			r#""libraryfolders" {
-				"0" { "path" "/home/admin/.local/share/Steam" "apps" { } }
-				"1" { "path" "/home/admin/More" "apps" { } }
-				"2" { "path" "/mnt/games" "apps" { } }
-			}"#,
-		)
-		.unwrap();
+		let (home, outside) = (folder.path().join("alex"), folder.path().join("outside"));
+		for path in ["alex/games/a/file", "alex/games/b/file", "alex/save", "outside/file"] {
+			write(&folder.path().join(path));
+		}
+		std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
 		std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-		let games = games(&home, Some(Path::new("/home/admin")));
-		assert_eq!(games.len(), 4, "{games:?}");
+		let keep = ["games/a", "link/file", "games/none/file"].map(PathBuf::from).into();
 		let mut removed = Removed::default();
-		empty_home(&home, &games, &mut removed).unwrap();
-		assert!(kept.iter().all(|path| path.exists()));
-		assert!(gone.iter().all(|path| !path.exists()));
+		empty(&home, &keep, &mut removed).unwrap();
+		assert!(home.join("games/a/file").exists());
+		assert!(!home.join("games/b").exists() && !home.join("save").exists());
 		assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
 
 		// The rest is beside it until it is deleted, also by a later run.
 		assert_eq!(Removed::left_in(folder.path()).paths, removed.paths);
 		Removed::left_in(folder.path()).delete();
-		let left: Vec<_> = std::fs::read_dir(folder.path()).unwrap().flatten().collect();
-		assert_eq!(left.len(), 1, "{left:?}");
-	}
-
-	#[test]
-	fn what_a_link_leads_to_stays() {
-		let folder = tempfile::tempdir().unwrap();
-		let outside = folder.path().join("outside");
-		write(&outside.join("steamapps/common/game"));
-		let home = folder.path().join("alex");
-		std::fs::create_dir_all(home.join(".local/share")).unwrap();
-		std::os::unix::fs::symlink(&outside, home.join(STEAM)).unwrap();
-
-		let games = games(&home, None);
-		assert!(games.is_empty(), "{games:?}");
-		let mut removed = Removed::default();
-		empty_home(&home, &games, &mut removed).unwrap();
-		removed.delete();
-		assert!(!home.join(STEAM).exists());
-		assert!(outside.join("steamapps/common/game").exists());
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+		assert!(outside.join("file").exists());
 
 		// A home that is a link itself is left to its owner.
 		let link = folder.path().join("sam");
 		std::os::unix::fs::symlink(&outside, &link).unwrap();
-		let refused = empty_home(&link, &BTreeSet::new(), &mut Removed::default());
+		let refused = empty(&link, &BTreeSet::new(), &mut Removed::default());
 		assert!(matches!(refused, Err(ConsoleError::Linked(_))));
-		assert!(outside.join("steamapps/common/game").exists());
+		assert!(outside.join("file").exists());
 	}
 
 	#[test]

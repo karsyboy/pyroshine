@@ -12,21 +12,26 @@
 //! | A folder | What the application sees is both, one over the other |
 //! | A folder with the attribute [`OPAQUE`] | The shared folder at its place does not show through |
 //!
-//! None of this may run while the layer is mounted. It never follows a link, and never writes to
-//! the shared folder.
+//! None of this may run while the layer is mounted. It goes through both folders name by name
+//! ([`Folder`]), so it never follows a link, and never writes to the shared one. Each function
+//! takes the two `common` folders, with the console's one opened from its home or layers, and the
+//! path of a game's folder in them.
 
 use std::collections::BTreeMap;
-use std::fs::Metadata;
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use rustix::fs::XattrFlags;
-use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+
+use crate::untrusted::{DEEPEST, Folder, Found};
 
 const OPAQUE: &str = "user.overlay.opaque";
 const COPIED: &str = "user.overlay.origin";
+
+/// How much of two files is compared at a time.
+const CHUNK: usize = 1 << 20;
 
 /// What tells whether a shared file is still the one that it was: its size, and when it was last
 /// written, in seconds and nanoseconds.
@@ -47,145 +52,113 @@ pub(super) struct Original {
 const LONGEST_READ: u64 = 64 << 20;
 
 impl Original {
-	/// Whether the file at `path` is still this one.
-	fn is_at(&self, path: &Path, file: &Metadata) -> bool {
+	/// Whether the file `name` in `folder` is still this one.
+	fn is_in(&self, folder: &Folder, name: &OsStr, file: &Found) -> bool {
 		if self.file == stamp_of(file) {
 			return true;
 		}
 		// One that cannot be read says nothing against what the player has.
 		!self.content.is_empty()
-			&& self.file.0 == file.len()
-			&& content_of(path).map_or(true, |content| content == self.content)
+			&& self.file.0 == file.size()
+			&& content_of(folder, name).map_or(true, |content| content == self.content)
 	}
 
-	/// Read the content of the file at `path`, if it is still this one.
-	pub fn read(&mut self, path: &Path) {
-		if !self.content.is_empty() || self.file.0 > LONGEST_READ || stamp(path) != Some(self.file) {
+	/// Read the content of the file at `path` below `folder`, if it is still this one.
+	pub fn read(&mut self, folder: &Folder, path: &Path) {
+		if !self.content.is_empty() || self.file.0 > LONGEST_READ || stamp(folder, path) != Some(self.file) {
 			return;
 		}
-		if let Ok(content) = content_of(path)
+		let Ok(Some((parent, name))) = folder.parent_of(path) else {
+			return;
+		};
+		if let Ok(content) = content_of(&parent, name)
 			// Changed meanwhile, it is another one.
-			&& stamp(path) == Some(self.file)
+			&& stamp(folder, path) == Some(self.file)
 		{
 			self.content = content;
 		}
 	}
 }
 
-fn content_of(path: &Path) -> io::Result<String> {
-	Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
+fn content_of(folder: &Folder, name: &OsStr) -> io::Result<String> {
+	let content = folder.read(name, LONGEST_READ)?.ok_or(io::ErrorKind::NotFound)?;
+	Ok(hex::encode(Sha256::digest(content)))
 }
 
-/// How much of two files is compared at a time.
-const CHUNK: usize = 1 << 20;
+fn named(name: &OsStr) -> impl Fn(io::Error) -> io::Error + '_ {
+	move |error| io::Error::new(error.kind(), format!("{}: {error}", Path::new(name).display()))
+}
 
-fn has_attribute(path: &Path, name: &str) -> io::Result<bool> {
-	// Without a buffer, the kernel says how long the value is.
-	let mut none: [u8; 0] = [];
-	match rustix::fs::lgetxattr(path, name, &mut none) {
-		Ok(_) | Err(Errno::RANGE) => Ok(true),
-		// None there, none possible on a link, or none on this file system.
-		Err(Errno::NODATA | Errno::PERM | Errno::OPNOTSUPP) => Ok(false),
-		Err(error) => Err(error.into()),
+/// How long the files in the game's folder are together, in bytes.
+pub(super) fn size(own: &Folder, game: &Path) -> io::Result<u64> {
+	fn size_in(folder: &Folder, depth: usize) -> io::Result<u64> {
+		let mut size = 0;
+		for name in folder.names()? {
+			let name = name?;
+			match folder.find(&name)? {
+				Some(found) if found.is_file() => size = u64::saturating_add(size, found.size()),
+				Some(found) if found.is_folder() && depth > 0 => {
+					if let Some(folder) = folder.folder(&name)? {
+						size = size.saturating_add(size_in(&folder, depth - 1)?);
+					}
+				},
+				_ => {},
+			}
+		}
+		Ok(size)
 	}
+	own.walk(game)?.map_or(Ok(0), |folder| size_in(&folder, DEEPEST))
 }
 
-fn set_opaque(folder: &Path) -> io::Result<()> {
-	Ok(rustix::fs::lsetxattr(folder, OPAQUE, b"y", XattrFlags::empty())?)
+/// Hide the shared folder at the place of the game's own, which is complete without it.
+pub(super) fn keep_apart(own: &Folder, game: &Path) -> io::Result<()> {
+	own.walk(game)?
+		.map_or(Ok(()), |folder| folder.set_attribute(OPAQUE, b"y"))
 }
 
-fn clear_opaque(folder: &Path) -> io::Result<()> {
-	match rustix::fs::lremovexattr(folder, OPAQUE) {
-		Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
-		Err(error) => Err(error.into()),
-	}
+fn stamp_of(file: &Found) -> Stamp {
+	let (seconds, nanoseconds) = file.written();
+	(file.size(), seconds, nanoseconds)
 }
 
-fn is_whiteout(metadata: &Metadata) -> bool {
-	metadata.file_type().is_char_device() && metadata.rdev() == 0
-}
-
-/// `None` when nothing is at `path`. Links are not followed.
-fn at(path: &Path) -> io::Result<Option<Metadata>> {
-	match std::fs::symlink_metadata(path) {
-		Ok(metadata) => Ok(Some(metadata)),
-		// Also below something that is no folder.
-		Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
-		Err(error) => Err(error),
-	}
-}
-
-/// Some runtimes leave folders that nobody may write to.
-fn make_writable(folder: &Path, metadata: &Metadata) -> io::Result<()> {
-	let mode = metadata.permissions().mode();
-	if mode & 0o700 != 0o700 {
-		std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode | 0o700))?;
-	}
-	Ok(())
-}
-
-fn named(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
-	move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-}
-
-/// How long the files in `folder` are together, in bytes.
-pub(super) fn size(folder: &Path) -> u64 {
-	walkdir::WalkDir::new(folder)
-		.into_iter()
-		.filter_map(|entry| entry.ok()?.metadata().ok())
-		.filter(Metadata::is_file)
-		.map(|file| file.len())
-		.sum()
-}
-
-/// Hide the shared folder at the place of `own`, which is complete without it.
-pub(super) fn keep_apart(own: &Path) -> io::Result<()> {
-	match at(own)? {
-		Some(metadata) if metadata.is_dir() => set_opaque(own).map_err(named(own)),
-		_ => Ok(()),
-	}
-}
-
-fn stamp_of(file: &Metadata) -> Stamp {
-	(file.len(), file.mtime(), file.mtime_nsec())
-}
-
-/// The [`Stamp`] of the file at `path`, if there is one.
-pub(super) fn stamp(path: &Path) -> Option<Stamp> {
-	let file = std::fs::symlink_metadata(path).ok()?;
+/// The [`Stamp`] of the file at `path` below `folder`, if there is one.
+pub(super) fn stamp(folder: &Folder, path: &Path) -> Option<Stamp> {
+	let (parent, name) = folder.parent_of(path).ok()??;
+	let file = parent.find(name).ok()??;
 	file.is_file().then(|| stamp_of(&file))
 }
 
-/// The files that both `own` and `shared` have. Which of them are the same is not looked at.
-pub(super) fn changes(own: &Path, shared: &Path) -> io::Result<Changes> {
+/// The files that both have in the game's folder. Which of them are the same is not looked at.
+pub(super) fn changes(own: &Folder, shared: &Folder, game: &Path) -> io::Result<Changes> {
 	let mut changes = Changes::new();
-	if at(own)?.is_some_and(|own| own.is_dir()) && at(shared)?.is_some_and(|shared| shared.is_dir()) {
-		changes_in(own, shared, "", &mut changes)?;
+	if let (Some(own), Some(shared)) = (own.walk(game)?, shared.walk(game)?) {
+		changes_in(&own, &shared, "", DEEPEST, &mut changes)?;
 	}
 	Ok(changes)
 }
 
-fn changes_in(own: &Path, shared: &Path, inside: &str, changes: &mut Changes) -> io::Result<()> {
-	for entry in std::fs::read_dir(own).map_err(named(own))? {
-		let name = entry.map_err(named(own))?.file_name();
-		let (path, other) = (own.join(&name), shared.join(&name));
-		let (Some(mine), Some(theirs)) = (at(&path)?, at(&other)?) else {
+fn changes_in(own: &Folder, shared: &Folder, inside: &str, depth: usize, changes: &mut Changes) -> io::Result<()> {
+	for name in own.names()? {
+		let name = name?;
+		let Some(theirs) = shared.find(&name)? else {
 			continue;
 		};
-		// The record is text.
-		let Some(name) = name.to_str().map(|name| joined(inside, name)) else {
+		let (Some(mine), Some(path)) = (own.find(&name)?, name.to_str().map(|name| joined(inside, name))) else {
+			// The record is text.
 			continue;
 		};
-		if mine.is_dir() && theirs.is_dir() {
-			changes_in(&path, &other, &name, changes)?;
-		} else if mine.is_file() && theirs.is_file() {
+		if mine.is_file() && theirs.is_file() {
 			changes.insert(
-				name,
+				path,
 				Original {
 					file: stamp_of(&theirs),
 					content: String::new(),
 				},
 			);
+		} else if depth > 0
+			&& let (Some(own), Some(shared)) = (own.folder(&name)?, shared.folder(&name)?)
+		{
+			changes_in(&own, &shared, &path, depth - 1, changes)?;
 		}
 	}
 	Ok(())
@@ -199,139 +172,175 @@ fn joined(folder: &str, name: &str) -> String {
 	}
 }
 
-/// Take back what the console changed in the folder `own` over `shared`: its copies and
-/// deletions of shared files go, so that the shared ones show again. What only the console has
-/// stays, such as files that a game wrote; so do folders with such files.
+/// Take back what the console changed in the game's folder in `own` over the one in `shared`:
+/// its copies and deletions of shared files go, so that the shared ones show again. What only the
+/// console has stays, such as files that a game wrote; so do folders with such files.
 ///
 /// So does the console's version of a file in `keep` while the shared file is the one recorded
 /// there: whatever happened to the others, this one did not change.
 ///
 /// Neither folder has to exist.
-pub(super) fn take_back(own: &Path, shared: &Path, keep: &Changes) -> io::Result<()> {
-	take_back_in(own, Some(shared), Some(("", keep)))
+pub(super) fn take_back(own: &Folder, shared: Option<&Folder>, game: &Path, keep: &Changes) -> io::Result<()> {
+	take_back_at(own, shared, game, Some(("", keep)))
 }
 
 /// [`take_back`] for a tool, which keeps nothing of a person's: files that began as copies of
 /// shared ones go too, wherever they are now. A game may have renamed a file to keep it.
-pub(super) fn take_back_tool(own: &Path, shared: &Path) -> io::Result<()> {
-	take_back_in(own, Some(shared), None)
+pub(super) fn take_back_tool(own: &Folder, shared: Option<&Folder>, tool: &Path) -> io::Result<()> {
+	take_back_at(own, shared, tool, None)
+}
+
+fn take_back_at(own: &Folder, shared: Option<&Folder>, path: &Path, game: Option<(&str, &Changes)>) -> io::Result<()> {
+	let Some((own, name)) = own.parent_of(path)? else {
+		return Ok(());
+	};
+	let shared = match shared {
+		Some(shared) => shared.parent_of(path)?.map(|(shared, _)| shared),
+		None => None,
+	};
+	own.make_writable()?;
+	take_back_in(&own, shared.as_ref(), name, game, DEEPEST).map_err(named(path.as_os_str()))
 }
 
 /// `game` is the path in the game's folder and what to keep, or `None` in a tool.
-fn take_back_in(own: &Path, shared: Option<&Path>, game: Option<(&str, &Changes)>) -> io::Result<()> {
-	let Some(mine) = at(own)? else {
+fn take_back_in(
+	own: &Folder,
+	shared: Option<&Folder>,
+	name: &OsStr,
+	game: Option<(&str, &Changes)>,
+	depth: usize,
+) -> io::Result<()> {
+	let Some(mine) = own.find(name)? else {
 		return Ok(());
 	};
-	let theirs = shared.map(at).transpose()?.flatten();
-	if !mine.is_dir() {
+	let theirs = shared.map(|shared| shared.find(name)).transpose()?.flatten();
+	if !mine.is_folder() {
 		let unchanged = || {
 			let (path, keep) = game?;
 			let theirs = theirs.as_ref().filter(|theirs| theirs.is_file() && mine.is_file())?;
-			keep.get(path)?.is_at(shared?, theirs).then_some(())
+			keep.get(path)?.is_in(shared?, name, theirs).then_some(())
 		};
-		if is_whiteout(&mine)
+		if mine.is_whiteout()
 			|| theirs.is_some() && unchanged().is_none()
-			|| game.is_none() && has_attribute(own, COPIED)?
+			|| game.is_none() && own.file_has_attribute(name, COPIED)?
 		{
-			std::fs::remove_file(own).map_err(named(own))?;
+			own.remove_file(name).map_err(named(name))?;
 		}
 		return Ok(());
 	}
-	make_writable(own, &mine).map_err(named(own))?;
+	// No game has folders this deep, so what is there is only the console's.
+	let Some(folder) = own.folder(name)?.filter(|_| depth > 0) else {
+		return Ok(());
+	};
+	folder.make_writable()?;
 	// What a shared link leads to is not at this place.
-	let shared = shared.filter(|_| theirs.is_some_and(|theirs| theirs.is_dir()));
-	for entry in std::fs::read_dir(own).map_err(named(own))? {
-		let name = entry.map_err(named(own))?.file_name();
-		let shared = shared.map(|shared| shared.join(&name));
+	let below = shared.map(|shared| shared.folder(name)).transpose()?.flatten();
+	for name in folder.names()? {
+		let name = name?;
 		// A name that is not text is not in the record.
 		let inside = game.map(|(path, keep)| (joined(path, &name.to_string_lossy()), keep));
 		let game = inside.as_ref().map(|(path, keep)| (path.as_str(), *keep));
-		take_back_in(&own.join(&name), shared.as_deref(), game)?;
+		take_back_in(&folder, below.as_ref(), &name, game, depth - 1)?;
 	}
-	clear_opaque(own).map_err(named(own))?;
-	match std::fs::remove_dir(own) {
-		// Something that only the console has is in it.
-		Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
-		result => result.map_err(named(own)),
-	}
+	folder.remove_attribute(OPAQUE)?;
+	// Something that only the console has may be in it.
+	own.remove_empty(name).map(drop).map_err(named(name))
 }
 
-/// Delete the files in the folder `own` that are the same as in `shared`, which gives their
-/// space back: the application then sees the shared ones. It sees no difference; everything
+/// Delete the files in the game's folder in `own` that are the same as in `shared`, which gives
+/// their space back: the application then sees the shared ones. It sees no difference; everything
 /// else stays, deletions too. Returns the bytes, or `None` once `cancelled`, which it asks
 /// often; what is done by then stays done.
-pub(super) fn drop_copies(own: &Path, shared: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Option<u64>> {
-	let (Some(metadata), Some(below)) = (at(own)?, at(shared)?) else {
+pub(super) fn drop_copies(
+	own: &Folder,
+	shared: &Folder,
+	game: &Path,
+	cancelled: &dyn Fn() -> bool,
+) -> io::Result<Option<u64>> {
+	let (Some((own, name)), Some((shared, _))) = (own.parent_of(game)?, shared.parent_of(game)?) else {
 		return Ok(Some(0));
 	};
-	if !metadata.is_dir() || !below.is_dir() {
-		return Ok(Some(0));
-	}
 	let mut freed = 0;
-	let done = drop_copies_in(own, &metadata, shared, cancelled, &mut freed)?;
-	remove_if_empty(own, &metadata, &below)?;
+	let done = drop_copies_at(&own, &shared, name, cancelled, DEEPEST, &mut freed).map_err(named(game.as_os_str()))?;
 	Ok(done.then_some(freed))
 }
 
-/// Remove a folder that says nothing any more over the shared one.
-fn remove_if_empty(own: &Path, mine: &Metadata, theirs: &Metadata) -> io::Result<()> {
-	if mine.mode() == theirs.mode() && !has_attribute(own, OPAQUE).map_err(named(own))? {
-		// Not empty: it still has something to say.
-		let _ = std::fs::remove_dir(own);
+/// The folder `name` of [`drop_copies`]. Removed if it says nothing any more over the shared one.
+fn drop_copies_at(
+	own: &Folder,
+	shared: &Folder,
+	name: &OsStr,
+	cancelled: &dyn Fn() -> bool,
+	depth: usize,
+	freed: &mut u64,
+) -> io::Result<bool> {
+	let (Some(mine), Some(theirs)) = (own.find(name)?, shared.find(name)?) else {
+		return Ok(true);
+	};
+	let (Some(folder), Some(below)) = (own.folder(name)?, shared.folder(name)?) else {
+		return Ok(true);
+	};
+	if depth == 0 {
+		return Ok(true);
 	}
-	Ok(())
+	if !drop_copies_in(&folder, &below, cancelled, depth - 1, freed)? {
+		return Ok(false);
+	}
+	if mine.mode() == theirs.mode() && !folder.has_attribute(OPAQUE)? {
+		// Not empty: it still has something to say.
+		let _ = own.remove_empty(name);
+	}
+	Ok(true)
 }
 
 fn drop_copies_in(
-	own: &Path,
-	metadata: &Metadata,
-	shared: &Path,
+	own: &Folder,
+	shared: &Folder,
 	cancelled: &dyn Fn() -> bool,
+	depth: usize,
 	freed: &mut u64,
 ) -> io::Result<bool> {
-	if has_attribute(own, OPAQUE).map_err(named(own))? && !show_through(own, metadata, shared)? {
+	if own.has_attribute(OPAQUE)? && !show_through(own, shared)? {
 		// A deleted shared file would come back.
 		return Ok(true);
 	}
-	for entry in std::fs::read_dir(own).map_err(named(own))? {
+	for name in own.names()? {
 		if cancelled() {
 			return Ok(false);
 		}
-		let name = entry.map_err(named(own))?.file_name();
-		let (path, other) = (own.join(&name), shared.join(&name));
-		let Some(mine) = at(&path)? else {
+		let name = name?;
+		let Some(mine) = own.find(&name)? else {
 			continue;
 		};
-		let Some(theirs) = at(&other)? else {
+		let Some(theirs) = shared.find(&name)? else {
 			// It hides nothing any more.
-			if is_whiteout(&mine) {
-				make_writable(own, metadata).map_err(named(own))?;
-				std::fs::remove_file(&path).map_err(named(&path))?;
+			if mine.is_whiteout() {
+				own.make_writable()?;
+				own.remove_file(&name).map_err(named(&name))?;
 			}
 			continue;
 		};
-		if mine.is_dir() && theirs.is_dir() {
-			if !drop_copies_in(&path, &mine, &other, cancelled, freed)? {
+		if mine.is_folder() {
+			if !drop_copies_at(own, shared, &name, cancelled, depth, freed)? {
 				return Ok(false);
 			}
-			remove_if_empty(&path, &mine, &theirs)?;
 			continue;
 		}
-		let same = match same_file((&path, &mine), (&other, &theirs), cancelled) {
+		let same = match same_file((own, &mine), (shared, &theirs), &name, cancelled) {
 			Ok(Some(same)) => same,
 			Ok(None) => return Ok(false),
 			// The shared library may change at any time.
 			Err(error) => {
-				tracing::debug!(path = %path.display(), %error, "Cannot compare a console's file with the shared one");
+				tracing::debug!(name = %Path::new(&name).display(), %error, "Cannot compare a console's file with the shared one");
 				false
 			},
 		};
 		if same {
-			make_writable(own, metadata).map_err(named(own))?;
-			std::fs::remove_file(&path).map_err(named(&path))?;
+			own.make_writable()?;
+			own.remove_file(&name).map_err(named(&name))?;
 			// The space of a file with more names stays in use.
-			if mine.nlink() == 1 {
-				*freed += mine.blocks() * 512;
+			if mine.links() == 1 {
+				*freed += mine.space();
 			}
 		}
 	}
@@ -341,44 +350,45 @@ fn drop_copies_in(
 /// Let the shared folder show through the opaque folder `own`, if the application sees the same
 /// afterwards. That takes an entry in `own` for each shared one. Folders in it, for which the
 /// same question is still open, become opaque themselves.
-fn show_through(own: &Path, metadata: &Metadata, shared: &Path) -> io::Result<bool> {
+fn show_through(own: &Folder, shared: &Folder) -> io::Result<bool> {
 	let mut folders = Vec::new();
-	for entry in std::fs::read_dir(shared).map_err(named(shared))? {
-		let entry = entry.map_err(named(shared))?;
-		let path = own.join(entry.file_name());
-		let Some(mine) = at(&path)? else {
-			return Ok(false);
-		};
-		if mine.is_dir() {
-			folders.push((path, mine));
+	for name in shared.names()? {
+		let name = name?;
+		match own.find(&name)? {
+			None => return Ok(false),
+			Some(mine) if mine.is_folder() => folders.push(name),
+			Some(_) => {},
 		}
 	}
-	make_writable(own, metadata).map_err(named(own))?;
-	for (folder, metadata) in folders {
-		make_writable(&folder, &metadata).map_err(named(&folder))?;
-		set_opaque(&folder).map_err(named(&folder))?;
+	own.make_writable()?;
+	for name in folders {
+		if let Some(folder) = own.folder(&name)? {
+			folder.make_writable()?;
+			folder.set_attribute(OPAQUE, b"y")?;
+		}
 	}
-	clear_opaque(own).map_err(named(own))?;
+	own.remove_attribute(OPAQUE)?;
 	Ok(true)
 }
 
 /// Whether two files, or two links, are the same to an application. Times do not count: Steam
 /// sets them when it installs. `None` once `cancelled`.
 fn same_file(
-	(own, mine): (&Path, &Metadata),
-	(shared, theirs): (&Path, &Metadata),
+	(own, mine): (&Folder, &Found),
+	(shared, theirs): (&Folder, &Found),
+	name: &OsStr,
 	cancelled: &dyn Fn() -> bool,
 ) -> io::Result<Option<bool>> {
-	if mine.file_type() != theirs.file_type() {
+	if mine.is_link() && theirs.is_link() {
+		return Ok(Some(own.link(name)? == shared.link(name)?));
+	}
+	// The mode tells the kind, too.
+	if !mine.is_file() || mine.size() != theirs.size() || mine.mode() != theirs.mode() {
 		return Ok(Some(false));
 	}
-	if mine.is_symlink() {
-		return Ok(Some(std::fs::read_link(own)? == std::fs::read_link(shared)?));
-	}
-	if !mine.is_file() || mine.len() != theirs.len() || mine.mode() != theirs.mode() {
+	let (Some(mut own), Some(mut shared)) = (own.file(name)?, shared.file(name)?) else {
 		return Ok(Some(false));
-	}
-	let (mut own, mut shared) = (std::fs::File::open(own)?, std::fs::File::open(shared)?);
+	};
 	let (mut left, mut right) = (vec![0; CHUNK], vec![0; CHUNK]);
 	loop {
 		if cancelled() {
@@ -394,7 +404,7 @@ fn same_file(
 	}
 }
 
-fn read_full(file: &mut std::fs::File, buffer: &mut [u8]) -> io::Result<usize> {
+fn read_full(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
 	let mut length = 0;
 	while length < buffer.len() {
 		match file.read(&mut buffer[length..]) {

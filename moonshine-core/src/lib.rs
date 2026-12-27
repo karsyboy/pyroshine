@@ -24,6 +24,7 @@ pub mod support;
 #[cfg(test)]
 pub(crate) mod test_fuzz;
 pub mod tls;
+pub(crate) mod untrusted;
 pub mod webserver;
 
 /// Reasons for initiating a global shutdown.

@@ -292,7 +292,7 @@ takes. The space is measured while nothing streams.
 | Button | What it does |
 | --- | --- |
 | **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
-| **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and the games it installed stay, unless you also tick the games. The person signs in again |
+| **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and the games it installed stay, unless you also tick the games. Saves that a few old games keep among their own files stay in games that the console installed itself. The person signs in again |
 | **Delete** | Deletes the console with everything in it. Devices that used it go back to this PC's own Steam; one limited to **Only this console** is offered nothing until you choose another |
 
 Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's

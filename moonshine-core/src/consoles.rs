@@ -26,7 +26,7 @@ pub(crate) mod config;
 mod files;
 mod layer;
 mod libraries;
-mod steam_files;
+pub(crate) mod steam_files;
 mod sync;
 #[cfg(test)]
 mod sync_tests;
@@ -35,8 +35,8 @@ mod upkeep;
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
 pub(crate) use self::sync::own_library;
-pub(crate) use self::upkeep::LaunchFolders;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
+pub(crate) use self::upkeep::{LaunchFolders, Turn};
 
 /// The longest name of a console, in characters.
 const MAX_NAME: usize = 40;
@@ -148,6 +148,23 @@ impl Consoles {
 		self.files.join(id).join(SYNC_RECORD)
 	}
 
+	fn folders(&self, id: &str) -> sync::ConsoleFolders {
+		// Without a home folder of the host, nothing in the console is known by its path.
+		let host_home = dirs::home_dir().unwrap_or_else(|| "/nonexistent".into());
+		sync::ConsoleFolders {
+			home: self.home(id),
+			layers: self.layers(id),
+			record: self.sync_record(id),
+			host_home,
+		}
+	}
+
+	/// The turn to change files of consoles, for as long as the result lives. To be taken before
+	/// the authorization gate, and never waited for with it: a sync may take a while.
+	pub(crate) async fn turn(&self) -> Turn {
+		self.turns.take().await
+	}
+
 	/// The console `id` with its settings, or if nothing is recorded of it the ones of a
 	/// profile. This is what a launch in it goes by, whether it exists or not.
 	pub(crate) fn record(&self, id: &str) -> Result<ConsoleRecord, StateError> {
@@ -252,24 +269,23 @@ impl Consoles {
 		self.write(id, &settings, created_at)
 	}
 
-	/// Empty the console's home folder: settings, sign-ins and saves. The games that it
-	/// installed and its changes to shared ones stay, unless `remove_games`.
+	/// Empty the console: settings, sign-ins and saves, also those that it has of shared games
+	/// outside the home folder or among a shared game's files. The games that it installed or
+	/// updated itself stay, unless `remove_games`.
 	///
-	/// No session may run in the console. The old files are out of the way when this returns;
+	/// No session may run in the console, and the caller has the [`Self::turn`]. The old files are out of the way when this returns;
 	/// [`Removed::delete`] deletes them.
 	pub(crate) fn reset(&self, id: &str, remove_games: bool) -> Result<Removed, ConsoleError> {
 		self.existing(id)?;
-		let _turn = self.turns.wait();
 		let home = self.home(id);
 		let mut removed = Removed::default();
-		let keep = if remove_games {
-			BTreeSet::new()
-		} else {
-			files::games(&home, dirs::home_dir().as_deref())
-		};
-		files::empty_home(&home, &keep, &mut removed)?;
 		if remove_games {
+			files::empty(&home, &BTreeSet::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
+		} else {
+			let games = self.folders(id).games();
+			files::empty(&home, &games.home, &mut removed)?;
+			files::empty(&self.layers(id), &games.layers, &mut removed)?;
 		}
 		Ok(removed)
 	}
@@ -278,7 +294,8 @@ impl Consoles {
 	/// which takes it out of their settings. One limited to its console stays limited and is
 	/// offered nothing until it gets another.
 	///
-	/// No session may run in the console. The files are out of the way when this returns;
+	/// No session may run in the console, and the caller has the [`Self::turn`]. The files are out
+	/// of the way when this returns;
 	/// [`Removed::delete`] deletes them.
 	pub(crate) fn remove(&self, id: &str, clear_clients: bool) -> Result<Removed, ConsoleError> {
 		self.existing(id)?;
@@ -296,7 +313,6 @@ impl Consoles {
 				return Err(ConsoleError::UsedByClients(users));
 			}
 		}
-		let _turn = self.turns.wait();
 		let home = self.home(id);
 		files::refuse_link(&home)?;
 		let mut removed = Removed::default();
@@ -329,14 +345,15 @@ impl Consoles {
 		// A home that is a link counts as what it leads to.
 		let home = self.home(id);
 		let home = std::fs::canonicalize(&home).unwrap_or(home);
-		let mut games: Vec<_> = files::games(&home, dirs::home_dir().as_deref())
-			.into_iter()
-			.map(|path| home.join(path))
+		let layers = self.layers(id);
+		let games = self.folders(id).games();
+		let in_home = games.home.iter().map(|path| home.join(path));
+		let games: Vec<_> = in_home
+			.chain(games.layers.iter().map(|path| layers.join(path)))
 			.collect();
 		let except = games.iter().cloned().collect();
-		games.push(self.layers(id));
 		Some((
-			files::disk_usage(&[home], &except, cancelled)?,
+			files::disk_usage(&[home, layers], &except, cancelled)?,
 			files::disk_usage(&games, &HashSet::new(), cancelled)?,
 		))
 	}

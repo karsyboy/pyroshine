@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 use super::*;
-use crate::app_scanner::steam::tests::{config, install, steam_root};
+use crate::app_scanner::steam::tests::{config, install, shortcuts, steam_root};
 
 /// A console beside a home folder, both in a temporary folder.
 struct Place {
@@ -213,4 +213,63 @@ fn only_a_scanner_of_a_console_with_more_than_a_home_is_read_as_one() {
 	assert!(!read_as_one(Some("bob")), "a profile from before there were consoles");
 	assert!(!read_as_one(Some("sam")));
 	assert!(read_as_one(Some("alex")) && read_as_one(Some("kim")));
+}
+
+/// A game in the console can write everything that is read here.
+#[test]
+fn files_that_are_none_and_links_out_of_the_console_are_not_read() {
+	let place = place();
+	let steam = place.folders.home.join(STEAM);
+	let layer = place.path("consoles/alex/layers/shared-1");
+	for library in [&steam, &layer] {
+		fs::create_dir_all(library.join("steamapps")).unwrap();
+	}
+	install(&steam, 1, "Meadow Racer");
+	install(&layer, 2, "Star Kitchen");
+	// Another console's.
+	let other = place.path("profiles/sam/.local/share/Steam");
+	steam_root(&other, &[&other]);
+	install(&other, 3, "Sam's Game");
+	shortcuts(&other, "7", &[(0xf123_4567, "Sam's Shortcut")]);
+	let pipe = |path: PathBuf| {
+		let mode = rustix::fs::Mode::from_raw_mode(0o600);
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		rustix::fs::mknodat(rustix::fs::CWD, path, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+	};
+	for library in [&steam, &layer] {
+		pipe(library.join("steamapps/appmanifest_10.acf"));
+		symlink("/dev/zero", library.join("steamapps/appmanifest_11.acf")).unwrap();
+		symlink(
+			other.join("steamapps/appmanifest_3.acf"),
+			library.join("steamapps/appmanifest_3.acf"),
+		)
+		.unwrap();
+	}
+	pipe(steam.join("userdata/1/config/shortcuts.vdf"));
+	pipe(steam.join("userdata/1/config/localconfig.vdf"));
+	symlink(other.join("userdata/7"), steam.join("userdata/7")).unwrap();
+	fs::create_dir_all(place.path("consoles/alex/layers")).unwrap();
+	symlink(&other, place.path("consoles/alex/layers/link")).unwrap();
+
+	let scan = |folders: ConsoleFolders, config| {
+		let (done, result) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let scan = folders.scan(&config, &[]);
+			assert!(
+				folders
+					.read(&folders.home.join(STEAM).join("userdata/1/config/localconfig.vdf"), 100)
+					.is_none()
+			);
+			done.send(scan)
+		});
+		result
+			.recv_timeout(std::time::Duration::from_secs(20))
+			.expect("it ends")
+	};
+	let found = scan(place.folders.clone(), place.config());
+	let titles: Vec<_> = found.applications().into_iter().map(|game| game.title).collect();
+	assert_eq!(titles, ["Meadow Racer", "Star Kitchen"]);
+	// The same for its list of libraries.
+	pipe(steam.join("steamapps/libraryfolders.vdf"));
+	assert!(scan(place.folders.clone(), place.config()).failure.is_some());
 }

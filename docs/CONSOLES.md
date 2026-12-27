@@ -247,6 +247,20 @@ the new files.
   the library leads nowhere in the short view, unless `extra_folders` has its target.
 - Steam cannot rename a shared game's folder with one system call.
 
+## Files that a console wrote
+
+A program in a console can put anything into the console's home folder and its folders for shared
+libraries: links to other files of the PC, pipes, files and nested folders without an end, manifests that name
+folders elsewhere. Code outside of the sandbox that reads or changes these files goes by
+`untrusted.rs`:
+
+- `Folder` opens the home or the layers, which no program in the console can replace, and goes from
+  there name by name without following links. A path is never handed to the kernel as a whole.
+- Only regular files are read, opened without waiting, and up to a limit. A file that is
+  something else or longer is skipped, with a line in the log.
+- Steam's files are read with the parsers in `consoles/steam_files.rs`, which end on any input.
+  A manifest in a console may only name a folder directly in `common`.
+
 ## The registry
 
 `consoles.rs` owns the records and the files. `Consoles::open` is cheap and needs the persistent
@@ -275,7 +289,7 @@ client switches, without overwriting another change.
 
 | | Deletes | Keeps |
 | --- | --- | --- |
-| Reset | Everything in the home folder except the games: sign-ins, settings, saves, Proton prefixes | `steamapps/common` and the `appmanifest_*.acf` files of every Steam library in the home folder, `compatibilitytools.d`, the layers, the record |
+| Reset | Everything in the home folder and the layers except the games: sign-ins, settings, saves, Proton prefixes, shader caches, and what was changed in shared games that the console has as it was given them | The games that the console installed or updated itself, the `appmanifest_*.acf` files and the record. Without shared games, all of `steamapps/common` in every Steam library of the home folder. The custom Proton versions that are the console's own |
 | Reset with the games | The home folder's content, the layers and `shared.toml` | The record |
 | Delete | All files and the record | The shared libraries, which no console can change |
 
@@ -287,6 +301,8 @@ client switches, without overwriting another change.
 - Deleting is refused while the configuration names the console, because the next launch would
   make it again, and while a client names it, unless the caller asks to clear those settings too.
 - Links are never followed. A home folder that is a link itself is refused.
+- Nobody waits for a sync while holding the gate: a reset or delete first takes the turn to change
+  consoles' files, and gives up if the gate is not free soon after.
 
 ## Configuration
 

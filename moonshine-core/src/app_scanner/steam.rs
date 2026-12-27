@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,9 @@ use steamlocate::{Library, SteamDir};
 use super::updates::GameUpdate;
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, path_for};
+use crate::consoles::steam_files::{self, Manifest};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::Folder;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SteamApplicationScannerConfig {
@@ -73,6 +76,130 @@ const LIBRARY_CACHE_ART: [(&str, bool); 4] = [
 	("header.jpg", false),
 ];
 
+/// How the files of a Steam installation are read.
+#[derive(Clone, Copy)]
+pub(super) enum Reader<'a> {
+	/// The host's, which only the host's programs write.
+	Host,
+	/// The ones of a console or profile, where a game can put anything: with limits, and with a
+	/// function that opens the folders which are the console's.
+	Console(&'a dyn Fn(&Path) -> Option<Folder>),
+}
+
+/// What a scan needs of a manifest.
+struct Installed {
+	id: u32,
+	name: Option<String>,
+	flags: u64,
+	to_download: Option<u64>,
+	downloaded: Option<u64>,
+}
+
+/// An app, or the ID of one whose manifest cannot be read, and why.
+type ReadManifest = Result<Installed, (u32, String)>;
+
+impl Reader<'_> {
+	/// The apps in the library at `path`.
+	fn apps(self, path: &Path) -> Result<Vec<ReadManifest>, String> {
+		let Self::Console(open) = self else {
+			let library = Library::from_dir(path).map_err(|error| error.to_string())?;
+			let apps = library.app_ids().iter().filter_map(|&id| {
+				Some(match library.app(id)? {
+					Ok(app) => Ok(Installed {
+						id: app.app_id,
+						name: app.name,
+						flags: app.state_flags.map_or(0, |flags| flags.0),
+						to_download: app.bytes_to_download,
+						downloaded: app.bytes_downloaded,
+					}),
+					Err(error) => Err((id, error.to_string())),
+				})
+			});
+			return Ok(apps.collect());
+		};
+		let steamapps = open(&path.join("steamapps")).ok_or("there is no such folder")?;
+		let mut apps = Vec::new();
+		for name in steamapps.names().map_err(|error| error.to_string())? {
+			let name = name.map_err(|error| error.to_string())?;
+			let Some(id) = name.to_str().and_then(steam_files::app_of) else {
+				continue;
+			};
+			if apps.len() == steam_files::MOST_APPS {
+				tracing::warn!(
+					"Ignoring the rest of a Steam library with too many apps: {}",
+					path.display()
+				);
+				break;
+			}
+			let read = || {
+				let content = steamapps
+					.read(&name, steam_files::LONGEST_MANIFEST)
+					.map_err(|error| error.to_string())?
+					.ok_or("it is gone")?;
+				let text = String::from_utf8(content).map_err(|error| error.to_string())?;
+				Manifest::read(&text).ok_or_else(|| "it is not a manifest".to_string())
+			};
+			apps.push(match read() {
+				Ok(manifest) => Ok(Installed {
+					id,
+					name: manifest.name,
+					flags: manifest.flags,
+					to_download: manifest.to_download,
+					downloaded: manifest.downloaded,
+				}),
+				Err(error) => Err((id, error)),
+			});
+		}
+		Ok(apps)
+	}
+
+	/// The library folders that the Steam at `root` knows.
+	pub(super) fn library_paths(self, root: &Path) -> Result<Vec<PathBuf>, String> {
+		let Self::Console(open) = self else {
+			let listed = SteamDir::from_dir(root).and_then(|steam| steam.library_paths());
+			return listed.map_err(|error| error.to_string());
+		};
+		let content = open(&root.join("steamapps"))
+			.ok_or("there is no such folder")?
+			.read(OsStr::new("libraryfolders.vdf"), steam_files::LONGEST_LIST)
+			.map_err(|error| error.to_string())?
+			.ok_or("there is no list")?;
+		let text = String::from_utf8(content).map_err(|error| error.to_string())?;
+		steam_files::library_paths(&text).ok_or_else(|| "it is not complete".into())
+	}
+
+	/// The non-Steam games of every account of the Steam at `root`: their IDs and names.
+	fn shortcuts(self, root: &Path) -> Result<Vec<(u32, String)>, String> {
+		let Self::Console(open) = self else {
+			let shortcuts =
+				SteamDir::from_dir(root).and_then(|steam| steam.shortcuts()?.collect::<Result<Vec<_>, _>>());
+			let shortcuts = shortcuts.map_err(|error| error.to_string())?;
+			return Ok(shortcuts
+				.into_iter()
+				.map(|shortcut| (shortcut.app_id, shortcut.app_name))
+				.collect());
+		};
+		let users = open(&root.join("userdata")).ok_or("there is no such folder")?;
+		let mut shortcuts = Vec::new();
+		for user in users.names().map_err(|error| error.to_string())? {
+			let user = user.map_err(|error| error.to_string())?;
+			let folder = users.walk(&Path::new(&user).join("config"));
+			let Some(folder) = folder.map_err(|error| error.to_string())? else {
+				continue;
+			};
+			let name = OsStr::new("shortcuts.vdf");
+			let content = folder.read(name, steam_files::LONGEST_SHORTCUTS);
+			if let Some(content) = content.map_err(|error| error.to_string())? {
+				shortcuts.extend(steam_files::shortcuts(&content).ok_or("the file is not complete")?);
+			}
+			if shortcuts.len() > steam_files::MOST_APPS {
+				return Err("there are too many".into());
+			}
+		}
+		Ok(shortcuts)
+	}
+}
+
 /// Scan every library folder and the installation's non-Steam shortcuts.
 pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 	let Some(root) = expand_path_for(&config.library, config.profile.as_deref()) else {
@@ -81,17 +208,20 @@ pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 			config.library.display()
 		)));
 	};
-	let steam_dir = match SteamDir::from_dir(&root) {
-		Ok(steam_dir) => steam_dir,
-		Err(error) => {
-			tracing::warn!("Failed to locate Steam directory at {}: {error}", root.display());
-			return SourceScan::failed(UnitError::Unavailable(format!(
-				"No Steam installation at {}: {error}",
-				root.display()
-			)));
-		},
+	if let Err(error) = SteamDir::from_dir(&root) {
+		tracing::warn!("Failed to locate Steam directory at {}: {error}", root.display());
+		return SourceScan::failed(UnitError::Unavailable(format!(
+			"No Steam installation at {}: {error}",
+			root.display()
+		)));
+	}
+	// A profile sees the whole disk, so its links may lead anywhere.
+	let open = |path: &Path| Folder::open(path).ok();
+	let reader = match config.profile {
+		Some(_) => Reader::Console(&open),
+		None => Reader::Host,
 	};
-	let library_paths = match steam_dir.library_paths() {
+	let library_paths = match reader.library_paths(&root) {
 		Ok(paths) => paths,
 		Err(error) => {
 			// Usually Steam rewriting libraryfolders.vdf; retried shortly.
@@ -101,7 +231,7 @@ pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 			)));
 		},
 	};
-	scan_libraries(config, &root, &on_disk(library_paths, config))
+	scan_libraries(config, reader, &root, &on_disk(library_paths, config))
 }
 
 /// The library folders `paths`, as Steam lists them, outside the sandbox: in a profile, Steam
@@ -114,6 +244,7 @@ fn on_disk(paths: Vec<PathBuf>, config: &SteamApplicationScannerConfig) -> Vec<P
 /// Scan `library_paths` and the non-Steam shortcuts of the Steam at `root`.
 pub(super) fn scan_libraries(
 	config: &SteamApplicationScannerConfig,
+	reader: Reader,
 	root: &Path,
 	library_paths: &[PathBuf],
 ) -> SourceScan {
@@ -123,8 +254,8 @@ pub(super) fn scan_libraries(
 		.iter()
 		.map(|path| {
 			let key = path.display().to_string();
-			let library = match Library::from_dir(path) {
-				Ok(library) => library,
+			let apps = match reader.apps(path) {
+				Ok(apps) => apps,
 				Err(error) => {
 					tracing::warn!("Failed to read Steam library {}: {error}", path.display());
 					return Unit::failed(
@@ -135,38 +266,39 @@ pub(super) fn scan_libraries(
 			};
 			let mut unit = Unit::ok(key, Vec::new());
 			let mut entries = Vec::new();
-			for &app_id in library.app_ids() {
-				let app = match library.app(app_id) {
-					Some(Ok(app)) => app,
-					Some(Err(error)) => {
-						tracing::warn!("Failed to read the manifest of Steam app {app_id}: {error}");
+			for app in apps {
+				let app = match app {
+					Ok(app) => app,
+					Err((app_id, error)) => {
+						// One is enough in a console, where a game can leave any number.
+						if unit.retain.is_empty() || matches!(reader, Reader::Host) {
+							tracing::warn!("Failed to read the manifest of Steam app {app_id}: {error}");
+						}
 						unit.retain.push(app_id.to_string());
 						continue;
 					},
-					None => continue,
 				};
 				// Skip apps without a name.
-				let Some(title) = app.name.clone() else {
-					tracing::debug!("Skipping app {} without a name.", app.app_id);
+				let Some(title) = app.name else {
+					tracing::debug!("Skipping app {} without a name.", app.id);
 					continue;
 				};
 				if is_tool(&title) {
 					continue;
 				}
-				let native_id = app.app_id.to_string();
-				let flags = app.state_flags.map_or(0, |flags| flags.0);
-				if let Some(update) = GameUpdate::of(flags, app.bytes_to_download, app.bytes_downloaded) {
+				let native_id = app.id.to_string();
+				if let Some(update) = GameUpdate::of(app.flags, app.to_download, app.downloaded) {
 					unit.updates.insert(native_id.clone(), update);
 				}
-				entries.push(discovered(config, title, native_id, app.app_id, &art));
+				entries.push(discovered(config, title, native_id, app.id, &art));
 			}
 			entries.sort_by(|a, b| a.native_id.cmp(&b.native_id));
 			unit.result = Ok(entries);
 			unit
 		})
 		.collect();
-	if let Ok(steam_dir) = SteamDir::from_dir(root)
-		&& let Some(unit) = scan_shortcuts(config, &steam_dir, &art)
+	if root.is_dir()
+		&& let Some(unit) = scan_shortcuts(config, reader, root, &art)
 	{
 		units.push(unit);
 	}
@@ -219,31 +351,35 @@ pub(super) fn shortcut_game_id(app_id: u32) -> u64 {
 	(u64::from(app_id) << 32) | 0x0200_0000
 }
 
-fn scan_shortcuts(config: &SteamApplicationScannerConfig, steam_dir: &SteamDir, art: &ArtLocations) -> Option<Unit> {
-	let userdata = steam_dir.path().join("userdata");
+fn scan_shortcuts(
+	config: &SteamApplicationScannerConfig,
+	reader: Reader,
+	root: &Path,
+	art: &ArtLocations,
+) -> Option<Unit> {
+	let userdata = root.join("userdata");
 	let key = userdata.display().to_string();
 	match userdata.try_exists() {
 		Ok(false) => return None, // Steam has not created any user profiles yet.
 		Err(error) => return Some(Unit::failed(key, UnitError::Unavailable(error.to_string()))),
 		Ok(true) => {},
 	}
-	let entries = (|| {
+	let entries = reader.shortcuts(root).map(|shortcuts| {
 		let mut entries = Vec::new();
-		for shortcut in steam_dir.shortcuts()? {
-			let shortcut = shortcut?;
-			if shortcut.app_name.trim().is_empty() || shortcut.app_id < 0x8000_0000 {
+		for (app_id, name) in shortcuts {
+			if name.trim().is_empty() || app_id < 0x8000_0000 {
 				continue;
 			}
 			// Modern Steam assigns shortcut app IDs independently of the name
 			// and executable. Use the saved ID, not Shortcut::steam_id()'s CRC.
 			// The low word marks a shortcut; Steam retains its launch options,
 			// working directory and Proton configuration when it launches it.
-			let game_id = shortcut_game_id(shortcut.app_id).to_string();
-			entries.push(discovered(config, shortcut.app_name, game_id, shortcut.app_id, art));
+			let game_id = shortcut_game_id(app_id).to_string();
+			entries.push(discovered(config, name, game_id, app_id, art));
 		}
 		entries.sort_by(|a, b| a.native_id.cmp(&b.native_id));
-		Ok::<_, steamlocate::Error>(entries)
-	})();
+		entries
+	});
 	Some(match entries {
 		Ok(entries) => Unit::ok(key, entries),
 		// Keep the previous shortcut catalog during a failed/partial rewrite;
@@ -258,9 +394,12 @@ pub(crate) fn watch_targets(config: &SteamApplicationScannerConfig) -> Vec<Watch
 	let Some(root) = expand_path_for(&config.library, config.profile.as_deref()) else {
 		return Vec::new();
 	};
-	let library_paths = SteamDir::from_dir(&root)
-		.and_then(|steam_dir| steam_dir.library_paths())
-		.unwrap_or_default();
+	let open = |path: &Path| Folder::open(path).ok();
+	let reader = match config.profile {
+		Some(_) => Reader::Console(&open),
+		None => Reader::Host,
+	};
+	let library_paths = reader.library_paths(&root).unwrap_or_default();
 	library_targets(&root, &on_disk(library_paths, config))
 }
 

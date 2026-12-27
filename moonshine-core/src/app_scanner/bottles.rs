@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BottlesApplicationScannerConfig {
@@ -201,7 +202,7 @@ pub(crate) fn scan(config: &BottlesApplicationScannerConfig) -> SourceScan {
 	let library_path = data_dir.join(LIBRARY_YML);
 	let key = library_path.display().to_string();
 
-	let contents = match std::fs::read_to_string(&library_path) {
+	let contents = match read_text(&library_path, LAUNCHER_FILE) {
 		Ok(contents) => contents,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			tracing::debug!(
@@ -419,7 +420,7 @@ fn umu_game_config(data_dir: &Path, source_id: &str) -> PathBuf {
 /// A missing or unparsable state file reads as `None`, which the caller
 /// treats as not ready, so this fails safe on Bottles layout changes.
 fn read_umu_state(path: &Path) -> Option<String> {
-	let contents = std::fs::read_to_string(path).ok()?;
+	let contents = read_text(path, LAUNCHER_FILE).ok()?;
 	let config: UmuGameConfig = yaml_serde::from_str(&contents).ok()?;
 	config.state
 }

@@ -61,6 +61,14 @@ fn pairs(files: &[(&str, &str)]) -> BTreeMap<String, String> {
 		.collect()
 }
 
+impl Drop for Pc {
+	/// The kernel leaves a folder that the temporary folder's own clean-up cannot delete.
+	fn drop(&mut self) {
+		let data = crate::untrusted::Folder::open(self.root.path());
+		let _ = data.and_then(|root| root.remove_all(std::ffi::OsStr::new("data")));
+	}
+}
+
 impl Pc {
 	fn new() -> Self {
 		Self::with_library(&format!("host/{STEAM}"))
@@ -857,4 +865,327 @@ async fn a_scanner_of_a_console_finds_the_games_of_the_console() {
 		.collect();
 	found.sort();
 	assert_eq!(found, [("Meadow Racer", Some("alex")), ("Quiet Harbor", Some("alex"))]);
+}
+
+/// A reset is for the next person: nothing of the last one's stays, and no game is downloaded
+/// again.
+#[test]
+fn a_reset_leaves_only_games() {
+	for library in [format!("host/{STEAM}"), "disk/Games".into()] {
+		let pc = Pc::with_library(&library);
+		pc.install(KITCHEN, "Star Kitchen", 1, &[("game", "v1"), ("progress.sav", "new")]);
+		let synced = pc.sync(&SharedGames::All);
+		let own = synced.layers[0].own.parent().unwrap().to_path_buf();
+		pc.console.begin().unwrap();
+		for (path, content) in [
+			("compatdata/20/pfx/save", "Alex's"),
+			("shadercache/20/cache", "Alex's"),
+			("downloading/state", "Alex's"),
+			("common/Star Kitchen/progress.sav", "Alex's"),
+			("common/Star Kitchen/profile", "Alex's"),
+			("common/Gone/save", "Alex's"),
+			// One that the console's Steam updated, and one that it installed.
+			("common/Meadow Racer/game", "v2"),
+			("common/Quiet Harbor/game", "own"),
+		] {
+			write(&own.join(path), content);
+		}
+		write(&own.join("appmanifest_10.acf"), &manifest(RACER, "Meadow Racer", 2, 4));
+		write(&own.join("appmanifest_30.acf"), &manifest(30, "Quiet Harbor", 1, 4));
+		write(&pc.console.home.join(".config/settings"), "Alex's");
+		pc.sync(&SharedGames::All);
+		assert!(pc.console.layers.join("changes.toml").exists());
+
+		let games = pc.console.games();
+		let mut removed = Removed::default();
+		files::empty(&pc.console.home, &games.home, &mut removed).unwrap();
+		files::empty(&pc.console.layers, &games.layers, &mut removed).unwrap();
+		removed.delete();
+		let mut left = files(&pc.root.path().join("data"));
+		assert!(left.remove("consoles/alex/shared.toml").is_some());
+		let manifests = left.extract_if(.., |path, _| path.contains("appmanifest_")).count();
+		assert_eq!(manifests, 4, "{library}");
+		let left: Vec<_> = left
+			.into_iter()
+			.map(|(path, content)| (path.split("common/").last().unwrap().to_string(), content))
+			.collect();
+		assert_eq!(
+			left,
+			[
+				("Meadow Racer/game".to_string(), "v2".to_string()),
+				("Quiet Harbor/game".to_string(), "own".to_string())
+			],
+			"{library}"
+		);
+		// The next person has the game as new.
+		pc.sync(&SharedGames::All);
+		assert!(!own.join("common/Star Kitchen").exists());
+	}
+}
+
+/// A console without shared games keeps all of its games, wherever they are in its home.
+#[test]
+fn a_reset_without_shared_games_keeps_every_game() {
+	let pc = Pc::new();
+	let steam = pc.console.home.join(STEAM);
+	for path in [
+		"common/Racer/game",
+		"common/Unknown/game",
+		"appmanifest_10.acf",
+		"compatdata/10/save",
+	] {
+		write(&steam.join("steamapps").join(path), "x");
+	}
+	write(&steam.join("compatibilitytools.d/proton/version"), "x");
+	write(&pc.console.home.join("More/steamapps/common/Star Kitchen/game"), "x");
+	write(&pc.console.home.join("Elsewhere/steamapps/common/Unlisted/game"), "x");
+	let host = &pc.console.host_home;
+	let list = new_library_list(host.join(STEAM).to_str().unwrap());
+	let more = [host.join("More").display().to_string(), "/mnt/games".into()];
+	let list = super::steam_files::change_library_list(&list, &more, &[]).unwrap();
+	write(&steam.join("steamapps/libraryfolders.vdf"), &list);
+	let games = pc.console.games();
+	let expected = [
+		format!("{STEAM}/compatibilitytools.d/proton"),
+		format!("{STEAM}/steamapps/appmanifest_10.acf"),
+		format!("{STEAM}/steamapps/common"),
+		"More/steamapps/common".into(),
+	];
+	assert_eq!(games.home, expected.map(PathBuf::from).into());
+	assert!(games.layers.is_empty());
+}
+
+/// What a program in a console may leave behind in the console's files. None of it may reach
+/// anything outside of the console, or stop the server.
+mod hostile {
+	use super::*;
+	use std::time::Duration;
+
+	/// Everything outside of the console: the host's home, and another console's.
+	fn outside(pc: &Pc) -> BTreeMap<String, String> {
+		let mut all = files(&pc.console.host_home);
+		all.extend(files(&pc.root.path().join("other")));
+		all
+	}
+
+	fn pc_with_games() -> Pc {
+		let pc = Pc::new();
+		pc.install(KITCHEN, "Star Kitchen", 3, &[("game", "v3"), ("data/level", "level 3")]);
+		write(&pc.root.path().join("other/data/level"), "Sam's");
+		write(&pc.root.path().join("other/data/save"), "Sam's");
+		pc.sync(&SharedGames::All);
+		pc
+	}
+
+	/// Run something that must not wait forever.
+	fn soon<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+		let (done, result) = std::sync::mpsc::channel();
+		std::thread::spawn(move || done.send(work()));
+		result.recv_timeout(Duration::from_secs(20)).expect("it ends")
+	}
+
+	fn fifo(path: &Path) {
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		let _ = std::fs::remove_file(path);
+		rustix::fs::mknodat(
+			rustix::fs::CWD,
+			path,
+			rustix::fs::FileType::Fifo,
+			rustix::fs::Mode::from_raw_mode(0o600),
+			0,
+		)
+		.unwrap();
+	}
+
+	/// A game's folder is a link to the host's, and the manifest of another game leads through it.
+	#[test]
+	fn a_link_in_the_middle_of_a_path_leads_nowhere() {
+		for target in ["host", "other"] {
+			let pc = pc_with_games();
+			let link = pc.own("common/Meadow Racer");
+			std::fs::create_dir_all(pc.own("common")).unwrap();
+			let target = match target {
+				"host" => pc.shared("Meadow Racer"),
+				_ => pc.root.path().join("other"),
+			};
+			symlink(&target, &link).unwrap();
+			let before = outside(&pc);
+			pc.set_build(KITCHEN, "Meadow Racer/data", 0);
+			pc.sync(&SharedGames::All);
+			assert_eq!(outside(&pc), before);
+			assert_eq!(pc.build(KITCHEN), Some(3), "and the console has the game again");
+
+			// The same for a game with the same build, one that is ahead, and one that goes.
+			pc.set_build(KITCHEN, "Meadow Racer/data", 3);
+			pc.drop_copies();
+			pc.set_build(KITCHEN, "Meadow Racer/data", 9);
+			std::fs::remove_file(&pc.console.record).unwrap();
+			pc.sync(&SharedGames::All);
+			pc.drop_copies();
+			pc.sync(&SharedGames::None);
+			assert_eq!(outside(&pc), before);
+		}
+	}
+
+	/// Links in the place of the folders and files that a sync changes.
+	#[test]
+	fn links_in_the_place_of_a_consoles_files_are_not_followed() {
+		let pc = pc_with_games();
+		let victim = pc.root.path().join("other/data/save");
+		let before = outside(&pc);
+		let manifest = pc.own("appmanifest_10.acf");
+		std::fs::remove_file(&manifest).unwrap();
+		symlink(&victim, &manifest).unwrap();
+		symlink(&victim, pc.console.layers.join("changes.toml")).unwrap();
+		symlink(&victim, pc.console.layers.join("played")).unwrap();
+		write(&pc.own("common/Star Kitchen/game"), "mine");
+		pc.sync(&SharedGames::All);
+		symlink(&victim, pc.console.layers.join("played")).unwrap();
+		pc.console.begin().unwrap();
+		assert_eq!(outside(&pc), before);
+		assert!(!manifest.is_symlink(), "the game is there again");
+
+		for folder in [".local/share/Steam/config", ".local/share/Steam/compatibilitytools.d"] {
+			let folder = pc.console.home.join(folder);
+			symlink(pc.root.path().join("other/data"), &folder).unwrap();
+			pc.install(RACER, "Meadow Racer", 2, &[]);
+			let _ = pc.try_sync(&SharedGames::All);
+			let _ = pc.console.drop_copies(pc.libraries(), &SharedGames::All, &|| false);
+			std::fs::remove_file(&folder).unwrap();
+		}
+		assert_eq!(files(&pc.root.path().join("other")).len(), 2);
+	}
+
+	/// The records name files, and may have been changed: here so that another console's folder is
+	/// both the console's own and the shared one, and all of it the same.
+	#[test]
+	fn a_record_names_only_files_of_the_console() {
+		let pc = pc_with_games();
+		let before = outside(&pc);
+		let root = pc.root.path().canonicalize().unwrap();
+		let library = root.join("far/a/b/c/library");
+		let own = super::super::sync::own_library(&pc.console.layers, &library);
+		for folder in [&library, &own] {
+			std::fs::create_dir_all(folder.join("steamapps/common")).unwrap();
+		}
+		let up = "../".repeat(7);
+		assert_eq!(own.join("steamapps/common").join(&up).canonicalize().unwrap(), root);
+		let folders = [format!("{up}other/data"), "ok".into()];
+		for library in [library.display().to_string(), format!("{}/../../x", library.display())] {
+			let changes: String = folders
+				.iter()
+				.map(|folder| {
+					format!("['{library}'.'{folder}']\n'{up}other/data/level' = {{ file = [5, 0, 0], content = '' }}\n")
+				})
+				.collect();
+			let path = pc.console.layers.join("changes.toml");
+			write(&path, &changes);
+			// The background may come first.
+			let _ = pc.console.drop_copies(pc.libraries(), &SharedGames::All, &|| false);
+			assert_eq!(outside(&pc), before);
+			write(&path, &changes);
+			pc.console.begin().unwrap();
+			pc.sync(&SharedGames::All);
+			pc.drop_copies();
+			assert_eq!(outside(&pc), before);
+		}
+	}
+
+	#[test]
+	fn a_manifest_that_is_no_file_does_not_stop_a_sync() {
+		let pc = pc_with_games();
+		fifo(&pc.own("appmanifest_10.acf"));
+		std::fs::remove_file(pc.own("appmanifest_20.acf")).unwrap();
+		symlink("/dev/zero", pc.own("appmanifest_20.acf")).unwrap();
+		fifo(&pc.own("appmanifest_77.acf"));
+		fifo(&pc.own("libraryfolders.vdf"));
+		fifo(&pc.console.layers.join("changes.toml"));
+		fifo(&pc.console.record);
+		let (console, libraries) = (pc.console.clone(), pc.libraries());
+		let synced = soon(move || {
+			console
+				.sync(Some(libraries), &SharedGames::All)
+				.map(|synced| synced.given.len())
+		});
+		assert_eq!(synced.unwrap(), 3);
+		assert_eq!((pc.build(RACER), pc.build(KITCHEN)), (Some(1), Some(3)));
+	}
+
+	#[test]
+	fn a_manifest_that_never_ends_is_not_read() {
+		let pc = pc_with_games();
+		let path = pc.own("appmanifest_30.acf");
+		write(&path, &manifest(30, "Quiet Harbor", 1, 4));
+		assert_eq!(pc.build(30), Some(1));
+		write(
+			&path,
+			&format!("{}{}", manifest(30, "Quiet Harbor", 1, 4), " ".repeat(2 << 20)),
+		);
+		assert!(libraries::apps(&pc.console.home.join(STEAM)).unwrap()[&30].is_none());
+	}
+
+	/// The kernel empties the folder that it is given to work in.
+	#[test]
+	#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+	fn the_kernels_folder_is_the_consoles() {
+		require_layers();
+		// Another file system than the home's.
+		let shm = tempfile::tempdir_in("/dev/shm").unwrap();
+		let mut pc = Pc::new();
+		if rustix::fs::stat(shm.path()).unwrap().st_dev == rustix::fs::stat(pc.root.path()).unwrap().st_dev {
+			pc.root = tempfile::tempdir_in("/var/tmp").unwrap();
+			let root = pc.root.path().canonicalize().unwrap();
+			pc.console.home = root.join("data/profiles/alex");
+			pc.console.host_home = root.join("host");
+			pc.console.record = root.join("data/shared.toml");
+			pc.library = pc.console.host_home.join(STEAM);
+			pc.install(RACER, "Meadow Racer", 1, &[("game", "v1")]);
+		}
+		pc.console.layers = shm.path().join("layers");
+		let work = pc.sync(&SharedGames::All).layers[0].work.clone();
+		let in_home = pc.console.home.join(".pyroshine-work");
+		assert!(work.starts_with(&in_home), "{}", work.display());
+		assert_eq!(pc.play("cat 'Meadow Racer/game'"), "v1");
+
+		let victim = pc.root.path().join("other");
+		write(&victim.join("work/save"), "Sam's");
+		for link in [work, in_home] {
+			let _ = std::fs::remove_dir_all(&link);
+			let _ = crate::sandbox::layers::remove_work_folder(&link);
+			symlink(&victim, &link).unwrap();
+			assert!(matches!(pc.try_sync(&SharedGames::All), Err(SyncError::Linked(_))));
+			assert_eq!(files_with_work(&victim), 1);
+			std::fs::remove_file(&link).unwrap();
+		}
+	}
+
+	fn files_with_work(root: &Path) -> usize {
+		let entries = walkdir::WalkDir::new(root).into_iter().map(Result::unwrap);
+		entries.filter(|entry| entry.file_type().is_file()).count()
+	}
+
+	/// Folders inside each other, deeper than a path can name.
+	#[test]
+	fn a_very_deep_folder_is_left_alone_and_can_be_deleted() {
+		let pc = pc_with_games();
+		let mut folder = std::fs::File::open({
+			std::fs::create_dir_all(pc.own("common/Star Kitchen")).unwrap();
+			pc.own("common/Star Kitchen")
+		})
+		.unwrap();
+		for _ in 0..20_000 {
+			let mode = rustix::fs::Mode::from_raw_mode(0o700);
+			rustix::fs::mkdirat(&folder, "d", mode).unwrap();
+			let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY;
+			folder = rustix::fs::openat(&folder, "d", flags, mode).unwrap().into();
+		}
+		pc.install(KITCHEN, "Star Kitchen", 4, &[("game", "v4")]);
+		pc.sync(&SharedGames::All);
+		assert_eq!(pc.build(KITCHEN), Some(4));
+		let mut removed = Removed::default();
+		assert!(removed.set_aside(&pc.console.home).unwrap());
+		soon(move || removed.delete());
+		let left = std::fs::read_dir(pc.console.home.parent().unwrap()).unwrap().count();
+		assert_eq!(left, 0);
+	}
 }
