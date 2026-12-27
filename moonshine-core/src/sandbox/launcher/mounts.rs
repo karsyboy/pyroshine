@@ -723,6 +723,33 @@ mod tests {
 		}
 	}
 
+	/// The health check must not say that all is well when a launch cannot work.
+	#[test]
+	fn the_check_tries_every_option_that_an_old_bubblewrap_may_lack() {
+		/// In bubblewrap 0.5, from 2021, and before.
+		const OLD: &[&str] = &[
+			"--chdir",
+			"--dev-bind",
+			"--die-with-parent",
+			"--dir",
+			"--info-fd",
+			"--remount-ro",
+			"--ro-bind",
+			"--ro-bind-data",
+			"--symlink",
+		];
+		let mut plan = full_plan(true);
+		plan.control_groups = Some(None);
+		plan.short = Some(ShortView {
+			extra: vec![extra("/srv"), extra("/data:rw")],
+			..Default::default()
+		});
+		for option in bwrap_args(&plan).iter().map(|a| a.to_str().unwrap()) {
+			let known = OLD.contains(&option) || crate::sandbox::CHECKED_OPTIONS.contains(&option);
+			assert!(!option.starts_with("--") || known, "{option}");
+		}
+	}
+
 	fn words(plan: &MountPlan) -> String {
 		let arguments = bwrap_args(plan);
 		arguments

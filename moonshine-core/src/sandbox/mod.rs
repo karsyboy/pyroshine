@@ -187,34 +187,74 @@ pub fn check() -> Result<PathBuf, String> {
 	let bwrap = which::which("bwrap").map_err(|_| {
 		"bubblewrap (bwrap) is not installed. Pyroshine starts every application in a bubblewrap sandbox: install the bubblewrap package.".to_string()
 	})?;
+	// The options that not every version has. `--ro-bind-fd` came with 0.10, and to Ubuntu 24.04's 0.9.0
+	// with a security update.
+	// Any file will do. It is not opened for reading: a setuid bubblewrap may be there to run only.
+	let file = rustix::fs::open(
+		&bwrap,
+		rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+		rustix::fs::Mode::empty(),
+	)
+	.map_err(|e| format!("Cannot open {}: {e}", bwrap.display()))?;
 	// On Ubuntu 26.04, AppArmor allows the outer sandbox but takes the capabilities that the inner one
 	// needs. On Ubuntu 24.04, it does not allow the outer one.
 	let output = std::process::Command::new(&bwrap)
-		.args([
-			"--unshare-user",
-			"--unshare-pid",
-			"--bind",
-			"/",
-			"/",
-			"--dev",
-			"/dev",
-			"--proc",
-			"/proc",
-		])
+		.args(CHECKED_OPTIONS)
 		.arg(&bwrap)
 		.args(["--unshare-user", "--dev-bind", "/", "/", "true"])
-		.stdin(std::process::Stdio::null())
+		.stdin(file)
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::piped())
 		.output()
 		.map_err(|e| format!("Cannot run bubblewrap ({}): {e}", bwrap.display()))?;
 	if !output.status.success() {
-		return Err(format!(
-			"bubblewrap cannot create a sandbox, or a sandbox in it (Steam's games need that): {}. Unprivileged user namespaces must be allowed. On Ubuntu, install Pyroshine's AppArmor profile: see TIPS.md.",
-			String::from_utf8_lossy(&output.stderr).trim()
-		));
+		return Err(check_failure(String::from_utf8_lossy(&output.stderr).trim()));
 	}
 	Ok(bwrap)
+}
+
+/// What [`check`] starts bubblewrap with. Its standard input is a file.
+const CHECKED_OPTIONS: &[&str] = &[
+	"--unshare-user",
+	"--unshare-pid",
+	"--as-pid-1",
+	"--bind",
+	"/",
+	"/",
+	"--dev",
+	"/dev",
+	"--proc",
+	"/proc",
+	"--perms",
+	"1777",
+	"--tmpfs",
+	"/tmp",
+	"--ro-bind-fd",
+	"0",
+	"/tmp/file",
+	"--bind-try",
+	"/nonexistent/pyroshine",
+	"/tmp/missing",
+	"--ro-bind-try",
+	"/nonexistent/pyroshine",
+	"/tmp/missing",
+	"--dev-bind-try",
+	"/nonexistent/pyroshine",
+	"/tmp/missing",
+];
+
+/// What to do about bubblewrap's message.
+fn check_failure(message: &str) -> String {
+	if message.contains("Unknown option") {
+		return format!(
+			"The installed bubblewrap is too old for Pyroshine ({message}), so no application can start. Update the \
+			 bubblewrap package; on Ubuntu 24.04, install the security updates."
+		);
+	}
+	format!(
+		"bubblewrap cannot create a sandbox, or a sandbox in it (Steam's games need that): {message}. Unprivileged user \
+		 namespaces must be allowed. On Ubuntu, install Pyroshine's AppArmor profile: see TIPS.md."
+	)
 }
 
 /// A name for the devices of one session. The kernel shows every device to all containers, so a
@@ -416,7 +456,21 @@ impl TestGamepad {
 
 #[cfg(test)]
 mod tests {
-	use super::{MAX_STOP_TIMEOUT_SECS, SandboxConfig};
+	use super::{MAX_STOP_TIMEOUT_SECS, SandboxConfig, check_failure};
+
+	#[test]
+	fn an_old_bubblewrap_is_told_from_a_forbidden_sandbox() {
+		let old = check_failure("bwrap: Unknown option --ro-bind-fd");
+		assert!(
+			old.contains("--ro-bind-fd") && old.contains("Update the bubblewrap package"),
+			"{old}"
+		);
+		let forbidden = check_failure("bwrap: setting up uid map: Permission denied");
+		assert!(
+			forbidden.contains("uid map") && forbidden.contains("AppArmor"),
+			"{forbidden}"
+		);
+	}
 
 	#[test]
 	fn the_stop_timeout_defaults_to_five_seconds() {

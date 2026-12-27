@@ -124,6 +124,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A stream that cannot start says why.** When the sound could not be set up, the message always blamed another program using the port. It now does so only when that is the reason.
 - **What a game leaves behind cannot keep the next one from starting.** An application could change the folder with the stream's sound connection so that no later game started until Pyroshine was restarted. Each stream now has a folder of its own, which goes away with it.
 - **A game starts also when a program with an X server ends at that moment** (Game Mode). The launch could fail with "The sandbox's init did not start".
+- **The health check finds a bubblewrap that is too old.** Without Ubuntu 24.04's security updates no application could start, and the check found nothing wrong. It now says to update the package.
 
 ### Security
 
