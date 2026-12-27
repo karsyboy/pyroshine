@@ -23,6 +23,7 @@ use crate::sandbox::layers::{Obstacle, Unsupported};
 use crate::state::{PersistentState, StateError};
 
 pub(crate) mod config;
+mod copy;
 mod files;
 mod layer;
 mod libraries;
@@ -34,6 +35,7 @@ mod sync_tests;
 mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
+pub(crate) use self::copy::{Copied, Copy, Copying, NotCopied};
 pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
 pub(crate) use self::libraries::STEAM_FOLDERS;
@@ -79,6 +81,15 @@ pub(crate) enum ConsoleError {
 	UsedByConfiguration(String),
 	#[error("{} is a link. Pyroshine deletes only what it made; remove the link yourself.", .0.display())]
 	Linked(PathBuf),
+	#[error("{} is a link, so this console cannot be copied.", .0.display())]
+	CopiedLink(PathBuf),
+	#[error("This console is being copied. Stop the copy first, or wait until it is done.")]
+	BeingCopied,
+	#[error("Another console is being copied. Try again when that is done.")]
+	CopyRuns,
+	/// Both in bytes.
+	#[error("The copy needs up to {}, and the disk has only {} free.", gigabytes(*needed), gigabytes(*free))]
+	NoSpace { needed: u64, free: u64 },
 	#[error("Cannot {action} {}: {source}.", path.display())]
 	Files {
 		action: &'static str,
@@ -96,8 +107,14 @@ pub(crate) enum ConsoleError {
 		old: PathBuf,
 		source: std::io::Error,
 	},
+	#[error("The operation was interrupted: {0}.")]
+	Interrupted(String),
 	#[error("The consoles are unavailable: {0}.")]
 	State(#[from] StateError),
+}
+
+fn gigabytes(bytes: u64) -> String {
+	format!("{:.1} GiB", bytes as f64 / f64::from(1 << 30))
 }
 
 /// A console as this PC knows it.
@@ -258,10 +275,7 @@ impl Consoles {
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		self.refuse_taken_name(&settings.name, None)?;
 		let id = self.new_id(&settings.name)?;
-		let created_at = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.map(|time| time.as_secs())
-			.ok();
+		let created_at = now();
 		self.write(&id, &settings, created_at)?;
 		Ok(ConsoleRecord {
 			id,
@@ -310,10 +324,7 @@ impl Consoles {
 			files::empty(&home, &Fates::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
-			let games = folders.games();
-			let emptied = files::empty(&home, &games.home, &mut removed);
-			files::empty(&self.layers(id), &games.layers, &mut removed)?;
-			emptied?;
+			empty(&folders, &mut removed)?;
 		}
 		Ok(removed)
 	}
@@ -377,15 +388,19 @@ impl Consoles {
 
 	/// The files that an earlier run could not finish deleting.
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
+		let interrupted = self.settle_copies();
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
 		std::iter::once(self.homes.clone())
-			// Not what a link leads to.
+			// Not what a link leads to, and not what goes as a whole.
 			.chain(
 				others
 					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+					.filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
 					.map(|entry| entry.path()),
 			)
 			.map(|folder| Removed::left_in(&folder))
+			.chain([Removed::left_directly_in(&self.files)])
+			.chain(interrupted)
 			.filter(|left| !left.is_empty())
 			.collect()
 	}
@@ -448,7 +463,8 @@ impl Consoles {
 			.list()?
 			.iter()
 			.any(|console| Some(console.id.as_str()) != own && console.settings.name.to_lowercase() == wanted);
-		if taken {
+		let copy = self.turns.copy();
+		if taken || copy.as_ref().is_some_and(|copy| copy.name.to_lowercase() == wanted) {
 			return Err(ConsoleError::NameTaken(name.to_string()));
 		}
 		Ok(())
@@ -476,6 +492,20 @@ impl Consoles {
 			.find(free)
 			.expect("there is always another number"))
 	}
+}
+
+/// In seconds since 1970.
+fn now() -> Option<u64> {
+	let time = SystemTime::now().duration_since(UNIX_EPOCH);
+	time.map(|time| time.as_secs()).ok()
+}
+
+/// Take everything out of a console but its games.
+fn empty(folders: &sync::ConsoleFolders, removed: &mut Removed) -> Result<(), ConsoleError> {
+	let games = folders.games();
+	let emptied = files::empty(&folders.home, &games.home, removed);
+	files::empty(&folders.layers, &games.layers, removed)?;
+	emptied
 }
 
 fn exists(path: &Path) -> bool {

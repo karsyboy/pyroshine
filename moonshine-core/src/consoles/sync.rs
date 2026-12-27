@@ -39,9 +39,9 @@ const CHANGES: &str = "changes.toml";
 /// In a console's layers while its games may have changed files since the last sync: [`Played`].
 const PLAYED: &str = "played";
 /// In a console's layers, for the kernel's use.
-const WORK: &str = "work";
+pub(super) const WORK: &str = "work";
 /// The same in its home folder, when its layers are on another file system.
-const WORK_IN_HOME: &str = ".pyroshine-work";
+pub(super) const WORK_IN_HOME: &str = ".pyroshine-work";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SyncError {

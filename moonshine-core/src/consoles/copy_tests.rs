@@ -1,0 +1,706 @@
+//! Copies of consoles, and what is left when one is interrupted. The test with real layers needs a
+//! kernel that lets a user mount them: `MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core
+//! copy::tests -- --ignored`. `TMPDIR` chooses the file system.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
+
+use moonshine_management::dto::{ClientSettings, ConsoleView, SharedGames};
+
+use super::*;
+use crate::config::Config;
+use crate::consoles::libraries::SharedLibrary;
+use crate::sandbox::layers::run_in;
+use crate::state::PersistentState;
+
+thread_local! {
+	/// As on a file system without shared space.
+	pub(super) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
+	/// Before which step of [`Consoles::settle_as`] something goes wrong, counted from 1.
+	static INTERRUPT: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn interrupt() -> io::Result<()> {
+	let step = INTERRUPT.get();
+	INTERRUPT.set(step.saturating_sub(1));
+	if step == 1 {
+		return Err(ErrorKind::Other.into());
+	}
+	Ok(())
+}
+
+struct Pc {
+	consoles: Consoles,
+	root: PathBuf,
+	_folder: tempfile::TempDir,
+}
+
+const ALEX: &str = "[consoles.alex]\nname = 'Alex'\ncolor = '#3f7fd0'\nview = 'whole'\nshared_games = 'all'\n\
+	created_at = 5\n[client_settings.a]\nconsole = 'alex'\n";
+
+impl Pc {
+	fn new() -> Self {
+		let folder = tempfile::tempdir().unwrap();
+		let root = folder.path().canonicalize().unwrap();
+		std::fs::create_dir(root.join("data")).unwrap();
+		std::fs::write(
+			root.join("data/state.toml"),
+			format!("unique_id = 'u'\npaired_certs = ['a']\n{ALEX}"),
+		)
+		.unwrap();
+		Self {
+			consoles: open(&root),
+			root,
+			_folder: folder,
+		}
+	}
+
+	fn home(&self) -> PathBuf {
+		self.consoles.home("alex")
+	}
+
+	/// With a home and the changes to a game of a shared library.
+	fn with_files() -> Self {
+		let pc = Self::new();
+		for (path, content) in [
+			("profiles/alex/.config/save", "gold: 7"),
+			("profiles/alex/.local/share/Steam/steamapps/common/Harbor/game", "v1"),
+			(
+				"profiles/alex/.local/share/Steam/steamapps/appmanifest_30.acf",
+				"\"AppState\" { \"installdir\" \"Harbor\" }",
+			),
+			("profiles/alex/.pyroshine-work/games/work/file", "the kernel's"),
+			("consoles/alex/layers/games-1/steamapps/common/Racer/game", "mine"),
+			("consoles/alex/layers/games-1/steamapps/compatdata/10/save", "level 3"),
+			("consoles/alex/layers/work/games-1/work/file", "the kernel's"),
+			("consoles/alex/layers/played", ""),
+			("consoles/alex/shared.toml", "version = 2\n"),
+			("consoles/alex/other", "somebody's"),
+		] {
+			write(&pc.root.join("data").join(path), content);
+		}
+		pc
+	}
+
+	fn copy(&self) -> (Result<Copied, NotCopied>, Removed) {
+		let copy = self.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+		copy.run(&|| false)
+	}
+
+	/// Everything in the folders of all consoles but `alex`.
+	fn others(&self) -> Vec<String> {
+		let entries = ["profiles", "consoles"]
+			.iter()
+			.filter_map(|folder| std::fs::read_dir(self.root.join("data").join(folder)).ok())
+			.flatten()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+		let mut names: Vec<_> = entries.filter(|name| name != "alex").collect();
+		names.sort();
+		names
+	}
+
+	fn ids(&self) -> Vec<String> {
+		let consoles = self.consoles.list().unwrap();
+		consoles.into_iter().map(|console| console.id).collect()
+	}
+}
+
+fn open(root: &Path) -> Consoles {
+	let state = PersistentState::load(root.join("data/state.toml")).unwrap();
+	Consoles::open(&state, &Config::default())
+}
+
+fn write(path: &Path, content: &str) {
+	std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+	std::fs::write(path, content).unwrap();
+}
+
+/// Everything about each file below `root` but where it is on the disk: its kind and permissions, times,
+/// names, attributes and content.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
+	let entries = walkdir::WalkDir::new(root).into_iter().filter_entry(|entry| {
+		let name = entry.file_name();
+		name != WORK && name != WORK_IN_HOME
+	});
+	let entries = entries.map(|entry| {
+		let entry = entry.unwrap();
+		let (path, about) = (entry.path(), entry.metadata().unwrap());
+		let content = if about.is_file() {
+			hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(path).unwrap()))
+		} else if about.is_symlink() {
+			format!("{:?}", std::fs::read_link(path).unwrap())
+		} else {
+			format!("{:x}", about.rdev())
+		};
+		let mut names = vec![0; LONGEST_ATTRIBUTE];
+		let length = rustix::fs::llistxattr(path, &mut names[..]).unwrap_or(0);
+		let mut attributes: Vec<_> = names[..length]
+			.split(|byte| *byte == 0)
+			.filter(|name| name.starts_with(b"user.") && *name != b"user.overlay.uuid")
+			.map(|name| {
+				let mut value = vec![0; LONGEST_ATTRIBUTE];
+				let length = rustix::fs::lgetxattr(path, name, &mut value[..]).unwrap();
+				(
+					String::from_utf8_lossy(name).into_owned(),
+					hex::encode(&value[..length]),
+				)
+			})
+			.collect();
+		attributes.sort();
+		// The size of a folder is the file system's.
+		let size = if about.is_dir() { 0 } else { about.len() };
+		let links = if about.is_dir() { 0 } else { about.nlink() };
+		if about.file_type().is_char_device() {
+			// The kernel gives them all one file.
+			return (
+				path.strip_prefix(root).unwrap().to_path_buf(),
+				format!("device {content}"),
+			);
+		}
+		let text = format!(
+			"{:o} {size} {}.{} {links} {attributes:?} {content}",
+			about.mode(),
+			about.mtime(),
+			about.mtime_nsec()
+		);
+		(path.strip_prefix(root).unwrap().to_path_buf(), text)
+	});
+	entries.collect()
+}
+
+/// Compares what [`snapshot`] found, and says what differs.
+#[track_caller]
+fn assert_same(found: &BTreeMap<PathBuf, String>, expected: &BTreeMap<PathBuf, String>, why: &str) {
+	let paths: std::collections::BTreeSet<_> = found.keys().chain(expected.keys()).collect();
+	let different: Vec<_> = paths
+		.into_iter()
+		.filter(|path| found.get(*path) != expected.get(*path))
+		.map(|path| (path, found.get(path), expected.get(path)))
+		.collect();
+	assert!(different.is_empty(), "{why}: {different:#?}");
+}
+
+#[test]
+fn a_copy_is_a_console_of_its_own() {
+	for sharing in [true, false] {
+		NO_SHARING.set(!sharing);
+		let pc = Pc::with_files();
+		let before = snapshot(&pc.home());
+		let (copied, removed) = pc.copy();
+		removed.delete();
+		let copied = copied.unwrap();
+		assert_eq!((copied.id.as_str(), copied.left_out), ("alex-copy", 0));
+		assert_eq!(pc.ids(), ["alex", "alex-copy"]);
+		assert_eq!(pc.others(), ["alex-copy", "alex-copy"], "nothing else is there");
+
+		let (alex, copy) = (
+			pc.consoles.get("alex").unwrap().unwrap(),
+			pc.consoles.get("alex-copy").unwrap().unwrap(),
+		);
+		assert_eq!(copy.settings.name, "Alex copy");
+		assert_eq!(copy.settings.view, ConsoleView::Whole);
+		let settings = ConsoleSettings {
+			name: "Alex".into(),
+			..copy.settings
+		};
+		assert_eq!(settings, alex.settings);
+		assert!(copy.created_at > alex.created_at);
+		let uses = ClientSettings {
+			console: Some("alex".into()),
+			..Default::default()
+		};
+		assert_eq!(pc.consoles.state.client_settings("a").unwrap(), uses);
+
+		assert_same(&snapshot(&pc.consoles.home("alex-copy")), &before, "the home");
+		let layers = snapshot(&pc.consoles.layers("alex"));
+		assert_same(&snapshot(&pc.consoles.layers("alex-copy")), &layers, "the layers");
+		assert_eq!(
+			std::fs::read_to_string(pc.consoles.sync_record("alex-copy")).unwrap(),
+			"version = 2\n"
+		);
+		// Neither the kernel's folders, nor what is not the console's.
+		assert!(!pc.consoles.home("alex-copy").join(WORK_IN_HOME).exists());
+		assert!(!pc.consoles.layers("alex-copy").join(WORK).exists());
+		assert!(!pc.root.join("data/consoles/alex-copy/other").exists());
+
+		// What happens to one leaves the other alone.
+		pc.consoles.reset("alex-copy", true).unwrap().delete();
+		pc.consoles.remove("alex-copy", false).unwrap().delete();
+		assert_eq!(pc.others(), Vec::<String>::new());
+		assert_same(&snapshot(&pc.home()), &before, "the original");
+	}
+	NO_SHARING.set(false);
+}
+
+#[test]
+fn a_console_that_never_started_is_copied_too() {
+	let pc = Pc::new();
+	let (copied, removed) = pc.copy();
+	removed.delete();
+	assert_eq!(copied.unwrap().id, "alex-copy");
+	assert_eq!(pc.ids(), ["alex", "alex-copy"]);
+	assert_eq!(pc.others(), ["alex-copy"]);
+}
+
+/// Whatever a program made in the console, the copy is in its own folder, and is the same.
+#[test]
+fn what_programs_left_is_copied_as_it_is_and_never_followed() {
+	for sharing in [true, false] {
+		NO_SHARING.set(!sharing);
+		let pc = Pc::new();
+		let (home, outside) = (pc.home(), pc.root.join("outside"));
+		write(&outside.join("secret"), "the host's");
+		write(&home.join("a/file"), "one");
+		std::fs::hard_link(home.join("a/file"), home.join("again")).unwrap();
+		symlink(&outside, home.join("folder")).unwrap();
+		symlink(outside.join("secret"), home.join("secret")).unwrap();
+		symlink("../../../..", home.join("a/up")).unwrap();
+		for (name, kind) in [
+			("pipe", rustix::fs::FileType::Fifo),
+			("socket", rustix::fs::FileType::Socket),
+		] {
+			rustix::fs::mknodat(rustix::fs::CWD, home.join(name), kind, rustix::fs::Mode::RUSR, 0).unwrap();
+		}
+
+		// Holes at the start, in the middle and at the end.
+		let holes = File::create(home.join("holes")).unwrap();
+		holes.write_all_at(&[7; 5000], 40 << 20).unwrap();
+		holes.write_all_at(&[8; 3 << 20], 60 << 20).unwrap();
+		holes.set_len(90 << 20).unwrap();
+		File::create(home.join("only a hole"))
+			.unwrap()
+			.set_len(1 << 40)
+			.unwrap();
+		write(&home.join("locked/file"), "x");
+		write(&home.join("secret folder/file"), "x");
+		write(&home.join("unreadable"), "x");
+		rustix::fs::setxattr(
+			home.join("locked/file"),
+			"user.test",
+			b"value",
+			rustix::fs::XattrFlags::empty(),
+		)
+		.unwrap();
+		for (path, mode) in [
+			("locked/file", 0o444),
+			("locked", 0o555),
+			("secret folder", 0o000),
+			("unreadable", 0o000),
+		] {
+			std::fs::set_permissions(home.join(path), std::fs::Permissions::from_mode(mode)).unwrap();
+		}
+
+		let (copied, removed) = pc.copy();
+		removed.delete();
+		assert_eq!(
+			copied.unwrap().left_out,
+			4,
+			"a pipe, a socket, and what nobody may read in a folder and a file"
+		);
+		let copy = pc.consoles.home("alex-copy");
+		assert!(std::fs::read_dir(&copy).unwrap().count() > 5);
+		for home in [&home, &copy] {
+			let folder = home.join("secret folder");
+			assert_eq!(std::fs::metadata(&folder).unwrap().mode() & 0o777, 0);
+			std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+			std::fs::remove_dir_all(folder).unwrap();
+			std::fs::remove_file(home.join("only a hole")).unwrap();
+		}
+		for left_out in ["pipe", "socket", "unreadable"] {
+			assert!(!copy.join(left_out).exists(), "{left_out}");
+			std::fs::remove_file(home.join(left_out)).unwrap();
+		}
+		let (mut expected, mut found) = (snapshot(&home), snapshot(&copy));
+		// The test just changed it.
+		assert!(expected.remove(Path::new("")).is_some() && found.remove(Path::new("")).is_some());
+		assert_same(&found, &expected, "what programs left");
+		let about = |path: &str| std::fs::metadata(copy.join(path)).unwrap();
+		assert_eq!(about("a/file").ino(), about("again").ino());
+		assert_ne!(
+			about("again").ino(),
+			std::fs::metadata(home.join("again")).unwrap().ino()
+		);
+		assert!(about("holes").blocks() * 512 < 10 << 20, "the holes stay holes");
+		assert_eq!(std::fs::read(outside.join("secret")).unwrap(), b"the host's");
+		assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+		for home in [&home, &copy] {
+			std::fs::set_permissions(home.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+	}
+	NO_SHARING.set(false);
+}
+
+#[test]
+fn a_home_that_nobody_may_use_is_copied_like_that() {
+	let pc = Pc::with_files();
+	for (mode, left_out) in [(0o555, 0), (0o000, 1)] {
+		std::fs::set_permissions(pc.home(), std::fs::Permissions::from_mode(mode)).unwrap();
+		let (copied, removed) = pc.copy();
+		removed.delete();
+		assert_eq!(copied.unwrap().left_out, left_out);
+		let copy = pc.consoles.home("alex-copy");
+		assert_eq!(std::fs::metadata(copy).unwrap().mode() & 0o777, mode);
+		pc.consoles.remove("alex-copy", false).unwrap().delete();
+		assert_eq!(pc.others(), Vec::<String>::new());
+	}
+	std::fs::set_permissions(pc.home(), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn folders_without_an_end_are_left_out() {
+	let pc = Pc::new();
+	let home = pc.home();
+	std::fs::create_dir_all(&home).unwrap();
+	let mut folder = Folder::open(&home).unwrap();
+	for _ in 0..2 * DEEPEST_FOLDER {
+		folder = folder.make_new(OsStr::new("d")).unwrap();
+	}
+	let long = "n".repeat(250);
+	folder = Folder::open(&home).unwrap();
+	for _ in 0..DEEPEST_FOLDER / 2 {
+		folder = folder.make_new(OsStr::new(&long)).unwrap();
+	}
+	let (copied, removed) = pc.copy();
+	removed.delete();
+	assert_eq!(copied.unwrap().left_out, 2);
+	for id in ["alex", "alex-copy"] {
+		pc.consoles.remove(id, true).unwrap().delete();
+	}
+	assert_eq!(pc.others(), Vec::<String>::new());
+}
+
+#[test]
+fn what_cannot_be_copied_is_refused() {
+	let pc = Pc::with_files();
+	let refused = |id: &str, name: &str| pc.consoles.begin_copy(id, name, false).err().unwrap();
+	assert!(matches!(refused("nobody", "Sam"), ConsoleError::Unknown(_)));
+	assert!(matches!(refused("alex", "ALEX"), ConsoleError::NameTaken(_)));
+	assert!(matches!(refused("alex", " "), ConsoleError::Invalid(_)));
+
+	// One at a time, and its name is taken meanwhile.
+	let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+	assert!(pc.consoles.is_copied("alex") && !pc.consoles.is_copied("sam"));
+	assert!(matches!(refused("alex", "Sam"), ConsoleError::CopyRuns));
+	let new = serde_json::from_value(serde_json::json!({ "name": "alex COPY" })).unwrap();
+	assert!(matches!(pc.consoles.create(new), Err(ConsoleError::NameTaken(_))));
+	drop(copy);
+	assert!(!pc.consoles.is_copied("alex"));
+
+	for link in ["consoles/alex/layers", "consoles/alex", "profiles/alex"] {
+		let path = pc.root.join("data").join(link);
+		std::fs::rename(&path, pc.root.join("elsewhere")).unwrap();
+		symlink(pc.root.join("elsewhere"), &path).unwrap();
+		assert!(matches!(refused("alex", "Sam"), ConsoleError::CopiedLink(found) if found == path));
+		std::fs::remove_file(&path).unwrap();
+		std::fs::rename(pc.root.join("elsewhere"), &path).unwrap();
+	}
+	assert_eq!(pc.others(), Vec::<String>::new());
+}
+
+/// At whatever moment the copy is stopped, nothing stays of it.
+#[test]
+fn a_copy_that_is_stopped_leaves_nothing() {
+	let pc = Pc::with_files();
+	let before = snapshot(&pc.root.join("data"));
+	let mut moment = 0;
+	loop {
+		let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+		let (state, asked) = (copy.state(), Cell::new(0));
+		let (result, removed) = copy.run(&|| {
+			if asked.replace(asked.get() + 1) == moment {
+				state.cancel();
+			}
+			false
+		});
+		// A crash would leave the rest to the next start.
+		if moment % 2 == 0 {
+			removed.delete();
+		} else {
+			open(&pc.root).leftovers().into_iter().for_each(Removed::delete);
+		}
+		if result.is_ok() {
+			break;
+		}
+		assert!(matches!(result, Err(NotCopied::Cancelled)));
+		assert_eq!(pc.ids(), ["alex"], "{moment}");
+		assert_eq!(pc.others(), Vec::<String>::new(), "{moment}");
+		let mut after = snapshot(&pc.root.join("data"));
+		for folder in ["", "profiles", "consoles", "state.toml"] {
+			// Something was in it for a while, and a start writes the state again.
+			after.insert(folder.into(), before[Path::new(folder)].clone());
+		}
+		assert_same(&after, &before, &moment.to_string());
+		moment += 1;
+	}
+	assert!(moment > 20, "{moment}");
+}
+
+/// Between the steps that make a console of the copy, the next start completes it or takes it back.
+#[test]
+fn a_crash_leaves_a_whole_console_or_none() {
+	for (step, complete) in [(1, false), (2, false), (3, false), (4, true)] {
+		for crash in [false, true] {
+			let pc = Pc::with_files();
+			let (home, files) = (
+				pc.root.join("data/profiles/.pyroshine-removed-new"),
+				pc.consoles.files.join(".pyroshine-removed-new"),
+			);
+			write(&home.join("save"), "gold: 7");
+			write(&files.join("layers/changes.toml"), "");
+			let settings = ConsoleSettings {
+				name: "Sam".into(),
+				color: None,
+				view: ConsoleView::Short,
+				shared_games: SharedGames::None,
+			};
+			INTERRUPT.set(step);
+			let mut removed = Removed::default();
+			if crash {
+				pc.consoles
+					.settle_as("sam", &settings, &home, Some(&files))
+					.unwrap_err();
+			} else {
+				pc.consoles
+					.settle(&settings, &home, Some(&files), &mut removed)
+					.unwrap_err();
+			}
+			let consoles = open(&pc.root);
+			consoles.leftovers().into_iter().for_each(Removed::delete);
+			removed.delete();
+			let names: Vec<_> = consoles.list().unwrap().into_iter().map(|console| console.id).collect();
+			if complete && crash {
+				assert_eq!(names, ["alex", "sam"]);
+				assert_eq!(pc.others(), ["sam", "sam"]);
+				assert!(consoles.home("sam").join("save").exists());
+				assert_eq!(consoles.record("sam").unwrap().settings, settings);
+			} else {
+				assert_eq!(names, ["alex"], "{step} {crash}");
+				assert_eq!(pc.others(), Vec::<String>::new(), "{step} {crash}");
+			}
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_comes_first_and_a_session_elsewhere_is_waited_for() {
+	let pc = Pc::with_files();
+	let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+	let state = copy.state();
+	let session = Arc::new(AtomicBool::new(true));
+	let running = tokio::task::spawn_blocking({
+		let session = session.clone();
+		move || copy.run(&|| session.load(Ordering::Relaxed))
+	});
+	while !state.waits() {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	assert!(!running.is_finished());
+	// Another console is not in its way.
+	tokio::time::timeout(LOOK_AGAIN / 5, pc.consoles.turns.stop_copy("sam"))
+		.await
+		.unwrap();
+	assert!(!running.is_finished());
+	tokio::time::timeout(LOOK_AGAIN / 5, pc.consoles.turns.stop_copy("alex"))
+		.await
+		.expect("a launch waits only for an instant");
+	assert!(!pc.consoles.is_copied("alex"));
+	let (result, removed) = running.await.unwrap();
+	assert!(matches!(result, Err(NotCopied::Started)));
+	removed.delete();
+	assert_eq!(pc.others(), Vec::<String>::new());
+
+	// When the session is over, it goes on.
+	let copy = pc.consoles.begin_copy("alex", "Alex copy", false).unwrap();
+	let state = copy.state();
+	let running = tokio::task::spawn_blocking({
+		let session = session.clone();
+		move || copy.run(&|| session.load(Ordering::Relaxed))
+	});
+	while !state.waits() {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	session.store(false, Ordering::Relaxed);
+	running.await.unwrap().0.unwrap();
+	let (done, total) = state.progress();
+	assert!(!state.waits() && total > 0 && done == total, "{done} of {total}");
+}
+
+/// The same as a copy that is reset.
+#[test]
+fn a_copy_without_the_sign_in_is_a_copy_that_was_reset() {
+	let pc = Pc::with_files();
+	let copy = pc.consoles.begin_copy("alex", "Fresh", true).unwrap();
+	let (copied, removed) = copy.run(&|| false);
+	removed.delete();
+	copied.unwrap();
+	let (copied, removed) = pc.copy();
+	removed.delete();
+	copied.unwrap();
+	pc.consoles.reset("alex-copy", false).unwrap().delete();
+	let names = |id: &str| {
+		let folders = [pc.consoles.home(id), pc.consoles.files.join(id)];
+		folders.map(|folder| snapshot(&folder).into_keys().collect::<Vec<_>>())
+	};
+	assert_eq!(names("fresh"), names("alex-copy"));
+	let fresh = pc.consoles.home("fresh");
+	assert!(!fresh.join(".config").exists());
+	assert!(fresh.join(".local/share/Steam/steamapps/common/Harbor/game").exists());
+	assert!(pc.home().join(".config/save").exists());
+}
+
+#[test]
+fn the_space_of_a_copy_is_known_before() {
+	let pc = Pc::new();
+	write(&pc.home().join("file"), &"x".repeat(100_000));
+	std::fs::hard_link(pc.home().join("file"), pc.home().join("again")).unwrap();
+	write(&pc.home().join(WORK_IN_HOME).join("file"), &"x".repeat(100_000));
+	NO_SHARING.set(true);
+	let space = pc.consoles.copy_space("alex", &|| false).unwrap();
+	assert!((100_000..150_000).contains(&space), "{space}");
+	assert_eq!(pc.consoles.copy_space("alex", &|| true), None);
+	let part = &pc.consoles.parts(&pc.consoles.copied_folders("alex").unwrap())[0];
+	part.check_space(space).unwrap();
+	let refused = part.check_space(u64::MAX).unwrap_err();
+	assert!(matches!(refused, ConsoleError::NoSpace { .. }));
+	NO_SHARING.set(false);
+	let file = File::open(pc.home().join("file")).unwrap();
+	let shares = rustix::fs::ioctl_ficlone(tempfile::tempfile_in(&pc.root).unwrap(), file).is_ok();
+	assert_eq!(pc.consoles.copy_space("alex", &|| false).unwrap() == 0, shares);
+}
+
+/// A played shared game: the copy sees what the original saw, and both go on alike.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn a_copied_layer_shows_the_same_game() {
+	assert!(std::env::var_os("MOONSHINE_TEST_SANDBOX").is_some());
+	const PLAY: &str = "cd 'Meadow Racer' && echo mine > game && echo fast > settings && rm data/level && rm -r extras \
+		&& mkdir extras && echo own > extras/own && rm -r intro && mkdir saves && echo 7 > saves/slot && ln saves/slot saves/same \
+		&& ln engine engine2 && ln -s /etc/passwd outside && ln -s ../../../.. up && mkfifo pipe && truncate -s 50M holes \
+		&& echo end >> holes && chmod 555 saves && touch -d '2001-02-03 04:05:06.789' extras/own";
+	const LIST: &str = "find . -not -type d -not -type p -printf '%P %y %m %s %n %T@ %l\\n' | sort && find . -type d -printf '%P %m\\n' \
+		| sort && find . -type f | sort | xargs -d '\\n' sha256sum";
+	for (sharing, in_home) in [(true, true), (true, false), (false, true), (false, false)] {
+		NO_SHARING.set(!sharing);
+		let pc = Pc::new();
+		let host_home = pc.root.join("host");
+		let library = if in_home {
+			host_home.join(".local/share/Steam")
+		} else {
+			pc.root.join("games")
+		};
+		let game = library.join("steamapps/common/Meadow Racer");
+		for file in [
+			"game",
+			"settings",
+			"engine",
+			"data/level",
+			"data/sound",
+			"extras/theirs",
+			"intro/film",
+		] {
+			write(&game.join(file), &format!("{file} v1"));
+		}
+		let install = |build: u32| {
+			let manifest = format!(
+				"\"AppState\"\n{{\n\"appid\" \"10\"\n\"name\" \"Meadow Racer\"\n\"StateFlags\" \"4\"\n\"installdir\" \"Meadow Racer\"\n\
+				 \"buildid\" \"{build}\"\n}}\n"
+			);
+			write(&library.join("steamapps/appmanifest_10.acf"), &manifest);
+		};
+		install(1);
+		let folders = |id: &str| pc.consoles.folders_with(id, host_home.clone()).unwrap();
+		let sync = |id: &str| {
+			let shared = vec![SharedLibrary {
+				configured: library.clone(),
+				path: library.clone(),
+			}];
+			folders(id).sync(Some(shared), &SharedGames::All).unwrap()
+		};
+		let run = |id: &str, script: &str| {
+			let output = run_in(&sync(id).layers[0], script).unwrap();
+			assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+			String::from_utf8(output.stdout).unwrap()
+		};
+		let layer = sync("alex").layers.remove(0);
+		folders("alex").begin().unwrap();
+		let output = run_in(&layer, PLAY).unwrap();
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+		// Before the sync after the session: its records are still to be made, in both.
+		let all = |id: &str| {
+			let mut all = snapshot(&pc.consoles.home(id));
+			for (path, about) in snapshot(&pc.consoles.files.join(id)) {
+				if path != Path::new("") {
+					all.insert(Path::new("files").join(path), about);
+				}
+			}
+			all
+		};
+		let (before, shared) = (all("alex"), snapshot(&library));
+		let (copied, removed) = pc.copy();
+		removed.delete();
+		assert_eq!(
+			copied.unwrap(),
+			Copied {
+				id: "alex-copy".into(),
+				left_out: 1
+			}
+		);
+		assert_same(&all("alex"), &before, "the original is as it was");
+		let own = pc
+			.consoles
+			.home("alex-copy")
+			.join(".local/share/Steam/steamapps/common");
+		assert_eq!(own.join("Meadow Racer/game").exists(), in_home);
+		let mut without_pipe = before.clone();
+		without_pipe.retain(|path, _| !path.ends_with("pipe"));
+		assert_same(&all("alex-copy"), &without_pipe, "deletions and marks too");
+
+		let seen = run("alex", LIST);
+		assert!(
+			seen.contains("saves/slot") && !seen.contains("level") && !seen.contains("theirs"),
+			"{seen}"
+		);
+		assert!(!seen.contains("intro"));
+		assert_eq!(run("alex-copy", LIST), seen);
+		assert!(!sync("alex-copy").changed, "its record is its own by now");
+
+		// An update of the game: both keep the player's settings and get the rest.
+		std::thread::sleep(Duration::from_millis(20));
+		write(&game.join("game"), "game v2, which is longer");
+		install(2);
+		assert_eq!(
+			run("alex-copy", "cat 'Meadow Racer/game' 'Meadow Racer/settings'"),
+			"game v2, which is longerfast\n"
+		);
+		assert_eq!(run("alex", LIST), run("alex-copy", LIST));
+
+		// Neither has anything to do with the other any more.
+		let before = all("alex");
+		run("alex-copy", "echo other > 'Meadow Racer/settings'");
+		pc.consoles.reset("alex-copy", false).unwrap().delete();
+		sync("alex-copy");
+		pc.consoles.reset("alex-copy", true).unwrap().delete();
+		assert_same(&all("alex"), &before, "the original after its copy");
+		let (copied, removed) = pc.consoles.begin_copy("alex", "Sam", false).unwrap().run(&|| false);
+		removed.delete();
+		copied.unwrap();
+		let before = all("sam");
+		pc.consoles.reset("alex", false).unwrap().delete();
+		pc.consoles.remove("alex", true).unwrap().delete();
+		pc.consoles.remove("alex-copy", true).unwrap().delete();
+		assert_same(&all("sam"), &before, "the copy after its original");
+		assert!(run("sam", LIST).contains("saves/slot"));
+		pc.consoles.remove("sam", true).unwrap().delete();
+		if in_home {
+			assert_ne!(snapshot(&library), shared, "only by the update");
+		}
+		assert_eq!(
+			std::fs::read_to_string(game.join("settings")).unwrap(),
+			"settings v1",
+			"the shared game is only read"
+		);
+	}
+	NO_SHARING.set(false);
+}

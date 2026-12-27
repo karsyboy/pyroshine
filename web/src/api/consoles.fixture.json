@@ -11,6 +11,7 @@
       "sizes": {
         "home_bytes": 5368709120,
         "games_bytes": 1073741824,
+        "copy_bytes": 6442450944,
         "measured_at_ms": 1766775600000
       },
       "clients": [
@@ -52,6 +53,7 @@
       "sizes": {
         "home_bytes": 0,
         "games_bytes": 0,
+        "copy_bytes": 0,
         "measured_at_ms": 1766775600000
       },
       "clients": [],

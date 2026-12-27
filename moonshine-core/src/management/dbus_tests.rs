@@ -642,6 +642,22 @@ async fn consoles_are_managed_and_announced() {
 	);
 	assert_eq!(proxy.get_shared_games().await.unwrap(), "{\"games\":[]}");
 
+	assert_eq!(
+		error_kind(proxy.copy_console("nobody", "Alex", false).await.unwrap_err()),
+		"not_found"
+	);
+	proxy.copy_console("alex", "Alex", true).await.unwrap();
+	let copied = async { while next::<ConsolesSnapshot>(&mut changed).await.consoles.len() < 2 {} };
+	tokio::time::timeout(Duration::from_secs(5), copied).await.unwrap();
+	assert_eq!(
+		list().await.copy.unwrap().id.as_deref(),
+		Some("alex-2"),
+		"the first name of the other one is its id"
+	);
+	proxy.cancel_console_copy().await.unwrap();
+	assert_eq!(list().await.copy, None);
+	proxy.delete_console("alex-2", false).await.unwrap();
+
 	proxy.reset_console("alex", true).await.unwrap();
 	proxy.delete_console("alex", false).await.unwrap();
 	let gone = async { while !next::<ConsolesSnapshot>(&mut changed).await.consoles.is_empty() {} };

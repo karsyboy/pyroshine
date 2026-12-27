@@ -22,6 +22,7 @@ pub(super) async fn follow(management: &Management) {
 		follow_problems(management),
 		library::follow_library(management),
 		consoles::follow_consoles(management),
+		consoles::follow_copies(management),
 	);
 }
 

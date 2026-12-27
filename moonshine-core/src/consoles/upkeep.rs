@@ -18,6 +18,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::copy::Copying;
 use super::libraries::{self, SharedLibrary};
 use super::sync::{ConsoleFolders, Given, SyncError, Synced, any_chosen};
 use super::{Consoles, ConsolesConfig};
@@ -46,6 +47,9 @@ pub(super) struct Turns {
 	files: Arc<tokio::sync::Mutex<()>>,
 	/// How many wait and must not wait long.
 	waiting: AtomicUsize,
+	/// The copy of a console that runs. It takes long and only reads, so it does not have the turn, and
+	/// whoever has it leaves the files of the console alone.
+	copy: Mutex<Option<Arc<Copying>>>,
 }
 
 /// Whoever has it may change files of consoles.
@@ -85,6 +89,18 @@ impl Turns {
 	pub async fn take(&self) -> Turn {
 		let _waiting = Waiting::new(&self.waiting);
 		self.files.clone().lock_owned().await
+	}
+
+	pub fn copy(&self) -> MutexGuard<'_, Option<Arc<Copying>>> {
+		self.copy.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Stop a copy of the console `id`, which is about to start.
+	pub(super) async fn stop_copy(&self, id: &str) {
+		let copy = self.copy().clone().filter(|copy| copy.reads(id));
+		if let Some(copy) = copy {
+			copy.give_way().await;
+		}
 	}
 }
 
@@ -163,6 +179,7 @@ impl ConsoleUpkeep {
 	/// console's shared games in step. Nothing may run in the console.
 	pub(crate) async fn prepare(&self, id: &str) -> Result<LaunchFolders, SessionFailure> {
 		*self.running() = None;
+		self.0.consoles.turns.stop_copy(id).await;
 		let console = self.0.consoles.record(id).map_err(|error| {
 			tracing::error!(console = id, %error, "Cannot read the console's settings");
 			SessionFailure::see_log("console_unavailable", "The console's settings could not be read.")
@@ -417,7 +434,7 @@ impl ConsoleUpkeep {
 				let busy = || {
 					turns.waiting.load(Ordering::Acquire) > 0 || !sessions.is_idle() || shutdown.is_shutdown_triggered()
 				};
-				if busy() {
+				if busy() || upkeep.0.consoles.is_copied(&console) {
 					return None;
 				}
 				upkeep.tidy(&console, was_used, &busy)

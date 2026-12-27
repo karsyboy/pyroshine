@@ -6,13 +6,14 @@
 //! console's; what a crash leaves of them goes at the next start.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::ConsoleError;
 use crate::untrusted::Folder;
 
-const REMOVED: &str = ".pyroshine-removed-";
+pub(super) const REMOVED: &str = ".pyroshine-removed-";
 /// A folder from which something is still to be kept. Only the operator deletes one that a crash
 /// or an error leaves.
 const EMPTIED: &str = ".pyroshine-emptied-";
@@ -70,6 +71,19 @@ impl Removed {
 		}
 		for holder in self.holders {
 			let _ = std::fs::remove_dir(holder);
+		}
+	}
+
+	/// Also take off the disk what has a name of something to delete, at `path`.
+	pub(super) fn also(&mut self, path: PathBuf) {
+		self.paths.push(path);
+	}
+
+	/// The same, but `folder` stays when it is empty.
+	pub(super) fn left_directly_in(folder: &Path) -> Self {
+		Self {
+			holders: Vec::new(),
+			..Self::left_in(folder)
 		}
 	}
 
@@ -178,6 +192,16 @@ pub(super) fn refuse_link(home: &Path) -> Result<(), ConsoleError> {
 /// The space that the files at `paths` use, in bytes, without what is in `except`. `None` once
 /// `cancelled`. Blocking, and slow for many files.
 pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled: &dyn Fn() -> bool) -> Option<u64> {
+	usage(paths, except, cancelled, |_| true)
+}
+
+/// [`disk_usage`] of the files that `counts`.
+pub(super) fn usage(
+	paths: &[PathBuf],
+	except: &HashSet<PathBuf>,
+	cancelled: &dyn Fn() -> bool,
+	mut counts: impl FnMut(&Metadata) -> bool,
+) -> Option<u64> {
 	let mut bytes = 0;
 	for path in paths {
 		let entries = walkdir::WalkDir::new(path)
@@ -190,6 +214,7 @@ pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled
 			}
 			if let Ok(metadata) = entry.metadata()
 				&& !metadata.is_dir()
+				&& counts(&metadata)
 			{
 				// Blocks in use, so that sparse files count as on the disk.
 				bytes += metadata.blocks() * 512;

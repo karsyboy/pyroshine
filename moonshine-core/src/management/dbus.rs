@@ -317,6 +317,33 @@ impl ManagementInterface {
 		.await
 	}
 
+	async fn copy_console(
+		&self,
+		id: &str,
+		name: &str,
+		reset: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		let (id, name) = (id.to_string(), name.to_string());
+		on_runtime(&self.management, async move {
+			management.op_copy_console(&id, &name, reset, ACTOR).await
+		})
+		.await
+	}
+
+	async fn cancel_console_copy(
+		&self,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_cancel_console_copy(ACTOR);
+		Ok(())
+	}
+
 	async fn get_shared_games(
 		&self,
 		#[zbus(connection)] connection: &zbus::Connection,

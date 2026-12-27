@@ -221,7 +221,7 @@ fn digest(file: &mut File, piece: usize, cancelled: &dyn Fn() -> bool) -> io::Re
 	Ok(Some(hex::encode(hasher.finalize())))
 }
 
-fn named(name: &OsStr) -> impl Fn(io::Error) -> io::Error + '_ {
+pub(super) fn named(name: &OsStr) -> impl Fn(io::Error) -> io::Error + '_ {
 	move |error| io::Error::new(error.kind(), format!("{}: {error}", Path::new(name).display()))
 }
 
