@@ -6,7 +6,8 @@
 //! ([`StateData::consoles_saved`]). The state file always counts: the copy is used only when the
 //! mark is missing, because then another version wrote the state file. The mark is there for as long
 //! as the copy is. The copy is written before the state file and deleted before the mark goes, so
-//! no interruption brings back what was deleted.
+//! no interruption brings back what was deleted. A copy that cannot be brought up to date is
+//! deleted, or if that fails too, marked as out of date by a file beside it.
 //!
 //! There is no copy, and no mark, without a console or a client that is limited to one or may
 //! switch between them.
@@ -19,13 +20,40 @@ use serde::{Deserialize, Serialize};
 
 use super::StateData;
 use crate::clients::settings;
+use crate::untrusted::read_text;
 
 const HEADER: &str = "# A copy of what state.toml has about consoles, for after an older Pyroshine wrote that file.\n\
                       # Pyroshine replaces this file; changes to it have no effect.\n\n";
 
+/// The longest copy that is read, in bytes. A long list of games is some 100 KiB.
+const LONGEST: u64 = 16 << 20;
+
 /// The copy that belongs to the state file at `state`.
 fn path(state: &Path) -> PathBuf {
 	state.with_file_name("consoles.toml")
+}
+
+/// Exists while the copy at `copy` is out of date and could not be deleted.
+fn stale_mark(copy: &Path) -> PathBuf {
+	copy.with_extension("toml.stale")
+}
+
+/// Delete the copy at `copy`, so that nothing comes back from it. Returns whether it is gone.
+fn discard(copy: &Path) -> bool {
+	let gone = match crate::durable::remove(copy) {
+		Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+		_ => Ok(()),
+	};
+	let is_gone = gone.is_ok();
+	if let Err(error) = gone {
+		tracing::warn!(path = %copy.display(), %error, "Cannot delete the copy of the consoles' settings; ignoring it");
+		if let Err(error) = crate::durable::replace(&stale_mark(copy), b"") {
+			tracing::warn!(path = %copy.display(), %error, "Cannot mark the copy of the consoles' settings as out of date");
+		}
+	} else {
+		let _ = std::fs::remove_file(stale_mark(copy));
+	}
+	is_gone
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -40,7 +68,10 @@ struct ConsoleCopy {
 /// The copy that belongs to the state file at `state`, if there is one that can be read.
 fn read(state: &Path) -> Option<ConsoleCopy> {
 	let path = path(state);
-	let copy = std::fs::read_to_string(&path)
+	if stale_mark(&path).exists() {
+		return None;
+	}
+	let copy = read_text(&path, LONGEST)
 		.and_then(|text| toml::from_str(&text).map_err(|error| Error::other(error.to_string())));
 	copy.inspect_err(|error| {
 		if error.kind() != ErrorKind::NotFound {
@@ -111,26 +142,30 @@ impl StateData {
 
 	/// Write or delete the copy, before this is written to the state file at `state`. A copy
 	/// that cannot be written keeps nobody from changing the state: it only matters after an
-	/// older version ran, and the next write tries again.
+	/// older version ran, and the next write tries again. Until then there is none.
 	pub(super) fn save_consoles(&mut self, state: &Path) -> Result<(), toml::ser::Error> {
 		let path = path(state);
-		self.consoles_saved = match self.prepare_copy()? {
-			Some(text) => {
-				let current = std::fs::read_to_string(&path).is_ok_and(|current| current == text);
-				if !current && let Err(error) = crate::durable::replace(&path, text.as_bytes()) {
-					tracing::warn!(path = %path.display(), %error, "Cannot keep a copy of the consoles' settings");
-				}
-				true
-			},
-			None => match std::fs::remove_file(&path).and_then(|()| crate::durable::sync_parent(&path)) {
-				Ok(()) => false,
-				Err(error) if error.kind() == ErrorKind::NotFound => false,
-				Err(error) => {
-					tracing::warn!(path = %path.display(), %error, "Cannot delete the copy of the consoles' settings");
-					true
-				},
-			},
+		let text = self.prepare_copy()?;
+		self.consoles_saved = true;
+		let Some(text) = text else {
+			self.consoles_saved = !discard(&path);
+			return Ok(());
 		};
+		let current = read_text(&path, LONGEST).is_ok_and(|current| current == text);
+		let written = if current {
+			Ok(())
+		} else {
+			crate::durable::replace(&path, text.as_bytes())
+		};
+		match written {
+			Ok(()) => {
+				let _ = std::fs::remove_file(stale_mark(&path));
+			},
+			Err(error) => {
+				tracing::warn!(path = %path.display(), %error, "Cannot keep a copy of the consoles' settings");
+				discard(&path);
+			},
+		}
 		Ok(())
 	}
 
@@ -404,12 +439,55 @@ mod tests {
 		let state = fixture.load();
 		crate::durable::fail_next("rename", libc::ENOSPC);
 		assert!(state.remove_console("sam").unwrap());
+		assert!(!fixture.copy().exists(), "it still had the console");
 		assert!(fixture.load().consoles().unwrap().is_empty());
 		assert!(
 			!std::fs::read_to_string(fixture.copy())
 				.unwrap()
 				.contains("[consoles.sam]")
 		);
+	}
+
+	#[test]
+	fn a_copy_that_cannot_be_deleted_is_not_used() {
+		let fixture = Fixture::new();
+		let state = fixture.load();
+		state.remove_console("alex").unwrap();
+		state
+			.change_client_settings("tv", |settings| *settings = ClientSettings::default())
+			.unwrap();
+		crate::durable::fail_next("remove", libc::EPERM);
+		state.remove_console("sam").unwrap();
+		assert!(fixture.copy().exists() && stale_mark(&fixture.copy()).exists());
+		assert!(consoles_in(&fixture.path()).is_empty());
+		// Also after an older version, which drops the mark in the state file.
+		fixture.edit(|state| assert!(state.remove("consoles_saved").is_some()));
+		assert!(consoles_in(&fixture.path()).is_empty());
+		let state = fixture.load();
+		assert!(state.consoles().unwrap().is_empty());
+		assert!(!fixture.copy().exists() && !stale_mark(&fixture.copy()).exists());
+	}
+
+	#[test]
+	fn a_copy_that_is_no_file_or_too_long_is_ignored_and_replaced() {
+		use std::os::unix::fs::symlink;
+		type Place = fn(&Path);
+		let places: [Place; 3] = [
+			|copy| rustix::fs::mknodat(rustix::fs::CWD, copy, rustix::fs::FileType::Fifo, 0o600.into(), 0).unwrap(),
+			|copy| symlink("/dev/zero", copy).unwrap(),
+			|copy| std::fs::File::create(copy).unwrap().set_len(LONGEST + 1).unwrap(),
+		];
+		for place in places {
+			let fixture = Fixture::new();
+			fixture.before_consoles(|_| {});
+			std::fs::remove_file(fixture.copy()).unwrap();
+			place(&fixture.copy());
+			assert!(consoles_in(&fixture.path()).is_empty());
+			let state = fixture.load();
+			assert!(state.consoles().unwrap().is_empty());
+			let copy = std::fs::symlink_metadata(fixture.copy()).unwrap();
+			assert!(copy.is_file() && copy.len() < 5000);
+		}
 	}
 
 	#[test]
