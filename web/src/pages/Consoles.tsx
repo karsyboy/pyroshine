@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import Alert from "@mui/material/Alert";
 import AlertTitle from "@mui/material/AlertTitle";
 import Box from "@mui/material/Box";
@@ -15,11 +15,11 @@ import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
 import RestartAlt from "@mui/icons-material/RestartAlt";
 import { api, errorMessage } from "../api/client";
-import type { Console, PairedClient } from "../api/types";
+import type { Console, PairedClient, PlayTimesSnapshot } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
 import { ConsoleDialog } from "../components/ConsoleDialog";
-import { consoleLabel, deviceName, list, sizeText, strandedBy } from "../state/consoles";
+import { consoleLabel, deviceName, list, playedTexts, playTime, sizeText, strandedBy } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
 
@@ -68,9 +68,42 @@ function Devices({ console, navigate }: { console: Console; navigate: (to: strin
   );
 }
 
+/// A list with a line for each entry.
+function Lines({ children }: { children: ReactNode[] }) {
+  return (
+    <Stack component="ul" role="list" sx={{ gap: 0.25, m: 0, p: 0, listStyle: "none" }}>
+      {children.map((line, index) => (
+        <li key={index}>{line}</li>
+      ))}
+    </Stack>
+  );
+}
+
+/// How long a console was played and what, as rows of its card; none while there is nothing to tell.
+function played(console: Console, times: PlayTimesSnapshot | null): [string, ReactNode][] {
+  const time = times?.consoles.find(({ id }) => id === console.id);
+  if (!times || !time) return [];
+  const rows: [string, ReactNode][] = [["Played", <Lines key="played">{playedTexts(time, times)}</Lines>]];
+  if (time.games.length > 0) {
+    rows.push([
+      "Most played",
+      <Lines key="games">
+        {time.games.map(({ title, played_ms }, index) => (
+          // A title can come from the game's window: its direction must not turn the time around.
+          <Fragment key={index}>
+            <bdi>{title}</bdi> ({playTime(played_ms)})
+          </Fragment>
+        ))}
+      </Lines>,
+    ]);
+  }
+  return rows;
+}
+
 export function ConsoleCard({
   console,
   consoles,
+  playTimes,
   streaming,
   navigate,
   onEdit,
@@ -79,6 +112,8 @@ export function ConsoleCard({
 }: {
   console: Console;
   consoles: Console[];
+  /// Null until they arrive.
+  playTimes: PlayTimesSnapshot | null;
   /// Something streams, so no sizes are measured.
   streaming: boolean;
   navigate: (to: string) => void;
@@ -103,6 +138,7 @@ export function ConsoleCard({
           dense
           rows={[
             ["Devices", <Devices key="devices" console={console} navigate={navigate} />],
+            ...played(console, playTimes),
             ["Shared games", sharedText(console)],
             ["Files", console.view === "short" ? "Sees only its own" : "Sees this PC's too, except your home folder"],
             ["Space", sizes],
@@ -251,10 +287,39 @@ function useAction(onDone: () => void): { busy: boolean; error: ReactNode; run: 
   return { busy, run, error: error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert> };
 }
 
+/// How long the consoles were played: read again when a session ends, and every minute while one
+/// runs in a console. Without an answer the page leaves it out.
+function usePlayTimes(consoles: Console[]): PlayTimesSnapshot | null {
+  const daemon = useDaemon();
+  const [times, setTimes] = useState<PlayTimesSnapshot | null>(null);
+  const known = consoles.map((console) => `${console.id} ${console.created_at_ms}`).join("/");
+  const running = consoles.some((console) => console.in_session);
+  const ended = daemon.lastHistoryEntry?.id;
+  useEffect(() => {
+    if (!daemon.connected || known === "") return;
+    let current = true;
+    const load = () =>
+      api.playTimes().then(
+        (next) => {
+          if (current) setTimes(next);
+        },
+        () => {},
+      );
+    void load();
+    const timer = running ? setInterval(() => void load(), 60_000) : undefined;
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [daemon.connected, known, running, ended]);
+  return times;
+}
+
 export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const [dialog, setDialog] = useState<{ kind: "new" | "change" | "reset" | "delete"; id?: string } | null>(null);
   const consoles = daemon.consoles?.consoles ?? [];
+  const playTimes = usePlayTimes(consoles);
   const unavailable = daemon.consoles?.shared_games_unavailable ?? null;
   const clients = daemon.clients?.clients ?? [];
   const streaming = (daemon.session?.phase ?? "idle") !== "idle";
@@ -306,6 +371,7 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
               key={console.id}
               console={console}
               consoles={consoles}
+              playTimes={playTimes}
               streaming={streaming}
               navigate={navigate}
               onEdit={() => setDialog({ kind: "change", id: console.id })}

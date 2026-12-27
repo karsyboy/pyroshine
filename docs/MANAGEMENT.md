@@ -289,6 +289,11 @@ on every Linux file system. A console that you create has all of them unless you
 Each card shows the devices that use the console, its shared games and the space it
 takes. The space is measured while nothing streams.
 
+Once a console was played, its card also shows for how long in the last 7 and 30 days, and
+its most played games. Time counts while a device streams and the game is not paused. It comes
+from the [session history](#session-history), so there is none while that is off or after you
+clear it, and with a history that is kept for less than 30 days the card shows fewer days.
+
 | Button | What it does |
 | --- | --- |
 | **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |

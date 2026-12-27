@@ -362,6 +362,26 @@ export interface ConsolesSnapshot {
   shared_games_unavailable: string | null;
 }
 
+/// How long the consoles were played, from the session history: while a device streamed and the
+/// game was not paused.
+export interface PlayTimesSnapshot {
+  /** The shorter period: 7 days up to now, or less if the history keeps less. */
+  recent_days: number;
+  /** The longer one: 30 days, or less. */
+  days: number;
+  /** Only those that were played in the longer period. */
+  consoles: ConsolePlayTime[];
+}
+
+export interface ConsolePlayTime {
+  id: string;
+  recent_ms: number;
+  /** In the longer period, which includes the shorter one. */
+  played_ms: number;
+  /** Up to three, most played first. */
+  games: { title: string; played_ms: number }[];
+}
+
 /// The games that consoles can share, by title.
 export interface SharedGamesSnapshot {
   games: SharedGame[];

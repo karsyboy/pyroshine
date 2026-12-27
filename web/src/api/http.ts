@@ -195,6 +195,7 @@ export const http: Backend = {
   resetConsole: (id, removeGames) => request("POST", "consoles/reset", { id, remove_games: removeGames }),
   deleteConsole: (id, clearClients) => request("POST", "consoles/delete", { id, clear_clients: clearClients }),
   sharedGames: () => json("consoles/games"),
+  playTimes: () => json("consoles/played"),
 
   loadConfig: () => json("config"),
   validateConfig: (values) => request("POST", "config/validate", { values }),

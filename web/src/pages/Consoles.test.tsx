@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
-import type { ClientsSnapshot, Console, ConsolesSnapshot, PairedClient } from "../api/types";
+import type { ClientsSnapshot, Console, ConsolesSnapshot, PairedClient, PlayTimesSnapshot } from "../api/types";
 import { ConsoleCard, ConsolesPage, DeleteText, ResetText } from "./Consoles";
 
 const fixture = fixtureJson as ConsolesSnapshot;
@@ -14,7 +14,7 @@ const daemon = vi.hoisted(() => ({
 }));
 vi.mock("../state/daemon", () => ({ useDaemon: () => daemon }));
 
-const text = (html: string) => html.replace(/<style.*?<\/style>|<[^>]+>/g, "").replaceAll("&#x27;", "'");
+const text = (html: string) => html.replace(/<style.*?<\/style>|<[^>]+>/g, "").replaceAll("&#x27;", "'").replaceAll("\u00a0", " ");
 const page = (consoles: ConsolesSnapshot | null) => {
   daemon.consoles = consoles;
   return renderToStaticMarkup(<ConsolesPage navigate={() => {}} />);
@@ -57,9 +57,9 @@ describe("consoles page", () => {
 });
 
 describe("console card", () => {
-  const card = (console: Console, streaming = false) =>
+  const card = (console: Console, streaming = false, playTimes: PlayTimesSnapshot | null = null) =>
     renderToStaticMarkup(
-      <ConsoleCard console={console} consoles={fixture.consoles} streaming={streaming} navigate={() => {}} onEdit={() => {}} onReset={() => {}} onDelete={() => {}} />,
+      <ConsoleCard console={console} consoles={fixture.consoles} playTimes={playTimes} streaming={streaming} navigate={() => {}} onEdit={() => {}} onReset={() => {}} onDelete={() => {}} />,
     );
   const disabled = (html: string) =>
     [...html.matchAll(/<button([^>]*)>(.*?)<\/button>/g)].filter(([, attributes]) => attributes.includes("disabled=")).map(([, , content]) => text(content));
@@ -73,6 +73,29 @@ describe("console card", () => {
     expect(shown).toContain("6.0 GiB");
     expect(text(card(sam))).toContain("2 chosen games");
     expect(text(card(sam))).toContain("Choose a device");
+  });
+
+  it("shows how long it was played, and what", () => {
+    const hour = 3_600_000;
+    const times: PlayTimesSnapshot = {
+      recent_days: 7,
+      days: 30,
+      consoles: [
+        { id: "alex", recent_ms: 2 * hour, played_ms: 9 * hour, games: [{ title: "Harbor Lights", played_ms: 6 * hour }, { title: "<b>Moss</b>", played_ms: hour }] },
+        { id: "family", recent_ms: 0, played_ms: hour, games: [] },
+      ],
+    };
+    const html = card(alex, false, times);
+    expect(text(html)).toContain("Played2 h in the last 7 days9 h in the last 30 days");
+    expect(html.match(/<li/g)).toHaveLength(4);
+    expect(text(html)).toContain("Harbor Lights (6 h)");
+    expect(html).toContain("<bdi>&lt;b&gt;Moss&lt;/b&gt;</bdi> (1\u00a0h)");
+    // Only Steam itself was open.
+    expect(text(card(family, false, times))).toContain("Played1 h in the last 30 days");
+    expect(card(family, false, times)).not.toContain("Most played");
+    // Never played: as if there were no play times.
+    expect(card(sam, false, times)).toBe(card(sam));
+    expect(card(sam)).not.toContain("layed");
   });
 
   it("cannot be reset or deleted while it is on", () => {
