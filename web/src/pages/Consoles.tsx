@@ -236,6 +236,7 @@ export function CopyText({
           ? "The copy is a new console with the same settings and the games that this one installed, with everything in their folders, whoever put it there. For somebody you do not know, make a new console instead. No device uses it yet."
           : "The copy is a new console with the same settings, games and saves. No device uses it yet."}
       </span>
+      {console.empties_itself && <span>It empties itself after each use, too.</span>}
       <span>
         <b>Space:</b> {space}
       </span>

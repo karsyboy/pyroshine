@@ -602,6 +602,10 @@ impl ConsoleUpkeep {
 			if !sessions.is_idle() || shutdown.is_shutdown_triggered() {
 				return;
 			}
+			// The end of the copy wakes the upkeep again.
+			if self.0.consoles.is_copied(&id) {
+				continue;
+			}
 			let (upkeep, console) = (self.clone(), id.clone());
 			let emptied = tokio::task::spawn_blocking(move || {
 				let _held = (turn, unfinished);
@@ -1129,6 +1133,29 @@ mod tests {
 			let due = upkeep.0.consoles.to_empty().unwrap();
 			assert_eq!(due.len(), usize::from(launch_first));
 		}
+	}
+
+	/// Whatever set the mark while a copy reads the console.
+	#[tokio::test]
+	async fn a_console_is_not_emptied_while_it_is_copied() {
+		let (upkeep, _folder, root) = pc(GUEST);
+		let sessions = sessions(&upkeep);
+		let files = play(&root);
+		let consoles = &upkeep.0.consoles;
+		let new = |name: &str| serde_json::from_value(serde_json::json!({ "name": name })).unwrap();
+		let copy = consoles.begin_copy("guest", new("Sam")).unwrap();
+		consoles.note_use("guest").unwrap();
+		soon(rest(&upkeep, &sessions)).await;
+		assert_eq!(exist(&files), [true; 3]);
+		assert_eq!(consoles.to_empty().unwrap(), ["guest"]);
+		drop(copy);
+		assert!(matches!(
+			consoles.begin_copy("guest", new("Sam")),
+			Err(ConsoleError::ToBeEmptied)
+		));
+		rest(&upkeep, &sessions).await;
+		assert_eq!(exist(&files), EMPTIED);
+		consoles.begin_copy("guest", new("Sam")).unwrap();
 	}
 
 	/// What was in the console when this was turned on is there for its first session, and a launch that

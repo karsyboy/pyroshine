@@ -33,10 +33,10 @@ use rustix::fs::{IFlags, SeekFrom};
 use rustix::io::Errno;
 use tokio::sync::watch;
 
-use super::files::{self, Fate, Fates, Removed};
+use super::files::{self, Fate, Fates, Removed, is_set_aside};
 use super::layer::named;
 use super::sync::{ConsoleFolders, WORK, WORK_IN_HOME};
-use super::{ConsoleError, ConsoleSettings, Consoles, LAYERS, SYNC_RECORD, now, validate_id};
+use super::{ConsoleError, ConsoleSettings, Consoles, LAYERS, SYNC_RECORD, is_to_empty, now, validate_id};
 use crate::untrusted::{DEEPEST, Folder, Found, LONGEST_ATTRIBUTE, finish_file_like};
 
 /// Beside the home folders and in `[consoles] layers_dir`: a copy that is made, or taken back. No other
@@ -203,9 +203,11 @@ impl Consoles {
 	/// No session may run in the console, and the caller has the [`Self::turn`]. Both are over once this
 	/// returns.
 	pub(crate) fn begin_copy(&self, id: &str, new: NewConsoleCopy) -> Result<Copy, ConsoleError> {
-		// A console that is still to be emptied would have to be refused here: its copy would keep what
-		// should go.
 		let mut settings = self.existing(id)?.settings;
+		// Its copy would keep what should go. Whoever empties it has the turn, so that is not half done.
+		if self.state.console(id)?.is_some_and(|record| is_to_empty(id, &record)) {
+			return Err(ConsoleError::ToBeEmptied);
+		}
 		settings.name = new.name;
 		settings.color = new.color.or(settings.color);
 		let settings = super::checked(settings).map_err(ConsoleError::Invalid)?;
@@ -274,11 +276,15 @@ impl Consoles {
 		]
 	}
 
-	/// What earlier runs left of copies. For the start, when no copy runs.
+	/// What earlier runs left of copies: nothing while a copy runs, whose files look the same. The caller has
+	/// the [`Self::turn`], so none begins meanwhile.
 	///
 	/// Only what is directly in the two folders counts. No console sees them, but for a `layers_dir`
 	/// outside of the home. What a program calls like that there is its own, and a link goes itself.
 	pub(super) fn unfinished_copies(&self) -> Vec<Removed> {
+		if self.turns.copy().is_some() {
+			return Vec::new();
+		}
 		let mut left = self.settle_copies();
 		left.extend([&self.homes, &self.files].map(|folder| Removed::called(UNFINISHED, folder)));
 		left
@@ -876,7 +882,8 @@ impl Copier<'_> {
 				Some(fate) => *fate == Fate::Stays,
 				None => place.stays,
 			},
-			None => true,
+			// What a reset could not delete is not for the copy either.
+			None => !is_set_aside(name),
 		};
 		let is_above = || {
 			self.kept

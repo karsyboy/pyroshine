@@ -344,6 +344,9 @@ can run when the next person starts such a game, and Steam's file for each game 
 account that installed it. So use this for people who trust each other; for somebody you do not know, create a new
 console instead.
 
+A copy of a [console for visitors](#a-console-for-visitors) empties itself, too. While such a console still has the
+files of its last visitor, it is not copied; try again once it was emptied.
+
 You can go on using the PC meanwhile. While something streams, the copy waits. Starting the console
 that is copied stops the copy, and so does **Stop copying**; nothing is left of it then. Until it is
 done, that console cannot be reset or deleted.

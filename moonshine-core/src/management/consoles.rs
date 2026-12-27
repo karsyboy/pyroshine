@@ -182,6 +182,7 @@ impl From<ConsoleError> for ManagementError {
 			| ConsoleError::Linked(_)
 			| ConsoleError::CopiedLink(_)
 			| ConsoleError::BeingCopied
+			| ConsoleError::ToBeEmptied
 			| ConsoleError::CopyRuns => Self::Conflict(message),
 			ConsoleError::Files { .. }
 			| ConsoleError::NotKept { .. }

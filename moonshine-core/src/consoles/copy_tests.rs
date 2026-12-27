@@ -11,6 +11,7 @@ use moonshine_management::dto::{ClientSettings, ConsoleView, SharedGames};
 
 use super::*;
 use crate::config::Config;
+use crate::consoles::TO_EMPTY;
 use crate::consoles::libraries::SharedLibrary;
 use crate::sandbox::layers::run_in;
 use crate::state::PersistentState;
@@ -616,6 +617,8 @@ fn a_copy_of_the_games_has_usable_folders_above_them() {
 		let (home, left_out) = copy(path.rsplit('/').next().unwrap());
 		assert_eq!((left_out.entries, left_out.games), (1, true), "{path}");
 		is_new(&home, "");
+		let mode = std::fs::metadata(pc.home().join(path)).unwrap().mode();
+		assert_eq!(mode & 0o7777, 0, "the original is only read");
 		assert!(!home.join(steam).join("steamapps/common/Harbor").exists());
 		set(&pc.home().join(path), 0o755);
 	}
@@ -705,6 +708,94 @@ fn the_start_deletes_what_is_left_of_copies_and_nothing_else() {
 		assert!(folder.join(format!("{UNFINISHED}3/file")).exists());
 		assert!(folder.join(format!("{UNFINISHED}4")).is_symlink());
 	}
+}
+
+/// A console that empties itself is copied with that setting, but never with the files of a use.
+#[test]
+fn a_copy_of_a_console_that_empties_itself_does_so_too() {
+	let pc = Pc::with_files();
+	let state = &pc.consoles.state;
+	let set = |name: &str, value: toml::Value| {
+		let result = state.change_console("alex", |record| {
+			record.insert(name.into(), value);
+			Ok(())
+		});
+		result.unwrap();
+	};
+	// The record says the whole view, too, which does not go together.
+	set("empties_itself", true.into());
+	set(TO_EMPTY, true.into());
+	for reset in [false, true] {
+		let new = NewConsoleCopy { reset, ..called("Sam") };
+		let refused = pc.consoles.begin_copy("alex", new).err().unwrap();
+		assert!(matches!(refused, ConsoleError::ToBeEmptied), "{refused}");
+	}
+	assert_eq!(pc.others(), Vec::<String>::new());
+
+	state
+		.change_console("alex", |record| {
+			record.remove(TO_EMPTY);
+			Ok(())
+		})
+		.unwrap();
+	let (copied, removed) = pc.copy();
+	removed.delete();
+	let id = copied.unwrap().id;
+	let record = state.console(&id).unwrap().unwrap();
+	assert_eq!(record["empties_itself"].as_bool(), Some(true));
+	assert_eq!(record["view"].as_str(), Some("short"));
+	assert!(!record.contains_key(TO_EMPTY));
+	assert!(pc.consoles.to_empty().unwrap().is_empty());
+	// Each goes by its own mark.
+	pc.consoles.note_use(&id).unwrap();
+	pc.consoles.empty_after_use(&id).unwrap().unwrap().delete();
+	assert!(!pc.consoles.home(&id).join(".config").exists());
+	assert!(pc.home().join(".config/save").exists());
+}
+
+/// What is left of copies and of consoles have names of their own, and each clean-up takes only its
+/// own.
+#[test]
+fn leftovers_of_copies_and_of_consoles_are_not_mixed_up() {
+	const ID: &str = "0123456789abcdef0123456789abcdef";
+	let pc = Pc::with_files();
+	let homes = pc.root.join("data/profiles");
+	let make = || {
+		let names = [
+			format!("{UNFINISHED}{ID}"),
+			format!(".pyroshine-removed-alex-{ID}"),
+			format!(".pyroshine-emptied-alex-{ID}"),
+		];
+		for name in &names {
+			let game = ".local/share/Steam/steamapps/common/Harbor/game";
+			write(&homes.join(name).join(game), "v1");
+		}
+		names.map(|name| homes.join(name))
+	};
+	let exist = |paths: &[PathBuf; 3]| [0, 1, 2].map(|index| paths[index].exists());
+
+	// Of the console, without the copy: also a reset together with the games.
+	let paths = make();
+	assert_eq!(files::names_left_in(&homes).into_iter().collect::<Vec<_>>(), ["alex"]);
+	let mut left = Removed::default();
+	pc.consoles.take_leftovers("alex", true, &mut left);
+	left.delete();
+	assert_eq!(exist(&paths), [true, false, false]);
+
+	// Of copies, without the console.
+	let paths = make();
+	pc.consoles.unfinished_copies().into_iter().for_each(Removed::delete);
+	assert_eq!(exist(&paths), [false, true, true]);
+
+	// The start takes both, but not what still has a game, and nothing of a copy that runs.
+	let paths = make();
+	let copy = pc.consoles.begin_copy("alex", called("Sam")).unwrap();
+	pc.consoles.leftovers().into_iter().for_each(Removed::delete);
+	assert_eq!(exist(&paths), [true, false, true]);
+	drop(copy);
+	pc.consoles.leftovers().into_iter().for_each(Removed::delete);
+	assert_eq!(exist(&paths), [false, false, true]);
+	assert!(pc.home().join(".config/save").exists());
 }
 
 /// Whatever the console is called, what deletes its leftovers does not take a copy for one.

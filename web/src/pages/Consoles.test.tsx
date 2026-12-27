@@ -162,6 +162,8 @@ describe("what an action does", () => {
     expect(shown(alex, true)).toContain("The person signs in to Steam in the copy.");
     expect(shown(alex, true)).toContain("For somebody you do not know, make a new console instead.");
     expect(shown(sam)).toContain("Space: Usually none.");
+    expect(shown({ ...sam, empties_itself: true })).toContain("It empties itself after each use, too.");
+    expect(shown(sam)).not.toContain("empties itself");
     expect(shown(family)).toContain("Space: Measuring…");
     expect(shown(family, false, true)).toContain("It is measured when nothing streams.");
   });

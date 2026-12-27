@@ -467,6 +467,7 @@ sync, launch, reset and delete know nothing of the original.
 | Part of the original | In the copy |
 | --- | --- |
 | The record | The settings that this version knows, with a new name, id and `created_at`. The Consoles page also gives it the next free color |
+| `to_empty` in the record | Never. While the original [is still to be emptied](#emptied-after-each-use) it is not copied, because the copy would keep the files of the last use |
 | Client settings, `console` entries of the configuration | Stay with the original. No client uses the copy |
 | The home folder | Copied, the Steam sign-in included |
 | `layers/<library>/` | Copied, with the kernel's marks: whiteouts and the attributes `user.overlay.*`. They speak of the shared library, which is the same one. Only `user.overlay.uuid`, which names one mount, stays with the original |
@@ -483,6 +484,7 @@ sync, launch, reset and delete know nothing of the original.
 - Files keep their content, permissions, times, `user.*` attributes, holes and, within the home and
   within the layers, their hard links. They belong to the account that runs Pyroshine. Other attributes, such as access control
   lists, are not copied.
+- What an earlier reset could only rename (`files::is_set_aside`) is not copied.
 - Links are copied as links. Pipes, sockets, devices, files that nobody may read, and what is more than
   128 folders deep or has a path of 4096 bytes are left out and counted (`left_out`).
 - `FICLONE` lets both share a file's space, on btrfs and XFS for example. btrfs does that only if both files are
@@ -502,13 +504,15 @@ while it is registered (`Turns::copy`), and then:
 | --- | --- |
 | A launch in the original | The copy stops at once and is taken back. A player does not wait for minutes, and changes of a session would be half in the copy |
 | Any other session | The copy waits until it is over, so that it does not disturb a game |
-| The upkeep of the original | It comes after the copy |
+| The upkeep of the original, emptying it included | It comes after the copy |
 | A reset or delete of the original | Refused with `conflict` until the copy is over or stopped |
 | Another copy | Refused with `conflict`: one at a time |
 
 A copy is in no list before it is complete. It is made in `.pyroshine-copying-…` beside the home
 folders and in `<layers_dir>`: whatever interrupts it, the next start deletes what has such a name directly in these
-two folders. No other code may do that, or take it for the leftovers of a console. The complete one becomes a console in four steps:
+two folders. No other code may do that, or take it for the leftovers of a console, and nothing of a console's
+(`.pyroshine-removed-<id>-…`, `.pyroshine-emptied-<id>-…`) is deleted by this. If a copy already runs when the start comes to it,
+the leftovers wait for the next one. The complete one becomes a console in four steps:
 
 1. Its home folder is renamed to `.pyroshine-copied-<id>`.
 2. Its other files are renamed to `<layers_dir>/<id>/`.
@@ -551,7 +555,7 @@ transports have in common.
 | --- | --- |
 | `invalid` | An unusable name, color or list; a client setting that names an unknown console |
 | `not_found` | No such console |
-| `conflict` | The name is taken; a session, a client, the configuration or a copy uses the console; its home folder is a link; another copy runs |
+| `conflict` | The name is taken; a session, a client, the configuration or a copy uses the console; a console to copy is still to be emptied; its home folder is a link; another copy runs |
 
 Sizes are measured off the request path: asking for the consoles starts it when they are missing
 or older than ten minutes, and `ConsolesChanged` brings them. Reading the attributes of every file
