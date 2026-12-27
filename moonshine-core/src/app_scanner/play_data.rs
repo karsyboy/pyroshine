@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
 use super::console::ConsoleFolders;
@@ -106,7 +105,10 @@ enum Source {
 		/// Whose files they are, unless they are the host's.
 		console: Option<ConsoleFolders>,
 	},
-	Lutris(PathBuf),
+	Lutris {
+		database: PathBuf,
+		in_console: bool,
+	},
 	Heroic(PathBuf),
 }
 
@@ -126,10 +128,10 @@ impl Source {
 					console: console.cloned(),
 				})
 			},
-			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris(expand_path_for(
-				&config.pga_db,
-				config.profile.as_deref(),
-			)?)),
+			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris {
+				database: expand_path_for(&config.pga_db, config.profile.as_deref())?,
+				in_console: config.profile.is_some(),
+			}),
 			ApplicationScannerConfig::Heroic(config) => {
 				let directory = expand_path_for(&config.config_dir, config.profile.as_deref())?;
 				Some(Self::Heroic(directory.join("store/timestamp.json")))
@@ -143,7 +145,7 @@ impl Source {
 			Self::Steam {
 				played, collections, ..
 			} => vec![played.clone(), collections.clone()],
-			Self::Lutris(database) => {
+			Self::Lutris { database, .. } => {
 				let mut journal = database.clone().into_os_string();
 				journal.push("-wal");
 				vec![database.clone(), journal.into()]
@@ -170,9 +172,9 @@ impl Source {
 					steam_collections(&text, records);
 				}
 			},
-			Self::Lutris(database) => {
+			Self::Lutris { database, in_console } => {
 				if database.exists()
-					&& let Err(error) = lutris_play_times(database, records)
+					&& let Err(error) = lutris_play_times(database, *in_console, records)
 				{
 					tracing::debug!(%error, "Cannot read play times from Lutris");
 				}
@@ -375,13 +377,8 @@ fn steam_collections(text: &str, records: &mut PlayRecords) {
 }
 
 /// `lastplayed` (seconds) and `playtime` (hours) in Lutris' database.
-fn lutris_play_times(database: &Path, records: &mut PlayRecords) -> rusqlite::Result<()> {
-	super::lutris::refuse_special(database)?;
-	let connection = Connection::open_with_flags(
-		database,
-		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-	)?;
-	connection.busy_timeout(std::time::Duration::from_secs(1))?;
+fn lutris_play_times(database: &Path, in_console: bool, records: &mut PlayRecords) -> rusqlite::Result<()> {
+	let connection = super::lutris::open(database, in_console, std::time::Duration::from_secs(1))?;
 	let mut statement = connection
 		.prepare("SELECT slug, MAX(lastplayed), SUM(playtime) FROM games WHERE installed = 1 GROUP BY slug")?;
 	let games = statement.query_map([], |row| {
@@ -409,6 +406,8 @@ fn lutris_play_times(database: &Path, records: &mut PlayRecords) -> rusqlite::Re
 
 #[cfg(test)]
 mod tests {
+	use rusqlite::Connection;
+
 	use super::*;
 	use crate::app_scanner::steam::tests::{config, steam_root};
 
@@ -604,7 +603,10 @@ mod tests {
 			)
 			.unwrap();
 		let mut records = PlayRecords::new();
-		lutris_play_times(&path, &mut records).unwrap();
+		lutris_play_times(&path, false, &mut records).unwrap();
+		let mut in_console = PlayRecords::new();
+		lutris_play_times(&path, true, &mut in_console).unwrap();
+		assert_eq!(in_console, records);
 		assert_eq!(
 			(records["lutris:doom"].last_played, records["lutris:doom"].minutes),
 			(Some(1_788_025_796), Some(120))
