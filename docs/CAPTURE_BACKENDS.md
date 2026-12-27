@@ -201,7 +201,9 @@ Request-driven producers are discovered by binding the exact PipeWire node and
 reading `node.supports-request`, with a bounded, cancellation-aware probe. Unknown
 or ordinary producers keep producer-driven scheduling. A capable producer uses a
 lazy consumer driver: requests coalesce, only completed graph cycles permit a new
-cycle, and delivered paints set the negotiated cadence. Empty cursor/frame-callback
+cycle, and delivered paints set the negotiated cadence. Before each wait the loop
+computes when the next paint is due, so a request that arrives early is served on
+time without another event. Empty cursor/frame-callback
 cycles do not consume a paint interval. Admission suppresses triggers without
 credit; a bounded heartbeat retries a lost cycle. State and timers belong to one
 stream generation and stop with it. Probe reports include the scheduling mode and

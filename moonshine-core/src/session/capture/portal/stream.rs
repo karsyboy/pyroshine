@@ -1301,19 +1301,18 @@ impl CaptureStream {
 	pub(crate) fn request_driven(&self) -> bool {
 		self.pacer.is_some()
 	}
+	/// How long the loop may wait before it calls [`Self::service`] for the next paint.
 	pub(crate) fn schedule_after(&self) -> Duration {
 		let blocked = {
 			let inner = self.inner.borrow();
 			!inner.pacing_allowed || inner.active && !inner.sender.requested() || inner.pending.is_some()
 		};
 		if blocked {
-			return Duration::from_millis(250);
+			return super::pacer::HEARTBEAT;
 		}
-		self.pacer.as_ref().map_or(Duration::from_millis(250), |p| {
-			p.borrow()
-				.due(Instant::now())
-				.clamp(Duration::from_millis(1), Duration::from_millis(250))
-		})
+		self.pacer
+			.as_ref()
+			.map_or(super::pacer::HEARTBEAT, |p| p.borrow().wait(Instant::now()))
 	}
 	pub(crate) fn service(&self) {
 		self.inner.borrow_mut().try_send(&self.stream);

@@ -122,6 +122,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Buttons and sticks of a controller change together.** When you pressed a button and moved a stick at the same moment, games got the button first, with the old position of the stick and triggers. They now get both in one report.
 - **Pairing a device, changing its permissions or signing in to the web interface is less likely to disturb a running stream.** On a busy disk, mouse, keyboard and controller could stop until such a change was written.
 - **Desktop Mode keeps streaming when a game uses the whole graphics card.** When the desktop's picture took longer to draw than the time until the next one, Pyroshine dropped each picture for the next, and the stream could stand still. At a high refresh rate it could also fail to start while something moved on the desktop. It now waits for the picture that it needs, and its delay is no longer counted twice in the statistics.
+- **Steadier frame rate in Desktop Mode on desktops that paint only when asked**, as newer GNOME versions can. When the desktop asked for its next picture early, Pyroshine could answer late, which lowered the frame rate and made it uneven.
 
 ### Security
 

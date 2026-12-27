@@ -597,14 +597,6 @@ impl CaptureLoop {
 				Ok(PostAction::Continue)
 			})
 			.map_err(insert_error)?;
-		if self.stream.request_driven() {
-			handle
-				.insert_source(Timer::immediate(), |_, _, state| {
-					state.stream.service();
-					TimeoutAction::ToDuration(state.stream.schedule_after())
-				})
-				.map_err(insert_error)?;
-		}
 		handle
 			.insert_source(readable(self.connection.fd())?, |_, _, state| {
 				state.pump();
@@ -715,7 +707,8 @@ impl CaptureLoop {
 			return Ok(());
 		}
 		while !self.stop.is_shutdown_triggered() && self.ended.is_none() {
-			if let Err(error) = event_loop.dispatch(Some(HOUSEKEEPING), &mut self) {
+			let paint = self.stream.request_driven().then(|| self.stream.schedule_after());
+			if let Err(error) = dispatch(&mut event_loop, &mut self, paint, |state| state.stream.service()) {
 				self.ended = Some(failed("Event loop failed")(error));
 			}
 		}
@@ -746,6 +739,23 @@ impl CaptureLoop {
 		self.pump();
 		self.report();
 	}
+}
+
+/// Wait for events, but for no longer than until the next requested paint is due (`paint`), then
+/// serve that. Each event can change when it is due: a paint that the desktop asked for early
+/// waits for its time, not for another event.
+fn dispatch<S>(
+	event_loop: &mut EventLoop<'_, S>,
+	state: &mut S,
+	paint: Option<Duration>,
+	serve: impl FnOnce(&mut S),
+) -> calloop::Result<()> {
+	let wait = paint.map_or(HOUSEKEEPING, |paint| paint.min(HOUSEKEEPING));
+	event_loop.dispatch(Some(wait), state)?;
+	if paint.is_some() {
+		serve(state);
+	}
+	Ok(())
 }
 
 fn dup(fd: BorrowedFd<'_>) -> Result<OwnedFd, SessionFailure> {
@@ -804,5 +814,40 @@ fn wait_for_input(
 			return Ok(false);
 		}
 		std::thread::sleep(Duration::from_millis(5));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::pacer::Pacer;
+	use super::*;
+
+	/// The desktop asks for its next paint soon after the last one, and nothing else happens. The
+	/// paint starts when its interval is over, not at the loop's next event.
+	#[test]
+	fn a_paint_requested_early_starts_when_it_is_due() {
+		const INTERVAL: Duration = Duration::from_millis(20);
+		let mut event_loop = EventLoop::<Pacer>::try_new().unwrap();
+		let (request, requests) = calloop::ping::make_ping().unwrap();
+		event_loop
+			.handle()
+			.insert_source(requests, |_, _, pacer: &mut Pacer| pacer.request())
+			.unwrap();
+		let mut pacer = Pacer::new(INTERVAL);
+		pacer.live(true);
+		let painted = Instant::now();
+		assert!(pacer.trigger(painted, true));
+		pacer.paint(painted);
+		pacer.done();
+		request.ping();
+		while pacer.triggers == 1 {
+			let paint = Some(pacer.wait(Instant::now()));
+			dispatch(&mut event_loop, &mut pacer, paint, |pacer| {
+				pacer.trigger(Instant::now(), true);
+			})
+			.unwrap();
+		}
+		let waited = painted.elapsed();
+		assert!((INTERVAL..HOUSEKEEPING).contains(&waited), "{waited:?}");
 	}
 }
