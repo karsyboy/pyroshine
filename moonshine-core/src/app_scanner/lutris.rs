@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +106,7 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 		},
 	}
 
-	let games = match read_games(&db_path) {
+	let games = match read_games(&db_path, config.profile.is_some()) {
 		Ok(games) => games,
 		Err(error) => {
 			tracing::warn!("Failed to read the Lutris database at {:?}: {error}", db_path);
@@ -168,22 +171,59 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 	}
 }
 
-/// SQLite would wait for the other end of a pipe, which a game in a console may have put there.
-pub(super) fn refuse_special(database: &Path) -> rusqlite::Result<()> {
-	if database.exists() && crate::untrusted::open_regular(database).is_err() {
-		return Err(rusqlite::Error::InvalidPath(database.to_path_buf()));
+/// Open Lutris's database to read it. `patience` is how long Lutris may keep it locked.
+///
+/// `in_console`: a program in a console may have written it.
+pub(super) fn open(database: &Path, in_console: bool, patience: Duration) -> rusqlite::Result<Connection> {
+	if in_console {
+		return open_copy(database);
 	}
-	Ok(())
-}
-
-fn read_games(db_path: &Path) -> rusqlite::Result<Vec<(i64, String, String)>> {
-	refuse_special(db_path)?;
+	// SQLite would wait for the other end of a pipe.
+	for suffix in ["", "-journal", "-wal", "-shm"] {
+		let mut path = database.as_os_str().to_owned();
+		path.push(suffix);
+		let path = PathBuf::from(path);
+		if path.exists() && crate::untrusted::open_regular(&path).is_err() {
+			return Err(rusqlite::Error::InvalidPath(path));
+		}
+	}
 	// Read-only: never take a write lock or create files beside Lutris's database.
-	let conn = Connection::open_with_flags(
-		db_path,
+	let connection = Connection::open_with_flags(
+		database,
 		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
 	)?;
-	conn.busy_timeout(std::time::Duration::from_secs(5))?;
+	connection.busy_timeout(patience)?;
+	Ok(connection)
+}
+
+/// Open a copy of the database in memory. SQLite then looks at no file of the console, neither the
+/// database nor a journal, which can name further files. What Lutris is just writing is missing
+/// until it is done. A query ends soon, whatever the database makes of it.
+fn open_copy(database: &Path) -> rusqlite::Result<Connection> {
+	/// Longer than any title.
+	const LONGEST: i32 = 16 << 10;
+	const TIME: Duration = Duration::from_secs(2);
+	let mut content = crate::untrusted::read_file(database, crate::untrusted::LAUNCHER_FILE)
+		.map_err(|_| rusqlite::Error::InvalidPath(database.to_path_buf()))?;
+	// The versions for reading and writing: 2 stands for a write-ahead log, which a database in
+	// memory cannot have.
+	if let Some(versions @ [2, 2]) = content.get_mut(18..20) {
+		versions.fill(1);
+	}
+	let mut connection = Connection::open_in_memory()?;
+	if !content.is_empty() {
+		connection.deserialize_read_exact(rusqlite::MAIN_DB, content.as_slice(), content.len(), true)?;
+	}
+	connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+	connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+	connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, LONGEST)?;
+	let started = Instant::now();
+	connection.progress_handler(10_000, Some(move || started.elapsed() > TIME))?;
+	Ok(connection)
+}
+
+fn read_games(db_path: &Path, in_console: bool) -> rusqlite::Result<Vec<(i64, String, String)>> {
+	let conn = open(db_path, in_console, Duration::from_secs(5))?;
 	let mut stmt = conn.prepare("SELECT id, name, slug FROM games WHERE installed = 1 ORDER BY name, id")?;
 	let games = stmt
 		.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
@@ -268,7 +308,89 @@ mod tests {
 		let path = directory.path().join("pga.db");
 		let mode = rustix::fs::Mode::from_raw_mode(0o600);
 		rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, mode, 0).unwrap();
-		assert!(matches!(read_games(&path), Err(rusqlite::Error::InvalidPath(_))));
+		assert!(matches!(read_games(&path, false), Err(rusqlite::Error::InvalidPath(_))));
+	}
+
+	/// The result of `read`, which must not wait for anything.
+	fn at_once<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+		let (sender, receiver) = std::sync::mpsc::channel();
+		std::thread::spawn(move || sender.send(read()));
+		let answer = receiver.recv_timeout(std::time::Duration::from_secs(20));
+		answer.expect("the database was read")
+	}
+
+	fn titles(config: &LutrisApplicationScannerConfig) -> Result<Vec<String>, UnitError> {
+		let config = config.clone();
+		let scan = at_once(move || scan(&config));
+		let unit = scan.units.into_iter().next().unwrap();
+		unit.result
+			.map(|games| games.into_iter().map(|game| game.application.title).collect())
+	}
+
+	/// The scanner of a console. The folder is outside the home folder, so it is read where it is.
+	fn in_console(pga_db: PathBuf) -> LutrisApplicationScannerConfig {
+		LutrisApplicationScannerConfig {
+			profile: Some("alex".into()),
+			..config(pga_db)
+		}
+	}
+
+	#[test]
+	fn a_pipe_beside_the_database_holds_nothing_up() {
+		let directory = tempfile::tempdir().unwrap();
+		let db = directory.path().join("pga.db");
+		database(&db, &[(1, "Lantern", "lantern", true)]);
+		for suffix in ["-journal", "-wal", "-shm"] {
+			let pipe = directory.path().join(format!("pga.db{suffix}"));
+			let mode = rustix::fs::Mode::from_raw_mode(0o600);
+			rustix::fs::mknodat(rustix::fs::CWD, &pipe, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+			assert_eq!(titles(&in_console(db.clone())).unwrap(), ["Lantern"], "{suffix}");
+			assert!(
+				titles(&config(db.clone())).is_err(),
+				"{suffix}: refused, not waited for"
+			);
+			std::fs::remove_file(pipe).unwrap();
+		}
+		assert_eq!(titles(&config(db)).unwrap(), ["Lantern"]);
+	}
+
+	#[test]
+	fn a_consoles_database_is_read_without_its_journals() {
+		let directory = tempfile::tempdir().unwrap();
+		let db = directory.path().join("pga.db");
+		let writer = Connection::open(&db).unwrap();
+		writer.pragma_update(None, "journal_mode", "wal").unwrap();
+		database(&db, &[(1, "Lantern", "lantern", true)]);
+		writer
+			.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+			.unwrap();
+		assert_eq!(
+			titles(&in_console(db.clone())).unwrap(),
+			["Lantern"],
+			"a database with a log"
+		);
+		assert_eq!(titles(&config(db)).unwrap(), ["Lantern"]);
+
+		let empty = directory.path().join("empty.db");
+		std::fs::write(&empty, "").unwrap();
+		assert!(matches!(titles(&in_console(empty)), Err(UnitError::Corrupt(_))));
+		let corrupt = directory.path().join("corrupt.db");
+		std::fs::write(&corrupt, "this is not a database, just a partial write").unwrap();
+		assert!(matches!(titles(&in_console(corrupt)), Err(UnitError::Corrupt(_))));
+	}
+
+	#[test]
+	fn a_database_that_never_ends_is_given_up() {
+		let directory = tempfile::tempdir().unwrap();
+		let db = directory.path().join("pga.db");
+		Connection::open(&db)
+			.unwrap()
+			.execute_batch(
+				"CREATE VIEW games AS WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n)
+				 SELECT id, 'Lantern' AS name, 'lantern' AS slug, 1 AS installed, 1 AS lastplayed, 1 AS playtime FROM n",
+			)
+			.unwrap();
+		assert!(matches!(titles(&in_console(db)), Err(UnitError::Corrupt(_))));
 	}
 
 	fn database(path: &Path, games: &[(i64, &str, &str, bool)]) {

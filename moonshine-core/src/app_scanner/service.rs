@@ -35,11 +35,11 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::artwork::ArtworkCache;
+use super::artwork::{ArtworkCache, Picture};
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
 pub use super::console::ConsoleFiles;
 use super::console::ConsoleFolders;
-use super::console_pictures::{self, ConsolePlaces};
+use super::console_pictures::{ConsolePlaces, Owner, entries, keep_own};
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
@@ -489,7 +489,7 @@ impl Library {
 
 	/// The Moonlight box art tile for the first usable candidate. Decoding
 	/// runs on a blocking thread, at most [`ARTWORK_RENDERS`] at a time.
-	pub(crate) async fn render_artwork(&self, candidates: Vec<PathBuf>) -> Result<Vec<u8>, String> {
+	pub(crate) async fn render_artwork(&self, candidates: Vec<Picture>) -> Result<Vec<u8>, String> {
 		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
 		let artwork = self.artwork.clone();
 		tokio::task::spawn_blocking(move || artwork.render(&candidates).map(|rendered| rendered.into_bytes()))
@@ -886,14 +886,18 @@ impl Worker {
 			(ApplicationScannerConfig::Steam(steam), Some(console)) => console.scan(steam, &[]),
 			_ => config.scan(&mut self.icons),
 		};
-		if let Some(profile) = config.profile() {
-			let (home, layers) = match console {
-				Some(console) => (Some(console.home), console.layers),
-				None => (crate::sandbox::profiles::profile_dir(profile).ok(), None),
-			};
-			if let Some(home) = home {
-				console_pictures::keep_own(&mut result, config.kind(), &home, layers.as_deref());
-			}
+		// A program in a console can have named any picture.
+		let place = config.profile().and_then(|profile| match console {
+			Some(console) => Some((console.home, console.layers)),
+			None => Some((crate::sandbox::profiles::profile_dir(profile).ok()?, None)),
+		});
+		let owner = place.as_ref().map(|(home, layers)| Owner {
+			kind: config.kind(),
+			home,
+			layers: layers.as_deref(),
+		});
+		if let Some(owner) = &owner {
+			keep_own(entries(&mut result), owner);
 		}
 		let duration = started.elapsed();
 		tracing::debug!(
@@ -901,7 +905,12 @@ impl Worker {
 			scan_ms = duration.as_millis() as u64,
 			"Library source scanned"
 		);
-		let retained = self.retained.remove(&index);
+		let mut retained = self.retained.remove(&index);
+		if let (Some(owner), Some(retained)) = (&owner, &mut retained) {
+			// An earlier version may have kept them.
+			let units = retained.units.iter_mut();
+			keep_own(units.map(|unit| (unit.key.as_str(), &mut unit.entries)), owner);
+		}
 		let source = &mut self.sources[index];
 		let previous: Vec<UnitState> = if source.last_scan.is_some() {
 			std::mem::take(&mut source.units)

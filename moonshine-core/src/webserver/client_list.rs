@@ -20,6 +20,7 @@ use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Cover, EntryState, Libra
 use crate::config::Config;
 use crate::consoles::{ConsoleRecord, Consoles, ConsolesConfig};
 use crate::session::application::ApplicationConfig;
+use crate::session::manager::SessionOwner;
 use crate::session::steam_instance::runs_steam;
 use crate::session::{SessionContext, SessionScope};
 use crate::state::PersistentState;
@@ -130,6 +131,7 @@ impl ClientConsoles {
 						},
 					},
 					artwork: Vec::new(),
+					icons_in_place: Vec::new(),
 					artwork_origin: None,
 					state: EntryState::Available,
 				}
@@ -228,8 +230,9 @@ impl Webserver {
 	/// The sessions that `client` may resume or end. For one that is limited to its consoles, that
 	/// is besides its permissions only a session of an application that it could start: as its list
 	/// is now, or as it is in another of the consoles that it may open. The same game in another
-	/// console is not that application. The error is the refusal; the client may then still end a
-	/// session of its own.
+	/// console is not that application. Its own session in one of these consoles needs no entry:
+	/// its game may have been uninstalled or hidden meanwhile. The error is the refusal; the client
+	/// may then still end a session of its own.
 	pub(super) async fn sessions_of(&self, client: &str) -> Result<SessionScope, Rejection> {
 		let scope = self.session_scope(Some(client));
 		let settings = self.client_manager.settings(client);
@@ -239,6 +242,20 @@ impl Webserver {
 		let Some(session) = self.session_manager.session_view().await else {
 			return Ok(scope);
 		};
+		let allowed = match scope {
+			SessionScope::Any => SessionScope::Session(session.epoch),
+			scope => scope,
+		};
+		let may_open = match &session.console {
+			Some(console) => crate::clients::settings::names_console(&settings, console),
+			None => settings.console_choices.iter().any(|choice| choice == HOST_CONSOLE),
+		};
+		if may_open {
+			let (_, running) = self.session_manager.client_session(client).await;
+			if running.is_some_and(|running| running.owner == SessionOwner::You && !running.desktop) {
+				return Ok(allowed);
+			}
+		}
 		let choices = settings
 			.console_choices
 			.iter()
@@ -253,10 +270,7 @@ impl Webserver {
 			let list = self.list_for(settings, Read::Now).await;
 			let entry = list.catalog.find(session.application_id);
 			if entry.is_some_and(|entry| list.console_of(entry) == session.console) {
-				return Ok(match scope {
-					SessionScope::Any => SessionScope::Session(session.epoch),
-					scope => scope,
-				});
+				return Ok(allowed);
 			}
 		}
 		Err(unknown_application(session.application_id))

@@ -143,9 +143,13 @@ would have in another of its `console_choices`. The same game in a console that 
 that application, and neither is one of the host, even if `@host` is a choice: that is
 the entry "This PC" only. `/resume` and `/cancel` refuse it like a launch of an application that is
 not in the list; the native API as if another client had the session and this one no permission for it.
-It can still end a session that it started itself. The permission to use other clients' sessions
-is needed as before. A launch may still replace any session that this permission covers, so
-that a limited client can play at all when something else was left running.
+
+A client's own session stays its own when the game is no longer in the list, for example because it
+was uninstalled, as long as the session's console is the client's or one of its choices
+(`@host` for the host; not Desktop Mode). It can end any session that it started itself. The
+permission to use other clients' sessions is needed as before. A launch may still replace any
+session that this permission covers, so that a limited client can play at all when something
+else was left running.
 
 The games are read when a client asks for its list or launches (`app_scanner/console.rs`,
 `app_scanner/service/console.rs`): the manifests, shortcuts and art in the console's home folder,
@@ -159,8 +163,10 @@ the host's is used.
 A program in a console can put links into its folders and write any path into a launcher's
 files. A picture from a console is therefore shown only if the opened file is in that console's home
 folder or its other files (`app_scanner/console_pictures.rs`), or is an icon of a program installed on
-this PC. The same goes for the play times of its Steam. The names of its games are taken as its
-Steam has them.
+this PC. For such an icon the path without links is kept, and only the file at that place counts
+later. The same goes for the play times of its Steam. The names of its games are taken as its
+Steam has them. A console's Lutris database is read from a copy in memory, because SQLite would also open
+the journals beside it.
 
 A Steam scanner that the configuration runs in a console with shared games or the short view
 reads the same folders (`ConsoleFiles`), so it finds the games that the console has. In a console

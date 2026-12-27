@@ -369,7 +369,7 @@ impl Management {
 			let entry = catalog
 				.find_key(key)
 				.ok_or_else(|| ManagementError::NotFound("No such application.".into()))?;
-			entry.artwork.clone()
+			entry.pictures()
 		};
 		if candidates.is_empty() {
 			return Err(ManagementError::NotFound("This application has no artwork.".into()));
