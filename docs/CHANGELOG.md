@@ -70,6 +70,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A picture that stops moving gets sharp at once.** H.264, HEVC and AV1 streams sharpened a still picture by one step a second, so it stayed blurred for several seconds at low bitrates. The last picture is now sent again at the stream's frame rate for half a second.
 - **Unpairing a device no longer ends another device's stream.** Pyroshine now knows which paired device a session belongs to, and ends it only when that device is unpaired.
 - **Fewer lost pictures behind a slow network port** (H.264, HEVC and AV1; based on upstream Moonshine's, by Hans Gaiser). When a device loses several pictures in a short time, Pyroshine tries sending each picture's packets more slowly, which a slow port or adapter with little memory can take. It keeps doing so only if that helps; otherwise it goes back to full speed, so other kinds of loss get no lasting extra delay.
+- **Pictures leave the PC a little earlier.** Pyroshine sends a picture in small groups of packets, and Linux ended each short wait between two groups about 0.05 ms late. These waits now end on time more often.
 
 ### Fixed
 

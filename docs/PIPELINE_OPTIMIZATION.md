@@ -458,7 +458,10 @@ Each encoder epoch packetizes on its own `video-packetize` thread, so FEC and
 encryption (about 1 ms for a 1 MB encrypted 4K frame) never occupy a Tokio
 worker. Frames are still packetized one at a time in order. On the
 multi-threaded runtime the paced sender has its own `video-tx` thread, which
-sleeps with `clock_nanosleep` until each chunk's deadline.
+sleeps with `clock_nanosleep` until each chunk's deadline. It sets its timer
+slack to 1 ns first (`session/scheduling.rs`): the default ends each sleep
+about 50 µs late. A chunk can still leave late when the thread wakes up late.
+Processes would inherit the setting, but this thread starts none.
 
 The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
 256-byte table of GF(256) inverses. For parity row `j` and data column `i`,
