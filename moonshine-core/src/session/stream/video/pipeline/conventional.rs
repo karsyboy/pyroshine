@@ -385,8 +385,7 @@ impl<'a> ConventionalEpoch<'a> {
 			}
 			self.install_requested_rate()?;
 			self.fit_parity_into_rate();
-			self.collect_key_frame_requests();
-			self.collect_losses();
+			self.collect_requests();
 			// Release the encoder of a long-detached client once nothing is in
 			// flight, through the same drain as a reconfiguration.
 			if self.demand.release_due() && self.credits.outstanding() == 0 {
@@ -494,6 +493,15 @@ impl<'a> ConventionalEpoch<'a> {
 		self.recovery.key_frame = true;
 	}
 
+	/// Take what the client asked for since the last call into the next submitted
+	/// frame. A capture can take a whole interval to arrive, so this runs before
+	/// that wait and again after it: a request read only before it would be
+	/// answered a frame late.
+	fn collect_requests(&mut self) {
+		self.collect_key_frame_requests();
+		self.collect_losses();
+	}
+
 	fn collect_key_frame_requests(&mut self) {
 		loop {
 			match self.commands.idr.try_recv() {
@@ -567,6 +575,13 @@ impl<'a> ConventionalEpoch<'a> {
 
 	/// No capture arrived: the scene is static, or nobody watches it.
 	fn without_capture(&mut self) -> Result<(), LoopError> {
+		self.collect_requests();
+		// The consumer gives an encoder up before it asks for a key frame, which
+		// the next encoder then begins with. This one may take a second to refuse
+		// another frame.
+		if self.encoder_done.get().is_some() {
+			return Ok(());
+		}
 		let sharpen = self.still.due(Instant::now());
 		if (self.recovery.awaits_frame() || self.rate.pending.is_some() || sharpen)
 			&& self.has_encoded
@@ -707,6 +722,7 @@ impl<'a> ConventionalEpoch<'a> {
 		let imported_at = input.imported_at;
 		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, imported_at);
 
+		self.collect_requests();
 		let display_order = self.encoder.next_display_order();
 		let conversion = self.convert(
 			&input.source,

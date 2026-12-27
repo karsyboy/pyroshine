@@ -339,6 +339,11 @@ what the moving picture left out. Captures that the compositor sends without a c
 (`ExportedFrame::unchanged`) do not start this again, and a game above ten frames a second
 never does. PyroWave does not need it: each of its frames is coded whole.
 
+The encoding thread reads the client's key frame requests and loss reports
+before it waits for a capture and again when that wait ends. The wait takes most
+of each interval, so most requests arrive during it; read only before it, they
+would be answered one frame later, also on a static scene.
+
 A requested IDR on a static scene (no new capture within a frame interval) is
 replayed from the converter, not from the encoder's input image: Pixelforge
 rotates two input slots and advances on every encode, so the current slot
