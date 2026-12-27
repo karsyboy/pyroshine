@@ -20,11 +20,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use super::moment::nanoseconds;
 use crate::untrusted::{DEEPEST, Folder, Found};
 
 const OPAQUE: &str = "user.overlay.opaque";
@@ -40,49 +41,184 @@ pub(super) type Stamp = (u64, i64, i64);
 /// that each one replaces. One game's folder may be in another's, so a file is no game's alone.
 pub(super) type Changes = BTreeMap<String, Original>;
 
+/// How much of a file has a digest of its own, in bytes, so that reading a long one can go on
+/// another time.
+#[cfg(not(test))]
+const PIECE: u64 = 64 << 20;
+#[cfg(test)]
+pub(super) const PIECE: u64 = 1 << 20;
+/// The digits of a digest.
+const DIGITS: usize = 64;
+
 /// A shared file as it was when a console's version of it was recorded.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Original {
 	pub file: Stamp,
-	/// Stands for its content. Empty until that was read, which the background does for files up to
-	/// [`LONGEST_READ`]. It tells that the file is the same after the game was installed again.
+	/// Stands for its content: a digest of each [`PIECE`], one after the other, as far as the
+	/// background read it. It tells that the file is the same after the game was installed again.
 	pub content: String,
+	/// The file that has its place since, as far as the background compared it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	now: Option<Compared>,
 }
 
-const LONGEST_READ: u64 = 64 << 20;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Compared {
+	file: Stamp,
+	/// The pieces from its start that are the same.
+	same: usize,
+	/// The next one is not.
+	differs: bool,
+}
 
 impl Original {
-	/// Whether the file `name` in `folder` is still this one.
-	fn is_in(&self, folder: &Folder, name: &OsStr, file: &Found) -> bool {
-		if self.file == stamp_of(file) {
-			return true;
+	pub fn new(file: Stamp) -> Self {
+		Self {
+			file,
+			content: String::new(),
+			now: None,
 		}
-		// One that cannot be read says nothing against what the player has.
-		!self.content.is_empty()
-			&& self.file.0 == file.size()
-			&& content_of(folder, name).map_or(true, |content| content == self.content)
 	}
 
-	/// Read the content of the file at `path` below `folder`, if it is still this one.
-	pub fn read(&mut self, folder: &Folder, path: &Path) {
-		if !self.content.is_empty() || self.file.0 > LONGEST_READ || stamp(folder, path) != Some(self.file) {
-			return;
+	fn pieces(&self) -> usize {
+		file_pieces(self.file)
+	}
+
+	fn is_complete(&self) -> bool {
+		self.content.len() == self.pieces().saturating_mul(DIGITS)
+	}
+
+	/// Whether only its content can tell if the file with the stamp `now` is this one, and nobody
+	/// compared it yet. [`Self::compare`] does.
+	pub fn is_open(&self, now: Stamp) -> bool {
+		let differs = || matches!(&self.now, Some(compared) if compared.file == now && compared.differs);
+		self.file != now && self.file.0 == now.0 && self.is_complete() && !differs()
+	}
+
+	/// Whether it takes a while to read.
+	pub fn is_long(&self) -> bool {
+		self.pieces() > 1
+	}
+
+	/// Take the file with the stamp `now` for another one, without a look.
+	pub fn give_up(&mut self, now: Stamp) {
+		self.now = Some(Compared {
+			file: now,
+			same: 0,
+			differs: true,
+		});
+	}
+
+	/// Read the content of the file at `path` below `folder`, if it is still this one. Returns
+	/// whether that is done, and not `cancelled`: it then goes on from there the next time.
+	pub fn read(&mut self, folder: &Folder, path: &Path, cancelled: &dyn Fn() -> bool) -> bool {
+		if self.is_complete() {
+			return true;
 		}
-		let Ok(Some((parent, name))) = folder.parent_of(path) else {
-			return;
+		if !self.content.len().is_multiple_of(DIGITS) || self.content.len() > self.pieces().saturating_mul(DIGITS) {
+			self.content.clear();
+		}
+		let (file, first) = (self.file, self.content.len() / DIGITS);
+		let content = &mut self.content;
+		let done = for_each_piece(folder, path, file, first..file_pieces(file), cancelled, |_, piece| {
+			content.push_str(&piece);
+			true
+		});
+		done.unwrap_or(true)
+	}
+
+	/// Find out whether the file at `path` below `folder` has the same content, if only that can
+	/// tell, and record it as this one then. Returns as [`Self::read`]. After an error it is still
+	/// open, for the next time.
+	pub fn compare(&mut self, folder: &Folder, path: &Path, cancelled: &dyn Fn() -> bool) -> bool {
+		let Some(file) = stamp(folder, path).filter(|file| self.is_open(*file)) else {
+			return true;
 		};
-		if let Ok(content) = content_of(&parent, name)
-			// Changed meanwhile, it is another one.
-			&& stamp(folder, path) == Some(self.file)
-		{
-			self.content = content;
+		let known = self.now.take().filter(|known| known.file == file);
+		let mut now = known.unwrap_or(Compared {
+			file,
+			same: 0,
+			differs: false,
+		});
+		let content = &self.content;
+		let pieces = self.pieces();
+		let done = for_each_piece(folder, path, file, now.same..pieces, cancelled, |index, piece| {
+			now.differs = content.get(index * DIGITS..(index + 1) * DIGITS) != Some(&piece);
+			now.same += usize::from(!now.differs);
+			!now.differs
+		});
+		// One that nobody may read stays like that, and says nothing against what the player has.
+		let forbidden = matches!(&done, Err(error) if error.kind() == io::ErrorKind::PermissionDenied);
+		if let Err(error) = &done {
+			tracing::warn!(path = %path.display(), %error, "Cannot compare a file of a shared game with the one that a player changed");
 		}
+		if forbidden || now.same >= pieces {
+			self.file = file;
+		} else {
+			self.now = Some(now);
+		}
+		done.unwrap_or(true)
 	}
 }
 
-fn content_of(folder: &Folder, name: &OsStr) -> io::Result<String> {
-	let content = folder.read(name, LONGEST_READ)?.ok_or(io::ErrorKind::NotFound)?;
-	Ok(hex::encode(Sha256::digest(content)))
+fn file_pieces(file: Stamp) -> usize {
+	file.0.div_ceil(PIECE).max(1) as usize
+}
+
+/// Call `found` with the digest of each of the `pieces` of the file at `path` below `folder`,
+/// while it is `file` and `found` wants another one. Returns `false` once `cancelled`.
+fn for_each_piece(
+	folder: &Folder,
+	path: &Path,
+	file: Stamp,
+	pieces: std::ops::Range<usize>,
+	cancelled: &dyn Fn() -> bool,
+	mut found: impl FnMut(usize, String) -> bool,
+) -> io::Result<bool> {
+	let Some((folder_of, name)) = folder.parent_of(path)? else {
+		return Ok(true);
+	};
+	let Some(mut opened) = folder_of.file(name)? else {
+		return Ok(true);
+	};
+	for index in pieces {
+		let Some(piece) = digest(&mut opened, index, cancelled)? else {
+			return Ok(false);
+		};
+		// Changed meanwhile, it is another one.
+		if stamp(folder, path) != Some(file) || !found(index, piece) {
+			break;
+		}
+	}
+	Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+	/// As if the disk were broken.
+	pub(super) static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The digest of a piece of `file`. `None` once `cancelled`.
+fn digest(file: &mut File, piece: usize, cancelled: &dyn Fn() -> bool) -> io::Result<Option<String>> {
+	#[cfg(test)]
+	if FAIL.get() {
+		return Err(io::Error::from_raw_os_error(libc::EIO));
+	}
+	file.seek(SeekFrom::Start((piece as u64).saturating_mul(PIECE)))?;
+	let mut hasher = Sha256::new();
+	let mut buffer = vec![0; CHUNK];
+	for _ in 0..PIECE as usize / CHUNK {
+		if cancelled() {
+			return Ok(None);
+		}
+		let read = read_full(file, &mut buffer)?;
+		hasher.update(&buffer[..read]);
+		if read < CHUNK {
+			break;
+		}
+	}
+	Ok(Some(hex::encode(hasher.finalize())))
 }
 
 fn named(name: &OsStr) -> impl Fn(io::Error) -> io::Error + '_ {
@@ -128,19 +264,32 @@ pub(super) fn stamp(folder: &Folder, path: &Path) -> Option<Stamp> {
 	file.is_file().then(|| stamp_of(&file))
 }
 
-/// The files that both have in the game's folder. Which of them are the same is not looked at.
-pub(super) fn changes(own: &Folder, shared: &Folder, game: &Path) -> io::Result<Changes> {
+/// The files that both have in the game's folder. Which of them are the same is not looked at. With
+/// `before`, only those whose shared file did certainly not change since that time, in nanoseconds.
+pub(super) fn changes(own: &Folder, shared: &Folder, game: &Path, before: Option<i64>) -> io::Result<Changes> {
 	let mut changes = Changes::new();
 	if let (Some(own), Some(shared)) = (own.walk(game)?, shared.walk(game)?) {
 		// The record is text.
 		if let Some(game) = game.to_str() {
-			changes_in(&own, &shared, game, DEEPEST, &mut changes)?;
+			changes_in(&own, &shared, game, before, DEEPEST, &mut changes)?;
 		}
 	}
 	Ok(changes)
 }
 
-fn changes_in(own: &Folder, shared: &Folder, inside: &str, depth: usize, changes: &mut Changes) -> io::Result<()> {
+fn changes_in(
+	own: &Folder,
+	shared: &Folder,
+	inside: &str,
+	before: Option<i64>,
+	depth: usize,
+	changes: &mut Changes,
+) -> io::Result<()> {
+	let dated = before.is_none() || shared.dates_changes();
+	let is_from_before = |file: &Found| {
+		let (seconds, rest) = file.changed();
+		before.is_none_or(|before| dated && nanoseconds(seconds, rest) < before)
+	};
 	for name in own.names()? {
 		let name = name?;
 		let Some(theirs) = shared.find(&name)? else {
@@ -151,17 +300,13 @@ fn changes_in(own: &Folder, shared: &Folder, inside: &str, depth: usize, changes
 			continue;
 		};
 		if mine.is_file() && theirs.is_file() {
-			changes.insert(
-				path,
-				Original {
-					file: stamp_of(&theirs),
-					content: String::new(),
-				},
-			);
+			if is_from_before(&theirs) {
+				changes.insert(path, Original::new(stamp_of(&theirs)));
+			}
 		} else if depth > 0
 			&& let (Some(own), Some(shared)) = (own.folder(&name)?, shared.folder(&name)?)
 		{
-			changes_in(&own, &shared, &path, depth - 1, changes)?;
+			changes_in(&own, &shared, &path, before, depth - 1, changes)?;
 		}
 	}
 	Ok(())
@@ -176,7 +321,7 @@ fn joined(folder: &str, name: &str) -> String {
 /// console has stays, such as files that a game wrote; so do folders with such files.
 ///
 /// So does the console's version of a file in `keep` while the shared file is the one recorded
-/// there: whatever happened to the others, this one did not change.
+/// there, or may be: whatever happened to the others, this one did not change.
 ///
 /// Neither folder has to exist.
 pub(super) fn take_back(own: &Folder, shared: Option<&Folder>, game: &Path, keep: &Changes) -> io::Result<()> {
@@ -217,7 +362,8 @@ fn take_back_in(
 		let unchanged = || {
 			let (path, keep) = game?;
 			let theirs = theirs.as_ref().filter(|theirs| theirs.is_file() && mine.is_file())?;
-			keep.get(path)?.is_in(shared?, name, theirs).then_some(())
+			let (original, now) = (keep.get(path)?, stamp_of(theirs));
+			(original.file == now || original.is_open(now)).then_some(())
 		};
 		if mine.is_whiteout()
 			|| theirs.is_some() && unchanged().is_none()

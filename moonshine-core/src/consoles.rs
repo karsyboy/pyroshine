@@ -26,6 +26,7 @@ pub(crate) mod config;
 mod files;
 mod layer;
 mod libraries;
+mod moment;
 pub(crate) mod steam_files;
 mod sync;
 #[cfg(test)]

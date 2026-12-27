@@ -339,8 +339,9 @@ impl ConsoleUpkeep {
 			// SAFETY: the watcher owns its descriptor and never replaces or closes it.
 			unsafe { AsyncFd::register_with_interest(watcher, Interest::READABLE) }.ok()
 		});
-		// Consoles whose layers may hold copies of shared files.
-		let mut used = BTreeSet::new();
+		// Consoles whose layers may hold copies of shared files, or whose records may not be
+		// complete. After a start nobody knows.
+		let mut used: BTreeSet<_> = self.consoles_with_games().into_iter().collect();
 		let mut wake = Wake::Consoles;
 		let mut in_session = false;
 		loop {
@@ -442,6 +443,17 @@ impl ConsoleUpkeep {
 		let console = self.0.consoles.state.console(id).ok().flatten()?;
 		let games = super::read(id, Some(&console)).settings.shared_games;
 		let failed = |error: SyncError| tracing::warn!(console = id, "Cannot bring the shared games in step: {error}");
+		match self
+			.folders(id)
+			.and_then(|folders| folders.map_or(Ok(true), |folders| folders.compare_changes(busy)))
+		{
+			Ok(true) => {},
+			Ok(false) => return None,
+			Err(error) => {
+				failed(error);
+				return Some(());
+			},
+		}
 		let synced = match self.sync(id, &games) {
 			Ok(synced) => synced,
 			Err(error) => {
