@@ -9,7 +9,10 @@ struct Fixture {
 }
 
 fn fixture(state: &str, config: &str) -> Fixture {
-	let folder = tempfile::tempdir().unwrap();
+	fixture_in(tempfile::tempdir().unwrap(), state, config)
+}
+
+fn fixture_in(folder: tempfile::TempDir, state: &str, config: &str) -> Fixture {
 	let path = folder.path().join("state.toml");
 	std::fs::write(&path, format!("unique_id = 'u'\npaired_certs = ['a', 'b']\n{state}")).unwrap();
 	let state = PersistentState::load(path).unwrap();
@@ -353,6 +356,176 @@ fn a_reset_empties_the_home_and_keeps_the_games_unless_told() {
 		fixture.consoles.reset("nobody", false),
 		Err(ConsoleError::Unknown(_))
 	));
+}
+
+/// A shared game's folder that is the console's, in its library in the home.
+fn with_shared_game(fixture: &Fixture) -> PathBuf {
+	let host = dirs::home_dir().unwrap().join(".local/share/Steam");
+	let record = format!(
+		"[folders.'{}']\nShared = {{ app = 1, shared = true }}\n",
+		host.display()
+	);
+	fixture.folder("consoles/alex/layers");
+	std::fs::write(fixture.consoles.sync_record("alex"), record).unwrap();
+	let common = fixture.folder("profiles/alex/.local/share/Steam/steamapps/common");
+	std::fs::create_dir_all(common.join("Own")).unwrap();
+	std::fs::write(common.join("Own/game"), "x").unwrap();
+	common
+}
+
+/// The folders that a program took its own rights to away are no hiding place, and the console has
+/// them back.
+#[test]
+fn a_reset_looks_into_folders_that_the_console_locked() {
+	use std::os::unix::fs::PermissionsExt;
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\n", "");
+	for locked in ["steamapps/common", "steamapps", "", "../../.."] {
+		let common = with_shared_game(&fixture);
+		std::fs::create_dir_all(common.join("Shared")).unwrap();
+		std::fs::write(common.join("Shared/save"), "x").unwrap();
+		let path = common.parent().unwrap().parent().unwrap().join(locked);
+		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+		fixture.consoles.reset("alex", false).unwrap().delete();
+		assert!(common.join("Own/game").exists(), "{locked:?}");
+		assert!(!common.join("Shared").exists(), "{locked:?}");
+		std::fs::write(common.join("new"), "x").unwrap();
+		assert_eq!(std::fs::read_dir(fixture.folder("profiles")).unwrap().count(), 1);
+		let home = std::fs::metadata(fixture.consoles.home("alex")).unwrap();
+		assert_eq!(home.permissions().mode() & 0o777, 0o700);
+	}
+}
+
+/// What an interrupted attempt left goes with the next one, unless a game to keep is in it.
+#[test]
+fn a_later_reset_and_the_next_start_clean_up_after_an_earlier_one() {
+	let fixture = fixture(
+		"[consoles.alex]\nname = 'Alex'\n[consoles.sam]\nempties_itself = true\n",
+		"",
+	);
+	let id = "0123456789abcdef0123456789abcdef";
+	let left = |kind: &str, of: &str, file: &str| {
+		let path = fixture
+			.folder
+			.path()
+			.join("profiles")
+			.join(format!(".pyroshine-{kind}-{of}-{id}"));
+		let file = path.join(file);
+		std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+		std::fs::write(file, "x").unwrap();
+		path
+	};
+	const GAME: &str = ".local/share/Steam/steamapps/common/Own/game";
+	let make = || {
+		fixture.folder("profiles/alex");
+		[
+			left("removed", "alex", "save"),
+			left("removed", &format!("sam-{id}"), "save"),
+			left("emptied", "sam", GAME),
+			left("emptied", "gone", GAME),
+			left("emptied", "alex-2", "save"),
+			left("emptied", "alex", GAME),
+		]
+	};
+	let exist = |paths: &[PathBuf; 6]| paths.each_ref().map(|path| path.exists());
+
+	let paths = make();
+	fixture.consoles.reset("alex", false).unwrap().delete();
+	assert_eq!(exist(&paths), [false, true, true, true, true, true]);
+	fixture.consoles.reset("alex", true).unwrap().delete();
+	assert_eq!(exist(&paths), [false, true, true, true, true, false]);
+	make();
+	for removed in fixture.consoles.leftovers() {
+		removed.delete();
+	}
+	assert_eq!(
+		exist(&paths),
+		[false, false, false, false, false, true],
+		"a game of Alex"
+	);
+	std::fs::remove_file(paths[5].join(GAME)).unwrap();
+	std::fs::remove_dir(paths[5].join(GAME).parent().unwrap()).unwrap();
+	std::fs::write(paths[5].join("save"), "x").unwrap();
+	for removed in fixture.consoles.leftovers() {
+		removed.delete();
+	}
+	assert_eq!(exist(&paths), [false; 6]);
+}
+
+#[test]
+fn a_reset_does_not_move_manifests_without_an_end() {
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\n", "");
+	let steamapps = fixture.folder("profiles/alex/.local/share/Steam/steamapps");
+	for app in 0..steam_files::MOST_APPS + 10 {
+		std::fs::write(steamapps.join(format!("appmanifest_{app}.acf")), "").unwrap();
+	}
+	fixture.consoles.reset("alex", false).unwrap().delete();
+	assert_eq!(std::fs::read_dir(steamapps).unwrap().count(), steam_files::MOST_APPS);
+}
+
+/// On btrfs a program can make a folder in which its owner may not change anything, and which does
+/// not move to another folder. One in the place of a shared game must not stop a reset.
+#[test]
+#[ignore = "needs MOONSHINE_TEST_BTRFS naming a folder on btrfs, and the btrfs program"]
+fn read_only_subvolumes_go_and_stay_like_folders() {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::PermissionsExt;
+	let place = std::env::var_os("MOONSHINE_TEST_BTRFS").expect("set MOONSHINE_TEST_BTRFS");
+	let folder = tempfile::tempdir_in(place).unwrap();
+	let fixture = fixture_in(folder, "[consoles.alex]\nname = 'Alex'\n", "");
+	let btrfs = |arguments: &[&str], path: &Path| {
+		let done = std::process::Command::new("btrfs").args(arguments).arg(path).output();
+		assert!(done.unwrap().status.success(), "{arguments:?} {}", path.display());
+	};
+	let read_only = |path: &Path| {
+		btrfs(&["subvolume", "create"], path);
+		std::fs::create_dir(path.join("folder")).unwrap();
+		std::fs::write(path.join("folder/save"), "x").unwrap();
+		let done = std::process::Command::new("btrfs")
+			.args(["property", "set", "-ts"])
+			.arg(path)
+			.args(["ro", "true"])
+			.output();
+		assert!(done.unwrap().status.success());
+		assert!(std::fs::write(path.join("new"), "x").is_err(), "it is read-only");
+	};
+	for remove_games in [false, true] {
+		let common = with_shared_game(&fixture);
+		let steamapps = common.parent().unwrap().to_path_buf();
+		std::fs::rename(&steamapps, steamapps.with_file_name("aside")).unwrap();
+		std::fs::create_dir_all(&common).unwrap();
+		for path in [
+			common.join("Shared"),
+			common.join("Another"),
+			fixture.consoles.home("alex").join("saves"),
+		] {
+			read_only(&path);
+		}
+		fixture.consoles.reset("alex", remove_games).unwrap().delete();
+		assert!(!common.join("Shared").exists());
+		assert_eq!(common.join("Another/folder/save").exists(), !remove_games);
+		let left = std::fs::read_dir(fixture.folder("profiles")).unwrap();
+		assert_eq!(left.count(), 1, "nothing is left beside the home");
+	}
+
+	// One that its owner cannot even open: it cannot be deleted, but is nobody's game.
+	let common = with_shared_game(&fixture);
+	let shared = common.join("Shared");
+	btrfs(&["subvolume", "create"], &shared);
+	let open = std::fs::File::open(&shared).unwrap();
+	std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o000)).unwrap();
+	let set_flags = |flags: u64| {
+		// SAFETY: `BTRFS_IOC_SUBVOL_SETFLAGS` with a valid descriptor and the 8 bytes that it reads.
+		let done = unsafe { libc::ioctl(open.as_raw_fd(), 0x4008_941a_u32 as _, &raw const flags) };
+		assert_eq!(done, 0);
+	};
+	set_flags(2);
+	for _ in 0..2 {
+		fixture.consoles.reset("alex", false).unwrap().delete();
+		assert!(!shared.exists() && common.join("Own/game").exists());
+		assert_eq!(std::fs::read_dir(fixture.folder("profiles")).unwrap().count(), 1);
+	}
+	set_flags(0);
+	open.set_permissions(std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

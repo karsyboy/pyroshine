@@ -11,6 +11,7 @@
 //! from starting meanwhile (see `management/consoles.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ use serde::de::DeserializeOwned;
 use crate::config::Config;
 use crate::sandbox::layers::{Obstacle, Unsupported};
 use crate::state::{PersistentState, StateError};
+use crate::untrusted::Folder;
 
 pub(crate) mod config;
 mod files;
@@ -91,7 +93,7 @@ pub(crate) enum ConsoleError {
 	},
 	/// The former files are in `old`, which stays.
 	#[error(
-		"Cannot keep {}: {source}. The console's former files are still in {}; delete that folder when you do not need them.",
+		"Cannot keep {}: {source}. The console's former files are still in {}; a reset together with the games deletes them.",
 		path.display(),
 		old.display()
 	)]
@@ -314,18 +316,48 @@ impl Consoles {
 		self.existing(id)?;
 		let home = self.home(id);
 		files::refuse_link(&home)?;
+		self.unlock_files(id);
 		let folders = self.folders(id)?;
 		let mut removed = Removed::default();
 		if remove_games {
 			files::empty(&home, &Fates::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
-			let games = folders.games();
+			let games = folders.games_unlocked();
 			let emptied = files::empty(&home, &games.home, &mut removed);
 			files::empty(&self.layers(id), &games.layers, &mut removed)?;
 			emptied?;
 		}
+		self.take_leftovers(id, remove_games, &mut removed);
 		Ok(removed)
+	}
+
+	/// A program that saw the folder with the console's layers may have locked it.
+	fn unlock_files(&self, id: &str) {
+		let folder = Folder::open(&self.files).and_then(|files| files.folder(OsStr::new(id)));
+		if let Ok(Some(folder)) = folder {
+			let _ = folder.make_writable();
+		}
+	}
+
+	/// Add to `removed` what earlier attempts left of the files of the console `id`. What a reset should
+	/// have kept and could not stays, unless `with_games`.
+	fn take_leftovers(&self, id: &str, with_games: bool, removed: &mut Removed) {
+		let nowhere = || self.files.join(id).join("none");
+		let without_games = |home: &Path, layers: &Path| {
+			let folders = |folders: sync::ConsoleFolders| sync::ConsoleFolders {
+				home: home.into(),
+				layers: layers.into(),
+				..folders
+			};
+			with_games || self.folders(id).map(folders).is_ok_and(|folders| !folders.has_games())
+		};
+		removed.take_leftovers(&self.home(id), &|old| without_games(old, &nowhere()));
+		// Not what a link leads to.
+		if sync::linked_layers(&self.layers(id)).is_none() {
+			removed.take_leftovers(&self.layers(id), &|old| without_games(&nowhere(), old));
+			removed.take_leftovers(&self.sync_record(id), &|_| true);
+		}
 	}
 
 	/// Note that something is about to run in the console `id`, which empties itself. It lasts until
@@ -385,10 +417,12 @@ impl Consoles {
 		}
 		let home = self.home(id);
 		files::refuse_link(&home)?;
+		self.unlock_files(id);
 		let mut removed = Removed::default();
 		removed.set_aside(&home)?;
 		self.remove_linked_layers(id)?;
 		self.set_layers_aside(id, &mut removed)?;
+		self.take_leftovers(id, true, &mut removed);
 		self.state.remove_console(id)?;
 		Ok(removed)
 	}
@@ -420,16 +454,21 @@ impl Consoles {
 	/// The files that an earlier run could not finish deleting.
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
-		std::iter::once(self.homes.clone())
-			// Not what a link leads to.
-			.chain(
-				others
-					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-					.map(|entry| entry.path()),
-			)
-			.map(|folder| Removed::left_in(&folder))
-			.filter(|left| !left.is_empty())
-			.collect()
+		let mut ids = files::names_left_in(&self.homes);
+		ids.extend(others.filter_map(|entry| entry.file_name().into_string().ok()));
+		ids.retain(|id| validate_id(id).is_ok());
+		let left_of = |id: String| {
+			// Of one that keeps no games, or is gone itself, nothing is to stay.
+			let with_games = match self.get(&id) {
+				Ok(console) => console.is_none_or(|console| console.settings.empties_itself),
+				Err(_) => false,
+			};
+			let mut removed = Removed::default();
+			self.take_leftovers(&id, with_games, &mut removed);
+			removed.also_if_empty(self.files.join(&id));
+			removed
+		};
+		ids.into_iter().map(left_of).filter(|left| !left.is_empty()).collect()
 	}
 
 	/// The space that a reset frees and the space of the games that it keeps, in bytes. `None`
@@ -581,6 +620,7 @@ fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
 			.map_err(|error| tracing::warn!(console = id, name, %error, "Ignoring an unreadable setting of a console"))
 			.ok()
 	}
+	let empties_itself = field(id, record, "empties_itself").unwrap_or(false);
 	ConsoleRecord {
 		id: id.to_string(),
 		settings: ConsoleSettings {
@@ -588,7 +628,7 @@ fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
 			color: field(id, record, "color"),
 			view: field(id, record, "view").unwrap_or(ConsoleView::Whole),
 			shared_games: field(id, record, "shared_games").unwrap_or(SharedGames::None),
-			empties_itself: field(id, record, "empties_itself").unwrap_or(false),
+			empties_itself,
 		},
 		created_at: field(id, record, "created_at"),
 	}

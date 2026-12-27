@@ -25,6 +25,7 @@ use rustix::io::Errno;
 pub(crate) const DEEPEST: usize = 64;
 /// The longest file of a launcher that is read, in bytes. The largest ones are a few MiB.
 pub(crate) const LAUNCHER_FILE: u64 = 64 << 20;
+const BTRFS: u32 = 0x9123_683e;
 
 /// A file or folder as it is, and not as what a link leads to.
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +149,21 @@ impl Folder {
 		Ok(Some(current))
 	}
 
+	/// As [`Self::walk`], also through folders that a program took its own rights to away. The rights
+	/// to these and to the one at `path` are back afterwards.
+	pub fn walk_unlocked(&self, path: &Path) -> io::Result<Option<Self>> {
+		self.make_writable()?;
+		let mut current = Self(self.0.try_clone()?);
+		for part in parts(path)? {
+			match current.folder(part)? {
+				Some(next) => current = next,
+				None => return Ok(None),
+			}
+			current.make_writable()?;
+		}
+		Ok(Some(current))
+	}
+
 	/// The folder at `path` below this one, made with its parents if it is not there.
 	pub fn make(&self, path: &Path) -> io::Result<Self> {
 		let mut current = Self(self.0.try_clone()?);
@@ -196,13 +212,10 @@ impl Folder {
 	/// that is known to set that time, by this PC's clock, also for a file that is renamed.
 	pub fn dates_changes(&self) -> bool {
 		const EXT: u32 = 0xef53;
-		const BTRFS: u32 = 0x9123_683e;
 		const XFS: u32 = 0x5846_5342;
 		const F2FS: u32 = 0xf2f5_2010;
 		const TMPFS: u32 = 0x0102_1994;
-		// The number has 32 bits, whatever the type is.
-		#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
-		rustix::fs::fstatfs(&self.0).is_ok_and(|found| [EXT, BTRFS, XFS, F2FS, TMPFS].contains(&(found.f_type as u32)))
+		[EXT, BTRFS, XFS, F2FS, TMPFS].into_iter().any(|kind| self.is_on(kind))
 	}
 
 	/// What `name` is. `None` when there is nothing.
@@ -286,6 +299,12 @@ impl Folder {
 		Ok(result?)
 	}
 
+	/// Give `name` another name in the same folder. That works for everything in a folder that may be
+	/// changed, also where [`Self::move_to`] does not.
+	pub fn rename(&self, name: &OsStr, new: &OsStr) -> io::Result<()> {
+		Ok(rustix::fs::renameat(&self.0, name, &self.0, new)?)
+	}
+
 	/// Which folder it is, whatever its path: another one that takes its place has another identity.
 	pub fn identity(&self) -> io::Result<String> {
 		let found = rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?;
@@ -364,10 +383,41 @@ impl Folder {
 
 	/// Some runtimes, and the kernel, leave folders that nobody may write to.
 	pub fn make_writable(&self) -> io::Result<()> {
+		self.make_subvolume_writable();
 		match self.mode()? {
 			mode if mode & 0o700 != 0o700 => self.set_mode(mode | 0o700),
 			_ => Ok(()),
 		}
+	}
+
+	/// A program can make a folder of its own a part of a btrfs file system in which nobody may
+	/// change anything, also not its owner. The owner may take that back, but not if nobody may read the
+	/// folder either: that takes an administrator.
+	fn make_subvolume_writable(&self) {
+		/// The number of the top folder of every such part, and of a file at most elsewhere.
+		const TOP: u64 = 256;
+		/// `BTRFS_IOC_SUBVOL_SETFLAGS`: `_IOW(0x94, 26, u64)`.
+		const SET_FLAGS: u32 = 0x4008_941a;
+		let is_top = || rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH).is_ok_and(|found| found.st_ino == TOP);
+		if !is_top() || !self.is_on(BTRFS) {
+			return;
+		}
+		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+		let Ok(folder) = rustix::fs::openat(&self.0, ".", flags, Mode::empty()) else {
+			return;
+		};
+		let writable = 0_u64;
+		// SAFETY: a valid descriptor, and the kernel reads the 8 bytes that the number says.
+		if unsafe { libc::ioctl(folder.as_raw_fd(), SET_FLAGS as _, &raw const writable) } != 0 {
+			tracing::debug!(error = %io::Error::last_os_error(), "Cannot make a btrfs subvolume writable");
+		}
+	}
+
+	/// Whether the folder is on the kind of file system with this number.
+	fn is_on(&self, kind: u32) -> bool {
+		// The number has 32 bits, whatever the type is.
+		#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
+		rustix::fs::fstatfs(&self.0).is_ok_and(|found| found.f_type as u32 == kind)
 	}
 
 	pub fn has_attribute(&self, attribute: &str) -> io::Result<bool> {

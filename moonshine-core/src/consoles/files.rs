@@ -5,16 +5,16 @@
 //! waits for no deletion and never sees half of it. Names that start with [`REMOVED`] are no
 //! console's; what a crash leaves of them goes at the next start.
 
-use std::collections::{BTreeMap, HashSet};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use super::ConsoleError;
 use crate::untrusted::Folder;
 
 const REMOVED: &str = ".pyroshine-removed-";
-/// A folder from which something is still to be kept. Only the operator deletes one that a crash
-/// or an error leaves.
+/// A folder from which something is still to be kept. One that a crash or an error leaves goes when
+/// nothing to keep is in it, or when the console is reset with its games or deleted.
 const EMPTIED: &str = ".pyroshine-emptied-";
 /// Where Steam usually lives in a home folder, and its first library.
 pub(super) const STEAM: &str = ".local/share/Steam";
@@ -80,35 +80,69 @@ impl Removed {
 		}
 	}
 
-	/// What an earlier run could not delete in `folder`.
-	pub(super) fn left_in(folder: &Path) -> Self {
-		let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-		let mut paths = Vec::new();
-		for entry in entries {
-			let name = entry.file_name();
-			let name = name.to_string_lossy();
-			if name.starts_with(REMOVED) {
-				paths.push(entry.path());
-			} else if name.starts_with(EMPTIED) {
+	/// Take over what earlier attempts left of `path`: what they could not delete, and of the folders
+	/// that they could not empty the ones in which `is_needless` finds nothing to keep.
+	pub(super) fn take_leftovers(&mut self, path: &Path, is_needless: &dyn Fn(&Path) -> bool) {
+		for (old, kind) in leftovers_of(path) {
+			if self.paths.contains(&old) {
+				continue;
+			}
+			if kind == REMOVED {
+				self.paths.push(old);
+			} else if !is_needless(&old) {
 				tracing::warn!(
-					path = %entry.path().display(),
-					"A reset of a console was interrupted. Games that it should have kept may be in this folder; delete it \
-					 when you do not need them"
+					path = %old.display(),
+					"A reset of a console was interrupted, and games that it should have kept are in this folder. A reset \
+					 together with the games deletes it"
 				);
+			} else if let Err(error) = self.set_aside(&old) {
+				tracing::warn!("{error}");
 			}
 		}
-		Self {
-			paths,
-			holders: vec![folder.to_path_buf()],
-		}
 	}
+}
+
+/// The names in `folder` of which earlier attempts left something there.
+pub(super) fn names_left_in(folder: &Path) -> BTreeSet<String> {
+	let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+	entries
+		.filter_map(|entry| Some(left_name(entry.file_name().to_str()?)?.0.to_string()))
+		.collect()
+}
+
+/// What earlier attempts left of `path` beside it, each with the start of its name.
+fn leftovers_of(path: &Path) -> Vec<(PathBuf, &'static str)> {
+	let entries = std::fs::read_dir(crate::durable::directory(path)).into_iter();
+	entries
+		.flatten()
+		.flatten()
+		.filter_map(|entry| {
+			let name = entry.file_name();
+			let (of, kind) = left_name(name.to_str()?)?;
+			(Some(of) == path.file_name()?.to_str()).then(|| (entry.path(), kind))
+		})
+		.collect()
+}
+
+/// The former name of what [`rename_to`] called `name`, and the start of the new one.
+fn left_name(name: &str) -> Option<(&str, &'static str)> {
+	[REMOVED, EMPTIED].into_iter().find_map(|kind| {
+		let (of, id) = name.strip_prefix(kind)?.rsplit_once('-')?;
+		// One that was first emptied and then removed has two.
+		let is_id = |id: &str| id.len() == 32 && id.bytes().all(|digit| digit.is_ascii_hexdigit());
+		let of = match of.rsplit_once('-') {
+			Some((first, id)) if kind == REMOVED && is_id(id) => first,
+			_ => of,
+		};
+		is_id(id).then_some((of, kind))
+	})
 }
 
 /// Empty the folder at `path`, a home or the layers of a console, but for what stays by `fates`, by
 /// the paths in it.
 ///
-/// Until all of these are in the new folder, the old one has a name that nothing deletes. If one
-/// cannot be moved, the old folder keeps that name, and the error says where it is.
+/// Until all of these are in the new folder, the old one has a name that nothing deletes while it has
+/// one of them. If one cannot be moved, the old folder keeps that name, and the error says where it is.
 pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result<(), ConsoleError> {
 	refuse_link(path)?;
 	let failed = |action, path: &Path, source| ConsoleError::Files {
@@ -116,6 +150,12 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 		path: path.to_path_buf(),
 		source,
 	};
+	if fates.is_empty() {
+		return match removed.set_aside(path)? {
+			true => make(path).map_err(|error| failed("make", path, error)),
+			false => Ok(()),
+		};
+	}
 	let Some(old) = rename_to(path, EMPTIED).map_err(|error| failed("move", path, error))? else {
 		return Ok(());
 	};
@@ -124,14 +164,7 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 		old: old.clone(),
 		source,
 	};
-	std::fs::create_dir(path)
-		.and_then(|()| {
-			// A program in the console may have locked its home. The next one needs it.
-			let mut permissions = std::fs::metadata(&old)?.permissions();
-			permissions.set_mode(permissions.mode() | 0o700);
-			std::fs::set_permissions(path, permissions)
-		})
-		.map_err(|error| not_kept(path.to_path_buf(), error))?;
+	make(path).map_err(|error| not_kept(path.to_path_buf(), error))?;
 	let mut result = Ok(());
 	// What is in a folder comes after it.
 	for (moved, fate) in fates {
@@ -147,7 +180,17 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 				return Ok(());
 			};
 			let to = Folder::open(to)?.make(moved.parent().unwrap_or(Path::new("")))?;
-			from.move_to(name, &to)
+			from.move_to(name, &to).or_else(|error| match fate {
+				Fate::Stays => Err(error),
+				// A subvolume that cannot be moved is no game's folder any more under another name.
+				Fate::Goes => {
+					let new = format!("{REMOVED}{}", uuid::Uuid::new_v4().simple());
+					from.rename(name, new.as_ref())?;
+					let path = path.join(moved).with_file_name(new);
+					tracing::warn!(path = %path.display(), %error, "Cannot delete a folder of a console");
+					Ok(())
+				},
+			})
 		};
 		if let Err(error) = to_its_place() {
 			let error = match fate {
@@ -161,6 +204,11 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 	result?;
 	removed.set_aside(&old)?;
 	Ok(())
+}
+
+/// A new folder with the rights of its own: a program may have taken away those to the old one.
+fn make(path: &Path) -> std::io::Result<()> {
+	std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
 /// Rename `path`, if it is there, to a name in its own folder that starts with `prefix`.
@@ -214,6 +262,7 @@ pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::os::unix::fs::PermissionsExt;
 
 	thread_local! {
 		static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -250,8 +299,10 @@ mod tests {
 		assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
 
 		// The rest is beside it until it is deleted, also by a later run.
-		assert_eq!(Removed::left_in(folder.path()).paths, removed.paths);
-		Removed::left_in(folder.path()).delete();
+		let mut left = Removed::default();
+		left.take_leftovers(&home, &|_| true);
+		assert_eq!(left.paths, removed.paths);
+		left.delete();
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
 		assert!(outside.join("file").exists());
 
@@ -319,7 +370,9 @@ mod tests {
 			"the others go on"
 		);
 		removed.delete();
-		Removed::left_in(folder.path()).delete();
+		let mut left = Removed::default();
+		left.take_leftovers(&home, &|_| false);
+		left.delete();
 		let old = std::fs::read_dir(folder.path())
 			.unwrap()
 			.flatten()
@@ -327,6 +380,13 @@ mod tests {
 		let old: Vec<_> = old.filter(|path| *path != home).collect();
 		assert!(old[0].join("a/game").exists(), "{old:?}");
 		assert!(error.to_string().contains(old[0].to_str().unwrap()), "{error}");
+		assert_eq!(names_left_in(folder.path()), BTreeSet::from(["alex".into()]));
+		let mut left = Removed::default();
+		left.take_leftovers(&folder.path().join("al"), &|_| true);
+		assert!(left.paths.is_empty(), "another console's");
+		left.take_leftovers(&home, &|_| true);
+		left.delete();
+		assert!(!old[0].exists());
 	}
 
 	#[test]

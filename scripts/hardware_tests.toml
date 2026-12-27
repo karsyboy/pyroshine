@@ -25,6 +25,7 @@
 #   pipewire             the user's PipeWire socket ($XDG_RUNTIME_DIR/pipewire-0)
 #   systemd-user         a reachable user systemd manager
 #   sandbox              bubblewrap that can nest a sandbox (the application sandbox)
+#   btrfs                the btrfs program and MOONSHINE_TEST_BTRFS naming a folder on btrfs (default: the repository)
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
 #   desktop-takeover     explicit MOONSHINE_TEST_TAKEOVER=1 and a saved desktop input grant
 #   input-devices        writable /dev/uhid
@@ -79,6 +80,11 @@ timeout = 60
 name = "consoles::sync_tests::hostile::the_kernels_folder_is_the_consoles"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::tests::read_only_subvolumes_go_and_stay_like_folders"
+requires = ["btrfs"]
 timeout = 60
 
 [[test]]
