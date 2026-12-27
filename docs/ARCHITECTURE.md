@@ -263,8 +263,11 @@ without layers. For the others `consoles::ConsoleUpkeep` sets the fields.
 `sandbox/view.rs` holds the short list. It takes what exists, so that it holds with
 a merged `/usr`, with `/home` or `/opt` under `/var`, and on NixOS. An extra folder
 that holds one of the sandbox's own mounts, such as `/home`, goes under them; every
-other one goes on top, also below `/run/media`. The `hide` setting is applied last
-and also hides a path that a layer would show again.
+other one goes on top, also below `/run/media`. The `hide` setting is applied last.
+Its paths and the extra folders are compared without links, and a path is covered at every
+place where the application would see it: where the disk has it, in an extra folder (also one
+that is a link or in the user's home), and in a layer. An extra folder in a hidden one is not
+shown.
 
 A layer is an overlay mount with the `userxattr` option (`sandbox/layers.rs`).
 Between fork and exec, the child that becomes `bwrap` enters a user and mount
