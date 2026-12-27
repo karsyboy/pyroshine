@@ -21,12 +21,14 @@ import DevicesOther from "@mui/icons-material/DevicesOther";
 import HomeOutlined from "@mui/icons-material/HomeOutlined";
 import SettingsOutlined from "@mui/icons-material/SettingsOutlined";
 import SportsEsportsOutlined from "@mui/icons-material/SportsEsportsOutlined";
+import VideogameAssetOutlined from "@mui/icons-material/VideogameAssetOutlined";
 import NotificationsNone from "@mui/icons-material/NotificationsNone";
 import { useAuth } from "./state/auth";
 import { useDaemon, useNow } from "./state/daemon";
 import { useRoute, type Page } from "./state/route";
 import { DashboardPage } from "./pages/Dashboard";
 import { ClientsPage } from "./pages/Clients";
+import { ConsolesPage } from "./pages/Consoles";
 import { LibraryPage } from "./pages/Library";
 import { PlayPage } from "./pages/Play";
 import { SettingsHub } from "./pages/SettingsHub";
@@ -42,6 +44,7 @@ const destinations: { page: Page; label: string; short?: string; icon: typeof Ho
   { page: "dashboard", label: "Home", icon: HomeOutlined },
   { page: "play", label: "Play", icon: SportsEsportsOutlined },
   { page: "clients", label: "Clients", icon: DevicesOther },
+  { page: "consoles", label: "Consoles", icon: VideogameAssetOutlined },
   { page: "library", label: "Applications", short: "Apps", icon: AppsIcon },
   { page: "settings", label: "Settings", icon: SettingsOutlined },
   { page: "logs", label: "Logs", icon: ArticleOutlined },
@@ -372,6 +375,8 @@ function Content({ page, params, navigate }: { page: Page; params: URLSearchPara
       return <PlayPage />;
     case "clients":
       return <ClientsPage request={params.get("request")} />;
+    case "consoles":
+      return <ConsolesPage navigate={navigate} />;
     case "library":
       return <LibraryPage navigate={navigate} />;
     case "settings":
