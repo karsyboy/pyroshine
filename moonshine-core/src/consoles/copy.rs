@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -36,9 +36,6 @@ use crate::untrusted::{DEEPEST, Folder, Found, LONGEST_ATTRIBUTE, finish_file_li
 const COPIED_HOME: &str = ".pyroshine-copied-";
 /// How much of a file is copied at a time.
 const CHUNK: usize = 1 << 20;
-/// How many files with several names are remembered while the space is counted. The names of others
-/// count one by one.
-const MOST_LINKED: usize = 1_000_000;
 /// The deepest folder and the longest path in a console that are copied, as in
 /// [`crate::untrusted::is_inside`].
 const DEEPEST_FOLDER: usize = 2 * DEEPEST;
@@ -351,11 +348,8 @@ struct Part {
 impl Part {
 	/// What a copy has to read at most, in bytes. `None` once `cancelled`.
 	fn space(&self, cancelled: &dyn Fn() -> bool) -> Option<u64> {
-		let mut linked = HashSet::new();
 		let except = HashSet::from([self.from.join(self.without)]);
-		files::usage(std::slice::from_ref(&self.from), &except, cancelled, |file| {
-			file.nlink() == 1 || linked.len() >= MOST_LINKED || linked.insert((file.dev(), file.ino()))
-		})
+		files::disk_usage(std::slice::from_ref(&self.from), &except, cancelled)
 	}
 
 	/// An error when the disk has less than `needed`, in bytes.

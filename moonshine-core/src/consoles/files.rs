@@ -6,7 +6,6 @@
 //! console's; what a crash leaves of them goes at the next start.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -189,19 +188,16 @@ pub(super) fn refuse_link(home: &Path) -> Result<(), ConsoleError> {
 	Ok(())
 }
 
-/// The space that the files at `paths` use, in bytes, without what is in `except`. `None` once
-/// `cancelled`. Blocking, and slow for many files.
-pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled: &dyn Fn() -> bool) -> Option<u64> {
-	usage(paths, except, cancelled, |_| true)
-}
+/// How many files with several names [`disk_usage`] remembers. The names of others count one by one.
+const MOST_LINKED: usize = 1_000_000;
 
-/// [`disk_usage`] of the files that `counts`.
-pub(super) fn usage(
-	paths: &[PathBuf],
-	except: &HashSet<PathBuf>,
-	cancelled: &dyn Fn() -> bool,
-	mut counts: impl FnMut(&Metadata) -> bool,
-) -> Option<u64> {
+/// The space that the files at `paths` use, in bytes, without what is in `except`. A file with
+/// several names counts once. `None` once `cancelled`. Blocking, and slow for many files.
+pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled: &dyn Fn() -> bool) -> Option<u64> {
+	let mut linked = HashSet::new();
+	let mut is_new = |file: &std::fs::Metadata| {
+		file.nlink() == 1 || linked.len() >= MOST_LINKED || linked.insert((file.dev(), file.ino()))
+	};
 	let mut bytes = 0;
 	for path in paths {
 		let entries = walkdir::WalkDir::new(path)
@@ -214,7 +210,7 @@ pub(super) fn usage(
 			}
 			if let Ok(metadata) = entry.metadata()
 				&& !metadata.is_dir()
-				&& counts(&metadata)
+				&& is_new(&metadata)
 			{
 				// Blocks in use, so that sparse files count as on the disk.
 				bytes += metadata.blocks() * 512;
@@ -352,6 +348,10 @@ mod tests {
 		let all = disk_usage(std::slice::from_ref(&home), &HashSet::new(), &|| false).unwrap();
 		let some = disk_usage(std::slice::from_ref(&home), &HashSet::from([home.join("a")]), &|| false).unwrap();
 		assert!(some > 0 && some < all, "{some} of {all}");
+		// Another name takes no space.
+		std::fs::hard_link(home.join("a/file"), home.join("b/again")).unwrap();
+		let linked = disk_usage(std::slice::from_ref(&home), &HashSet::new(), &|| false).unwrap();
+		assert_eq!(linked, all);
 		assert_eq!(disk_usage(&[home], &HashSet::new(), &|| true), None);
 	}
 }
