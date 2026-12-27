@@ -240,9 +240,33 @@ impl Folder {
 		}
 	}
 
-	/// Move `name` to `other`, where nothing has the name.
+	/// Move `name` to `other`, where nothing has the name. That works for a folder that nobody may
+	/// write to, too, such as a copy from a read-only one, and it stays like that.
 	pub fn move_to(&self, name: &OsStr, other: &Self) -> io::Result<()> {
-		Ok(rustix::fs::renameat(&self.0, name, &other.0, name)?)
+		self.make_writable()?;
+		let moved = self.folder(name)?;
+		let mode = moved.as_ref().map(Self::mode).transpose()?;
+		if let Some(folder) = &moved {
+			folder.make_writable()?;
+		}
+		let result = rustix::fs::renameat(&self.0, name, &other.0, name);
+		if let (Some(folder), Some(mode)) = (&moved, mode) {
+			folder.set_mode(mode)?;
+		}
+		Ok(result?)
+	}
+
+	fn mode(&self) -> io::Result<RawMode> {
+		Ok(rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?.st_mode)
+	}
+
+	fn set_mode(&self, mode: RawMode) -> io::Result<()> {
+		Ok(rustix::fs::chmod(self.as_path(), Mode::from_raw_mode(mode & 0o7777))?)
+	}
+
+	/// Where the folder really is.
+	pub fn real_path(&self) -> io::Result<PathBuf> {
+		std::fs::read_link(self.as_path())
 	}
 
 	/// Remove `name` with everything in it, however deep that is. What cannot be removed does not
@@ -304,11 +328,10 @@ impl Folder {
 
 	/// Some runtimes, and the kernel, leave folders that nobody may write to.
 	pub fn make_writable(&self) -> io::Result<()> {
-		let mode = rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?.st_mode;
-		if mode & 0o700 != 0o700 {
-			rustix::fs::chmod(self.as_path(), Mode::from_raw_mode((mode | 0o700) & 0o7777))?;
+		match self.mode()? {
+			mode if mode & 0o700 != 0o700 => self.set_mode(mode | 0o700),
+			_ => Ok(()),
 		}
-		Ok(())
 	}
 
 	pub fn has_attribute(&self, attribute: &str) -> io::Result<bool> {

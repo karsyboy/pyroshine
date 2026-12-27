@@ -913,20 +913,32 @@ async fn a_console_has_its_own_steam_games_and_the_other_applications() {
 #[tokio::test]
 async fn a_clients_own_console_comes_before_a_scanners() {
 	let directory = tempfile::tempdir().unwrap();
-	let (host, family) = (directory.path().join("Steam"), directory.path().join("Family"));
+	let host = directory.path().join("Steam");
+	let family = directory.path().join("profiles/family/.local/share/Steam");
 	steam_root(&host, &[&host]);
-	steam_root(&family, &[&family]);
+	std::fs::create_dir_all(family.join("steamapps")).unwrap();
+	let state = directory.path().join("state.toml");
+	std::fs::write(&state, "[consoles.family]\nview = 'short'\n").unwrap();
 	install(&family, 7001, "Shared Game");
 	install(&family, 7002, "Family's Game");
 	let of_family = ApplicationScannerConfig::Steam(crate::app_scanner::steam::SteamApplicationScannerConfig {
-		// The folder is outside the home folder, so it is read as it is written.
+		// In the console, its home folder has the path of the host's.
 		profile: Some("family".into()),
-		..steam_config(&family)
+		..steam_config(&dirs::home_dir().unwrap().join(".local/share/Steam"))
 	});
-	let library = start(
-		directory.path(),
+	let library = Library::start_with(
+		manual(),
 		vec![of_family, steam(&host)],
+		Vec::new(),
 		LibraryConfig::default(),
+		LibraryPaths {
+			consoles: Some(ConsoleFiles {
+				state,
+				config: Default::default(),
+			}),
+			..paths(directory.path())
+		},
+		fast(),
 	);
 	assert!(library.ready(WAIT).await);
 	let alex = console(directory.path(), "alex");

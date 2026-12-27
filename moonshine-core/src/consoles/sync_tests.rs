@@ -488,6 +488,17 @@ fn folders_that_are_not_the_consoles_are_refused() {
 	symlink(pc.library.join("steamapps/common"), pc.own("common")).unwrap();
 	assert!(matches!(pc.try_sync(&SharedGames::All), Err(SyncError::Linked(_))));
 
+	// The application list may follow this one, but nothing is changed through it.
+	let pc = Pc::new();
+	std::fs::create_dir_all(pc.console.home.join(STEAM)).unwrap();
+	symlink(
+		pc.library.join("steamapps"),
+		pc.console.home.join(STEAM).join("steamapps"),
+	)
+	.unwrap();
+	assert!(matches!(pc.try_sync(&SharedGames::All), Err(SyncError::Linked(_))));
+	assert!(pc.console.games().home.is_empty());
+
 	// Another console's games as the shared library.
 	let mut pc = Pc::new();
 	pc.library = pc.console.home.join(STEAM);
@@ -955,6 +966,40 @@ fn a_reset_without_shared_games_keeps_every_game() {
 	assert!(games.layers.is_empty());
 }
 
+/// Steam lets a game name a folder in a folder.
+#[test]
+fn a_game_in_a_folder_of_a_folder_is_like_any_other() {
+	let pc = Pc::new();
+	let folder = "Studio/Star Kitchen";
+	pc.install(KITCHEN, folder, 1, &[("game", "v1"), ("progress.sav", "new")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(KITCHEN), Some(1));
+	write(&pc.own("common").join(folder).join("progress.sav"), "gold");
+	pc.console.begin().unwrap();
+	pc.sync(&SharedGames::All);
+	let kept = pairs(&[("progress.sav", "gold")]);
+	assert_eq!(pc.own_files(folder), kept);
+	pc.update(KITCHEN, folder, 2, &[("game", "v2")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!((pc.build(KITCHEN), pc.own_files(folder)), (Some(2), kept));
+
+	// One that the console installed itself stays with a reset.
+	pc.set_build(30, "Studio/Quiet Harbor", 1);
+	write(&pc.own("common/Studio/Quiet Harbor/game"), "own");
+	let games = pc.console.games().home;
+	let common = Path::new(STEAM).join("steamapps/common");
+	assert!(games.contains(&common.join("Studio/Quiet Harbor")), "{games:?}");
+	assert!(!games.contains(&common.join(folder)));
+
+	// A game around another one is not cleaned while the console has the inner one its own way.
+	pc.install(40, "Studio", 1, &[("studio", "v1")]);
+	pc.sync(&SharedGames::All);
+	write(&pc.own("common/Studio/studio"), "mine");
+	pc.install(40, "Studio", 2, &[("studio", "v2")]);
+	pc.sync(&SharedGames::All);
+	assert!(pc.own("common/Studio/Quiet Harbor/game").exists());
+}
+
 /// What a program in a console may leave behind in the console's files. None of it may reach
 /// anything outside of the console, or stop the server.
 mod hostile {
@@ -1054,6 +1099,29 @@ mod hostile {
 			std::fs::remove_file(&folder).unwrap();
 		}
 		assert_eq!(files(&pc.root.path().join("other")).len(), 2);
+	}
+
+	/// Where the layers are not in the home folder, a program that sees the whole disk can replace
+	/// them.
+	#[test]
+	fn layers_that_are_a_link_are_refused() {
+		let pc = Pc::with_library("disk/Games");
+		pc.sync(&SharedGames::All);
+		let victim = pc.root.path().join("other");
+		write(&victim.join("changes.toml"), "Sam's");
+		write(&victim.join("played"), "Sam's");
+		let before = files(&victim);
+		std::fs::rename(&pc.console.layers, pc.root.path().join("away")).unwrap();
+		symlink(&victim, &pc.console.layers).unwrap();
+		let refused = |result: Result<(), SyncError>| assert!(matches!(result, Err(SyncError::Linked(_))));
+		refused(pc.try_sync(&SharedGames::All).map(drop));
+		refused(pc.try_sync(&SharedGames::None).map(drop));
+		refused(pc.console.begin());
+		let dropped = pc.console.drop_copies(pc.libraries(), &SharedGames::All, &|| false);
+		refused(dropped.map(drop));
+		assert!(pc.console.games().layers.is_empty());
+		assert_eq!(files(&victim), before);
+		assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 2);
 	}
 
 	/// The records name files, and may have been changed: here so that another console's folder is

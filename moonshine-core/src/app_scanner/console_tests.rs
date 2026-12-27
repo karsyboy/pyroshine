@@ -273,3 +273,64 @@ fn files_that_are_none_and_links_out_of_the_console_are_not_read() {
 	pipe(steam.join("steamapps/libraryfolders.vdf"));
 	assert!(scan(place.folders.clone(), place.config()).failure.is_some());
 }
+
+/// The administrator, or Steam, may have put a library's `steamapps` on another disk.
+#[test]
+fn a_steamapps_folder_on_another_disk_is_read_if_the_console_sees_it() {
+	let place = place();
+	let steam = place.folders.home.join(STEAM);
+	let host_steam = place.folders.host_home.join(STEAM);
+	fs::create_dir_all(&steam).unwrap();
+	let disk = place.path("disk");
+	steam_root(&disk, &[&host_steam]);
+	install(&disk, 1, "Meadow Racer");
+	symlink(disk.join("steamapps"), steam.join("steamapps")).unwrap();
+	let titles = |folders: &ConsoleFolders| {
+		let scan = folders.scan(&place.config(), &[]);
+		let failed = scan.failure.is_some();
+		(
+			failed,
+			scan.applications()
+				.into_iter()
+				.map(|game| game.title)
+				.collect::<Vec<_>>(),
+		)
+	};
+	let whole = ConsoleFolders {
+		layers: None,
+		visible: None,
+		..place.folders.clone()
+	};
+	let racer = || (false, vec!["Meadow Racer".to_string()]);
+	assert_eq!(titles(&whole), racer());
+	let targets = whole.watch_targets(&place.config(), &[]);
+	assert!(
+		targets.iter().any(|target| target.path == disk.join("steamapps")),
+		"{targets:?}"
+	);
+	// The short view shows the disk only if it is one of the extra folders.
+	assert_eq!(titles(&place.folders).1, Vec::<String>::new());
+	let with_disk = ConsoleFolders {
+		visible: Some(vec![disk.clone()]),
+		..place.folders.clone()
+	};
+	assert_eq!(titles(&with_disk), racer());
+
+	// By the path that the console knows, it is in the console's own home, never in the host's.
+	let other = "Games/steamapps";
+	fs::remove_file(steam.join("steamapps")).unwrap();
+	symlink(place.folders.host_home.join(other), steam.join("steamapps")).unwrap();
+	for (home, id, title) in [
+		(&place.folders.host_home, 2, "Host's Game"),
+		(&place.folders.home, 3, "Star Kitchen"),
+	] {
+		steam_root(&home.join("Games"), &[&host_steam]);
+		install(&home.join("Games"), id, title);
+	}
+	assert_eq!(titles(&whole), (false, vec!["Star Kitchen".to_string()]));
+	// Another way to write the host's home does not lead there either.
+	fs::remove_file(steam.join("steamapps")).unwrap();
+	symlink(&place.folders.host_home, place.path("alias")).unwrap();
+	symlink(place.path("alias").join(other), steam.join("steamapps")).unwrap();
+	assert_eq!(titles(&whole).1, Vec::<String>::new());
+}

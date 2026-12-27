@@ -13,6 +13,9 @@ use super::ConsoleError;
 use crate::untrusted::Folder;
 
 const REMOVED: &str = ".pyroshine-removed-";
+/// A folder from which something is still to be kept. Only the operator deletes one that a crash
+/// or an error leaves.
+const EMPTIED: &str = ".pyroshine-emptied-";
 /// Where Steam usually lives in a home folder, and its first library.
 pub(super) const STEAM: &str = ".local/share/Steam";
 
@@ -28,21 +31,14 @@ pub(crate) struct Removed {
 impl Removed {
 	/// Rename `path`, if it is there, to a name in its own folder that is no console's.
 	pub(super) fn set_aside(&mut self, path: &Path) -> Result<bool, ConsoleError> {
-		let failed = |source| ConsoleError::Files {
+		let target = rename_to(path, REMOVED).map_err(|source| ConsoleError::Files {
 			action: "move",
 			path: path.to_path_buf(),
 			source,
-		};
-		match std::fs::symlink_metadata(path) {
-			Ok(_) => {},
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-			Err(error) => return Err(failed(error)),
-		}
-		let name = path.file_name().unwrap_or_default().to_string_lossy();
-		let target = path.with_file_name(format!("{REMOVED}{name}-{}", uuid::Uuid::new_v4().simple()));
-		std::fs::rename(path, &target).map_err(failed)?;
-		self.paths.push(target);
-		Ok(true)
+		})?;
+		let found = target.is_some();
+		self.paths.extend(target);
+		Ok(found)
 	}
 
 	pub(super) fn also_if_empty(&mut self, holder: PathBuf) {
@@ -70,11 +66,22 @@ impl Removed {
 	/// What an earlier run could not delete in `folder`.
 	pub(super) fn left_in(folder: &Path) -> Self {
 		let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+		let mut paths = Vec::new();
+		for entry in entries {
+			let name = entry.file_name();
+			let name = name.to_string_lossy();
+			if name.starts_with(REMOVED) {
+				paths.push(entry.path());
+			} else if name.starts_with(EMPTIED) {
+				tracing::warn!(
+					path = %entry.path().display(),
+					"A reset of a console was interrupted. Games that it should have kept may be in this folder; delete it \
+					 when you do not need them"
+				);
+			}
+		}
 		Self {
-			paths: entries
-				.filter(|entry| entry.file_name().to_string_lossy().starts_with(REMOVED))
-				.map(|entry| entry.path())
-				.collect(),
+			paths,
 			holders: vec![folder.to_path_buf()],
 		}
 	}
@@ -82,22 +89,32 @@ impl Removed {
 
 /// Empty the folder at `path`, a home or the layers of a console, but for `keep`, the paths in it
 /// that stay.
+///
+/// Until all of these are in the new folder, the old one has a name that nothing deletes. If one
+/// cannot be moved, the old folder keeps that name, and the error says where it is.
 pub(super) fn empty(path: &Path, keep: &BTreeSet<PathBuf>, removed: &mut Removed) -> Result<(), ConsoleError> {
 	refuse_link(path)?;
-	if !removed.set_aside(path)? {
-		return Ok(());
-	}
-	let old = removed.paths.last().expect("the folder was set aside").clone();
 	let failed = |action, path: &Path, source| ConsoleError::Files {
 		action,
 		path: path.to_path_buf(),
 		source,
 	};
+	let Some(old) = rename_to(path, EMPTIED).map_err(|error| failed("move", path, error))? else {
+		return Ok(());
+	};
+	let not_kept = |path: PathBuf, source| ConsoleError::NotKept {
+		path,
+		old: old.clone(),
+		source,
+	};
 	std::fs::create_dir(path)
 		.and_then(|()| std::fs::set_permissions(path, std::fs::metadata(&old)?.permissions()))
-		.map_err(|error| failed("create", path, error))?;
+		.map_err(|error| not_kept(path.to_path_buf(), error))?;
+	let mut result = Ok(());
 	for kept in keep {
 		let keep = || {
+			#[cfg(test)]
+			tests::fail_if_told()?;
 			// Neither way through a link.
 			let Some((from, name)) = Folder::open(&old)?.parent_of(kept)? else {
 				return Ok(());
@@ -105,9 +122,31 @@ pub(super) fn empty(path: &Path, keep: &BTreeSet<PathBuf>, removed: &mut Removed
 			let to = Folder::open(path)?.make(kept.parent().unwrap_or(Path::new("")))?;
 			from.move_to(name, &to)
 		};
-		keep().map_err(|error| failed("keep", &path.join(kept), error))?;
+		if let Err(error) = keep() {
+			let error = not_kept(path.join(kept), error);
+			tracing::error!("{error}");
+			result = result.and(Err(error));
+		}
 	}
+	result?;
+	removed.set_aside(&old)?;
 	Ok(())
+}
+
+/// Rename `path`, if it is there, to a name in its own folder that starts with `prefix`.
+fn rename_to(path: &Path, prefix: &str) -> std::io::Result<Option<PathBuf>> {
+	if let Err(error) = std::fs::symlink_metadata(path) {
+		return match error.kind() {
+			std::io::ErrorKind::NotFound => Ok(None),
+			_ => Err(error),
+		};
+	}
+	let name = path.file_name().unwrap_or_default().to_string_lossy();
+	// Not one prefix after the other.
+	let name = name.strip_prefix(EMPTIED).unwrap_or(&name);
+	let target = path.with_file_name(format!("{prefix}{name}-{}", uuid::Uuid::new_v4().simple()));
+	std::fs::rename(path, &target)?;
+	Ok(Some(target))
 }
 
 /// A home that is a link leads to files that Pyroshine did not make.
@@ -147,6 +186,17 @@ mod tests {
 	use super::*;
 	use std::os::unix::fs::PermissionsExt;
 
+	thread_local! {
+		static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	}
+
+	pub(super) fn fail_if_told() -> std::io::Result<()> {
+		match FAIL.take() {
+			true => Err(std::io::ErrorKind::StorageFull.into()),
+			false => Ok(()),
+		}
+	}
+
 	fn write(path: &Path) {
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 		std::fs::write(path, vec![1; 5000]).unwrap();
@@ -180,6 +230,55 @@ mod tests {
 		let refused = empty(&link, &BTreeSet::new(), &mut Removed::default());
 		assert!(matches!(refused, Err(ConsoleError::Linked(_))));
 		assert!(outside.join("file").exists());
+	}
+
+	#[test]
+	fn a_folder_that_nobody_may_write_to_is_kept_like_any_other() {
+		let folder = tempfile::tempdir().unwrap();
+		let home = folder.path().join("alex");
+		write(&home.join("tools/store/file"));
+		write(&home.join("tools/zebra/file"));
+		let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+		for locked in ["tools/store", "tools"] {
+			std::fs::set_permissions(home.join(locked), std::fs::Permissions::from_mode(0o555)).unwrap();
+		}
+		let keep = ["tools/store", "tools/zebra"].map(PathBuf::from).into();
+		let mut removed = Removed::default();
+		empty(&home, &keep, &mut removed).unwrap();
+		removed.delete();
+		assert!(home.join("tools/store/file").exists() && home.join("tools/zebra/file").exists());
+		assert_eq!(mode(home.join("tools/store")), 0o555, "as it was");
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+		// The temporary folder's own clean-up cannot delete it.
+		std::fs::set_permissions(home.join("tools/store"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	/// Whatever goes wrong, what should stay is not deleted, by this run or the next one.
+	#[test]
+	fn what_could_not_be_kept_is_not_deleted() {
+		let folder = tempfile::tempdir().unwrap();
+		let home = folder.path().join("alex");
+		for path in ["a/game", "b/game", "c/game", "save"] {
+			write(&home.join(path));
+		}
+		let keep = ["a/game", "b/game", "c/game"].map(PathBuf::from).into();
+		let mut removed = Removed::default();
+		FAIL.set(true);
+		let error = empty(&home, &keep, &mut removed).unwrap_err();
+		assert!(matches!(&error, ConsoleError::NotKept { .. }), "{error}");
+		assert!(
+			home.join("b/game").exists() && home.join("c/game").exists(),
+			"the others go on"
+		);
+		removed.delete();
+		Removed::left_in(folder.path()).delete();
+		let old = std::fs::read_dir(folder.path())
+			.unwrap()
+			.flatten()
+			.map(|entry| entry.path());
+		let old: Vec<_> = old.filter(|path| *path != home).collect();
+		assert!(old[0].join("a/game").exists(), "{old:?}");
+		assert!(error.to_string().contains(old[0].to_str().unwrap()), "{error}");
 	}
 
 	#[test]

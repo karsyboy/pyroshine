@@ -103,7 +103,7 @@ impl From<ConsoleError> for ManagementError {
 			| ConsoleError::UsedByClients(_)
 			| ConsoleError::UsedByConfiguration(_)
 			| ConsoleError::Linked(_) => Self::Conflict(message),
-			ConsoleError::Files { .. } | ConsoleError::State(_) => Self::Failed(message),
+			ConsoleError::Files { .. } | ConsoleError::NotKept { .. } | ConsoleError::State(_) => Self::Failed(message),
 		}
 	}
 }

@@ -390,8 +390,18 @@ impl ConsoleFolders {
 		Ok(())
 	}
 
+	/// Refuse layers that are a link. Where they are not in the home folder, a program that sees the
+	/// whole disk can put one there.
+	fn refuse_linked_layers(&self) -> Result<(), SyncError> {
+		match self.layers.parent().and_then(Path::parent) {
+			Some(files) => refuse_links(files, &self.layers),
+			None => Ok(()),
+		}
+	}
+
 	/// Its games are about to run, and may change files.
 	pub fn begin(&self) -> Result<(), SyncError> {
+		self.refuse_linked_layers()?;
 		let layers = Folder::open(&self.layers).map_err(failed("open", &self.layers))?;
 		let written = layers.write(OsStr::new(PLAYED), b"", 0o600, false);
 		written.map_err(failed("write", &self.layers.join(PLAYED)))
@@ -418,7 +428,8 @@ impl ConsoleFolders {
 		}
 		let mut in_layers: BTreeMap<PathBuf, Option<&LibraryRecord>> = BTreeMap::new();
 		// Not shared any more, or never listed: there is no record of what was given.
-		if let Ok(names) = Folder::open(&self.layers).and_then(|layers| layers.names()) {
+		let linked = self.refuse_linked_layers().is_err();
+		if !linked && let Ok(names) = Folder::open(&self.layers).and_then(|layers| layers.names()) {
 			in_layers.extend(names.flatten().map(|name| (name.into(), None)));
 		}
 		for known in &record.library {
@@ -433,7 +444,7 @@ impl ConsoleFolders {
 			keep_games(&self.home, &inside, given.map(|given| &given.apps), &mut games.home);
 		}
 		let nothing = BTreeMap::new();
-		for (inside, given) in in_layers {
+		for (inside, given) in in_layers.into_iter().filter(|_| !linked) {
 			let given = given.map_or(&nothing, |given| &given.apps);
 			keep_games(&self.layers, &inside, Some(given), &mut games.layers);
 		}
@@ -520,6 +531,7 @@ impl ConsoleFolders {
 	/// Without the list of `shared` libraries, because Steam is writing it, they are the ones of
 	/// the last sync.
 	pub fn sync(&self, shared: Option<Vec<SharedLibrary>>, games: &SharedGames) -> Result<Synced, SyncError> {
+		self.refuse_linked_layers()?;
 		let record: Record = self.read(&self.record);
 		let shared = shared.unwrap_or_else(|| {
 			let known = record.library.iter();
@@ -852,6 +864,7 @@ impl ConsoleFolders {
 		games: &SharedGames,
 		cancelled: &dyn Fn() -> bool,
 	) -> Result<Option<u64>, SyncError> {
+		self.refuse_linked_layers()?;
 		let mut freed = 0;
 		for library in shared.into_iter().filter(|_| any_chosen(games)) {
 			let place = self.place(library);
@@ -869,8 +882,8 @@ impl ConsoleFolders {
 			};
 			for app in own.keys().filter_map(same) {
 				let others = own.iter().filter(|(_, mine)| {
-					let folder = mine.as_ref().map(|mine| &mine.folder);
-					folder == Some(&app.folder)
+					let mine = mine.as_ref();
+					mine.is_some_and(|mine| mine.shares_folder_with(app))
 				});
 				// Steam's runtime links its files into a copy of itself at each start, which copies
 				// them into the layer. Without them it would only copy them again.
@@ -1045,7 +1058,10 @@ impl LibrarySync<'_> {
 	fn take_back(&self, id: u32, app: &App, keep: &Changes) -> Result<bool, SyncError> {
 		let theirs = |other: &u32| self.shared.as_ref()?.get(other)?.as_ref();
 		let shared_folder = self.own.iter().all(|(other, mine)| {
-			let Some(mine) = mine.as_ref().filter(|mine| *other != id && mine.folder == app.folder) else {
+			let Some(mine) = mine
+				.as_ref()
+				.filter(|mine| *other != id && mine.shares_folder_with(app))
+			else {
 				return true;
 			};
 			self.given(*other) == Some(&mine.version) || theirs(other).is_some_and(|app| app.version == mine.version)
@@ -1076,7 +1092,7 @@ impl LibrarySync<'_> {
 	fn record_changes(&mut self, app: &App) -> Result<(), SyncError> {
 		let theirs = |id: &u32| self.shared.as_ref()?.get(id)?.as_ref();
 		let same = self.own.iter().all(|(id, mine)| {
-			mine.as_ref().is_none_or(|mine| mine.folder != app.folder)
+			mine.as_ref().is_none_or(|mine| !mine.shares_folder_with(app))
 				|| theirs(id)
 					.zip(mine.as_ref())
 					.is_some_and(|(theirs, mine)| theirs.version == mine.version && !theirs.updating)

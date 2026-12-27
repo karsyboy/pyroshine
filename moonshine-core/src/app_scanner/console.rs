@@ -145,7 +145,11 @@ impl ConsoleFolders {
 			.unwrap_or_else(|| self.host_home.join(STEAM));
 		let root = self.locate(&steam);
 		let mut failure = None;
-		let listed = if root.join("steamapps/libraryfolders.vdf").exists() {
+		let has_list = self.open(&root.join("steamapps")).is_some_and(|steamapps| {
+			let list = steamapps.find(std::ffi::OsStr::new("libraryfolders.vdf"));
+			list.is_ok_and(|list| list.is_some())
+		});
+		let listed = if has_list {
 			let listed = steam::Reader::Console(&|path| self.open(path)).library_paths(&root);
 			listed.unwrap_or_else(|error| {
 				failure = Some(UnitError::Corrupt(format!(
@@ -176,6 +180,7 @@ impl ConsoleFolders {
 		let layers = self
 			.layers
 			.iter()
+			.filter(|layers| !layers.is_symlink())
 			.filter_map(|layers| std::fs::read_dir(layers).ok())
 			.flatten()
 			.flatten();
@@ -185,7 +190,7 @@ impl ConsoleFolders {
 		// What has no games yet is nothing to report. A drive that is not there is.
 		libraries.retain(|path| {
 			let ours = path.starts_with(&self.home) || self.layers.as_ref().is_some_and(|own| path.starts_with(own));
-			!ours || path.join("steamapps").is_dir()
+			!ours || self.open(&path.join("steamapps")).is_some()
 		});
 		let mut known = std::collections::HashSet::new();
 		libraries.retain(|path| known.insert(path.clone()));
@@ -196,9 +201,37 @@ impl ConsoleFolders {
 		}
 	}
 
-	/// The folder at `path`, if it is the console's or one that it sees. The console may be on, so
-	/// links are not followed on the way from its own folders, which its programs cannot replace.
+	/// Where `path`, a folder of the console's Steam on this PC, leads. The administrator or Steam
+	/// may have put a library's `steamapps` on another disk with a link. Links lead to where they
+	/// lead in the console. Its layers have none, as a sync refuses them.
+	fn resolve(&self, path: &Path) -> PathBuf {
+		let mut path = path.to_path_buf();
+		if self.layers.as_ref().is_some_and(|layers| path.starts_with(layers)) {
+			return path;
+		}
+		for _ in 0..MAX_LINKS {
+			let known = match path.strip_prefix(&self.home) {
+				Ok(inside) => self.host_home.join(inside),
+				Err(_) => path,
+			};
+			path = self.locate(&known);
+			match (std::fs::read_link(&path), path.parent()) {
+				(Ok(target), Some(parent)) => path = plain(&parent.join(target)),
+				_ => break,
+			}
+		}
+		path
+	}
+
+	/// The folder that `path` leads to (see [`Self::resolve`]), if it is the console's or one that it
+	/// sees.
 	fn open(&self, path: &Path) -> Option<Folder> {
+		self.open_at(&self.resolve(path))
+	}
+
+	/// The folder at `path`. The console may be on, so links are not followed on the way from its
+	/// own folders, which its programs cannot replace.
+	fn open_at(&self, path: &Path) -> Option<Folder> {
 		let own = [Some(&self.home), self.layers.as_ref()];
 		let visible = self.visible.iter().flatten();
 		for base in own.into_iter().flatten().chain(visible) {
@@ -206,13 +239,19 @@ impl ConsoleFolders {
 				return Folder::open(base).ok()?.walk(inside).ok()?;
 			}
 		}
-		// It sees the whole disk.
-		self.visible.is_none().then(|| Folder::open(path).ok()).flatten()
+		if self.visible.is_some() {
+			return None;
+		}
+		// It sees the whole disk, but for the host's home, in whose place it has its own.
+		let folder = Folder::open(path).ok()?;
+		let real = folder.real_path().ok()?;
+		let is_in = |folder: &Path| folder.canonicalize().is_ok_and(|folder| real.starts_with(folder));
+		(is_in(&self.home) || !is_in(&self.host_home)).then_some(folder)
 	}
 
 	/// The content of a file of the console's Steam. `None` when it cannot be read.
 	pub(super) fn read(&self, path: &Path, limit: u64) -> Option<Vec<u8>> {
-		self.open(path.parent()?)?.read(path.file_name()?, limit).ok()?
+		self.open_at(path.parent()?)?.read(path.file_name()?, limit).ok()?
 	}
 
 	/// Everything that [`Self::scan`] reads.
@@ -222,7 +261,11 @@ impl ConsoleFolders {
 		host_libraries: &[PathBuf],
 	) -> Vec<WatchTarget> {
 		let steam = self.installation(config, host_libraries);
-		steam::library_targets(&steam.root, &steam.libraries)
+		let mut targets = steam::library_targets(&steam.root, &steam.libraries);
+		for target in &mut targets {
+			target.path = self.resolve(&target.path);
+		}
+		targets
 	}
 
 	/// Scan the console's Steam in the way of `config`.
