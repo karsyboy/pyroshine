@@ -16,10 +16,10 @@ export const COLORS: { value: string; name: string }[] = [
   { value: "#7a7f8c", name: "Gray" },
 ];
 
-/// The color for a new console: the first that no other one has.
-export function freeColor(consoles: Pick<Console, "color">[]): string {
+/// The color for a new console: the first that no other one has, or else `otherwise`.
+export function freeColor(consoles: Pick<Console, "color">[], otherwise: string = COLORS[0].value): string {
   const taken = new Set(consoles.map((console) => console.color));
-  return (COLORS.find(({ value }) => !taken.has(value)) ?? COLORS[0]).value;
+  return COLORS.find(({ value }) => !taken.has(value))?.value ?? otherwise;
 }
 
 /// Black or white, whichever is easier to read on `color`.

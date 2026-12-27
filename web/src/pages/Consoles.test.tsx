@@ -150,9 +150,9 @@ describe("what an action does", () => {
       text(renderToStaticMarkup(<CopyText console={console} streaming={streaming} reset={reset} onReset={() => {}} />));
     expect(shown(alex)).toContain("Space: Up to 6.0 GiB.");
     expect(shown(alex)).toContain("signed in with the same Steam account. Two consoles with one account cannot play at the same time");
-    expect(shown(alex, true)).toContain("Up to 6.0 GiB while it copies, and 1.0 GiB afterwards.");
+    expect(shown(alex, true)).toContain("Space: Up to 1.0 GiB.");
     expect(shown(alex, true)).toContain("The person signs in to Steam in the copy.");
-    expect(shown(sam)).toContain("Space: No extra space now.");
+    expect(shown(sam)).toContain("Space: Usually none.");
     expect(shown(family)).toContain("Space: Measuring…");
     expect(shown(family, false, true)).toContain("It is measured when nothing streams.");
   });

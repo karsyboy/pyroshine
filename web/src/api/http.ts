@@ -194,7 +194,7 @@ export const http: Backend = {
   changeConsole: (id, settings) => request("POST", "consoles/change", { id, settings }),
   resetConsole: (id, removeGames) => request("POST", "consoles/reset", { id, remove_games: removeGames }),
   deleteConsole: (id, clearClients) => request("POST", "consoles/delete", { id, clear_clients: clearClients }),
-  copyConsole: (id, name, reset) => request("POST", "consoles/copy", { id, name, reset }),
+  copyConsole: (id, copy) => request("POST", "consoles/copy", { id, ...copy }),
   cancelConsoleCopy: () => request("POST", "consoles/copy/cancel", {}),
   sharedGames: () => json("consoles/games"),
 

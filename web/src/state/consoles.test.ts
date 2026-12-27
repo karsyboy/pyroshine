@@ -36,7 +36,9 @@ describe("console colors", () => {
   it("offer a new console one that no other has", () => {
     expect(freeColor(consoles)).toBe("#3f9a5f");
     expect(freeColor([])).toBe(COLORS[0].value);
-    expect(freeColor(COLORS.map(({ value }) => ({ color: value })))).toBe(COLORS[0].value);
+    const all = COLORS.map(({ value }) => ({ color: value }));
+    expect(freeColor(all)).toBe(COLORS[0].value);
+    expect(freeColor(all, "#123456")).toBe("#123456");
   });
 
   it("keep the letter readable", () => {

@@ -21,6 +21,7 @@ import type {
   HistoryPage,
   LibrarySnapshot,
   NewConsole,
+  NewConsoleCopy,
   SharedGamesSnapshot,
   StreamToken,
   Overview,
@@ -105,8 +106,8 @@ export interface Backend {
   resetConsole(id: string, removeGames: boolean): Promise<void>;
   /** Delete it with its files. Fails while devices name it, unless `clearClients`. */
   deleteConsole(id: string, clearClients: boolean): Promise<void>;
-  /** Begin to copy it to a new one called `name`; with `reset` without what a reset deletes. `consoles.copy` tells how it goes. */
-  copyConsole(id: string, name: string, reset: boolean): Promise<void>;
+  /** Begin to copy it. `consoles.copy` tells how it goes. */
+  copyConsole(id: string, copy: NewConsoleCopy): Promise<void>;
   /** Stop the copy that runs. Without one, forget how the last one ended. */
   cancelConsoleCopy(): Promise<void>;
   /** The games that consoles can share. */

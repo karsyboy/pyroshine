@@ -22,7 +22,7 @@ import type { Console, ConsoleCopy, PairedClient } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
 import { ConsoleDialog } from "../components/ConsoleDialog";
-import { consoleLabel, copyName, deviceName, list, MAX_NAME, nameProblem, sizeText, strandedBy } from "../state/consoles";
+import { consoleLabel, copyName, deviceName, freeColor, list, MAX_NAME, nameProblem, sizeText, strandedBy } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
 
@@ -219,11 +219,9 @@ export function CopyText({
   const { sizes } = console;
   let space = streaming ? "It is measured when nothing streams." : "Measuring…";
   if (sizes?.copy_bytes === 0) {
-    space = "No extra space now. Both consoles use the same files on the disk until one of them changes them.";
+    space = "Usually none. Both consoles use the same files on the disk until one of them changes them. The copy stops if the disk runs short of space.";
   } else if (sizes) {
-    space = reset
-      ? `Up to ${bytes(sizes.copy_bytes)} while it copies, and ${bytes(Math.min(sizes.games_bytes, sizes.copy_bytes))} afterwards.`
-      : `Up to ${bytes(sizes.copy_bytes)}.`;
+    space = `Up to ${bytes(reset ? Math.min(sizes.games_bytes, sizes.copy_bytes) : sizes.copy_bytes)}.`;
   }
   return (
     <Stack sx={{ gap: 1.5 }}>
@@ -341,7 +339,7 @@ function CopyDialog({ console, label, consoles, streaming, onClose }: { console:
       // Nobody should fill the disk without knowing.
       busy={busy}
       disabled={wrong !== null || !console.sizes}
-      onConfirm={() => void run(() => api.copyConsole(console.id, name.trim(), reset))}
+      onConfirm={() => void run(() => api.copyConsole(console.id, { name: name.trim(), color: freeColor(consoles, console.color ?? undefined), reset }))}
       onClose={onClose}
     >
       <TextField

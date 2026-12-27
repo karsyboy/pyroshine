@@ -345,9 +345,17 @@ export interface ConsoleSizes {
   home_bytes: number;
   /** Games it installed and its changes to shared ones: what a reset keeps unless told. */
   games_bytes: number;
-  /** What a copy takes at most; 0 where both consoles can share their files on the disk. */
+  /** What a copy takes at most; 0 where both consoles usually share their files on the disk. */
   copy_bytes: number;
   measured_at_ms: number;
+}
+
+export interface NewConsoleCopy {
+  name: string;
+  /** Without one, the original's. */
+  color?: string;
+  /** Only what a reset would keep. */
+  reset: boolean;
 }
 
 export interface ConsoleCopy {

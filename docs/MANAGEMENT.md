@@ -306,14 +306,15 @@ deleted only after you change that entry under **Applications** and restart Pyro
 
 1. End the session in the console, if there is one.
 2. Select **Copy** on its card and choose a name.
-3. Read how much space the copy takes. On btrfs and XFS it is none at first: both consoles use the
-   same files on the disk until one of them changes them. On ext4 every file is stored again.
+3. Read how much space the copy takes. On btrfs and XFS it is usually none at first: both consoles use the
+   same files on the disk until one of them changes them. On ext4 every file is stored again. A copy
+   leaves at least 1 GiB free: if the disk runs short, it stops, and nothing is left of it.
 4. Select **Copy**. The card shows how far it is, and the new console appears when it is complete.
 5. Choose the devices that use it under **Clients**. It has none yet.
 
 The copy is signed in with the same Steam account. Two consoles with one account cannot play at the same
 time, and Steam may ask to sign in again. For another person, tick **Copy without the Steam sign-in,
-settings and saves**: that is a copy that was [reset](#change-copy-reset-or-delete-a-console), with
+settings and saves**: the copy then has what a [reset](#change-copy-reset-or-delete-a-console) keeps, such as
 the games that the console installed.
 
 You can go on using the PC meanwhile. While something streams, the copy waits. Starting the console
