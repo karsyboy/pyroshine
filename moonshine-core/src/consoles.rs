@@ -82,6 +82,17 @@ pub(crate) enum ConsoleError {
 		path: PathBuf,
 		source: std::io::Error,
 	},
+	/// The former files are in `old`, which stays.
+	#[error(
+		"Cannot keep {}: {source}. The console's former files are still in {}; delete that folder when you do not need them.",
+		path.display(),
+		old.display()
+	)]
+	NotKept {
+		path: PathBuf,
+		old: PathBuf,
+		source: std::io::Error,
+	},
 	#[error("The consoles are unavailable: {0}.")]
 	State(#[from] StateError),
 }
@@ -278,14 +289,17 @@ impl Consoles {
 	pub(crate) fn reset(&self, id: &str, remove_games: bool) -> Result<Removed, ConsoleError> {
 		self.existing(id)?;
 		let home = self.home(id);
+		files::refuse_link(&home)?;
+		files::refuse_link(&self.layers(id))?;
 		let mut removed = Removed::default();
 		if remove_games {
 			files::empty(&home, &BTreeSet::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
 			let games = self.folders(id).games();
-			files::empty(&home, &games.home, &mut removed)?;
+			let emptied = files::empty(&home, &games.home, &mut removed);
 			files::empty(&self.layers(id), &games.layers, &mut removed)?;
+			emptied?;
 		}
 		Ok(removed)
 	}

@@ -290,7 +290,10 @@ fn a_steamapps_folder_on_another_disk_is_read_if_the_console_sees_it() {
 		let failed = scan.failure.is_some();
 		(
 			failed,
-			scan.applications().into_iter().map(|game| game.title).collect::<Vec<_>>(),
+			scan.applications()
+				.into_iter()
+				.map(|game| game.title)
+				.collect::<Vec<_>>(),
 		)
 	};
 	let whole = ConsoleFolders {
@@ -301,7 +304,10 @@ fn a_steamapps_folder_on_another_disk_is_read_if_the_console_sees_it() {
 	let racer = || (false, vec!["Meadow Racer".to_string()]);
 	assert_eq!(titles(&whole), racer());
 	let targets = whole.watch_targets(&place.config(), &[]);
-	assert!(targets.iter().any(|target| target.path == disk.join("steamapps")), "{targets:?}");
+	assert!(
+		targets.iter().any(|target| target.path == disk.join("steamapps")),
+		"{targets:?}"
+	);
 	// The short view shows the disk only if it is one of the extra folders.
 	assert_eq!(titles(&place.folders).1, Vec::<String>::new());
 	let with_disk = ConsoleFolders {

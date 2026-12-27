@@ -276,7 +276,10 @@ folders elsewhere. Code outside of the sandbox that reads or changes these files
 - Only regular files are read, opened without waiting, and up to a limit. A file that is
   something else or longer is skipped, with a line in the log.
 - Steam's files are read with the parsers in `consoles/steam_files.rs`, which end on any input.
-  A manifest in a console may only name a folder directly in `common`.
+  A manifest may only name a folder below `common`.
+- The application list may follow one link that a sync refuses: a library's `steamapps`, or Steam's
+  `userdata`, on another disk. It leads to where it leads in the console, never to the host's
+  home, and only to what the console sees.
 
 ## The registry
 
@@ -317,7 +320,10 @@ client switches, without overwriting another change.
   deleted in the background. What a restart interrupts is deleted at the next start.
 - Deleting is refused while the configuration names the console, because the next launch would
   make it again, and while a client names it, unless the caller asks to clear those settings too.
-- Links are never followed. A home folder that is a link itself is refused.
+- Links are never followed. A home folder that is a link itself is refused, and so are layers.
+- Until everything that a reset keeps is in its new place, the old folder is called
+  `.pyroshine-emptied-…`, which nothing deletes. If something cannot be moved, the others are, and the
+  error names that folder.
 - Nobody waits for a sync while holding the gate: a reset or delete first takes the turn to change
   consoles' files, and gives up if the gate is not free soon after.
 

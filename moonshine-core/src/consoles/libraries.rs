@@ -57,7 +57,7 @@ pub(super) struct Version {
 #[derive(Clone, Debug)]
 pub(super) struct App {
 	pub title: String,
-	/// Its folder in `common`.
+	/// Its folder in `common`, usually with one part. Another app's may be in it.
 	pub folder: PathBuf,
 	pub version: Version,
 	pub size: Option<u64>,
@@ -72,6 +72,13 @@ pub(super) struct App {
 /// The apps in a library by their ID. `None` for a manifest that cannot be read, for example
 /// because Steam is writing it.
 pub(super) type Apps = BTreeMap<u32, Option<App>>;
+
+impl App {
+	/// Whether files of both may be in the same folder.
+	pub fn shares_folder_with(&self, other: &Self) -> bool {
+		self.folder.starts_with(&other.folder) || other.folder.starts_with(&self.folder)
+	}
+}
 
 impl SharedLibrary {
 	fn new(configured: PathBuf) -> Self {
@@ -213,12 +220,7 @@ pub(super) fn own_apps(steamapps: &Folder) -> Option<Apps> {
 		let found = folder.and_then(|folder| folder.find(OsStr::new(TOOL_MANIFEST)).ok()?);
 		found.is_some_and(|found| found.is_file())
 	};
-	let mut apps = apps_in(steamapps, &read, &is_tool)?;
-	for app in apps.values_mut() {
-		// As Steam writes it. More would lead to places that are not the game's.
-		app.take_if(|app| app.folder.components().count() != 1);
-	}
-	Some(apps)
+	apps_in(steamapps, &read, &is_tool)
 }
 
 fn apps_in(
