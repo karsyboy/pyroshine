@@ -623,7 +623,8 @@ pub(super) fn is_x11_lock(name: &str) -> bool {
 		.is_some_and(|display| !display.is_empty() && display.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The entries of the host's `/run`, except udev's database and Pyroshine's own mount points.
+/// The entries of the host's `/run`, except udev's database, Pyroshine's own mount points and the runtime
+/// folders of every Pyroshine: whoever reaches the management bus in one has the operator's rights.
 pub(super) fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
 	let Ok(entries) = std::fs::read_dir("/run") else {
 		return Vec::new();
@@ -632,7 +633,8 @@ pub(super) fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
 		.filter_map(Result::ok)
 		.filter(|e| {
 			let name = e.file_name();
-			name != "udev" && name != "host" && !name.to_string_lossy().starts_with(".moonshine")
+			let name = name.to_string_lossy();
+			name != "udev" && name != "host" && !name.starts_with(".moonshine") && !name.starts_with("pyroshine-")
 		})
 		.map(|e| {
 			let path = e.path();
