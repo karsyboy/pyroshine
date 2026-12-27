@@ -78,6 +78,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 			..Default::default()
 		},
 		library: crate::app_scanner::Library::fixed(&[]),
+		consoles: super::client_list::ClientConsoles::new(client_manager.persistent_state(), &Default::default()),
 		unique_id: "test".into(),
 		client_manager: client_manager.clone(),
 		session_manager: SessionManager::for_test(shutdown.clone()),
@@ -994,7 +995,7 @@ async fn body_text(response: Response<Full<Bytes>>) -> String {
 	String::from_utf8(body.to_vec()).unwrap()
 }
 
-fn launch_params(overrides: &[(&str, Option<&str>)]) -> HashMap<String, String> {
+pub(super) fn launch_params(overrides: &[(&str, Option<&str>)]) -> HashMap<String, String> {
 	let mut params: HashMap<String, String> = [
 		("appid", "1"),
 		("mode", "3840x2160x120"),
@@ -1907,7 +1908,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 		});
 	}
 
-	let list = body_text(server.app_list()).await;
+	let list = body_text(server.app_list("client").await).await;
 	assert!(list.contains("<AppTitle>Half-Life</AppTitle>"), "{list}");
 	assert!(!list.contains("Portal 2"), "{list}");
 
@@ -2469,7 +2470,13 @@ async fn a_client_can_have_a_steam_of_its_own() {
 	let game = application("Portal 2", &["/usr/bin/steam", "steam://rungameid/620"], None);
 	let own = application("Family", &["/usr/bin/steam"], Some("family"));
 	let other = application("Browser", &["/usr/bin/firefox"], None);
-	fixture.server.library = crate::app_scanner::Library::fixed(&[game.clone(), own.clone(), other.clone()]);
+	let desktop = ApplicationConfig {
+		title: "Desktop".into(),
+		mode: crate::session::application::SessionMode::Desktop,
+		..game.clone()
+	};
+	let applications = [game.clone(), own.clone(), other.clone(), desktop.clone()];
+	fixture.server.library = crate::app_scanner::Library::fixed(&applications);
 	let server = &fixture.server;
 	let clients = &server.client_manager;
 	for client in ["a", "b"] {
@@ -2480,18 +2487,17 @@ async fn a_client_can_have_a_steam_of_its_own() {
 		..Default::default()
 	};
 	clients.set_settings("a", &settings).unwrap();
-	let profile = |application, client| server.profile_for(application, client);
-	assert_eq!(profile(&game, Some("a")).as_deref(), Some("alice"));
-	assert_eq!(profile(&own, Some("a")).as_deref(), Some("family"));
-	assert_eq!(profile(&other, Some("a")), None);
-	assert_eq!(profile(&game, Some("b")), None);
-	assert_eq!(profile(&game, None), None, "the web interface");
-
-	let desktop = ApplicationConfig {
-		mode: crate::session::application::SessionMode::Desktop,
-		..game.clone()
+	let profile = async |application: &ApplicationConfig, client| {
+		let list = server.client_list(client, super::client_list::Read::Now).await;
+		let id = crate::app_scanner::legacy_id(&application.title);
+		list.console_of(list.catalog.find(id).unwrap())
 	};
-	assert_eq!(profile(&desktop, Some("a")), None, "the desktop's own Steam");
+	assert_eq!(profile(&game, Some("a")).await.as_deref(), Some("alice"));
+	assert_eq!(profile(&own, Some("a")).await.as_deref(), Some("family"));
+	assert_eq!(profile(&other, Some("a")).await, None);
+	assert_eq!(profile(&game, Some("b")).await, None);
+	assert_eq!(profile(&game, None).await, None, "the web interface");
+	assert_eq!(profile(&desktop, Some("a")).await, None, "the desktop's own Steam");
 
 	// The application, the profile it runs in, and whether each client is told.
 	for (application, running, told_a, told_b) in [
@@ -2588,7 +2594,7 @@ async fn missing_box_art_is_not_found_and_a_malformed_request_is_bad() {
 		if let Some(appid) = appid {
 			params.insert("appid".to_string(), appid);
 		}
-		server.app_asset(params)
+		server.app_asset(params, "client")
 	};
 	assert_eq!(asset(Some(legacy_id("Plain").to_string())).await.status(), 404);
 	assert_eq!(asset(Some(legacy_id("Missing").to_string())).await.status(), 404);

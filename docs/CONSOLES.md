@@ -82,7 +82,8 @@ version is a console that behaves as before, and it gets a record with its first
 2. For Steam and its games: the client's `console` setting.
 3. Otherwise the host.
 
-`Webserver::profile_for` decides this at launch, and the session keeps the result. Three
+`ClientList::console_of` (`webserver/client_list.rs`) decides this at launch, and the session
+keeps the result. Three
 [client settings](MANAGEMENT.md#manage-clients) are about consoles:
 
 | Setting | Type | Meaning |
@@ -98,6 +99,50 @@ host. For the same reason it stays when the client's console is deleted.
 The state file may name a console that is gone. That is not an error: a launch makes a new, empty
 home for it, as for a profile. Through the management interface a client can only be given a console that
 exists; restoring a backup is exempt, because the console may come later.
+
+## What a client is offered
+
+`Webserver::client_list` makes the list of one client. `/applist`, `/appasset`, the native
+library and `/launch` all use it, so a client can start what it was shown and nothing else, and
+its two lists have the same entries with the same IDs.
+
+| Client | List |
+| --- | --- |
+| Without settings for consoles | The catalog of this PC, unchanged: the same snapshot, not a copy |
+| With `console` | The catalog with the games of the console's Steam in the place of the host's |
+| With `console_choices` | An entry for each console in it that exists, in that order, then the list above |
+| With `console_only` | Of these, the console entries and what runs in its console |
+
+In the place of the host's Steam games means:
+
+- What an unpinned Steam scanner found is replaced by what the same scanner finds in the console.
+  An application that is pinned to a console by its scanner or an override stays, unless a scanner
+  offers a game that the client's own console has too.
+- A desktop shortcut to a game of the host's Steam is left out.
+- Configured applications and the games of other launchers stay. They run where they did before,
+  so a configured application that starts Steam or a Steam game runs in the client's console.
+- A game's [ID](APPLICATION_CATALOG.md#identity) and whether the operator hid it are the same in
+  every console.
+
+A **console entry** has the console's name as its title (`@host` is "This PC"), a generated cover
+in its color, and an ID made from the console's, so renaming keeps it. If two consoles have the
+same name, their ids are added. It starts what the first configured application that starts Steam
+without a game runs, with its hooks and settings; without one, the command of the first Steam
+scanner with `steam://open/bigpicture` in place of the game.
+
+A launch of a console entry is a launch like any other: permissions, the confirmation before it
+replaces another application, and the check for a Steam that is already open apply. Once the
+application runs, the console becomes the client's `console`, if it is still one of its choices. A
+launch that fails changes nothing, and neither does resuming a session of a console entry.
+
+The games are read when a client asks for its list or launches (`app_scanner/console.rs`,
+`app_scanner/service/console.rs`): the manifests, shortcuts and art in the console's home folder,
+and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a
+few file attributes. A console's Steam knows its home folder by the path of the host's, so
+paths and links from its files are translated first (`ConsoleFolders::locate`). Of the libraries
+outside the home folder that Steam lists, a shared one is read from the console's layers, and
+another one only if the console sees it. Until Steam has downloaded a game's art in the console,
+the host's is used.
 
 ## The registry
 
@@ -177,6 +222,10 @@ holds the records but no console's files. A support bundle shows ids and names a
   reset keeps, links, sizes, and that an install without consoles has and writes nothing.
 - `state.rs` and `clients/settings.rs`: a state file from before consoles keeps its meaning and
   its bytes; the former name is read and replaced.
+- `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and what
+  each setting changes, in `/applist` and the native library alike; who may open which console.
+- `app_scanner/console_tests.rs`, `app_scanner/service_tests.rs`: which games a console has, links and
+  paths in its home, IDs across consoles and restarts.
 - `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,
   a running session's console, backups with and without consoles.
 - `web/src/api/consoles.fixture.json` is a document as the server sends it, for the web

@@ -43,6 +43,7 @@ mod security_tests;
 
 mod applications;
 mod authorization;
+mod client_list;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
@@ -107,6 +108,7 @@ pub struct Webserver {
 	/// The application catalog. Each request reads the snapshot current when
 	/// it starts; a refresh never changes a request (or a session) in flight.
 	library: Library,
+	consoles: client_list::ClientConsoles,
 	unique_id: String,
 	client_manager: ClientManager,
 	session_manager: SessionManager,
@@ -164,6 +166,7 @@ impl Webserver {
 			encryption_policy: settings.stream.encryption_policy(),
 			webserver_config: settings.webserver.clone(),
 			library,
+			consoles: client_list::ClientConsoles::new(client_manager.persistent_state(), settings),
 			unique_id: identity.unique_id,
 			client_manager,
 			session_manager,
@@ -333,8 +336,8 @@ impl Webserver {
 		match path {
 			"/serverinfo" => self.server_info(caller).await,
 			"/pair" => self.pair(params, caller).await,
-			"/applist" => self.app_list(),
-			"/appasset" => self.app_asset(params).await,
+			"/applist" => self.app_list(fingerprint).await,
+			"/appasset" => self.app_asset(params, fingerprint).await,
 			// TLS self-revocation targets the authenticated credential, never a
 			// caller-supplied uniqueid or fingerprint.
 			"/unpair" => self.unpair(None, Some(fingerprint)).await,

@@ -28,8 +28,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,7 @@ use tokio::sync::watch;
 
 use super::artwork::ArtworkCache;
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
+use super::console::ConsoleFolders;
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
@@ -45,6 +46,10 @@ use super::updates::GameUpdates;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, SourceScan, UnitError};
 use crate::session::application::ApplicationConfig;
+
+mod console;
+
+pub(crate) use self::console::ConsoleLibrary;
 
 /// Quiet period that ends a burst of metadata changes.
 pub const QUIET: Duration = Duration::from_secs(2);
@@ -163,6 +168,10 @@ enum Request {
 		applications: Vec<HiddenApplication>,
 		reply: tokio::sync::oneshot::Sender<Result<(), LibraryError>>,
 	},
+	Console {
+		folders: ConsoleFolders,
+		reply: tokio::sync::oneshot::Sender<ConsoleLibrary>,
+	},
 	Stop,
 }
 
@@ -210,6 +219,9 @@ pub struct Library {
 	artwork: Arc<ArtworkCache>,
 	renders: Arc<tokio::sync::Semaphore>,
 	play_data: Arc<PlayDataReader>,
+	/// The last answer about each console.
+	consoles: Arc<Mutex<HashMap<String, ConsoleLibrary>>>,
+	big_picture: Arc<ApplicationConfig>,
 }
 
 fn unix_millis() -> u64 {
@@ -306,7 +318,7 @@ impl Library {
 		timing: Timing,
 	) -> Self {
 		let (publish, view) = watch::channel(Arc::new(initial_view(&manual, &scanners, &options)));
-		let mut library = Self::without_worker(view, &scanners, paths.artwork.clone());
+		let mut library = Self::without_worker(view, &manual, &scanners, paths.artwork.clone());
 		let wake = match Wake::new() {
 			Ok(wake) => Arc::new(wake),
 			Err(error) => {
@@ -346,6 +358,7 @@ impl Library {
 
 	fn without_worker(
 		view: watch::Receiver<Arc<LibraryView>>,
+		manual: &[ApplicationConfig],
 		scanners: &[ApplicationScannerConfig],
 		artwork: Option<PathBuf>,
 	) -> Self {
@@ -355,6 +368,8 @@ impl Library {
 			artwork: Arc::new(ArtworkCache::new(artwork)),
 			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
 			play_data: Arc::new(PlayDataReader::new(scanners)),
+			consoles: Default::default(),
+			big_picture: Arc::new(super::console::big_picture(manual, scanners)),
 		}
 	}
 
@@ -363,7 +378,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (_, receiver) = watch::channel(Arc::new(view));
-		Self::without_worker(receiver, &[], None)
+		Self::without_worker(receiver, applications, &[], None)
 	}
 
 	/// A library whose views a test publishes directly.
@@ -372,7 +387,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (sender, receiver) = watch::channel(Arc::new(view));
-		(Self::without_worker(receiver, &[], None), sender)
+		(Self::without_worker(receiver, applications, &[], None), sender)
 	}
 
 	/// Wait until the initial scan has been published, or `timeout`.
@@ -464,6 +479,13 @@ impl Library {
 		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
 		let artwork = self.artwork.clone();
 		tokio::task::spawn_blocking(move || artwork.render(&candidates).map(|rendered| rendered.into_bytes()))
+			.await
+			.map_err(|error| error.to_string())?
+	}
+
+	pub(crate) async fn render_cover(&self, cover: super::Cover) -> Result<Vec<u8>, String> {
+		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
+		tokio::task::spawn_blocking(move || cover.render())
 			.await
 			.map_err(|error| error.to_string())?
 	}
@@ -574,6 +596,10 @@ struct Worker {
 	last_poll: Instant,
 	notice: Option<String>,
 	last_refresh_ms: Option<u64>,
+	/// Counts the times that the catalog was built.
+	builds: u64,
+	/// What was found in the consoles that a client asked for.
+	consoles: HashMap<String, console::ConsoleState>,
 }
 
 /// What the catalog is built from.
@@ -656,6 +682,8 @@ impl Worker {
 			last_poll: Instant::now(),
 			notice: None,
 			last_refresh_ms: None,
+			builds: 0,
+			consoles: HashMap::new(),
 		}
 	}
 
@@ -706,6 +734,12 @@ impl Worker {
 					},
 					Ok(Request::RestoreHidden { applications, reply }) => {
 						let _ = reply.send(self.restore_hidden(applications));
+					},
+					Ok(Request::Console { folders, reply }) => {
+						// The client may have given up while this waited.
+						if !reply.is_closed() {
+							let _ = reply.send(self.console(folders));
+						}
 					},
 					Err(crossbeam_channel::TryRecvError::Empty) => break,
 				}
@@ -902,6 +936,7 @@ impl Worker {
 
 	/// Reconcile and publish the catalog, and persist what changed.
 	fn rebuild(&mut self) {
+		self.builds += 1;
 		let now_ms = unix_millis();
 		let mut titles: Vec<String> = self
 			.manual

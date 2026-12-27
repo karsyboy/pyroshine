@@ -69,6 +69,10 @@ impl LaunchMetadata {
 				self.application_source = kind.id().into();
 				self.application_native_id.clone_from(native_id);
 			},
+			Origin::Console { id, .. } => {
+				self.application_source = "console".into();
+				self.application_native_id = id.clone().unwrap_or_default();
+			},
 		}
 	}
 }

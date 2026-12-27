@@ -1,0 +1,209 @@
+//! Which games a console has, read from its own files.
+//!
+//! A console's Steam knows its home folder by the path of the host's, so every path that it
+//! wrote has to be found on this PC first ([`ConsoleFolders`]). Its part of a shared library
+//! outside the home folder is in its layers; the manifests there say which of the games it has.
+
+use std::path::{Component, Path, PathBuf};
+
+use steamlocate::SteamDir;
+
+use super::steam::{self, SteamApplicationScannerConfig};
+use super::watch::WatchTarget;
+use super::{ApplicationScannerConfig, SourceScan, UnitError, expand_path};
+use crate::session::application::ApplicationConfig;
+use crate::session::steam_instance::runs_steam;
+
+/// In the home folder: where Steam installs itself.
+const STEAM: &str = ".local/share/Steam";
+const BIG_PICTURE: &str = "steam://open/bigpicture";
+/// As the kernel, for links that lead in a circle.
+const MAX_LINKS: usize = 40;
+
+/// Where a console's files are, and what it sees of the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConsoleFolders {
+	pub id: String,
+	/// The home folder of the account that runs Pyroshine, in whose place the console has
+	pub host_home: PathBuf,
+	/// this one.
+	pub home: PathBuf,
+	/// The console's part of the shared libraries outside the home folder, each in a folder of
+	/// its own. `None`: it has no shared games.
+	pub layers: Option<PathBuf>,
+	/// The shared libraries. `None`: the ones of the host's Steam.
+	pub shared: Option<Vec<PathBuf>>,
+	/// What it sees outside its home folder besides the system. `None`: everything.
+	pub visible: Option<Vec<PathBuf>>,
+}
+
+/// A console's Steam and its library folders on this PC.
+struct Installation {
+	root: PathBuf,
+	libraries: Vec<PathBuf>,
+	/// Its list of libraries could not be read.
+	failure: Option<UnitError>,
+}
+
+impl ConsoleFolders {
+	/// Where `path`, as the console's applications know it, is on this PC. Links lead to where
+	/// they lead in the console.
+	fn locate(&self, path: &Path) -> PathBuf {
+		let mut path = plain(path);
+		for _ in 0..MAX_LINKS {
+			let Ok(inside) = path.strip_prefix(&self.host_home) else {
+				return path;
+			};
+			let mut found = PathBuf::new();
+			let mut parts = inside.components();
+			let mut link = None;
+			for part in parts.by_ref() {
+				if let Ok(target) = std::fs::read_link(self.home.join(&found).join(part)) {
+					link = Some(self.host_home.join(&found).join(target));
+					break;
+				}
+				found.push(part);
+			}
+			match link {
+				Some(target) => path = plain(&target.join(parts.as_path())),
+				None => return self.home.join(found),
+			}
+		}
+		path
+	}
+
+	/// The console's Steam in the place of the one that `config` reads. `host_libraries` are the
+	/// library folders of the host's Steam.
+	fn installation(&self, config: &SteamApplicationScannerConfig, host_libraries: &[PathBuf]) -> Installation {
+		let steam = expand_path(&config.library)
+			// The host's Steam may be elsewhere, or not have been installed in the usual way.
+			.filter(|path| path.starts_with(&self.host_home) && self.locate(path).is_dir())
+			.unwrap_or_else(|| self.host_home.join(STEAM));
+		let root = self.locate(&steam);
+		let mut failure = None;
+		let listed = if root.join("steamapps/libraryfolders.vdf").exists() {
+			let listed = SteamDir::from_dir(&root).and_then(|steam| steam.library_paths());
+			listed.unwrap_or_else(|error| {
+				failure = Some(UnitError::Corrupt(format!(
+					"Cannot read the list of library folders of the console {}: {error}",
+					self.id
+				)));
+				Vec::new()
+			})
+		} else {
+			// Steam did not run in the console yet.
+			vec![steam]
+		};
+		let shared = self.shared.as_deref().unwrap_or(host_libraries);
+		let mut libraries: Vec<PathBuf> = Vec::new();
+		for path in listed {
+			if path.starts_with(&self.host_home) {
+				libraries.push(self.locate(&path));
+			} else if self.layers.is_some() && shared.contains(&path) {
+				// The console sees its layer there.
+			} else if self
+				.visible
+				.as_ref()
+				.is_none_or(|folders| folders.iter().any(|folder| path.starts_with(folder)))
+			{
+				libraries.push(path);
+			}
+		}
+		let layers = self
+			.layers
+			.iter()
+			.filter_map(|layers| std::fs::read_dir(layers).ok())
+			.flatten()
+			.flatten();
+		let mut layers: Vec<_> = layers.map(|layer| layer.path()).collect();
+		layers.sort();
+		libraries.extend(layers);
+		// What has no games yet is nothing to report. A drive that is not there is.
+		libraries.retain(|path| {
+			let ours = path.starts_with(&self.home) || self.layers.as_ref().is_some_and(|own| path.starts_with(own));
+			!ours || path.join("steamapps").is_dir()
+		});
+		let mut known = std::collections::HashSet::new();
+		libraries.retain(|path| known.insert(path.clone()));
+		Installation {
+			root,
+			libraries,
+			failure,
+		}
+	}
+
+	/// Everything that [`Self::scan`] reads.
+	pub(super) fn watch_targets(
+		&self,
+		config: &SteamApplicationScannerConfig,
+		host_libraries: &[PathBuf],
+	) -> Vec<WatchTarget> {
+		let steam = self.installation(config, host_libraries);
+		steam::library_targets(&steam.root, &steam.libraries)
+	}
+
+	/// Scan the console's Steam in the way of `config`.
+	pub(super) fn scan(&self, config: &SteamApplicationScannerConfig, host_libraries: &[PathBuf]) -> SourceScan {
+		let steam = self.installation(config, host_libraries);
+		if let Some(failure) = steam.failure {
+			return SourceScan::failed(failure);
+		}
+		steam::scan_libraries(config, &steam.root, &steam.libraries)
+	}
+
+	/// The root of the console's Steam in the place of the one that `config` reads.
+	pub(super) fn steam(&self, config: &SteamApplicationScannerConfig) -> PathBuf {
+		self.installation(config, &[]).root
+	}
+}
+
+/// `path` without `.` and `..`.
+fn plain(path: &Path) -> PathBuf {
+	let mut plain = PathBuf::new();
+	for part in path.components() {
+		match part {
+			Component::ParentDir => {
+				plain.pop();
+			},
+			Component::CurDir => {},
+			part => plain.push(part),
+		}
+	}
+	plain
+}
+
+/// What starts Steam in a console: the configured application that starts it here, else as the
+/// games of the first Steam scanner are started, else as in the default configuration.
+pub(crate) fn big_picture(manual: &[ApplicationConfig], scanners: &[ApplicationScannerConfig]) -> ApplicationConfig {
+	let configured = manual.iter().find(|application| {
+		application.mode.is_game()
+			&& application.profile.is_none()
+			&& runs_steam(&application.command)
+			&& super::launcher_target(&application.command).is_none()
+	});
+	if let Some(application) = configured {
+		return application.clone();
+	}
+	let scanned = scanners.iter().find_map(|scanner| match scanner {
+		ApplicationScannerConfig::Steam(config) if config.profile.is_none() => Some(config),
+		_ => None,
+	});
+	match scanned {
+		Some(config) => steam::application(config, "Steam".into(), |argument| {
+			if argument.contains("{game_id}") {
+				BIG_PICTURE.into()
+			} else {
+				argument.to_owned()
+			}
+		}),
+		None => ApplicationConfig {
+			title: "Steam".into(),
+			command: ["/usr/bin/steam", "-steamos3", BIG_PICTURE].map(String::from).to_vec(),
+			..Default::default()
+		},
+	}
+}
+
+#[cfg(test)]
+#[path = "console_tests.rs"]
+mod tests;

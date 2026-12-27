@@ -22,6 +22,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::dto::ClientPermissions;
 use serde_json::{Value, json};
 
+use super::client_list::Read;
 use super::responses::json_response;
 use super::{Caller, Webserver};
 use crate::app_scanner::play_data::{PlayRecords, record_key};
@@ -307,12 +308,19 @@ impl Webserver {
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
-		let games = self.library.clone();
+		let list = self.client_list(Some(client), Read::Now).await;
+		// A console's Steam only runs in a session of that console.
+		let in_session = match &list.console {
+			Some(console) => {
+				let session = self.session_manager.get_session_context().await;
+				Some(session.is_some_and(|session| session.application.profile.as_ref() == Some(console)))
+			},
+			None => None,
+		};
 		// Reads the time and size of every cover.
 		let library = tokio::task::spawn_blocking(move || {
-			let view = games.view();
-			let updates = updates_now(&view.updates, steam_runs);
-			library(&view.catalog, &games.play_data().read(), &updates, running)
+			let updates = updates_now(&list.updates, || in_session.unwrap_or_else(steam_runs));
+			library(&list.catalog, &list.play_data.read(), &updates, running)
 		})
 		.await
 		.map_err(|error| {
@@ -442,7 +450,7 @@ fn game(entry: &CatalogEntry) -> Value {
 		"game_id": store.as_ref().map(|(source, id, _)| format!("{source}:{id}")),
 		"store": store.as_ref().map(|(source, id, name)| json!({ "source": source, "id": id, "name": name })),
 		// Scanners list only what is installed.
-		"installed": (!entry.is_manual()).then_some(true),
+		"installed": matches!(entry.origin, Origin::Discovered { .. }).then_some(true),
 		"running": false,
 		"artwork": artwork(entry),
 	})
@@ -473,10 +481,15 @@ fn identity(entry: &CatalogEntry) -> Option<String> {
 	match &entry.origin {
 		Origin::Discovered { .. } => Some(entry.key.clone()),
 		Origin::Manual { .. } => crate::app_scanner::launcher_target(&entry.application.command),
+		Origin::Console { .. } => None,
 	}
 }
 
 fn artwork(entry: &CatalogEntry) -> Value {
+	let cover = format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id);
+	if let Origin::Console { cover: generated, .. } = &entry.origin {
+		return json!({ "cover": cover, "version": format!("{:016x}", hash(generated)) });
+	}
 	if entry.artwork.is_empty() {
 		return json!({ "version": "" });
 	}
@@ -494,7 +507,7 @@ fn artwork(entry: &CatalogEntry) -> Value {
 		})
 		.collect();
 	json!({
-		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
+		"cover": cover,
 		"version": format!("{:016x}", hash(&files)),
 	})
 }

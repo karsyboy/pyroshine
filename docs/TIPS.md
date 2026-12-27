@@ -441,9 +441,9 @@ Good to know:
 - Only Steam and its games run in the profile. An application with a `profile` in the
   configuration keeps that one, and the web interface's **Play** page always uses the
   PC's Steam.
-- The device still lists the games of the PC's Steam. Steam offers to install a game that
-  the profile does not have. Non-Steam games added to the PC's Steam are not in the
-  profile.
+- The device lists the games of the profile's Steam, not those of the PC's Steam. A new
+  profile has none, so start **Steam** first. Everything that is not a Steam game is listed
+  as before.
 - A running game keeps its account. When a device with another profile, or with none,
   continues it, Nightjar says so. Quit the game and start it again to change the account.
 - A `pre_command` that closes the desktop's Steam still runs. You do not need it for a
