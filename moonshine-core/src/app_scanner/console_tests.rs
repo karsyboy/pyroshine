@@ -190,3 +190,27 @@ fn a_console_starts_steam_as_the_configuration_does() {
 	let default = crate::config::Config::default().applications.remove(0);
 	assert_eq!(big_picture(&[], &[]), default);
 }
+
+#[test]
+fn only_a_scanner_of_a_console_with_more_than_a_home_is_read_as_one() {
+	let place = place();
+	let state = place.path("state.toml");
+	fs::write(
+		&state,
+		"[consoles.sam]\nname = 'Sam'\n[consoles.alex]\nshared_games = 'all'\n[consoles.kim]\nview = 'short'\n",
+	)
+	.unwrap();
+	let files = ConsoleFiles {
+		state,
+		config: Default::default(),
+	};
+	let read_as_one = |console: Option<&str>| {
+		let mut config = place.config();
+		config.profile = console.map(str::to_owned);
+		files.of(&ApplicationScannerConfig::Steam(config)).is_some()
+	};
+	assert!(!read_as_one(None), "the host's");
+	assert!(!read_as_one(Some("bob")), "a profile from before there were consoles");
+	assert!(!read_as_one(Some("sam")));
+	assert!(read_as_one(Some("alex")) && read_as_one(Some("kim")));
+}

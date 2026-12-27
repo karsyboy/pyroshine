@@ -91,7 +91,8 @@ struct LibraryRecord {
 	tools: BTreeMap<String, String>,
 }
 
-/// The files that the console changed, by library ([`Place::key`]) and the game's folder.
+/// The files that the console changed, by library and the game's folder. Those of a game that the
+/// console does not have any more stay, for when it gets it again.
 type AllChanges = BTreeMap<String, BTreeMap<String, Changes>>;
 
 /// A shared library in a console.
@@ -185,16 +186,26 @@ pub(super) fn any_chosen(games: &SharedGames) -> bool {
 	}
 }
 
+/// What a console's layers call the library at `path`, which has no links in it.
+fn key_of(path: &Path) -> String {
+	let name = path.file_name().unwrap_or_default().to_string_lossy();
+	let name: String = name
+		.chars()
+		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+		.take(32)
+		.collect();
+	format!("{name}-{}", digest(&path.to_string_lossy()))
+}
+
+/// Where a console with these `layers` keeps its own files for the shared library at `path`.
+pub(crate) fn own_library(layers: &Path, path: &Path) -> PathBuf {
+	layers.join(key_of(path))
+}
+
 impl ConsoleFolders {
 	fn place(&self, library: SharedLibrary) -> Place {
 		let host_home = self.host_home.canonicalize().unwrap_or_else(|_| self.host_home.clone());
-		let name = library.path.file_name().unwrap_or_default().to_string_lossy();
-		let name: String = name
-			.chars()
-			.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-			.take(32)
-			.collect();
-		let key = format!("{name}-{}", digest(&library.path.to_string_lossy()));
+		let key = key_of(&library.path);
 		match library.path.strip_prefix(&host_home) {
 			Ok(inside) => Place {
 				own: self.home.join(inside),
@@ -204,7 +215,7 @@ impl ConsoleFolders {
 				library,
 			},
 			Err(_) => Place {
-				own: self.layers.join(&key),
+				own: own_library(&self.layers, &library.path),
 				at: library.path.clone(),
 				in_home: false,
 				key,
@@ -243,6 +254,44 @@ impl ConsoleFolders {
 			tracing::warn!(path = %path.display(), %error, "Ignoring an unreadable record of a console's own files");
 			AllChanges::new()
 		})
+	}
+
+	fn write_changes(&self, changes: &AllChanges) -> Result<(), SyncError> {
+		let path = self.layers.join(CHANGES);
+		if changes.is_empty() {
+			return remove(&path);
+		}
+		let text = toml::to_string(changes).map_err(|error| failed("write", &path)(io::Error::other(error)))?;
+		crate::durable::replace(&path, text.as_bytes()).map_err(failed("write", &path))
+	}
+
+	/// The place of a library in the record of changed files.
+	fn place_of(&self, library: &str) -> Result<Place, SyncError> {
+		let place = self.place(SharedLibrary {
+			configured: library.into(),
+			path: library.into(),
+		});
+		self.check_place(&place)?;
+		Ok(place)
+	}
+
+	/// Take the files out of the record that the console does not have its own version of any more.
+	fn forget_missing(&self, changes: &mut AllChanges) -> Result<(), SyncError> {
+		for (library, folders) in changes.iter_mut() {
+			let Ok(place) = self.place_of(library) else {
+				// Not the console's files any more.
+				folders.clear();
+				continue;
+			};
+			let own = place.common();
+			for (folder, files) in folders.iter_mut() {
+				let own = own.join(folder);
+				files.retain(|name, _| layer::stamp(&own.join(name)).is_some());
+			}
+			folders.retain(|_, files| !files.is_empty());
+		}
+		changes.retain(|_, folders| !folders.is_empty());
+		Ok(())
 	}
 
 	/// Its games are about to run, and may change files.
@@ -295,8 +344,8 @@ impl ConsoleFolders {
 	/// play can change them without an update.
 	fn changed_state(&self, places: &[Place], changes: &AllChanges) -> u64 {
 		let mut hasher = DefaultHasher::new();
-		for (key, folders) in changes {
-			let Some(place) = places.iter().find(|place| place.key == *key) else {
+		for (path, folders) in changes {
+			let Some(place) = places.iter().find(|place| place.library.name() == *path) else {
 				continue;
 			};
 			for (folder, files) in folders {
@@ -357,10 +406,9 @@ impl ConsoleFolders {
 
 		let mut changes = known.clone();
 		let library = self.apply(&places, &record.library, &mut changes, games)?;
+		self.forget_missing(&mut changes)?;
 		if changes != known {
-			let path = self.layers.join(CHANGES);
-			let text = toml::to_string(&changes).map_err(|error| failed("write", &path)(io::Error::other(error)))?;
-			crate::durable::replace(&path, text.as_bytes()).map_err(failed("write", &path))?;
+			self.write_changes(&changes)?;
 		}
 		let new = Record {
 			version: RECORD_VERSION,
@@ -368,7 +416,6 @@ impl ConsoleFolders {
 			library,
 		};
 		if new.library.is_empty() && !any_chosen(games) {
-			remove(&self.layers.join(CHANGES))?;
 			remove(&self.record)?;
 		} else {
 			let text = toml::to_string(&new).map_err(|error| failed("write", &self.record)(io::Error::other(error)))?;
@@ -397,7 +444,7 @@ impl ConsoleFolders {
 					apps: BTreeMap::new(),
 					tools: BTreeMap::new(),
 				}),
-				changes: changes.remove(&place.key).unwrap_or_default(),
+				changes: changes.remove(&place.library.name()).unwrap_or_default(),
 				first: known.is_none(),
 				place,
 			});
@@ -418,7 +465,7 @@ impl ConsoleFolders {
 				shared: Some(place.library.apps().unwrap_or_default()),
 				own: libraries::apps(&place.own).unwrap_or_default(),
 				record: known.clone(),
-				changes: BTreeMap::new(),
+				changes: changes.get(&place.library.name()).cloned().unwrap_or_default(),
 				first: false,
 				place: &place,
 			};
@@ -437,11 +484,10 @@ impl ConsoleFolders {
 		}
 		self.give_tools(&mut libraries, &steam)?;
 		self.list_libraries(places, &unlisted)?;
-		changes.clear();
 		let mut records = Vec::new();
 		for library in libraries {
 			if !library.changes.is_empty() {
-				changes.insert(library.place.key.clone(), library.changes);
+				changes.insert(library.place.library.name(), library.changes);
 			}
 			records.push(library.record);
 		}
@@ -597,7 +643,8 @@ impl ConsoleFolders {
 		Ok(self.home.join(WORK_IN_HOME).join(key))
 	}
 
-	/// Give back the space of files in the layers that are the same as the shared ones. Blocking,
+	/// Give back the space of files in the layers that are the same as the shared ones, and
+	/// complete the record of the others. Blocking,
 	/// and slow after a game was installed twice. No session may run in the console. Returns the
 	/// bytes, or `None` once `cancelled`.
 	pub fn drop_copies(
@@ -635,6 +682,47 @@ impl ConsoleFolders {
 				match layer::drop_copies(&folder.0, &folder.1, cancelled).map_err(SyncError::Layer)? {
 					Some(bytes) => freed += bytes,
 					None => return Ok(None),
+				}
+			}
+		}
+		let known = self.read_changes();
+		let mut changes = known.clone();
+		let kept = self.complete_changes(&mut changes, cancelled)?;
+		if changes != known {
+			self.write_changes(&changes)?;
+		}
+		Ok(kept.map(|kept| freed + kept))
+	}
+
+	/// Look into the files of the record: drop those that are copies, of games that the console
+	/// does not have any more, and read what the shared ones of the others are.
+	fn complete_changes(
+		&self,
+		changes: &mut AllChanges,
+		cancelled: &dyn Fn() -> bool,
+	) -> Result<Option<u64>, SyncError> {
+		let mut freed = 0;
+		for (library, folders) in changes {
+			let Ok(place) = self.place_of(library) else {
+				continue;
+			};
+			let apps = libraries::apps(&place.own).unwrap_or_default();
+			for (folder, files) in folders {
+				let (own, below) = (place.common().join(folder), place.library.common().join(folder));
+				let installed = |app: &Option<App>| app.as_ref().is_some_and(|app| app.folder == Path::new(folder));
+				if !apps.values().any(installed) {
+					match layer::drop_copies(&own, &below, cancelled).map_err(SyncError::Layer)? {
+						Some(bytes) => freed += bytes,
+						None => return Ok(None),
+					}
+				}
+				for (name, original) in files {
+					if cancelled() {
+						return Ok(None);
+					}
+					if layer::stamp(&own.join(name)).is_some() {
+						original.read(&below.join(name));
+					}
 				}
 			}
 		}
@@ -815,17 +903,21 @@ impl LibrarySync<'_> {
 			return Ok(());
 		};
 		let (own, shared) = (self.place.common(), self.place.library.common());
-		let changes = layer::changes(&own.join(folder), &shared.join(folder)).map_err(SyncError::Layer)?;
-		if changes.is_empty() {
-			self.changes.remove(folder);
-		} else {
+		let mut changes = layer::changes(&own.join(folder), &shared.join(folder)).map_err(SyncError::Layer)?;
+		for (name, known) in self.changes.remove(folder).unwrap_or_default() {
+			if let Some(original) = changes.get_mut(&name).filter(|original| original.file == known.file) {
+				original.content = known.content;
+			}
+		}
+		if !changes.is_empty() {
 			self.changes.insert(folder.to_string(), changes);
 		}
 		Ok(())
 	}
 
 	/// Remove the games that the console was given and that are not shared, or not with it, any
-	/// more. What the console installed itself is not among them.
+	/// more. What the console installed itself is not among them. The player's version of a file
+	/// stays with its record, and is on top again if the console gets the game again.
 	fn withdraw(&mut self, games: &SharedGames) -> Result<(), SyncError> {
 		let Some(shared) = &self.shared else {
 			return Ok(());
@@ -845,10 +937,8 @@ impl LibrarySync<'_> {
 		for id in gone {
 			let known = |apps: &Apps| apps.get(&id).cloned().flatten();
 			let app = self.shared.as_ref().and_then(known).or_else(|| known(&self.own));
-			if let Some(app) = app
-				&& self.take_back(id, &app, &Changes::new())?
-			{
-				self.changes.remove(app.folder.to_string_lossy().as_ref());
+			if let Some(app) = app {
+				self.take_back(id, &app, &self.changed(&app))?;
 			}
 			remove(&self.place.manifest(id))?;
 			self.own.remove(&id);

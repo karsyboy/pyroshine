@@ -26,6 +26,7 @@ fn paths(directory: &Path) -> LibraryPaths {
 		identity: Some(directory.join("state/library.toml")),
 		retained: Some(directory.join("cache/library-cache.json")),
 		artwork: None,
+		consoles: None,
 	}
 }
 

@@ -23,6 +23,7 @@ use std::path::Path;
 
 use rustix::fs::XattrFlags;
 use rustix::io::Errno;
+use sha2::{Digest, Sha256};
 
 const OPAQUE: &str = "user.overlay.opaque";
 const COPIED: &str = "user.overlay.origin";
@@ -32,7 +33,48 @@ const COPIED: &str = "user.overlay.origin";
 pub(super) type Stamp = (u64, i64, i64);
 /// Files that a console has its own version of, by their path in the game's folder, with the
 /// shared file that each one replaces.
-pub(super) type Changes = BTreeMap<String, Stamp>;
+pub(super) type Changes = BTreeMap<String, Original>;
+
+/// A shared file as it was when a console's version of it was recorded.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Original {
+	pub file: Stamp,
+	/// Stands for its content. Empty until that was read, which the background does for files up to
+	/// [`LONGEST_READ`]. It tells that the file is the same after the game was installed again.
+	pub content: String,
+}
+
+const LONGEST_READ: u64 = 64 << 20;
+
+impl Original {
+	/// Whether the file at `path` is still this one.
+	fn is_at(&self, path: &Path, file: &Metadata) -> bool {
+		if self.file == stamp_of(file) {
+			return true;
+		}
+		// One that cannot be read says nothing against what the player has.
+		!self.content.is_empty()
+			&& self.file.0 == file.len()
+			&& content_of(path).map_or(true, |content| content == self.content)
+	}
+
+	/// Read the content of the file at `path`, if it is still this one.
+	pub fn read(&mut self, path: &Path) {
+		if !self.content.is_empty() || self.file.0 > LONGEST_READ || stamp(path) != Some(self.file) {
+			return;
+		}
+		if let Ok(content) = content_of(path)
+			// Changed meanwhile, it is another one.
+			&& stamp(path) == Some(self.file)
+		{
+			self.content = content;
+		}
+	}
+}
+
+fn content_of(path: &Path) -> io::Result<String> {
+	Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
+}
 
 /// How much of two files is compared at a time.
 const CHUNK: usize = 1 << 20;
@@ -137,7 +179,13 @@ fn changes_in(own: &Path, shared: &Path, inside: &str, changes: &mut Changes) ->
 		if mine.is_dir() && theirs.is_dir() {
 			changes_in(&path, &other, &name, changes)?;
 		} else if mine.is_file() && theirs.is_file() {
-			changes.insert(name, stamp_of(&theirs));
+			changes.insert(
+				name,
+				Original {
+					file: stamp_of(&theirs),
+					content: String::new(),
+				},
+			);
 		}
 	}
 	Ok(())
@@ -179,7 +227,7 @@ fn take_back_in(own: &Path, shared: Option<&Path>, game: Option<(&str, &Changes)
 		let unchanged = || {
 			let (path, keep) = game?;
 			let theirs = theirs.as_ref().filter(|theirs| theirs.is_file() && mine.is_file())?;
-			(*keep.get(path)? == stamp_of(theirs)).then_some(())
+			keep.get(path)?.is_at(shared?, theirs).then_some(())
 		};
 		if is_whiteout(&mine)
 			|| theirs.is_some() && unchanged().is_none()

@@ -37,6 +37,7 @@ use tokio::sync::watch;
 
 use super::artwork::ArtworkCache;
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
+pub use super::console::ConsoleFiles;
 use super::console::ConsoleFolders;
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
@@ -45,6 +46,7 @@ use super::play_data::PlayDataReader;
 use super::updates::GameUpdates;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, SourceScan, UnitError};
+use crate::consoles::ConsolesConfig;
 use crate::session::application::ApplicationConfig;
 
 mod console;
@@ -273,11 +275,17 @@ pub struct LibraryPaths {
 	pub retained: Option<PathBuf>,
 	/// Rendered box art.
 	pub artwork: Option<PathBuf>,
+	/// For the Steam scanners with a console. `None`: they read it as a profile.
+	pub consoles: Option<ConsoleFiles>,
 }
 
 impl LibraryPaths {
-	pub fn standard() -> Self {
+	pub fn standard(consoles: &ConsolesConfig) -> Self {
 		Self {
+			consoles: crate::state::state_path().map(|state| ConsoleFiles {
+				state,
+				config: consoles.clone(),
+			}),
 			identity: super::identity::default_path(),
 			retained: dirs::cache_dir().map(|cache| cache.join("moonshine").join("library-cache.json")),
 			artwork: ArtworkCache::default_directory(),
@@ -598,8 +606,27 @@ struct Worker {
 	last_refresh_ms: Option<u64>,
 	/// Counts the times that the catalog was built.
 	builds: u64,
+	console_files: Option<ConsoleFiles>,
 	/// What was found in the consoles that a client asked for.
 	consoles: HashMap<String, console::ConsoleState>,
+}
+
+/// Where a Steam scanner with a console finds its games, unless it reads it as a profile.
+fn console_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Option<ConsoleFolders> {
+	files?.of(config)
+}
+
+/// What a source reads.
+fn targets_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Vec<WatchTarget> {
+	let mut targets = match (config, console_of(config, files)) {
+		(ApplicationScannerConfig::Steam(steam), Some(console)) => console.watch_targets(steam, &[]),
+		_ => config.watch_targets(),
+	};
+	if let Some(files) = files.filter(|_| config.kind() == ScannerKind::Steam && config.profile().is_some()) {
+		// The console's settings say which of the two it is.
+		targets.push(WatchTarget::probe(files.state.clone()));
+	}
+	targets
 }
 
 /// What the catalog is built from.
@@ -683,6 +710,7 @@ impl Worker {
 			notice: None,
 			last_refresh_ms: None,
 			builds: 0,
+			console_files: paths.consoles,
 			consoles: HashMap::new(),
 		}
 	}
@@ -772,7 +800,7 @@ impl Worker {
 		}
 		for index in changes.rearm {
 			if let Some(source) = self.sources.get_mut(index) {
-				source.targets = source.config.watch_targets();
+				source.targets = targets_of(&source.config, self.console_files.as_ref());
 				watcher.arm(index, &source.targets);
 			}
 		}
@@ -782,7 +810,7 @@ impl Worker {
 	fn poll(&mut self) {
 		self.last_poll = Instant::now();
 		for (index, source) in self.sources.iter_mut().enumerate() {
-			let targets = source.config.watch_targets();
+			let targets = targets_of(&source.config, self.console_files.as_ref());
 			let current = fingerprint(&targets);
 			if source.fingerprint != Some(current) {
 				tracing::debug!(scanner = index, "Library metadata changed since the last check");
@@ -846,7 +874,11 @@ impl Worker {
 	fn scan_source(&mut self, index: usize) {
 		let started = Instant::now();
 		let now_ms = unix_millis();
-		let result = self.sources[index].config.scan(&mut self.icons);
+		let config = &self.sources[index].config;
+		let result = match (config, console_of(config, self.console_files.as_ref())) {
+			(ApplicationScannerConfig::Steam(steam), Some(console)) => console.scan(steam, &[]),
+			_ => config.scan(&mut self.icons),
+		};
 		let duration = started.elapsed();
 		tracing::debug!(
 			scanner = index,
@@ -886,7 +918,7 @@ impl Worker {
 		} else {
 			None
 		};
-		source.targets = source.config.watch_targets();
+		source.targets = targets_of(&source.config, self.console_files.as_ref());
 		source.fingerprint = Some(fingerprint(&source.targets));
 		if let Some(watcher) = self.watcher.as_mut() {
 			watcher.arm(index, &source.targets);

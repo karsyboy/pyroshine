@@ -33,6 +33,7 @@ mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
+pub(crate) use self::sync::own_library;
 pub(crate) use self::upkeep::LaunchFolders;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 
@@ -513,11 +514,36 @@ fn try_layers(data: &Path, files: &Path) -> Result<(), String> {
 	crate::sandbox::layers::supported_in(files)
 }
 
+/// The records in the state file at `state`, for who runs without the server's state.
+fn records_in(state: &Path) -> Option<toml::Table> {
+	let state: toml::Table = std::fs::read_to_string(state).ok()?.parse().ok()?;
+	state.get("consoles")?.as_table().cloned()
+}
+
+/// A console as the files on the disk have it.
+pub(crate) struct ConsoleOnDisk {
+	pub settings: ConsoleSettings,
+	pub home: PathBuf,
+	pub layers: PathBuf,
+}
+
+/// The console `id` of the state file at `state`, with the settings of a profile if there is
+/// no record of it.
+pub(crate) fn on_disk(state: &Path, config: &ConsolesConfig, id: &str) -> ConsoleOnDisk {
+	let records = records_in(state).unwrap_or_default();
+	let data = crate::durable::directory(state);
+	let files = config.layers_dir().ok().flatten();
+	ConsoleOnDisk {
+		settings: read(id, records.get(id).and_then(toml::Value::as_table)).settings,
+		home: data.join(HOMES).join(id),
+		layers: files.unwrap_or_else(|| data.join(FILES)).join(id).join(LAYERS),
+	}
+}
+
 /// [`Consoles::try_layers`] for the health check, which runs without the server's state. `None`
 /// when no console in the state file at `state` has shared games.
 pub(crate) fn check_layers(state: &Path, config: &ConsolesConfig) -> Option<Result<(), String>> {
-	let state_file: toml::Table = std::fs::read_to_string(state).ok()?.parse().ok()?;
-	let records = state_file.get("consoles")?.as_table()?;
+	let records = records_in(state)?;
 	records
 		.iter()
 		.any(|(id, record)| has_shared_games(&read(id, record.as_table()).settings))

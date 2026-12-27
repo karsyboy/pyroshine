@@ -275,7 +275,8 @@ on every Linux file system. A console that you create has all of them unless you
 - Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
   neither are the installed games: what a console changes is kept in the console.
 - Some old games keep saves or settings in their own folder. An update on the PC leaves a
-  console's version of such a file alone, unless the update itself changes that file.
+  console's version of such a file alone, unless the update itself changes that file. It also
+  stays when you take the game away from the console, and is there again when you give it back.
 - Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs**
   says so, and Nightjar when it continues the session: end the session and start the game again.
 - A new console needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows

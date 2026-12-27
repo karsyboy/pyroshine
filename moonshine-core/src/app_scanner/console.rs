@@ -6,11 +6,13 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use moonshine_management::dto::{ConsoleSettings, ConsoleView, SharedGames};
 use steamlocate::SteamDir;
 
 use super::steam::{self, SteamApplicationScannerConfig};
 use super::watch::WatchTarget;
 use super::{ApplicationScannerConfig, SourceScan, UnitError, expand_path};
+use crate::consoles::ConsolesConfig;
 use crate::session::application::ApplicationConfig;
 use crate::session::steam_instance::runs_steam;
 
@@ -45,7 +47,64 @@ struct Installation {
 	failure: Option<UnitError>,
 }
 
+/// The files of consoles, for the scanners that the configuration runs in one.
+#[derive(Clone, Debug)]
+pub struct ConsoleFiles {
+	/// The state file, with the consoles' settings. Their files are beside it.
+	pub state: PathBuf,
+	pub config: ConsolesConfig,
+}
+
+impl ConsoleFiles {
+	/// Where the Steam scanner `config` finds the games of its console. `None` without a console,
+	/// and for one that sees the whole disk and has no shared games: a profile, whose files are
+	/// what the scanner reads anyway.
+	pub(super) fn of(&self, config: &ApplicationScannerConfig) -> Option<ConsoleFolders> {
+		let ApplicationScannerConfig::Steam(config) = config else {
+			return None;
+		};
+		let id = config.profile.as_deref()?;
+		let console = crate::consoles::on_disk(&self.state, &self.config, id);
+		let folders = ConsoleFolders::new(id, &console.settings, console.home, console.layers, &self.config)?;
+		(folders.layers.is_some() || folders.visible.is_some()).then_some(folders)
+	}
+}
+
 impl ConsoleFolders {
+	/// The console `id` with its `settings`. `None` without a home folder to put it in.
+	pub(crate) fn new(
+		id: &str,
+		settings: &ConsoleSettings,
+		home: PathBuf,
+		layers: PathBuf,
+		config: &ConsolesConfig,
+	) -> Option<Self> {
+		// The configuration was checked when it was read.
+		let extra_folders = || config.extra_folders().unwrap_or_default();
+		Some(Self {
+			id: id.to_owned(),
+			host_home: dirs::home_dir()?,
+			home,
+			layers: (settings.shared_games != SharedGames::None).then_some(layers),
+			shared: config.library_folders().unwrap_or_default(),
+			visible: (settings.view == ConsoleView::Short)
+				.then(|| extra_folders().into_iter().map(|folder| folder.path).collect()),
+		})
+	}
+
+	/// Whether the library that the console's Steam has at `path` is a shared one. The console's
+	/// list has it without links, and the configuration may have it by one.
+	fn is_shared(&self, path: &Path, shared: &[PathBuf]) -> bool {
+		let Some(layers) = &self.layers else {
+			return false;
+		};
+		let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+		crate::consoles::own_library(layers, &real).is_dir()
+			|| shared
+				.iter()
+				.any(|shared| shared == path || shared.canonicalize().is_ok_and(|shared| shared == real))
+	}
+
 	/// Where `path`, as the console's applications know it, is on this PC. Links lead to where
 	/// they lead in the console.
 	fn locate(&self, path: &Path) -> PathBuf {
@@ -76,6 +135,11 @@ impl ConsoleFolders {
 	/// library folders of the host's Steam.
 	fn installation(&self, config: &SteamApplicationScannerConfig, host_libraries: &[PathBuf]) -> Installation {
 		let steam = expand_path(&config.library)
+			// The console's own folder, typed out.
+			.map(|path| match path.strip_prefix(&self.home) {
+				Ok(inside) => self.host_home.join(inside),
+				Err(_) => path,
+			})
 			// The host's Steam may be elsewhere, or not have been installed in the usual way.
 			.filter(|path| path.starts_with(&self.host_home) && self.locate(path).is_dir())
 			.unwrap_or_else(|| self.host_home.join(STEAM));
@@ -99,7 +163,7 @@ impl ConsoleFolders {
 		for path in listed {
 			if path.starts_with(&self.host_home) {
 				libraries.push(self.locate(&path));
-			} else if self.layers.is_some() && shared.contains(&path) {
+			} else if self.is_shared(&path, shared) {
 				// The console sees its layer there.
 			} else if self
 				.visible
@@ -143,7 +207,7 @@ impl ConsoleFolders {
 	}
 
 	/// Scan the console's Steam in the way of `config`.
-	pub(super) fn scan(&self, config: &SteamApplicationScannerConfig, host_libraries: &[PathBuf]) -> SourceScan {
+	pub(crate) fn scan(&self, config: &SteamApplicationScannerConfig, host_libraries: &[PathBuf]) -> SourceScan {
 		let steam = self.installation(config, host_libraries);
 		if let Some(failure) = steam.failure {
 			return SourceScan::failed(failure);
