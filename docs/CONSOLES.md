@@ -37,7 +37,8 @@ keeps it. `@host` stands for the host where a list of consoles needs it, and can
 | Path (in the data directory, default `~/.local/share/moonshine/`) | Content |
 | --- | --- |
 | `profiles/<id>/` | The home folder, which the sandbox mounts over the host's. The first launch makes it |
-| `consoles/<id>/layers/` | Changes to shared libraries outside the home folder |
+| `consoles/<id>/layers/<library>/` | The console's own files, in `steamapps`, for a shared library outside the home folder |
+| `consoles/<id>/layers/work/` | A folder for each layer that only the kernel uses |
 | `consoles/<id>/shared.toml` | What the last sync with the shared libraries did |
 | `state.toml`, `[consoles.<id>]` | The record |
 
@@ -99,6 +100,93 @@ The state file may name a console that is gone. That is not an error: a launch m
 home for it, as for a profile. Through the management interface a client can only be given a console that
 exists; restoring a backup is exempt, because the console may come later.
 
+## Shared games
+
+A console plays the games that are installed in the shared libraries, and stores only what it
+changes. `[consoles] shared_libraries` names the libraries. `"auto"` stands for the Steam in the
+host's home folder with all of its library folders, `compatibilitytools.d` included.
+
+For a shared library at `L`, a console sees:
+
+| Path | Content |
+| --- | --- |
+| `L/steamapps/common` | The shared games, with the console's folder on top as a [layer](ARCHITECTURE.md#what-an-application-sees). Everything written goes to the console |
+| `L/steamapps`, the rest | The console's own: manifests, Proton prefixes, shader caches, downloads, workshop items |
+| `compatibilitytools.d` in Steam's folder | The custom Proton versions of the first library that has any, as a layer |
+
+For a library in the host's home folder, the console's own files are at the same place in its home. For
+another one they are in `consoles/<id>/layers/<library>/`, which the short view shows at `L`, so
+that Steam and Proton can write there too. In the whole view, or with an extra folder in it, `L`
+stays as it is and only its `steamapps` is the console's. Where a console's own files are on another file system than its layers, the
+kernel's folder is `.pyroshine-work` in the home, which the console sees empty.
+
+Pyroshine never writes to a shared library. A launch never falls back to a console without its
+games: if they cannot be prepared or layered, it fails and says which setting to change. The
+exception is a library that is not there, such as on a disk that is not connected. Steam then
+misses it as it would on any PC, and the console keeps what it has of it.
+
+### The sync
+
+`consoles/sync.rs` brings a console in step with the shared libraries: before each launch in it, and
+while no session runs also when a shared game, a console or the configuration changed, so that
+the games of a console are known before it starts. No session may use the console
+meanwhile. It compares names, times and sizes of the manifests first and does nothing more when
+they are the same as after the last sync.
+
+A console gets the chosen games and, with any game, every tool: Proton, the Steam runtimes and
+Steam's redistributables. What to do with a game depends on Steam's build and parts (`Version`)
+in the shared library, in the console, and as `shared.toml` says the last sync gave it:
+
+| Situation | Action |
+| --- | --- |
+| The console does not have the game | It gets the manifest, which makes the game installed for its Steam |
+| The same installation in both | Nothing. Later, in the background, files of the layer that are the same as the shared ones are deleted, which gives their space back |
+| The shared library has a newer build, or any other one while the console still has the one it was given | The shared files win: the console's copies and deletions of them go, and it gets the new manifest. Files that only the console has stay |
+| The console's Steam updated the game first | It is left alone, until the shared library catches up |
+| The host removed the game, or it is no longer chosen for the console | Its manifest and the copies of shared files go. Files that only the console has stay, and so do prefixes and saves |
+
+- A file that a game ships and also writes, such as a settings file in its own folder, counts as
+  a copy: the next build replaces it.
+- A game that a person removes in a console is back with its next start, as long as it is chosen.
+- A game that only the console has is its own. If the console had one of the shared games itself, for
+  example as a profile from before there were consoles, it shares that one from then on.
+- An update that the host's Steam has not put in place yet stays with the host: the console gets a
+  manifest without it.
+- Prefixes, shader caches, downloads and workshop items are never touched.
+- The console's list of library folders (`libraryfolders.vdf`) gets the shared libraries.
+- A folder of the console that is a link, or that holds the shared library or is in it, is
+  refused: the files would not be the console's.
+
+`consoles/layer.rs` changes the layers on the disk. It knows the kernel's marks: whiteouts
+(character device 0:0) for what was deleted, and the attributes `user.overlay.opaque` for a
+folder that hides the shared one and `user.overlay.origin` for a file that began as a copy.
+
+### What a console costs
+
+| Part | Space |
+| --- | --- |
+| Steam itself | About 3 GB |
+| Each Steam runtime that its games use | About 0.7 GB. At every start Steam's runtime links its own files into a new folder, and a link in a layer first copies the file. The sync leaves tools alone, because the next start would copy them again |
+| Each Windows game that it plays | Its Proton prefix, often some hundred MB to 2 GB |
+| A game that its own Steam updated first | The changed files, until the shared library has the update too |
+
+On btrfs and XFS these copies share their space with the original.
+
+### When a shared game changes while a console is on
+
+A console that is on keeps its mount, so it sees some old and some new files of a game that the
+host's Steam updates. `ConsoleUpkeep` watches the manifests. The operator gets the problem
+`shared_game_changed`, and a client that resumes gets it as a
+[warning](CLIENT_INTEGRATION.md#settings-the-operator-makes-for-one-client). The next launch has
+the new files.
+
+### Limits
+
+- A person can only start games that their own Steam account owns or gets through Steam Families.
+- File systems that are mounted inside `common` do not show through the layer, and a link out of
+  the library leads nowhere in the short view, unless `extra_folders` has its target.
+- Steam cannot rename a shared game's folder with one system call.
+
 ## The registry
 
 `consoles.rs` owns the records and the files. `Consoles::open` is cheap and needs the persistent
@@ -113,6 +201,12 @@ state and the checked configuration.
 | `create`, `change`, `restore` | Write a record. Only the management interface changes consoles |
 | `reset`, `remove` | Take files out of the way; see below |
 | `measure(id, cancelled)` | The space of the home and of the games in it |
+
+`ConsoleUpkeep` (`consoles/upkeep.rs`) has the registry's other half. `prepare(id)` is what a
+launch calls: it syncs the console and returns the view, folders and layers for its
+`LaunchSpec`. Its task in the background syncs and cleans while no session runs. Whoever changes
+the files of a console waits for its turn (`Turns`), and slow work in the background gives way to
+a launch, a reset or a delete.
 
 `ClientManager::change_settings` changes single client settings, for example `console` when a
 client switches, without overwriting another change.
@@ -164,7 +258,10 @@ transports have in common.
 
 Sizes are measured off the request path: asking for the consoles starts it when they are missing
 or older than ten minutes, and `ConsolesChanged` brings them. Reading the attributes of every file
-would disturb a game, so nothing is measured while a session runs.
+would disturb a game, so nothing is measured while a session runs. Whether this PC can layer
+folders is tried then too, once, and only if a console has shared games:
+`shared_games_unavailable` has the reason when it cannot. The health check reports the same as
+**Shared games**.
 
 The running session (`SessionDetails::console`) and the session history
 (`HistoryEntry::console`) name the console by id and by the name it had then. A settings backup
@@ -181,5 +278,12 @@ holds the records but no console's files. A support bundle shows ids and names a
   a running session's console, backups with and without consoles.
 - `web/src/api/consoles.fixture.json` is a document as the server sends it, for the web
   interface's tests; `the_ui_fixture_is_a_valid_document` checks it.
+- `consoles/sync_tests.rs`: every rule of the sync, and that a second one writes nothing. The
+  ignored tests do on real layers what Steam and games do: change, delete, replace, rename and
+  link shared files, and remove a game and install it again. After each step, the shared library must be
+  as before.
+- `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it.
+- By hand, with a signed-in Steam: shared games show as installed, start, and can be updated and
+  removed in the console.
 - By hand, with a signed-in Steam: reset a console that installed a game. Steam must ask for the
   sign-in again and then show the game as installed.

@@ -83,7 +83,7 @@ flowchart LR
 | `session/system.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
 | `session/application.rs`, `session/application/` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
 | `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles, [views and layered folders](#what-an-application-sees); a registry by name for the teardown | Session lifecycle |
-| `consoles.rs`, `consoles/` | [Consoles](CONSOLES.md): their records, home folders and other files | Launching applications; the running session |
+| `consoles.rs`, `consoles/` | [Consoles](CONSOLES.md): their records, home folders and other files, and the shared games in them | Mounting layers (`sandbox/`); launching applications; the running session |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
@@ -248,9 +248,9 @@ sequenceDiagram
 
 ## What an application sees
 
-`sandbox::launcher::LaunchSpec` decides which files an application sees. The
-application's launch asks for the whole view without layers, so what is below
-applies only to a caller that sets the fields.
+`sandbox::launcher::LaunchSpec` decides which files an application sees. Outside of
+[consoles](CONSOLES.md), and in a console from before there were any, that is the whole view
+without layers. For the others `consoles::ConsoleUpkeep` sets the fields.
 
 | Field | Effect |
 | --- | --- |
