@@ -204,6 +204,34 @@ the network would drop what is beyond it. Only a pace too low for the stream, as
 measured for a much lower bitrate, gives way to what sends a frame within nine tenths of
 its frame interval.
 
+### A slower hop on the way
+
+A port, switch or adapter between two faster ends, whose speed neither end reports, drops what its
+buffer cannot hold of a frame. So does a measured pace once the frames are larger than those it was
+measured with. While frames are sent faster than their bitrate window, `transport/loss_pace.rs`
+therefore reads the client's FEC reports (`SS_FRAME_FEC_STATUS`):
+
+1. A FEC block counts, repaired or not, if it misses at least eight packets, and at least a tenth of
+   those from the first missing one on. Three such frames within two seconds start a trial.
+2. From the first missing packet of a block on, the buffer in front of the hop is full, and what
+   arrives of the rest is what the hop passes on. That share times the frame's pace is the hop's
+   speed, whatever its buffer or the bitrate. The trial's pace is nine tenths of it. If frames are
+   still lost, it is lowered up to three times.
+3. The pace stays only if it loses fewer frames, as for the
+   [other codecs](PIPELINE_OPTIMIZATION.md#encoding-caches-and-queue-selection), and like a measured pace it
+   also limits late frames and gives way when it is too low for the stream.
+4. The answer holds for 30 seconds, and up to ten minutes when the loss comes back. Then the first
+   frame that loses packets brings the pace back.
+
+Random loss seldom takes as many packets so close together, so it does not slow the stream; parity
+repairs it. Loss in runs of packets does start trials, which last a few seconds each and become rare
+when they do not help. Loss that hits only parity is not reported, and harms no picture.
+Frames spread across their bitrate window (`bitrate`, or an unknown link without a measured pace)
+already take as long as they may, and are not slowed. A client that connects, resumes or moves to
+another address starts at the usual pace.
+
+### The schedule of a frame
+
 Within that window, the sender's schedule is the same in both modes. The schedule is anchored to the
 capture timestamp, so GPU encode time consumes part of the window rather than
 being added to it. The sender distributes chunks across the remaining time

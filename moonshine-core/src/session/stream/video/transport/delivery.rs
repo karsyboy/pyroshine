@@ -74,7 +74,7 @@ pub(in crate::session::stream::video) struct PacketSender {
 	pub(in crate::session::stream::video) pacing: Option<FramePacing>,
 	/// The pace at which the client measured that whole frames reach it; 0 without one.
 	pub(in crate::session::stream::video) measured_pace_bps: u64,
-	/// Slows conventional frames down while the client loses them to bursts.
+	/// Slows frames down while the client loses them to bursts.
 	pub(in crate::session::stream::video) loss_pace: Arc<LossPace>,
 	pub(in crate::session::stream::video) fps: u32,
 	pub(in crate::session::stream::video) log_stats: bool,
@@ -405,15 +405,26 @@ impl Delivery {
 			}
 		});
 		let mut segments = None;
-		// Only PyroWave's frames have a capture slot; they have a pace of their own.
-		if let Some(pacing) = pacing.as_mut().filter(|pacing| pacing.frame_interval.is_zero())
-			&& sender
-				.loss_pace
-				.slows((generation, moves), batch.frame_number(), Instant::now())
-		{
-			let slow = SlowPace::new(pacing.bitrate_bps, batch);
-			pacing.burst_bps = pacing.burst_bps.min(slow.burst_bps);
-			segments = Some(slow.datagrams);
+		let mut learns_pace = false;
+		if let Some(pacing) = pacing.as_mut() {
+			let (path, frame, now) = ((generation, moves), batch.frame_number(), Instant::now());
+			// Only PyroWave's frames have a capture slot. Without a burst rate they already
+			// take as long as they may.
+			if pacing.frame_interval.is_zero() {
+				if sender.loss_pace.slows(path, frame, now) {
+					let slow = SlowPace::new(pacing.bitrate_bps, batch);
+					pacing.burst_bps = pacing.burst_bps.min(slow.burst_bps);
+					segments = Some(slow.datagrams);
+				}
+			} else if pacing.burst_bps > 0 {
+				match sender.loss_pace.limit(path, frame, now) {
+					Some(pace_bps) => {
+						pacing.burst_bps = pacing.burst_bps.min(pace_bps);
+						*pacing = at_measured_pace(*pacing, pace_bps, batch);
+					},
+					None => learns_pace = true,
+				}
+			}
 		}
 		sender.socket.limit_segments(segments);
 		let should_stop = move || {
@@ -429,7 +440,14 @@ impl Delivery {
 		);
 		let sent = while_authorized(&mut sender.pauses, &mut sender.authorization, generation, send).await;
 		match sent {
-			Ok(Ok(Some(stats))) => return Some(stats),
+			Ok(Ok(Some(stats))) => {
+				if learns_pace {
+					self.sender
+						.loss_pace
+						.sent(stats.wire_pace_bps(batch.shard_count() as u64));
+				}
+				return Some(stats);
+			},
 			Err(Interruption::Paused) => self.pause(),
 			Ok(Ok(None)) if self.sender.pauses.has_changed().unwrap_or(false) => {
 				self.sender.pauses.borrow_and_update();
@@ -579,18 +597,21 @@ fn browser_deliverable(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::stream::video::transport::fec::FrameFecStatus;
 	use crate::session::stream::video::transport::shard_batch::ShardBuf;
 
-	/// The next frame may wait for this one's credit, and the kernel may take a
-	/// while to answer.
-	#[tokio::test]
-	async fn a_sent_frame_is_released_before_the_queue_is_read() {
-		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let address = client.local_addr().unwrap();
+	type Senders = (
+		mpsc::Sender<VideoPacketMessage>,
+		watch::Sender<u64>,
+		watch::Sender<StreamAuthorization>,
+	);
+
+	/// A started delivery to `address`.
+	async fn delivery(address: SocketAddr) -> (Delivery, Senders) {
 		let generation = AuthorizationGeneration::new(1);
-		let (_packets, packets) = mpsc::channel(1);
-		let (_pauses, pauses) = watch::channel(0);
-		let (_authorization, authorization) =
+		let (packets_tx, packets) = mpsc::channel(1);
+		let (pauses_tx, pauses) = watch::channel(0);
+		let (authorization_tx, authorization) =
 			watch::channel(StreamAuthorization::new(generation, address.ip()).unwrap());
 		let mut delivery = Delivery::new(PacketSender {
 			packets,
@@ -609,6 +630,16 @@ mod tests {
 		});
 		delivery.started = true;
 		delivery.endpoint = Some(((generation, 0), address));
+		(delivery, (packets_tx, pauses_tx, authorization_tx))
+	}
+
+	/// The next frame may wait for this one's credit, and the kernel may take a
+	/// while to answer.
+	#[tokio::test]
+	async fn a_sent_frame_is_released_before_the_queue_is_read() {
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let address = client.local_addr().unwrap();
+		let (mut delivery, _senders) = delivery(address).await;
 		let created = delivery.queue_drops.checked();
 
 		let mut batch = ShardBuf::new(3, 64, 0).into_batch();
@@ -656,6 +687,45 @@ mod tests {
 				.unwrap();
 			let window = link_budget::serialization_floor(PACE, stats.planned_wire_bytes, 365);
 			assert_eq!(stats.scheduled_pacing_duration, window, "{late} ms late");
+		}
+	}
+
+	/// 303 data and 62 parity packets, of which the hop passed on every other one from the 100th on.
+	fn half_lost(frame_index: u32) -> FrameFecStatus {
+		FrameFecStatus {
+			frame_index,
+			total_data_packets: 303,
+			total_parity_packets: 62,
+			received_data_packets: 201,
+			received_parity_packets: 31,
+			missing_packets_before_highest: 132,
+			next_contiguous_sequence_number: 100,
+			highest_received_sequence_number: 363,
+			..Default::default()
+		}
+	}
+
+	#[tokio::test]
+	async fn pyrowave_slows_down_for_a_slower_hop_unless_it_already_takes_its_time() {
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let address = client.local_addr().unwrap();
+		for (burst_bps, measured_pace_bps) in [(PACE, 0), (PACE, PACE), (0, 0)] {
+			let (mut delivery, _senders) = delivery(address).await;
+			delivery.sender.pacing = Some(FramePacing {
+				burst_bps,
+				..pacing(2_325_000_000)
+			});
+			delivery.sender.measured_pace_bps = measured_pace_bps;
+			let mut windows = Vec::new();
+			for number in 1..=4 {
+				let mut batch = frame(Instant::now());
+				batch.set_frame_metadata(number, 416_000, 303, 62, 2);
+				let stats = delivery.transmit(&mut batch, address).await.unwrap();
+				windows.push(stats.scheduled_pacing_duration);
+				delivery.sender.loss_pace.report(&half_lost(number), Instant::now());
+			}
+			// 6.6 ms, then 14.7 ms at nine tenths of half the pace.
+			assert_eq!(windows[3] > windows[2] * 2, burst_bps > 0, "{windows:?}");
 		}
 	}
 

@@ -401,6 +401,16 @@ pub(crate) struct SendStats {
 }
 
 impl SendStats {
+	/// The pace that the frame's `datagrams` left at, as a link counts them; 0 if all left at once.
+	pub(super) fn wire_pace_bps(&self, datagrams: u64) -> u64 {
+		// Longer than scheduled if the socket had to wait.
+		let took = self.scheduled_pacing_duration.max(self.elapsed);
+		let bytes = self.planned_wire_bytes + datagrams * link_budget::ETHERNET_FRAMING_BYTES;
+		let bits = u128::from(bytes) * 8_000_000_000;
+		bits.checked_div(took.as_nanos())
+			.map_or(0, |bps| u64::try_from(bps).unwrap_or(u64::MAX))
+	}
+
 	pub fn released(completion: TransportCompletion) -> Self {
 		Self {
 			outcome: completion.outcome,

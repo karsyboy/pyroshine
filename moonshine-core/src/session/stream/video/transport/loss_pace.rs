@@ -1,4 +1,4 @@
-//! Slows H.264, HEVC and AV1 packets down for a client that loses frames to their bursts.
+//! Slows video packets down for a client that loses frames to their bursts.
 //!
 //! A frame leaves at a few times the stream's bitrate
 //! ([`conventional_burst_bps`](super::link_budget::conventional_burst_bps)). A slow port or
@@ -11,7 +11,13 @@
 //! only for a while, because the link may change. Each time the loss comes back, the last answer
 //! is trusted for longer.
 //!
-//! After an idea of upstream Moonshine (c6025cc2). PyroWave has a pace of its own.
+//! PyroWave's frames are sent at the speed of the link, not at a multiple of the bitrate, so for
+//! them the slower pace comes from the loss itself. Once the buffer in front of a slow hop is
+//! full, that hop passes on what it can carry and drops the rest: the share of a FEC block that
+//! arrives, times the pace, is the hop's speed. A frame sent just below that is not much later
+//! than one that fills the hop, and the size of the buffer and the bitrate do not matter.
+//!
+//! After an idea of upstream Moonshine (c6025cc2).
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
@@ -39,6 +45,19 @@ const LONGEST_ANSWER: Duration = Duration::from_secs(600);
 const FLOOR_BPS: u64 = 50_000_000;
 /// The packets that leave together at the slower pace: a small buffer on the way must hold them.
 const GROUP: Duration = Duration::from_micros(250);
+
+/// A PyroWave block counts as lost to a burst, also when parity repaired it, when it misses at
+/// least one packet in this many from the first missing one on. A hop that loses fewer carries
+/// nearly the pace.
+const MISSING_ONE_IN: u32 = 10;
+/// It must also miss this many. Random loss seldom takes as many so close together, and parity
+/// repairs it without delay.
+const MISSING: u16 = 8;
+/// A PyroWave frame then goes at this many tenths of what the slowest hop seems to carry: that is
+/// a little too much while its buffer still fills, and other traffic needs room as well.
+const CARRIED_TENTHS: u64 = 9;
+/// How often a trial goes on at a still slower pace because PyroWave frames are lost at it too.
+const STEPS: u8 = 3;
 
 /// The client that a verdict is about, and how often it changed its address.
 pub(super) type Path = (AuthorizationGeneration, u32);
@@ -91,6 +110,15 @@ struct State {
 	kept: Option<(Instant, Duration)>,
 	/// How long the last failed trial was trusted.
 	rested: Option<Duration>,
+	/// The pace of the last PyroWave frame at full speed; 0 with the other codecs, whose slower
+	/// pace is [`SlowPace`].
+	full_bps: u64,
+	/// The slower pace of PyroWave frames.
+	pace_bps: u64,
+	/// What the slowest hop seemed to carry when each of the frames in `lost` passed it.
+	carried: VecDeque<u64>,
+	/// How often [`Self::pace_bps`] was lowered since the last frame at full speed.
+	steps: u8,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -114,10 +142,62 @@ impl State {
 		self.first_frame = frame;
 		self.lost.clear();
 		self.lost_frames = 0;
+		self.carried.clear();
 	}
 
 	fn losing(&self) -> bool {
 		self.lost.len() == FRAMES as usize && self.lost[self.lost.len() - 1] - self.lost[0] <= WITHIN
+	}
+
+	/// The same loss as before the slower pace, whose answer has just ended: for PyroWave a single
+	/// lost frame brings that pace back.
+	fn losing_again(&self, now: Instant) -> bool {
+		let recent = |(ended, _)| now.saturating_duration_since(ended) <= ANSWER;
+		self.full_bps > 0 && !self.lost.is_empty() && self.kept.is_some_and(recent)
+	}
+
+	/// Lower the pace of PyroWave frames to what the lost ones say; `false` if that changes nothing.
+	fn step_down(&mut self) -> bool {
+		let mut carried: Vec<u64> = self.carried.iter().copied().collect();
+		carried.sort_unstable();
+		let Some(middle) = carried.get(carried.len() / 2) else {
+			return false;
+		};
+		let pace = middle / 10 * CARRIED_TENTHS;
+		if self.steps == STEPS || pace >= self.pace_bps {
+			return false;
+		}
+		self.pace_bps = pace;
+		self.steps += 1;
+		true
+	}
+
+	/// How much a PyroWave block says that the slowest hop carries, if it misses enough packets
+	/// to tell.
+	fn carried(&self, status: &FrameFecStatus) -> Option<u64> {
+		let received = status
+			.received_data_packets
+			.saturating_add(status.received_parity_packets);
+		let seen = received.saturating_add(status.missing_packets_before_highest);
+		let sent = if received < status.total_data_packets {
+			status.total_data_packets.saturating_add(status.total_parity_packets)
+		} else {
+			// Reported when enough had arrived to repair it, with the rest still on the way.
+			seen
+		};
+		// Up to the first missing packet, the buffer still took what the hop did not pass on.
+		let first = status
+			.highest_received_sequence_number
+			.wrapping_sub(seen)
+			.wrapping_add(1);
+		let before = status.next_contiguous_sequence_number.wrapping_sub(first);
+		let before = if before <= received { before } else { 0 };
+		let (missing, sent) = (sent.saturating_sub(received), sent.saturating_sub(before));
+		if missing < MISSING || u32::from(missing) * MISSING_ONE_IN < u32::from(sent) {
+			return None;
+		}
+		let pace = if self.slower() { self.pace_bps } else { self.full_bps };
+		Some(pace / u64::from(sent) * u64::from(sent - missing))
 	}
 
 	/// The slower pace helps: keep it, for longer than the last time if the loss came back soon.
@@ -133,6 +213,7 @@ impl State {
 		}
 		tracing::info!(
 			seconds = holds.as_secs(),
+			pace_mbps = (self.full_bps > 0).then_some(self.pace_bps / 1_000_000),
 			"The client loses fewer frames when the video packets are sent more slowly: keeping it for a while"
 		);
 		self.enter(Phase::Slower { until, compared }, frame);
@@ -151,8 +232,20 @@ impl State {
 	}
 
 	fn advance(&mut self, frame: u32, now: Instant) {
+		let too_fast = matches!(self.phase, Phase::Trial { .. } | Phase::Slower { compared: true, .. });
+		if too_fast && self.losing() && self.step_down() {
+			self.enter(Phase::Trial { since: now }, frame);
+			return;
+		}
 		match self.phase {
-			Phase::Full if self.losing() => self.enter(Phase::Trial { since: now }, frame),
+			Phase::Full if self.losing() || self.losing_again(now) => {
+				self.steps = 0;
+				if !self.losing_again(now) {
+					self.pace_bps = u64::MAX;
+					self.step_down();
+				}
+				self.enter(Phase::Trial { since: now }, frame);
+			},
 			Phase::Trial { since } => {
 				let tried = now.saturating_duration_since(since);
 				if self.lost_frames >= FRAMES && tried >= WITHIN {
@@ -188,12 +281,28 @@ impl LossPace {
 
 	pub(in crate::session::stream::video) fn report(&self, status: &FrameFecStatus, now: Instant) {
 		let received = u32::from(status.received_data_packets) + u32::from(status.received_parity_packets);
-		// The client also reports a block that it could repair.
-		if received >= u32::from(status.total_data_packets) {
+		let mut state = self.state();
+		if status.frame_index < state.first_frame {
 			return;
 		}
-		let mut state = self.state();
-		if status.frame_index < state.first_frame || state.last_frame == Some(status.frame_index) {
+		let again = state.last_frame == Some(status.frame_index);
+		if state.full_bps > 0 {
+			let Some(carried) = state.carried(status) else {
+				return;
+			};
+			match state.carried.back_mut() {
+				// The later blocks of a frame meet a fuller buffer.
+				Some(least) if again => *least = carried.min(*least),
+				_ => state.carried.push_back(carried),
+			}
+			if state.carried.len() > FRAMES as usize {
+				state.carried.pop_front();
+			}
+		} else if received >= u32::from(status.total_data_packets) {
+			// The client also reports a block that it could repair.
+			return;
+		}
+		if again {
 			return;
 		}
 		state.last_frame = Some(status.frame_index);
@@ -217,6 +326,16 @@ impl LossPace {
 		}
 		state.advance(frame, now);
 		state.slower()
+	}
+
+	/// The pace that PyroWave's `frame`, sent to `path` at `now`, must not exceed.
+	pub(super) fn limit(&self, path: Path, frame: u32, now: Instant) -> Option<u64> {
+		self.slows(path, frame, now).then(|| self.state().pace_bps)
+	}
+
+	/// A PyroWave frame was sent at `pace_bps`, without a [`Self::limit`].
+	pub(super) fn sent(&self, pace_bps: u64) {
+		self.state().full_bps = pace_bps;
 	}
 }
 
@@ -387,5 +506,170 @@ mod tests {
 		assert_eq!(slow(50_000_000), (75_000_000, 1));
 		assert_eq!(slow(10_000_000), (FLOOR_BPS, 1));
 		assert_eq!(slow(2_000_000_000).1, 66);
+	}
+
+	/// PyroWave frames of `blocks` FEC blocks (190 data and 38 parity packets) at 60 frames a
+	/// second, which leave at 2 Gb/s and pass a slower hop that can hold `buffer` packets.
+	struct PyroWave {
+		pace: LossPace,
+		start: Instant,
+		frame: u32,
+		blocks: u8,
+		hop_bps: u64,
+		buffer: f64,
+		/// The chance of a packet to be lost anywhere else.
+		random_loss: f64,
+		random: u64,
+		/// Every so many seconds, four frames lose this many packets in a row in each block.
+		gaps: (u32, u16),
+	}
+
+	const FAST_BPS: u64 = 2_000_000_000;
+
+	impl PyroWave {
+		fn new(blocks: u8, hop_bps: u64, buffer: f64) -> Self {
+			Self {
+				pace: LossPace::default(),
+				start: Instant::now(),
+				frame: 0,
+				blocks,
+				hop_bps,
+				buffer,
+				random_loss: 0.0,
+				random: 1,
+				gaps: (1, 0),
+			}
+		}
+
+		/// Returns the frames that were slower, those that lost packets to the hop, and the
+		/// last pace.
+		fn run(&mut self, seconds: u32) -> (u32, u32, u64) {
+			let (mut slower, mut lost, mut pace) = (0, 0, 0);
+			for _ in 0..seconds * FPS {
+				self.frame += 1;
+				let now = self.start + Duration::from_secs(1) * self.frame / FPS;
+				let limit = self.pace.limit((AuthorizationGeneration::new(1), 0), self.frame, now);
+				pace = limit.unwrap_or(FAST_BPS);
+				slower += u32::from(limit.is_some());
+				if limit.is_none() {
+					self.pace.sent(FAST_BPS);
+				}
+				lost += u32::from(self.send(pace, now));
+			}
+			(slower, lost, pace)
+		}
+
+		fn send(&mut self, pace: u64, now: Instant) -> bool {
+			let leaves = self.hop_bps as f64 / pace as f64;
+			let (mut queued, mut overflowed) = (0.0_f64, false);
+			let gap = if self.frame % (self.gaps.0 * FPS) < 4 {
+				self.gaps.1
+			} else {
+				0
+			};
+			for block_index in 0..self.blocks {
+				let (mut received, mut first_missing) = (0_u16, None);
+				for index in 0..228 {
+					queued = (queued - leaves).max(0.0);
+					self.random = self
+						.random
+						.wrapping_mul(6_364_136_223_846_793_005)
+						.wrapping_add(1_442_695_040_888_963_407);
+					let fits = queued + 1.0 <= self.buffer;
+					overflowed |= !fits;
+					queued += f64::from(u8::from(fits));
+					let gone = (100..100 + gap).contains(&index);
+					if fits && !gone && (self.random >> 33) as f64 / f64::from(1_u32 << 31) >= self.random_loss {
+						received += 1;
+					} else {
+						first_missing.get_or_insert(index);
+					}
+				}
+				// A block is reported once enough arrived to repair it, or else when the next begins.
+				let missing = 228 - received;
+				let repaired = received >= 190;
+				let status = FrameFecStatus {
+					frame_index: self.frame,
+					total_data_packets: 190,
+					total_parity_packets: 38,
+					received_data_packets: if repaired { 190 - missing } else { received },
+					received_parity_packets: if repaired { missing } else { 0 },
+					missing_packets_before_highest: missing,
+					next_contiguous_sequence_number: first_missing.unwrap_or(228),
+					highest_received_sequence_number: 227,
+					block_index,
+					block_count: self.blocks,
+					..Default::default()
+				};
+				if missing > 0 {
+					self.pace.report(&status, now);
+				}
+			}
+			overflowed
+		}
+	}
+
+	#[test]
+	fn pyrowave_goes_just_below_what_the_slowest_hop_carries() {
+		for (blocks, hop_bps) in [
+			(2, 1_000_000_000),
+			(4, 1_000_000_000),
+			(4, 700_000_000),
+			(2, 400_000_000),
+		] {
+			for buffer in [24.0, 85.0, 170.0, 340.0] {
+				let mut stream = PyroWave::new(blocks, hop_bps, buffer);
+				let (_, lost, pace) = stream.run(30);
+				if lost == 0 {
+					// The buffer holds the whole rest of each frame.
+					assert_eq!(pace, FAST_BPS);
+					continue;
+				}
+				assert!(lost <= 2 * FRAMES, "{hop_bps} with {buffer}: {lost}");
+				let share = pace as f64 / hop_bps as f64;
+				assert!((0.8..1.35).contains(&share), "{hop_bps} with {buffer}: {pace}");
+			}
+		}
+	}
+
+	#[test]
+	fn pyrowave_loses_one_frame_when_an_answer_ends() {
+		let mut stream = PyroWave::new(2, 1_000_000_000, 85.0);
+		let (_, first, pace) = stream.run(20);
+		assert_eq!(first, FRAMES);
+		// One frame says less about the hop than the three did.
+		stream.random_loss = 0.02;
+		// The answers hold 30, 60, 120, 240, 480 and then always 600 seconds.
+		let (slower, lost, last) = stream.run(3600);
+		assert_eq!(last, pace);
+		assert_eq!(lost, 9);
+		assert_eq!(slower, 3600 * FPS - lost);
+	}
+
+	#[test]
+	fn pyrowave_keeps_its_pace_when_packets_are_lost_at_random() {
+		for random_loss in [0.005, 0.02, 0.03] {
+			let mut stream = PyroWave::new(4, 10_000_000_000, 1000.0);
+			stream.random_loss = random_loss;
+			assert_eq!(stream.run(120).0, 0, "{random_loss}");
+		}
+	}
+
+	#[test]
+	fn a_link_that_loses_much_at_any_pace_keeps_pyrowaves_pace_mostly() {
+		let mut stream = PyroWave::new(1, 10_000_000_000, 1000.0);
+		stream.random_loss = 0.3;
+		let slower = stream.run(1800).0;
+		assert!(slower < 1800 * FPS / 20, "{slower}");
+	}
+
+	#[test]
+	fn short_gaps_mostly_leave_pyrowaves_pace_alone() {
+		for seconds in [5, 60] {
+			let mut stream = PyroWave::new(1, 10_000_000_000, 1000.0);
+			stream.gaps = (seconds, 60);
+			let slower = stream.run(3600).0;
+			assert!(slower < 3600 * FPS / 3, "every {seconds} seconds: {slower}");
+		}
 	}
 }

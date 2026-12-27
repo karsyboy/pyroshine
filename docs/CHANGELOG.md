@@ -115,6 +115,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A session that ends is no longer shown as running** in a session history that was open meanwhile, also when the page lost its connection for a while. Until now it stayed so until you refreshed the page.
 - **Changing the release channel during an update check** no longer offers a prerelease to somebody who just chose stable releases, or the other way round.
 - **The picture comes back when the graphics card's video encoder stops working** (H.264, HEVC and AV1). After the driver reset the video engine, as seen on Intel graphics, the stream stayed without a picture for minutes, and reconnecting did not help. Pyroshine now creates a new encoder after two to three seconds, and the client goes on without reconnecting. If new ones keep failing for about half a minute, the stream ends and says why.
+- **PyroWave slows down for a slower port on the way.** When a 1 Gb/s switch or adapter lies between a PC and a device that are both faster, it dropped a large part of every picture. The same happened after raising the bitrate above the one that Nightjar's pace calibration was made with. Pyroshine now finds out from the losses how fast the slower port is, and sends pictures just below that speed. Pictures then arrive a little later, but whole. Scattered loss, as on Wi-Fi, does not slow the stream. See [PyroWave behind a slower switch](TIPS.md#pyrowave-behind-a-slower-switch-or-adapter).
 
 ### Security
 
