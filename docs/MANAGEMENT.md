@@ -20,8 +20,8 @@ state and opens the page.
 `pyroshine web url` prints the address. The address and port are set in
 [`[management]`](CONFIGURATION.md#management).
 
-The page has six sections in its menu: **Home** (the stream and the host at a
-glance), **Play**, **Clients**, **Applications**, **Settings** (with
+The page has seven sections in its menu: **Home** (the stream and the host at a
+glance), **Play**, **Clients**, **Consoles**, **Applications**, **Settings** (with
 **Updates** and **Maintenance** tabs) and **Logs** (with **Diagnostics** and
 **Session history** tabs). It follows the device's light or dark appearance;
 the button at the top chooses one. On a phone or tablet the menu is a bar at the
@@ -218,14 +218,76 @@ example night mode only on the TV or a lower bitrate only on the phone:
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
 | **Frame limit** | For games this device starts. A game's own limit comes first |
-| **Steam profile** | A name of your choice. Steam and the Steam games this device starts then use [an account and games of their own](TIPS.md#give-a-device-its-own-steam-account). Empty is the PC's Steam |
+| **Console** | The [console](#consoles) whose Steam sign-in and saves this device uses for Steam and its games. **This PC's own Steam** is the usual one |
+| **May switch between** | Shown once there are consoles. Each one you tick is an entry at the top of the device's list of games; starting it there changes this device's console |
+| **Only this console** | The device is offered only what runs in its console, for example on a child's tablet: no other applications of this PC and no Desktop Mode |
 
 **PC default** follows [the configuration](CONFIGURATION.md). A change is saved at once
-and applies the next time the device connects; the frame limit and the Steam profile apply
+and applies the next time the device connects; the frame limit and the console apply
 to the next game it starts.
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
+
+## Consoles
+
+A console is a separate Steam on this PC for one person, with its own sign-in and
+saves. It uses the PC's installed games, so nothing is stored twice. You do not need
+one: without a console, Steam runs in the PC's own account, and a new console changes
+nothing until you choose it for a device.
+
+### Create a console
+
+1. Open **Consoles** and select **New console**.
+2. Enter a name, usually the person's, and choose a color.
+3. Choose its **Shared games**:
+
+   | Choice | What the person gets |
+   | --- | --- |
+   | **All installed games** | Every Steam game installed on this PC, also the ones you install later |
+   | **Only the games I choose** | The games you tick |
+   | **None** | No games. The person installs their own, which take their own space |
+
+4. Select **Create console**. It appears as a card.
+5. Open **Clients**, select **Stream settings** of the person's device and choose the
+   console under **Console**.
+6. Start Steam from that device. The first start downloads Steam (about 3 GB). The
+   person signs in to their own Steam account in the stream, once.
+
+It worked when the device is listed on the console's card and Steam shows that
+person's account. A shared game starts only if that account has it, or gets it through
+Steam Families. The PC's own Steam can stay open on the desktop meanwhile.
+
+For a device that several people use, such as a TV, tick their consoles under **May
+switch between** instead. Each person then starts their own console from the device's
+list of games.
+
+### Change, reset or delete a console
+
+Each card shows the devices that use the console, its shared games and the space it
+takes. The space is measured while nothing streams.
+
+| Button | What it does |
+| --- | --- |
+| **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
+| **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and the games it installed stay, unless you also tick the games. The person signs in again |
+| **Delete** | Deletes the console with everything in it. Devices that used it go back to this PC's own Steam; one limited to **Only this console** is offered nothing until you choose another |
+
+Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's
+own games and saves are never touched. Both wait until the session in the console has
+ended. A console that an application or launcher in the settings always uses can be
+deleted only after you change that entry under **Applications**.
+
+| Problem | What to do |
+| --- | --- |
+| **This PC cannot share its games with consoles** | The message says why. Until that is solved, set the console's shared games to **None** and install games in its own Steam |
+| A console you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |
+| Two consoles have the same name | A restored backup can cause this. The page then adds each console's own ID; give one another name with **Change** |
+
+Which folders are shared, and extra folders that consoles see, are under **Settings →
+Consoles** ([configuration](CONFIGURATION.md#consoles)). To run one application always
+in a console, see [use another Steam account in the
+stream](TIPS.md#use-another-steam-account-in-the-stream).
 
 ## Play in the browser
 
