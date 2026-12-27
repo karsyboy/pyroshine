@@ -216,6 +216,7 @@ impl MoonshineCompositor {
 		frame.origin = CaptureOrigin {
 			path: CapturePath::Composited,
 			composition_reason: Some(reason),
+			latch_to_capture: self.pacing.latch_to_capture(frame.created_at),
 		};
 		let presentation_fence = ready.as_ref().and_then(|fence| fence.try_clone().ok());
 		frame.ready = ready;

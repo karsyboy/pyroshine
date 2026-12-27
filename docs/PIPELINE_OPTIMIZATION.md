@@ -105,9 +105,16 @@ one commit per capture and commits shortly after each tick.
 `same_slot_captures` must stay zero. Under VRR pacing `capture_pacing="vrr"`,
 captures are counted as `presentation_captures`, `heartbeat_captures` and
 `pending_captures`; lateness is measured from the flip request,
-`content_age_*` from the content's latch time to its capture, `limited_flips`
+`content_age_*` from the content's latch time to its capture (from the flip when
+the limiter held it), `limited_flips`
 counts flips the rate limiter postponed and `pending_flips` flips that waited
 for a consumer credit.
+
+`latch_to_capture_*` is the time the application's newest frame lay finished
+before the capture that took it. `content_age_*` does not show that wait: fixed
+pacing stamps content with the refresh deadline, and a held VRR flip with the
+flip. A game paced by frame callbacks waits for the interval minus its render
+time.
 
 ### Display phase lock
 

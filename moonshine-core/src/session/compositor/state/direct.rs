@@ -478,6 +478,7 @@ impl MoonshineCompositor {
 		frame.origin = CaptureOrigin {
 			path,
 			composition_reason: None,
+			latch_to_capture: self.pacing.latch_to_capture(frame.created_at),
 		};
 		frame.overlays = overlays;
 		let source_time = self.pacing.source_time();

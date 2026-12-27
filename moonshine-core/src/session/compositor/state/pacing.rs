@@ -46,6 +46,9 @@ pub(crate) struct CapturePacer {
 	/// Latch time of the newest content change not yet captured. VRR captures
 	/// are stamped with it, so the RTP timeline follows the source cadence.
 	pub(super) content_changed_at: Option<Instant>,
+	/// Latch time of the application's newest frame not yet captured, for
+	/// diagnostics only. Unlike `content_changed_at`, a held flip keeps it.
+	pub(in crate::session::compositor) game_latched_at: Option<Instant>,
 
 	/// VRR: limits flips (capture opportunity plus frame callbacks) to the
 	/// negotiated rate.
@@ -86,6 +89,7 @@ impl CapturePacer {
 			commit_generation: 0,
 			source_commit_generation: 0,
 			content_changed_at: None,
+			game_latched_at: None,
 			limiter: PresentationLimiter::new(refresh),
 			last_flip_at: None,
 			flip_scheduled: false,
@@ -116,6 +120,11 @@ impl CapturePacer {
 			self.schedule.defer(self.deadline, self.commit_generation);
 			self.cadence.deferred_slots += 1;
 		}
+	}
+
+	/// How long the application's newest frame has waited for a capture at `now`.
+	pub(super) fn latch_to_capture(&self, now: Instant) -> Option<Duration> {
+		self.game_latched_at.map(|at| now.saturating_duration_since(at))
 	}
 
 	/// Content time of the capture being attempted, carried to the RTP timeline.
@@ -423,6 +432,10 @@ impl MoonshineCompositor {
 		self.pacing.schedule.captured();
 		self.pacing.flip_pending = false;
 		self.pacing.content_changed_at = None;
+		if let Some(age) = self.pacing.latch_to_capture(now) {
+			self.pacing.cadence.record_latch_to_capture(age);
+		}
+		self.pacing.game_latched_at = None;
 		let trigger = self.pacing.trigger;
 		self.pacing.cadence.record(PublishedCapture {
 			now,

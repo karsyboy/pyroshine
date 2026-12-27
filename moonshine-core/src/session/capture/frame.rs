@@ -328,6 +328,10 @@ pub(crate) struct CaptureOrigin {
 	pub path: CapturePath,
 	/// Isolated-compositor diagnostics; other backends report `None`.
 	pub composition_reason: Option<crate::session::compositor::DirectReject>,
+	/// How long the application's newest frame lay latched before this capture
+	/// took it; `None` when the capture carries no new application frame, or
+	/// the backend does not know.
+	pub latch_to_capture: Option<Duration>,
 }
 
 /// A captured frame handed to the video pipeline for encoding.
