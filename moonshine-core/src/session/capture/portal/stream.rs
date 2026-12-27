@@ -192,11 +192,74 @@ struct Held {
 
 struct Pending {
 	id: BufferId,
-	pts: Option<i64>,
 	dmabuf: Dmabuf,
 	completion: Option<Completion>,
 	arrived: Instant,
+	/// When the desktop made the picture. Drawing it takes time after that.
+	source_time: Instant,
 	credit: Option<CaptureCredit>,
+	/// Received before the takeover, only to see that the desktop draws.
+	validates: bool,
+}
+
+impl Pending {
+	/// A picture that arrives now. `pts` is its presentation time, if it has one.
+	fn new(id: BufferId, pts: Option<i64>, dmabuf: Dmabuf, completion: Completion, validates: bool) -> Self {
+		let arrived = Instant::now();
+		Self {
+			id,
+			dmabuf,
+			completion: Some(completion),
+			arrived,
+			source_time: source_time(pts, arrived),
+			credit: None,
+			validates,
+		}
+	}
+
+	/// Whether the pipeline still waits for this picture.
+	fn wanted(&self) -> bool {
+		self.credit.as_ref().is_some_and(CaptureCredit::is_current)
+	}
+
+	/// Whether a newer picture must not replace this one.
+	fn needed(&self) -> bool {
+		self.wanted() || self.validates && self.completion.is_some()
+	}
+
+	/// Whether the producer finished drawing it.
+	fn drawn(&self) -> Result<bool, String> {
+		self.completion.as_ref().map_or(Ok(true), Completion::ready)
+	}
+
+	fn overdue(&self) -> bool {
+		self.completion.is_some() && self.arrived.elapsed() >= PRODUCER_FENCE_TIMEOUT
+	}
+}
+
+/// Take in the newest picture. It replaces the pending one, unless something waits for that: a GPU
+/// that needs longer for a picture than the desktop until the next would otherwise have each one
+/// replaced shortly before it is drawn, and none would ever be sent. The newest then waits
+/// behind it. Returns the pictures whose buffers are free again.
+fn take_newest(pending: &mut Option<Pending>, next: &mut Option<Pending>, newest: Pending) -> [Option<Pending>; 2] {
+	if pending.as_ref().is_some_and(Pending::needed) {
+		[next.replace(newest), None]
+	} else {
+		[pending.replace(newest), next.take()]
+	}
+}
+
+/// Let the picture behind the pending one take its place, with the demand it claimed: when it is
+/// drawn already, or when the pending one takes too long. Returns the picture it replaced.
+fn skip_to_next(pending: &mut Option<Pending>, next: &mut Option<Pending>) -> Result<Option<Pending>, String> {
+	let Some(newer) = next else {
+		return Ok(None);
+	};
+	if !newer.drawn()? && pending.as_ref().is_some_and(|older| older.needed() && !older.overdue()) {
+		return Ok(None);
+	}
+	newer.credit = pending.as_mut().and_then(|older| older.credit.take());
+	Ok(std::mem::replace(pending, next.take()))
 }
 
 /// The buffer's DMA-BUF, built once and rebuilt only when its layout changes.
@@ -215,8 +278,10 @@ struct Inner {
 	active: bool,
 	pacing_allowed: bool,
 	status: StreamStatus,
-	/// Newest received frame not sent yet.
+	/// Newest received frame not sent yet, or one that the pipeline waits for while it is drawn.
 	pending: Option<Pending>,
+	/// The newest frame behind such a one; see [`take_newest`].
+	next: Option<Pending>,
 	in_flight: Vec<Held>,
 	ledger: Ledger,
 	readiness: Rc<Readiness>,
@@ -357,7 +422,7 @@ fn format_pod(
 
 /// Buffer and metadata requirements once a format is fixed: DMA-BUF only,
 /// with the presentation header and a crop region (to refuse cropped frames).
-fn buffer_params(explicit: bool) -> Vec<Vec<u8>> {
+fn buffer_params(offer_explicit: bool) -> Vec<Vec<u8>> {
 	let meta = |kind: u32, size: usize| {
 		serialize(Value::Object(Object {
 			type_: spa_sys::SPA_TYPE_OBJECT_ParamMeta,
@@ -368,55 +433,57 @@ fn buffer_params(explicit: bool) -> Vec<Vec<u8>> {
 			],
 		}))
 	};
-	let mut params = vec![
+	let buffers = |explicit: bool, minimum: i32| {
+		let mut properties = vec![
+			Property::new(
+				spa_sys::SPA_PARAM_BUFFERS_buffers,
+				Value::Choice(ChoiceValue::Int(Choice(
+					ChoiceFlags::empty(),
+					ChoiceEnum::Range {
+						default: 4,
+						min: minimum,
+						max: 16,
+					},
+				))),
+			),
+			Property::new(
+				spa_sys::SPA_PARAM_BUFFERS_dataType,
+				Value::Int(1 << spa_sys::SPA_DATA_DmaBuf),
+			),
+			// One plane and, for explicit synchronization, two sync objects.
+			// Producers that offer explicit sync (KWin's SyncTimeline layout)
+			// then wait for the consumer to signal each buffer's release point.
+			Property::new(
+				spa_sys::SPA_PARAM_BUFFERS_blocks,
+				Value::Int(if explicit { 3 } else { 1 }),
+			),
+		];
+		if explicit {
+			properties.push(Property {
+				key: sync::BUFFERS_META_TYPE,
+				flags: PropertyFlags::MANDATORY,
+				value: Value::Int(1 << sync::META_TIMELINE),
+			});
+		}
 		serialize(Value::Object(Object {
 			type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
 			id: spa_sys::SPA_PARAM_Buffers,
-			properties: vec![
-				Property::new(
-					spa_sys::SPA_PARAM_BUFFERS_buffers,
-					Value::Choice(ChoiceValue::Int(Choice(
-						ChoiceFlags::empty(),
-						ChoiceEnum::Range {
-							default: 4,
-							min: 3,
-							max: 16,
-						},
-					))),
-				),
-				Property::new(
-					spa_sys::SPA_PARAM_BUFFERS_dataType,
-					Value::Int(1 << spa_sys::SPA_DATA_DmaBuf),
-				),
-				// One plane and no sync-object blocks: implicit synchronization.
-				// Producers that offer explicit sync (KWin's SyncTimeline layout,
-				// two extra syncobj blocks) then wait for the consumer to signal
-				// each buffer's release point, which this stream does not do.
-				Property::new(spa_sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
-			],
-		})),
-		meta(spa_sys::SPA_META_Header, size_of::<spa_sys::spa_meta_header>()),
-		meta(spa_sys::SPA_META_VideoCrop, size_of::<spa_sys::spa_meta_region>()),
-	];
-	if explicit {
-		let (_, Value::Object(mut buffers)) =
-			pw::spa::pod::deserialize::PodDeserializer::deserialize_any_from(&params[0])
-				.expect("serialized buffer requirements")
-		else {
-			unreachable!()
-		};
-		buffers
-			.properties
-			.retain(|p| p.key != spa_sys::SPA_PARAM_BUFFERS_blocks);
-		buffers
-			.properties
-			.push(Property::new(spa_sys::SPA_PARAM_BUFFERS_blocks, Value::Int(3)));
-		buffers.properties.push(Property {
-			key: sync::BUFFERS_META_TYPE,
-			flags: PropertyFlags::MANDATORY,
-			value: Value::Int(1 << sync::META_TIMELINE),
-		});
-		params.insert(0, serialize(Value::Object(buffers)));
+			properties,
+		}))
+	};
+	// The first offer that the producer accepts counts. Its own default number wins inside the
+	// range, so only the minimum asks for more: four leave it two buffers while a picture and the
+	// one behind it wait (see `take_newest`). A producer that has only three gets its way.
+	let mut params = Vec::new();
+	for explicit in [true, false] {
+		if explicit && !offer_explicit {
+			continue;
+		}
+		params.extend([buffers(explicit, 4), buffers(explicit, 3)]);
+	}
+	params.push(meta(spa_sys::SPA_META_Header, size_of::<spa_sys::spa_meta_header>()));
+	params.push(meta(spa_sys::SPA_META_VideoCrop, size_of::<spa_sys::spa_meta_region>()));
+	if offer_explicit {
 		params.push(meta(sync::META_TIMELINE, size_of::<TimelineMeta>()));
 	}
 	params
@@ -466,7 +533,7 @@ fn duplicate(fd: i64) -> Result<OwnedFd, String> {
 }
 
 /// Content time of a buffer presented at `pts` (CLOCK_MONOTONIC ns), never
-/// later than `now`.
+/// later than `now`, which must be the current time.
 pub(crate) fn source_time(pts: Option<i64>, now: Instant) -> Instant {
 	let Some(pts) = pts.filter(|pts| *pts > 0) else {
 		return now;
@@ -526,10 +593,16 @@ impl Inner {
 	}
 
 	fn discard_pending(&mut self, stream: &pw::stream::Stream) {
-		if let Some(pending) = self.pending.take() {
-			let id = pending.id;
+		for picture in [self.pending.take(), self.next.take()] {
+			self.discard(stream, picture);
+		}
+	}
+
+	fn discard(&mut self, stream: &pw::stream::Stream, picture: Option<Pending>) {
+		if let Some(picture) = picture {
+			let id = picture.id;
 			// Disarm the fence before requeue; no GPU reader was submitted.
-			drop(pending);
+			drop(picture);
 			self.requeue(stream, id);
 		}
 	}
@@ -710,7 +783,7 @@ impl Inner {
 		};
 		if let Some(completion) = &pending.completion {
 			if !completion.ready()? {
-				if pending.arrived.elapsed() >= PRODUCER_FENCE_TIMEOUT {
+				if pending.overdue() {
 					return Err("the compositor's rendering did not complete in time".into());
 				}
 				return Ok(false);
@@ -738,7 +811,12 @@ impl Inner {
 		if self.status.failure.is_some() {
 			return;
 		}
-		match self.complete_pending() {
+		self.claim_demand();
+		let completed = skip_to_next(&mut self.pending, &mut self.next).and_then(|skipped| {
+			self.discard(stream, skipped);
+			self.complete_pending()
+		});
+		match completed {
 			Ok(true) => {},
 			Ok(false) => return,
 			Err(error) => {
@@ -747,16 +825,7 @@ impl Inner {
 				return;
 			},
 		}
-		if !self.active {
-			return;
-		}
 		let pending = self.pending.as_mut().expect("completed pending buffer");
-		if pending.credit.as_ref().is_some_and(|credit| !credit.is_current()) {
-			pending.credit = None;
-		}
-		if pending.credit.is_none() {
-			pending.credit = self.sender.try_acquire();
-		}
 		let Some(credit) = pending.credit.take() else { return };
 		let pending = self.pending.take().expect("checked above");
 		let id = pending.id;
@@ -787,6 +856,18 @@ impl Inner {
 				self.requeue(stream, id);
 			},
 		}
+		self.pending = self.next.take();
+	}
+
+	/// Claim the pipeline's demand for the pending picture, drawn or not. Never before the
+	/// takeover is committed: until then pictures are only validated.
+	fn claim_demand(&mut self) {
+		if self.active
+			&& let Some(pending) = &mut self.pending
+			&& !pending.wanted()
+		{
+			pending.credit = self.sender.try_acquire();
+		}
 	}
 
 	fn export(&self, pending: &Pending) -> ExportedFrame {
@@ -799,7 +880,7 @@ impl Inner {
 			.index;
 		let mut frame =
 			ExportedFrame::from_dmabuf(&pending.dmabuf, index, Arc::new(AtomicBool::new(false)), color, None);
-		frame.source_time = source_time(pending.pts, pending.arrived);
+		frame.source_time = pending.source_time;
 		frame.scale_to_stream = self.size.is_none();
 		frame
 	}
@@ -960,25 +1041,6 @@ impl Inner {
 		}
 		let Some((id, pts)) = newest else { return };
 		let buffer = id.address as *mut pw::sys::pw_buffer;
-		// Transfer claimed demand to the newer pixels. Dropping it here would
-		// leave a receiver still waiting with idle (unrequested) admission,
-		// starving capture until its receive timeout requests another credit.
-		let carried_credit = self.pending.as_mut().and_then(|p| p.credit.take());
-		self.discard_pending(stream);
-		let credit = if self.active {
-			let credit = carried_credit
-				.filter(CaptureCredit::is_current)
-				.or_else(|| self.sender.try_acquire());
-			if credit.is_none() {
-				self.status.no_credit += 1;
-			}
-			// Desktop producers may stop after the last damaged frame. Retain
-			// that single owned picture during a pause so renewed demand can
-			// publish it without requiring input or another desktop redraw.
-			credit
-		} else {
-			None
-		}; // Pre-commit first-frame validation, never publication.
 		let arrival = (|| {
 			let (_, dmabuf) = self.dmabuf(buffer)?;
 			let plane = dmabuf.handles().next().ok_or("DMA-BUF without planes")?;
@@ -995,20 +1057,23 @@ impl Inner {
 				None => producer_fence(plane)?,
 			};
 			let completion = self.readiness.watch(fence)?;
-			Ok::<_, String>(Pending {
-				id,
-				pts,
-				dmabuf,
-				completion: Some(completion),
-				arrived: Instant::now(),
-				credit,
-			})
+			Ok::<_, String>(Pending::new(id, pts, dmabuf, completion, !self.active))
 		})();
 		match arrival {
 			Ok(pending) => {
 				self.status.last_frame = Some(pending.arrived);
 				assert!(self.ledger.pending(id));
-				self.pending = Some(pending);
+				let replaced = take_newest(&mut self.pending, &mut self.next, pending);
+				for picture in replaced {
+					self.discard(stream, picture);
+				}
+				self.claim_demand();
+				// Desktop producers may stop after the last damaged frame. Retain
+				// that single owned picture during a pause so renewed demand can
+				// publish it without requiring input or another desktop redraw.
+				if self.active && !self.pending.as_ref().is_some_and(Pending::wanted) {
+					self.status.no_credit += 1;
+				}
 			},
 			Err(error) => {
 				self.status.skipped += 1;
@@ -1064,6 +1129,7 @@ impl CaptureStream {
 			pacing_allowed: true,
 			status: StreamStatus::default(),
 			pending: None,
+			next: None,
 			in_flight: Vec::new(),
 			ledger: Ledger::default(),
 			readiness,
@@ -1132,7 +1198,15 @@ impl CaptureStream {
 				// Removed in-flight holds remain until GPU completion. Their
 				// leases own the descriptors; their old pointers are never queued.
 				if inner.pending.as_ref().is_some_and(|p| Some(p.id) == removed) {
-					let id = inner.pending.take().expect("pending removed buffer").id;
+					let mut picture = inner.pending.take().expect("pending removed buffer");
+					// The demand it claimed goes to the one behind it.
+					inner.pending = inner.next.take();
+					if let Some(next) = &mut inner.pending {
+						next.credit = picture.credit.take();
+					}
+					inner.finish_release(picture.id, false);
+				} else if inner.next.as_ref().is_some_and(|p| Some(p.id) == removed) {
+					let id = inner.next.take().expect("removed buffer behind the pending one").id;
 					inner.finish_release(id, false);
 				}
 			})
@@ -1285,7 +1359,7 @@ impl CaptureStream {
 			.into(),
 			actual_pool: inner.ledger.pool_size(),
 			held: inner.in_flight.len(),
-			pending: usize::from(inner.pending.is_some()),
+			pending: usize::from(inner.pending.is_some()) + usize::from(inner.next.is_some()),
 			no_credit: inner.status.no_credit,
 			sent: inner.status.sent,
 			skipped: inner.status.skipped,
@@ -1303,7 +1377,7 @@ impl CaptureStream {
 
 	pub(crate) fn with_status<R>(&self, read: impl FnOnce(&StreamStatus) -> R) -> R {
 		let mut inner = self.inner.borrow_mut();
-		inner.status.pending = usize::from(inner.pending.is_some());
+		inner.status.pending = usize::from(inner.pending.is_some()) + usize::from(inner.next.is_some());
 		inner.status.held = inner.in_flight.len();
 		inner.status.pool = inner.ledger.pool_size();
 		read(&inner.status)
@@ -1352,9 +1426,9 @@ mod tests {
 				.collect::<Vec<_>>()
 		};
 		let plain = objects(false);
-		assert_eq!(plain.len(), 1);
+		assert_eq!(plain.len(), 2);
 		let offered = objects(true);
-		assert_eq!(offered.len(), 2);
+		assert_eq!(offered.len(), 4);
 		let timeline = offered[0]
 			.properties
 			.iter()
@@ -1362,9 +1436,9 @@ mod tests {
 			.unwrap();
 		assert!(timeline.flags.contains(PropertyFlags::MANDATORY));
 		assert_eq!(timeline.value, Value::Int(1 << sync::META_TIMELINE));
-		assert_eq!(offered[1], plain[0]);
-		assert!(offered[1].properties.iter().all(|p| p.key != sync::BUFFERS_META_TYPE));
-		for (object, count) in offered.iter().zip([3, 1]) {
+		assert_eq!(offered[2..], plain);
+		assert!(offered[2].properties.iter().all(|p| p.key != sync::BUFFERS_META_TYPE));
+		for (object, count) in offered.iter().zip([3, 3, 1, 1]) {
 			assert!(
 				object
 					.properties
@@ -1372,6 +1446,199 @@ mod tests {
 					.any(|p| p.key == spa_sys::SPA_PARAM_BUFFERS_blocks && p.value == Value::Int(count))
 			);
 		}
+	}
+
+	/// The time in PipeWire's presentation clock.
+	fn monotonic() -> i64 {
+		let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+		// SAFETY: valid out pointer.
+		unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+		ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+	}
+
+	/// Pictures of a producer whose drawing ends when the test says so.
+	struct Producer {
+		ledger: Ledger,
+		readiness: Rc<Readiness>,
+		next: usize,
+	}
+
+	impl Producer {
+		fn new() -> Self {
+			Self {
+				ledger: Ledger::default(),
+				readiness: Readiness::new().unwrap(),
+				next: 1,
+			}
+		}
+
+		/// The newest picture and what ends its drawing.
+		fn picture(&mut self) -> (Pending, std::io::PipeWriter) {
+			let (fence, drawn) = std::io::pipe().unwrap();
+			let mut builder = Dmabuf::builder((64, 64), Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+			assert!(builder.add_plane(OwnedFd::from(tempfile::tempfile().unwrap()), 0, 256));
+			let id = self.ledger.announce(self.next).unwrap();
+			self.next += 1;
+			let completion = self.readiness.watch(fence.into()).unwrap();
+			let dmabuf = builder.build().unwrap();
+			(Pending::new(id, Some(monotonic()), dmabuf, completion, false), drawn)
+		}
+	}
+
+	fn draw(mut drawn: std::io::PipeWriter) -> std::io::PipeWriter {
+		std::io::Write::write_all(&mut drawn, &[1]).unwrap();
+		drawn
+	}
+
+	/// The GPU needs longer for each picture than the desktop until the next one. The picture the
+	/// pipeline waits for is kept until it is drawn, and the newest one waits behind it.
+	#[test]
+	fn a_wanted_picture_is_not_replaced_before_it_is_drawn() {
+		let (sender, receiver) = crate::session::capture::admission::capture_channel();
+		let mut producer = Producer::new();
+		let (mut pending, mut next) = (None, None);
+
+		// Nobody waits: only the newest is kept.
+		let (first, _first) = producer.picture();
+		let (second, second_drawn) = producer.picture();
+		let (first_id, second_id) = (first.id, second.id);
+		assert!(take_newest(&mut pending, &mut next, first).iter().all(Option::is_none));
+		let [replaced, None] = take_newest(&mut pending, &mut next, second) else {
+			panic!("one picture was replaced");
+		};
+		assert_eq!(replaced.unwrap().id, first_id);
+
+		receiver.request_for_test();
+		pending.as_mut().unwrap().credit = sender.try_acquire();
+		let mut waiting: Option<BufferId> = None;
+		// Pictures that are never drawn.
+		let mut drawing = Vec::new();
+		for _ in 0..3 {
+			let (newer, drawn) = producer.picture();
+			drawing.push(drawn);
+			let id = newer.id;
+			let [replaced, None] = take_newest(&mut pending, &mut next, newer) else {
+				panic!("at most one picture was replaced");
+			};
+			assert_eq!(replaced.map(|picture| picture.id), waiting.replace(id));
+			assert!(skip_to_next(&mut pending, &mut next).unwrap().is_none());
+			assert_eq!(pending.as_ref().unwrap().id, second_id);
+		}
+		let _second = draw(second_drawn);
+		assert!(pending.as_ref().unwrap().drawn().unwrap());
+		assert!(skip_to_next(&mut pending, &mut next).unwrap().is_none());
+	}
+
+	/// The time that a picture waits until it is drawn belongs to its age once, not twice.
+	#[test]
+	fn a_picture_that_waits_keeps_its_time() {
+		let mut producer = Producer::new();
+		let before = Instant::now();
+		let (picture, _drawn) = producer.picture();
+		std::thread::sleep(Duration::from_millis(20));
+		assert!(picture.source_time <= picture.arrived);
+		assert!(
+			picture.source_time + Duration::from_millis(1) > before,
+			"{:?}",
+			before - picture.source_time
+		);
+	}
+
+	/// Before the takeover nobody asks for pictures, but one must be seen complete.
+	#[test]
+	fn a_picture_that_validates_the_desktop_stays_until_it_is_drawn() {
+		let mut producer = Producer::new();
+		let (mut first, first_drawn) = producer.picture();
+		first.validates = true;
+		let first_id = first.id;
+		let (mut pending, mut next) = (Some(first), None);
+		let (second, _second) = producer.picture();
+		assert!(take_newest(&mut pending, &mut next, second).iter().all(Option::is_none));
+		assert!(skip_to_next(&mut pending, &mut next).unwrap().is_none());
+		assert_eq!(pending.as_ref().unwrap().id, first_id);
+		let _first = draw(first_drawn);
+		let first = pending.as_mut().unwrap();
+		assert!(first.drawn().unwrap());
+		// As the capture does once it saw that.
+		first.completion = None;
+		let (third, _third) = producer.picture();
+		assert!(take_newest(&mut pending, &mut next, third).iter().all(Option::is_some));
+	}
+
+	#[test]
+	fn a_drawn_picture_or_a_late_one_lets_the_newer_take_its_demand() {
+		let (sender, receiver) = crate::session::capture::admission::capture_channel();
+		let mut producer = Producer::new();
+		for late in [false, true] {
+			receiver.reset();
+			receiver.request_for_test();
+			let (mut older, _older) = producer.picture();
+			let (newer, newer_drawn) = producer.picture();
+			let (older_id, newer_id) = (older.id, newer.id);
+			older.credit = sender.try_acquire();
+			assert!(older.wanted());
+			let (mut pending, mut next) = (Some(older), None);
+			assert!(take_newest(&mut pending, &mut next, newer).iter().all(Option::is_none));
+			assert!(skip_to_next(&mut pending, &mut next).unwrap().is_none());
+			let _newer = if late {
+				pending.as_mut().unwrap().arrived -= PRODUCER_FENCE_TIMEOUT;
+				newer_drawn
+			} else {
+				draw(newer_drawn)
+			};
+			let skipped = skip_to_next(&mut pending, &mut next).unwrap();
+			assert_eq!(skipped.map(|picture| picture.id), Some(older_id));
+			let pending = pending.unwrap();
+			assert_eq!(pending.id, newer_id);
+			assert!(pending.wanted(), "the claimed demand moved on");
+			assert!(next.is_none());
+		}
+	}
+
+	/// A reconnect ends the demand that a picture was kept for. The newest is what the next
+	/// client gets.
+	#[test]
+	fn obsolete_demand_keeps_no_picture() {
+		let (sender, receiver) = crate::session::capture::admission::capture_channel();
+		let mut producer = Producer::new();
+		receiver.request_for_test();
+		let ((mut first, _a), (second, _b), (third, _c)) = (producer.picture(), producer.picture(), producer.picture());
+		let ids = [first.id, second.id];
+		let third_id = third.id;
+		first.credit = sender.try_acquire();
+		let (mut pending, mut next) = (Some(first), Some(second));
+		receiver.reset();
+		let replaced = take_newest(&mut pending, &mut next, third).map(|picture| picture.unwrap().id);
+		assert_eq!(replaced, ids);
+		assert_eq!(pending.unwrap().id, third_id);
+		assert!(next.is_none());
+	}
+
+	/// Four buffers come first, and a producer that has only three is still accepted.
+	#[test]
+	fn more_than_three_buffers_are_preferred_and_not_required() {
+		let minimums = |explicit| {
+			buffer_params(explicit)
+				.iter()
+				.filter_map(|bytes| {
+					let (_, Value::Object(object)) =
+						pw::spa::pod::deserialize::PodDeserializer::deserialize_any_from(bytes).unwrap()
+					else {
+						return None;
+					};
+					object.properties.into_iter().find_map(|property| match property.value {
+						Value::Choice(ChoiceValue::Int(Choice(_, ChoiceEnum::Range { min, .. })))
+							if property.key == spa_sys::SPA_PARAM_BUFFERS_buffers =>
+						{
+							Some(min)
+						},
+						_ => None,
+					})
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(minimums(false), [4, 3]);
+		assert_eq!(minimums(true), [4, 3, 4, 3]);
 	}
 
 	#[test]
@@ -1473,9 +1740,7 @@ mod tests {
 		let now = Instant::now();
 		assert_eq!(source_time(None, now), now);
 		assert_eq!(source_time(Some(i64::MAX), now), now);
-		let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-		unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-		let pts = ts.tv_sec * 1_000_000_000 + ts.tv_nsec - 5_000_000;
+		let pts = monotonic() - 5_000_000;
 		let time = source_time(Some(pts), now);
 		assert!(time <= now && now.duration_since(time) >= Duration::from_millis(5));
 	}
