@@ -1,7 +1,7 @@
 //! Copies a console: a new one with the same settings, home folder and layers.
 //!
-//! The copy is made out of sight, in folders that have the name of something to delete from the
-//! start ([`REMOVED`]), so that whatever interrupts it leaves nothing that anybody sees, and
+//! The copy is made out of sight, in folders whose name says from the start that they are to be
+//! deleted ([`UNFINISHED`]), so that whatever interrupts it leaves nothing that anybody sees, and
 //! the next start of Pyroshine deletes the rest. Only when it is complete does it become a
 //! console, in steps that the next start goes on with or takes back ([`Consoles::settle_copies`]).
 //!
@@ -33,12 +33,15 @@ use rustix::fs::{IFlags, SeekFrom};
 use rustix::io::Errno;
 use tokio::sync::watch;
 
-use super::files::{self, Fate, Fates, REMOVED, Removed};
+use super::files::{self, Fate, Fates, Removed};
 use super::layer::named;
 use super::sync::{ConsoleFolders, WORK, WORK_IN_HOME};
 use super::{ConsoleError, ConsoleSettings, Consoles, LAYERS, SYNC_RECORD, now, validate_id};
 use crate::untrusted::{DEEPEST, Folder, Found, LONGEST_ATTRIBUTE, finish_file_like};
 
+/// Beside the home folders and in `[consoles] layers_dir`: a copy that is made, or taken back. No other
+/// code may take it for what is left of a console, so it has a prefix of its own.
+const UNFINISHED: &str = ".pyroshine-copying-";
 /// Beside the home folders: the complete home of a new console that is not in the list yet, by its id.
 const COPIED_HOME: &str = ".pyroshine-copied-";
 /// How much of a file is copied at a time.
@@ -263,9 +266,19 @@ impl Consoles {
 		]
 	}
 
+	/// What earlier runs left of copies. For the start, when no copy runs.
+	///
+	/// Only what is directly in the two folders counts. No console sees them, but for a `layers_dir`
+	/// outside of the home. What a program calls like that there is its own, and a link goes itself.
+	pub(super) fn unfinished_copies(&self) -> Vec<Removed> {
+		let mut left = self.settle_copies();
+		left.extend([&self.homes, &self.files].map(|folder| Removed::called(UNFINISHED, folder)));
+		left
+	}
+
 	/// Make of each copy that was complete, but no console yet when Pyroshine was interrupted, a
 	/// console, or take it back.
-	pub(super) fn settle_copies(&self) -> Vec<Removed> {
+	fn settle_copies(&self) -> Vec<Removed> {
 		let entries = std::fs::read_dir(&self.homes).into_iter().flatten().flatten();
 		let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
 		let ids = names.filter_map(|name| Some(name.strip_prefix(COPIED_HOME)?.to_string()));
@@ -292,13 +305,13 @@ impl Consoles {
 
 	/// The new console `id` cannot become one.
 	fn take_back(&self, id: &str, removed: &mut Removed) {
-		let home = removed.set_aside(&self.copied_home(id)).map(drop);
+		let home = removed.set_aside_as(UNFINISHED, &self.copied_home(id)).map(drop);
 		if super::exists(&self.home(id)) {
 			// Somebody else made it.
 			return;
 		}
 		// All of it is the copy's. Whatever is in its place is renamed itself, and not what it leads to.
-		let layers = removed.set_aside(&self.files.join(id)).map(drop);
+		let layers = removed.set_aside_as(UNFINISHED, &self.files.join(id)).map(drop);
 		let record = self.state.remove_console(id).map(drop).map_err(ConsoleError::from);
 		for error in [home, layers, record].into_iter().filter_map(Result::err) {
 			tracing::error!(console = id, "Cannot take back the copy of a console: {error}");
@@ -616,7 +629,7 @@ impl Copy {
 		removed: &mut Removed,
 		copy: impl FnOnce(&mut Copier, &Folder, &Folder) -> Result<Folder, Interrupted>,
 	) -> Result<(Complete, u64), NotCopied> {
-		let name = format!("{REMOVED}copy-{}", uuid::Uuid::new_v4().simple());
+		let name = format!("{UNFINISHED}{}", uuid::Uuid::new_v4().simple());
 		let path = parent.join(&name);
 		let run = || {
 			std::fs::create_dir_all(parent)?;

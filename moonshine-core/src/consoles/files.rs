@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use super::ConsoleError;
 use crate::untrusted::Folder;
 
-pub(super) const REMOVED: &str = ".pyroshine-removed-";
+const REMOVED: &str = ".pyroshine-removed-";
 /// A folder from which something is still to be kept. Only the operator deletes one that a crash
 /// or an error leaves.
 const EMPTIED: &str = ".pyroshine-emptied-";
@@ -41,7 +41,12 @@ pub(crate) struct Removed {
 impl Removed {
 	/// Rename `path`, if it is there, to a name in its own folder that is no console's.
 	pub(super) fn set_aside(&mut self, path: &Path) -> Result<bool, ConsoleError> {
-		let target = rename_to(path, REMOVED).map_err(|source| ConsoleError::Files {
+		self.set_aside_as(REMOVED, path)
+	}
+
+	/// The same, with a name that starts with `prefix`.
+	pub(super) fn set_aside_as(&mut self, prefix: &str, path: &Path) -> Result<bool, ConsoleError> {
+		let target = rename_to(path, prefix).map_err(|source| ConsoleError::Files {
 			action: "move",
 			path: path.to_path_buf(),
 			source,
@@ -78,11 +83,13 @@ impl Removed {
 		self.paths.push(path);
 	}
 
-	/// The same, but `folder` stays when it is empty.
-	pub(super) fn left_directly_in(folder: &Path) -> Self {
+	/// What is in `folder` with a name that starts with `prefix`.
+	pub(super) fn called(prefix: &str, folder: &Path) -> Self {
+		let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+		let is_one = |entry: &std::fs::DirEntry| entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes());
 		Self {
+			paths: entries.filter(is_one).map(|entry| entry.path()).collect(),
 			holders: Vec::new(),
-			..Self::left_in(folder)
 		}
 	}
 

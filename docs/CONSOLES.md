@@ -449,9 +449,9 @@ while it is registered (`Turns::copy`), and then:
 | A reset or delete of the original | Refused with `conflict` until the copy is over or stopped |
 | Another copy | Refused with `conflict`: one at a time |
 
-A copy is in no list before it is complete. It is made in `.pyroshine-removed-copy-…` beside the home
-folders and in `<layers_dir>`, which is a name of something to delete: whatever interrupts it, the next
-start deletes it. The complete one becomes a console in four steps:
+A copy is in no list before it is complete. It is made in `.pyroshine-copying-…` beside the home
+folders and in `<layers_dir>`: whatever interrupts it, the next start deletes what has such a name directly in these
+two folders. No other code may do that, or take it for the leftovers of a console. The complete one becomes a console in four steps:
 
 1. Its home folder is renamed to `.pyroshine-copied-<id>`.
 2. Its other files are renamed to `<layers_dir>/<id>/`.

@@ -398,7 +398,7 @@ impl Consoles {
 
 	/// The files that an earlier run could not finish deleting.
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
-		let interrupted = self.settle_copies();
+		let copies = self.unfinished_copies();
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
 		std::iter::once(self.homes.clone())
 			// Not what a link leads to, and not what goes as a whole.
@@ -409,8 +409,7 @@ impl Consoles {
 					.map(|entry| entry.path()),
 			)
 			.map(|folder| Removed::left_in(&folder))
-			.chain([Removed::left_directly_in(&self.files)])
-			.chain(interrupted)
+			.chain(copies)
 			.filter(|left| !left.is_empty())
 			.collect()
 	}

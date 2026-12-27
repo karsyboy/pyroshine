@@ -455,8 +455,8 @@ fn a_crash_leaves_a_whole_console_or_none() {
 		for crash in [false, true] {
 			let pc = Pc::with_files();
 			let (home, files) = (
-				pc.root.join("data/profiles/.pyroshine-removed-new"),
-				pc.consoles.files.join(".pyroshine-removed-new"),
+				pc.root.join("data/profiles/.pyroshine-copying-new"),
+				pc.consoles.files.join(".pyroshine-copying-new"),
 			);
 			write(&home.join("new/save"), "gold: 7");
 			write(&files.join("new/layers/changes.toml"), "");
@@ -615,6 +615,53 @@ fn the_space_of_a_copy_is_known_before() {
 
 fn no_space(result: &Result<Copied, NotCopied>) -> bool {
 	matches!(result, Err(NotCopied::Failed(ConsoleError::NoSpace { .. })))
+}
+
+/// The names of a copy in the making are only its own, and only in the two folders where it is made.
+#[test]
+fn the_start_deletes_what_is_left_of_copies_and_nothing_else() {
+	let pc = Pc::with_files();
+	let outside = pc.root.join("outside");
+	write(&outside.join("file"), "the host's");
+	let (homes, files) = (pc.root.join("data/profiles"), pc.root.join("data/consoles"));
+	for folder in [&homes, &files] {
+		write(&folder.join(format!("{UNFINISHED}1/new/file")), "x");
+		symlink(&outside, folder.join(format!("{UNFINISHED}2"))).unwrap();
+	}
+	// What a program makes in its console.
+	let own = [homes.join("alex"), files.join("alex"), files.join("alex/layers")];
+	for folder in &own {
+		write(&folder.join(format!("{UNFINISHED}3/file")), "x");
+		symlink(&outside, folder.join(format!("{UNFINISHED}4"))).unwrap();
+	}
+	pc.consoles.leftovers().into_iter().for_each(Removed::delete);
+	assert_eq!(pc.others(), Vec::<String>::new());
+	assert!(outside.join("file").exists());
+	for folder in own {
+		assert!(folder.join(format!("{UNFINISHED}3/file")).exists());
+		assert!(folder.join(format!("{UNFINISHED}4")).is_symlink());
+	}
+}
+
+/// Whatever the console is called, what deletes its leftovers does not take a copy for one.
+#[test]
+fn a_copy_in_the_making_is_no_leftover_of_a_console() {
+	let pc = Pc::with_files();
+	let copy = pc.consoles.begin_copy("alex", called("Copy")).unwrap();
+	let most = Cell::new(0);
+	let (result, removed) = copy.run(&|| {
+		let names = pc.others();
+		assert!(
+			names.iter().all(|name| name.starts_with(".pyroshine-copying-")),
+			"{names:?}"
+		);
+		most.set(most.get().max(names.len()));
+		false
+	});
+	assert_eq!(result.unwrap().id, "copy");
+	assert_eq!(most.get(), 2);
+	removed.delete();
+	assert_eq!(pc.others(), ["copy", "copy"]);
 }
 
 /// A copy never fills the disk, whatever was thought before.
