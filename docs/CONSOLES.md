@@ -335,6 +335,9 @@ the new files.
 - A person can only start games that their own Steam account owns or gets through Steam Families.
 - File systems that are mounted inside `common` do not show through the layer, and a link out of
   the library leads nowhere in the short view, unless `extra_folders` has its target.
+- With the whole view, a console sees the changes of all consoles if `layers_dir` is outside of the host's home folder.
+  In the short view they are covered (`LaunchFolders::hide`), with Pyroshine's data folder, wherever an extra folder
+  has them: who may write there could leave a program for another person.
 - Steam cannot rename a shared game's folder with one system call.
 
 ## Files that a console wrote
@@ -405,6 +408,12 @@ client switches, without overwriting another change.
   `.pyroshine-emptied-…`. If something cannot be moved, the others are, and the error names that folder. While a
   game to keep is in it, only a reset with the games, or deleting the console, takes it away; without one, also the next
   reset that works and the next start of the server. A reset with the games never needs such a folder.
+- A reset that left something behind says so in its answer: an error that begins with "This is done, but", with the
+  files and what removes them, and the event `console_files_left`. The start of the server sends that event, too.
+- The start does not wait for the look at such leftovers. It runs in the background with the turn, because how
+  many files there are is up to the consoles.
+- Names of the form `.pyroshine-removed-<id>-<32 digits>` are only for this. What has one beside the homes is deleted.
+- What an administrator mounted into a folder of a console is neither changed nor deleted. It stays in the old folder.
 - What a reset without the games keeps, it keeps as it is: games, Proton versions and runtimes that the console
   installed or updated itself, with everything in their folders. A program in the console decides that, because it can
   change the manifests: it can also make a shared game, or a shared Proton, one that the console updated, with files of its own.
@@ -413,8 +422,12 @@ client switches, without overwriting another change.
   takes them back on its way to the games, and a new home folder always has the mode 0700.
 - On btrfs a program can make a read-only subvolume in its home. A reset or delete makes it writable and deletes
   it. If nobody may read it either, that takes an administrator (`btrfs subvolume delete`): it leaves the console, or
-  gets the name `.pyroshine-removed-…` if it is in the place of a shared game, and stays on the disk with a line in the log.
-- A reset without the games keeps at most 20,000 manifests of each library.
+  gets the name `.pyroshine-removed-…` if it is in the place of a shared game, and stays on the disk with a line in the
+  log. In the second case the answer of the reset names it.
+- Nothing moves out of a btrfs subvolume. If a console's `common` is one, a shared game's folder in it is deleted there.
+  If its `steamapps` is one, a reset without the games cannot take them along and fails; the next one works without them.
+- A reset without the games keeps at most 20,000 manifests of each library. Only names as Steam writes them count, so
+  that an app has one, and of the manifests of one library at most 256 MiB are read.
 - Nobody waits for a sync while holding the gate: a reset or delete first takes the turn to change
   consoles' files, and gives up if the gate is not free soon after.
 

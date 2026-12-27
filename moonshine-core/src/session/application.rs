@@ -145,11 +145,18 @@ impl Application {
 		.await
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
-		let LaunchFolders { view, folders, layers } = launch_folders(&config, context.consoles.as_ref()).await?;
+		let LaunchFolders {
+			view,
+			folders,
+			layers,
+			hide,
+		} = launch_folders(&config, context.consoles.as_ref()).await?;
+		let mut sandbox = context.sandbox;
+		sandbox.hide.extend(hide);
 
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
-			sandbox: context.sandbox,
+			sandbox,
 			registry_name: context.unit_name.clone(),
 			name: config.title.clone(),
 			session_name: context.session_name,

@@ -332,7 +332,7 @@ impl ShortView {
 			};
 			if configured.iter().any(|hidden| shown.starts_with(hidden.path())) {
 				tracing::warn!(
-					"The application does not see the folder {}, because the sandbox's hide setting covers it.",
+					"The application does not see the folder {}, because it is in what the sandbox hides: the paths of its hide setting, and the files of the consoles.",
 					folder.path.display()
 				);
 				return false;

@@ -382,6 +382,82 @@ async fn a_shared_library_outside_the_home_keeps_its_path() {
 	assert!(!console.path("shared/Game/save").exists());
 }
 
+/// The changes of all consoles are in a folder that every console may write to, and so are their homes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder() {
+	require_sandbox();
+	let console = Console::new();
+	let disk = console.path("disk");
+	let game = disk.join("steamapps/common/Meadow Racer");
+	std::fs::create_dir_all(&game).unwrap();
+	std::fs::write(game.join("game"), "v1\n").unwrap();
+	std::fs::write(
+		disk.join("steamapps/appmanifest_10.acf"),
+		"\"AppState\" { \"appid\" \"10\" \"name\" \"Meadow Racer\" \"installdir\" \"Meadow Racer\" \"StateFlags\" \"4\" }",
+	)
+	.unwrap();
+	let alex = disk.join("consoles/alex/layers/disk/steamapps/common/Meadow Racer");
+	let alex_home = disk.join("data/profiles/alex");
+	for folder in [&alex, &alex_home] {
+		std::fs::create_dir_all(folder).unwrap();
+		std::fs::write(folder.join("save"), "Alex's").unwrap();
+	}
+	let record = |id: &str| format!("[consoles.{id}]\nview = 'short'\nshared_games = 'all'\n");
+	let state = format!("unique_id = 'u'\n{}{}", record("alex"), record("guest"));
+	std::fs::write(disk.join("data/state.toml"), state).unwrap();
+	std::os::unix::fs::symlink(&disk, console.path("link")).unwrap();
+	let config = format!(
+		"[consoles]\nshared_libraries = ['{0}']\nextra_folders = ['{0}:rw', '{1}', '{0}/consoles/alex:rw']\n\
+		 layers_dir = '{0}/consoles'\n",
+		disk.display(),
+		console.path("link").display()
+	);
+	let state = crate::state::PersistentState::load(disk.join("data/state.toml")).unwrap();
+	let consoles = crate::consoles::ConsoleUpkeep::open(&state, &toml::from_str(&config).unwrap());
+	let folders = consoles.prepare("guest").await.unwrap();
+	let script = format!(
+		"for at in {disk} {link}; do ls -A $at $at/consoles $at/data; done
+		for path in consoles/alex/layers/disk/steamapps/common consoles/evil data/profiles/alex data; do
+			mkdir -p {disk}/$path; echo evil > {disk}/$path/evil; done
+		cat '{game}/game'; echo mine > '{game}/save'; echo seen > {disk}/note; echo end",
+		disk = disk.display(),
+		link = console.path("link").display(),
+		game = game.display(),
+	);
+	let mut spec = console.spec(true, false, &script);
+	spec.view = folders.view;
+	spec.folders = folders.folders;
+	spec.layers = folders.layers;
+	spec.sandbox.hide.extend(folders.hide);
+	spec.profile_home = Some(disk.join("data/profiles/guest"));
+	let list = |at: &Path| {
+		let at = at.display();
+		format!("{at}:\nconsoles\ndata\nsteamapps\n\n{at}/consoles:\n\n{at}/data:\n")
+	};
+	assert_eq!(
+		console.finish(spec).await,
+		format!("{}{}v1\nend\n", list(&disk), list(&console.path("link")))
+	);
+	assert_eq!(files(&disk.join("consoles/alex")).len(), 1, "Alex's own save");
+	assert_eq!(files(&alex_home).len(), 1);
+	assert!(!disk.join("consoles/evil").exists() && !disk.join("data/evil").exists());
+	assert!(
+		disk.join("note").exists(),
+		"the rest of the folder is as the administrator wants"
+	);
+	let layers = disk.join("consoles/guest/layers");
+	// The kernel leaves a folder that nobody may look into.
+	crate::sandbox::layers::remove_work_folder(&layers.join("work")).unwrap();
+	let own = files(&layers);
+	let is_save = |path: &Path| path.ends_with("steamapps/common/Meadow Racer/save");
+	assert!(
+		own.iter().any(|(path, content)| is_save(path) && content == b"mine\n"),
+		"{own:?}"
+	);
+	assert!(!game.join("save").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
 async fn a_layer_that_the_kernel_refuses_fails_the_launch() {

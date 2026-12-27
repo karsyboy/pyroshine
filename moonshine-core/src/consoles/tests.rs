@@ -467,8 +467,8 @@ fn a_later_reset_and_the_next_start_clean_up_after_an_earlier_one() {
 	}
 	assert_eq!(
 		exist(&paths),
-		[false, false, false, false, false, true],
-		"a game of Alex"
+		[false, false, false, true, false, true],
+		"games of Alex, and of a console that only a home folder told of"
 	);
 	std::fs::remove_file(paths[5].join(GAME)).unwrap();
 	std::fs::remove_dir(paths[5].join(GAME).parent().unwrap()).unwrap();
@@ -476,7 +476,42 @@ fn a_later_reset_and_the_next_start_clean_up_after_an_earlier_one() {
 	for removed in fixture.consoles.leftovers() {
 		removed.delete();
 	}
-	assert_eq!(exist(&paths), [false; 6]);
+	assert_eq!(exist(&paths), [false, false, false, true, false, false]);
+}
+
+/// Folders for layers that other programs see can have any names in them.
+#[test]
+fn a_look_at_leftovers_follows_no_link_beside_them() {
+	use std::os::unix::fs::PermissionsExt;
+	let host = tempfile::tempdir().unwrap();
+	let config = format!("[consoles]\nlayers_dir = '{}/consoles'\n", host.path().display());
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\n", &config);
+	let victim = host.path().join("victim");
+	std::fs::create_dir_all(victim.join(".local/share/Steam/steamapps/common")).unwrap();
+	let locked = std::fs::Permissions::from_mode(0o500);
+	std::fs::set_permissions(&victim, locked.clone()).unwrap();
+	let own = host.path().join("consoles/alex");
+	std::fs::create_dir_all(own.join("layers")).unwrap();
+	for name in ["none", "home", "layers/none"] {
+		std::os::unix::fs::symlink(&victim, own.join(name)).unwrap();
+	}
+	let id = "0123456789abcdef0123456789abcdef";
+	fixture.folder(&format!(
+		"profiles/.pyroshine-emptied-alex-{id}/.local/share/Steam/steamapps/common/Own"
+	));
+	std::fs::create_dir_all(own.join(format!(".pyroshine-emptied-layers-{id}/games/steamapps/common/Own"))).unwrap();
+	let left: usize = fixture
+		.consoles
+		.leftovers()
+		.iter_mut()
+		.map(|left| left.take_left().len())
+		.sum();
+	assert_eq!(left, 2);
+	let mut removed = fixture.consoles.reset("alex", false).unwrap();
+	assert_eq!(removed.take_left().len(), 2);
+	removed.delete();
+	assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o500);
+	std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -535,6 +570,38 @@ fn read_only_subvolumes_go_and_stay_like_folders() {
 		assert_eq!(left.count(), 1, "nothing is left beside the home");
 	}
 
+	// Nothing moves out of a subvolume. What should go is deleted in it, and what stays in there does.
+	let common = with_shared_game(&fixture);
+	std::fs::remove_dir_all(&common).unwrap();
+	btrfs(&["subvolume", "create"], &common);
+	let record = fixture.consoles.sync_record("alex");
+	let games = std::fs::read_to_string(&record).unwrap() + "'Shared/Inner' = { app = 2, shared = false }\n";
+	std::fs::write(record, games).unwrap();
+	for file in ["Own/game", "Shared/save", "Shared/Inner/game"] {
+		std::fs::create_dir_all(common.join(file).parent().unwrap()).unwrap();
+		std::fs::write(common.join(file), "x").unwrap();
+	}
+	let mut removed = fixture.consoles.reset("alex", false).unwrap();
+	assert_eq!(removed.take_left(), Vec::<String>::new());
+	let left = walkdir::WalkDir::new(&common)
+		.min_depth(1)
+		.sort_by_file_name()
+		.into_iter();
+	let left: Vec<_> = left
+		.map(|entry| {
+			entry
+				.unwrap()
+				.path()
+				.strip_prefix(&common)
+				.unwrap()
+				.display()
+				.to_string()
+		})
+		.collect();
+	assert_eq!(left, ["Own", "Own/game", "Shared", "Shared/Inner", "Shared/Inner/game"]);
+	removed.delete();
+	fixture.consoles.reset("alex", true).unwrap().delete();
+
 	// One that its owner cannot even open: it cannot be deleted, but is nobody's game.
 	let common = with_shared_game(&fixture);
 	let shared = common.join("Shared");
@@ -548,9 +615,16 @@ fn read_only_subvolumes_go_and_stay_like_folders() {
 	};
 	set_flags(2);
 	for _ in 0..2 {
-		fixture.consoles.reset("alex", false).unwrap().delete();
+		let mut removed = fixture.consoles.reset("alex", false).unwrap();
+		let left = removed.take_left();
+		assert!(
+			matches!(&left[..], [left] if left.contains("An administrator")),
+			"{left:?}"
+		);
+		removed.delete();
 		assert!(!shared.exists() && common.join("Own/game").exists());
 		assert_eq!(std::fs::read_dir(fixture.folder("profiles")).unwrap().count(), 1);
+		assert_eq!(std::fs::read_dir(&common).unwrap().count(), 2, "it, and the game");
 	}
 	set_flags(0);
 	open.set_permissions(std::fs::Permissions::from_mode(0o700)).unwrap();

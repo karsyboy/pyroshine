@@ -109,10 +109,24 @@ impl From<ConsoleError> for ManagementError {
 	}
 }
 
-/// Delete the files that earlier runs could not finish deleting.
-pub(super) fn delete_leftovers(consoles: &Consoles) {
-	for removed in consoles.leftovers() {
+/// Delete the files that earlier runs could not finish deleting. The start of the server does not wait
+/// for that: how many files there are is up to the consoles.
+pub(super) async fn delete_leftovers(management: &Management) {
+	let registry = management.consoles.registry.clone();
+	let turn = registry.turn().await;
+	let leftovers = tokio::task::spawn_blocking(move || {
+		let _turn = turn;
+		registry.leftovers()
+	});
+	for mut removed in leftovers.await.unwrap_or_default() {
+		for left in removed.take_left() {
+			management.tell_left(left);
+		}
 		removed.delete_in_background();
+	}
+	// What did not get its turn meanwhile tries again.
+	if let Some(consoles) = management.sessions.consoles() {
+		consoles.consoles_changed();
 	}
 }
 
@@ -306,7 +320,7 @@ impl Management {
 	}
 
 	/// Run `work`, and delete what it moved out of the way. Both finish also if nobody waits for
-	/// the answer any more.
+	/// the answer any more. An error that begins with "This is done" names files that are left.
 	async fn remove_files(
 		&self,
 		id: &str,
@@ -314,11 +328,12 @@ impl Management {
 		work: impl FnOnce(&str) -> Result<crate::consoles::Removed, ConsoleError> + Send + 'static,
 	) -> Result<(), ManagementError> {
 		let console = id.to_string();
-		tokio::task::spawn_blocking(move || {
-			let removed = work(&console)?;
+		let left = tokio::task::spawn_blocking(move || {
+			let mut removed = work(&console)?;
 			drop(at_rest);
+			let left = removed.take_left();
 			removed.delete_in_background();
-			Ok::<_, ConsoleError>(())
+			Ok::<_, ConsoleError>(left)
 		})
 		.await
 		.map_err(|error| ManagementError::Failed(format!("The operation was interrupted: {error}.")))??;
@@ -328,7 +343,28 @@ impl Management {
 		if let Some(consoles) = self.sessions.consoles() {
 			consoles.consoles_changed();
 		}
-		Ok(())
+		for left in &left {
+			self.tell_left(left.clone());
+		}
+		match left.is_empty() {
+			true => Ok(()),
+			false => Err(ManagementError::Failed(format!(
+				"This is done, but: {}",
+				left.join(" ")
+			))),
+		}
+	}
+
+	/// Tell about files of a console that should be gone.
+	fn tell_left(&self, message: String) {
+		tracing::warn!("{message}");
+		self.publish_event(ServerEvent {
+			level: "warning".into(),
+			code: "console_files_left".into(),
+			message,
+			at_ms: unix_millis(SystemTime::now()),
+			hint: None,
+		});
 	}
 
 	/// The games that consoles can share: the ones installed in the shared Steam libraries.
@@ -403,10 +439,13 @@ pub(super) async fn follow_emptied(management: &Management) {
 					"console_emptied",
 					format!("The console \"{name}\" was emptied after its use."),
 				),
-				Some(error) => (
+				Some(failure) => (
 					"error",
 					"console_not_emptied",
-					format!("The console \"{name}\" could not be emptied after its use: {error}"),
+					format!(
+						"The console \"{name}\" could not be emptied after its use: {}",
+						failure.reason
+					),
 				),
 			};
 			management.publish_event(ServerEvent {
@@ -414,7 +453,7 @@ pub(super) async fn follow_emptied(management: &Management) {
 				code: code.into(),
 				message,
 				at_ms: unix_millis(SystemTime::now()),
-				hint: failure.map(|_| consoles::NOT_EMPTIED_HINT.into()),
+				hint: failure.map(|failure| failure.hint),
 			});
 		}
 		management.publish_consoles();

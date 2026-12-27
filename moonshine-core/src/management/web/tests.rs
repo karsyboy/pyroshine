@@ -750,6 +750,59 @@ async fn a_console_that_empties_itself_is_set_shown_and_told() {
 	assert!(events[0]["message"].as_str().unwrap().contains("\"Visitors\""));
 }
 
+/// What an interrupted reset left is looked at in the background, when nobody else changes files of
+/// consoles, and whoever resets the console again hears of it.
+#[tokio::test]
+async fn files_that_a_reset_left_are_told() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let homes = server._directory.path().join("profiles");
+	let id = "0123456789abcdef0123456789abcdef";
+	let (emptied, gone) = (
+		homes.join(format!(".pyroshine-emptied-alex-{id}")),
+		homes.join(format!(".pyroshine-removed-sam-{id}")),
+	);
+	std::fs::create_dir_all(emptied.join(".local/share/Steam/steamapps/common/Own")).unwrap();
+	std::fs::create_dir_all(&gone).unwrap();
+
+	let turn = server.management.turn_of_consoles().await;
+	let look = tokio::spawn({
+		let management = server.management.clone();
+		async move { crate::management::consoles::delete_leftovers(&management).await }
+	});
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(!look.is_finished() && gone.exists(), "it waits for its turn");
+	drop(turn);
+	look.await.unwrap();
+	let told = async |browser: &mut Browser| {
+		let events = browser.get("/api/v1/events/recent").await.json();
+		let events = events.as_array().unwrap().iter();
+		let path = emptied.to_str().unwrap();
+		events
+			.filter(|event| event["code"] == "console_files_left" && event["level"] == "warning")
+			.filter(|event| event["message"].as_str().unwrap().contains(path))
+			.count()
+	};
+	assert_eq!(told(&mut browser).await, 1);
+
+	let reset = json!({ "id": "alex" });
+	let answer = browser.post("/api/v1/consoles/reset", reset).await;
+	assert_eq!(answer.status, 500, "{}", answer.body);
+	assert!(answer.body.contains("This is done, but") && answer.body.contains("together with the games"));
+	assert_eq!(told(&mut browser).await, 2);
+	let with_games = json!({ "id": "alex", "remove_games": true });
+	assert_eq!(browser.post("/api/v1/consoles/reset", with_games).await.status, 204);
+	tokio::time::timeout(Duration::from_secs(5), async {
+		while emptied.exists() || gone.exists() {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.unwrap();
+}
+
 #[tokio::test]
 async fn a_running_sessions_console_is_left_alone() {
 	let server = start().await;

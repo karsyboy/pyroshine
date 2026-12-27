@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use steamlocate::SteamDir;
 
 use super::ConsolesConfig;
-use super::steam_files::{LONGEST_MANIFEST, MOST_APPS, Manifest, app_of};
+use super::steam_files::{LONGEST_MANIFEST, MOST_APPS, MOST_MANIFEST_BYTES, Manifest, app_of};
 use crate::app_scanner::steam::is_tool;
 use crate::untrusted::{Folder, is_inside, read_file};
 
@@ -232,6 +232,7 @@ fn apps_in(
 ) -> Option<Apps> {
 	let mut apps = Apps::new();
 	let mut unreadable = Vec::new();
+	let mut bytes = 0;
 	for name in steamapps.names().ok()? {
 		let name = name.ok()?;
 		let id = name.to_str().and_then(app_of);
@@ -242,7 +243,14 @@ fn apps_in(
 			tracing::warn!("Ignoring the rest of a Steam library with more than {MOST_APPS} apps");
 			break;
 		}
-		let manifest = match read(&name) {
+		if bytes > MOST_MANIFEST_BYTES {
+			// As one that cannot be read: the app is there.
+			apps.insert(id, None);
+			continue;
+		}
+		let content = read(&name);
+		bytes += content.as_ref().map_or(0, |content| content.len() as u64);
+		let manifest = match content {
 			Ok(content) => String::from_utf8(content).ok().and_then(|text| Manifest::read(&text)),
 			Err(error) => {
 				unreadable.push((id, error));

@@ -98,6 +98,8 @@ pub(crate) struct LaunchFolders {
 	pub view: View,
 	pub folders: Vec<OwnFolder>,
 	pub layers: Vec<LayerMount>,
+	/// What it does not see, wherever another folder would show it.
+	pub hide: Vec<PathBuf>,
 }
 
 /// The session that runs in a console with shared games.
@@ -109,18 +111,45 @@ struct Running {
 	replaced: Vec<String>,
 }
 
-/// What helps when a console cannot be emptied. Deleting it also takes links in the place of its
-/// folders away.
-pub(crate) const NOT_EMPTIED_HINT: &str = "Start it again. If it still cannot be emptied, delete the console on the \
-                                           Consoles page and create a new one.";
+/// Why a console could not be emptied, and what helps, in sentences for the operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotEmptied {
+	pub reason: String,
+	pub hint: String,
+}
+
+impl From<ConsoleError> for NotEmptied {
+	fn from(error: ConsoleError) -> Self {
+		let hint = match &error {
+			// The error asks for that already, and deleting the console refuses a link, too.
+			ConsoleError::Linked(_) => "Without the link, the console gets a new folder with its next start.",
+			_ => {
+				"Start it again. If it still cannot be emptied, delete the console on the Consoles page and create a \
+				 new one."
+			},
+		};
+		Self {
+			reason: error.to_string(),
+			hint: hint.into(),
+		}
+	}
+}
+
+impl From<tokio::task::JoinError> for NotEmptied {
+	fn from(error: tokio::task::JoinError) -> Self {
+		Self {
+			reason: format!("The work was interrupted: {error}."),
+			hint: "Start it again.".into(),
+		}
+	}
+}
 
 /// A console that was emptied after its use, or was not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Emptied {
 	pub console: String,
 	pub name: String,
-	/// Why it could not be emptied, as a sentence.
-	pub failure: Option<String>,
+	pub failure: Option<NotEmptied>,
 }
 
 #[derive(Default)]
@@ -230,9 +259,11 @@ impl ConsoleUpkeep {
 				extra: self.extra_folders(),
 			},
 		};
+		let hide = self.hidden_from(&view);
 		if !self.has_games(id, &settings.shared_games) {
 			return Ok(LaunchFolders {
 				view,
+				hide,
 				..Default::default()
 			});
 		}
@@ -283,6 +314,7 @@ impl ConsoleUpkeep {
 			folders: libraries.chain(synced.folders).collect(),
 			view,
 			layers: synced.layers,
+			hide,
 		};
 		self.cover_work_folders(id, &mut folders);
 		Ok(folders)
@@ -295,16 +327,16 @@ impl ConsoleUpkeep {
 		let (upkeep, console) = (self.clone(), id.to_string());
 		let emptied = tokio::task::spawn_blocking(move || {
 			let _turn = turn;
-			upkeep.empty(&console).map_err(|error| error.to_string())
+			upkeep.empty(&console).map_err(NotEmptied::from)
 		});
-		let emptied = emptied.await.unwrap_or_else(|error| Err(error.to_string()));
-		emptied.map_err(|error| {
-			tracing::error!(console = id, "Cannot empty the console after its use: {error}");
+		let emptied = emptied.await.unwrap_or_else(|error| Err(error.into()));
+		emptied.map_err(|NotEmptied { reason, hint }| {
+			tracing::error!(console = id, "Cannot empty the console after its use: {reason}");
 			SessionFailure::new(
 				"console_not_emptied",
-				format!("Pyroshine could not empty the console \"{name}\" after its last use: {error}"),
+				format!("Pyroshine could not empty the console \"{name}\" after its last use: {reason}"),
 			)
-			.with_hint(NOT_EMPTIED_HINT)
+			.with_hint(hint)
 		})
 	}
 
@@ -327,7 +359,7 @@ impl ConsoleUpkeep {
 		Ok(())
 	}
 
-	fn tell(&self, id: &str, failure: Option<String>) {
+	fn tell(&self, id: &str, failure: Option<NotEmptied>) {
 		let name = self.0.consoles.record(id);
 		let news = Emptied {
 			console: id.to_string(),
@@ -358,12 +390,34 @@ impl ConsoleUpkeep {
 		}
 	}
 
-	/// Show an empty folder in the place of each folder that the kernel works in, where the
-	/// application would see it because the consoles' files are outside of the home folder.
+	/// What an application with the short view must not see even if an extra folder has it: the files of
+	/// every console. Who may write there could leave a program for another person, and who may
+	/// read knows what they changed. The state is with the homes.
+	fn hidden_from(&self, view: &View) -> Vec<PathBuf> {
+		let View::Short { extra } = view else {
+			return Vec::new();
+		};
+		let consoles = &self.0.consoles;
+		let folders = [
+			crate::durable::directory(&consoles.homes).to_path_buf(),
+			consoles.files.clone(),
+		];
+		for folder in &folders {
+			// Only what exists can be covered, and another console may make it during the session.
+			if extra.iter().any(|extra| folder.starts_with(&extra.path))
+				&& let Err(error) = std::fs::create_dir_all(folder)
+			{
+				tracing::warn!(path = %folder.display(), %error, "Cannot make the folder of the consoles");
+			}
+		}
+		folders.into()
+	}
+
+	/// Show an empty folder in the place of each folder that the kernel works in, where an application
+	/// with the whole view would see it because the consoles' files are outside of the home folder.
 	fn cover_work_folders(&self, id: &str, folders: &mut LaunchFolders) {
-		let seen = |work: &Path| match &folders.view {
-			View::Whole => !self.0.host_home.as_ref().is_some_and(|home| work.starts_with(home)),
-			View::Short { extra } => extra.iter().any(|folder| work.starts_with(&folder.path)),
+		let seen = |work: &Path| {
+			folders.view == View::Whole && !self.0.host_home.as_ref().is_some_and(|home| work.starts_with(home))
 		};
 		let covers: Vec<_> = folders
 			.layers
@@ -534,13 +588,17 @@ impl ConsoleUpkeep {
 			let (upkeep, console) = (self.clone(), id.clone());
 			let emptied = tokio::task::spawn_blocking(move || {
 				let _held = (turn, unfinished);
-				upkeep.empty(&console).map_err(|error| error.to_string())
+				upkeep.empty(&console).map_err(NotEmptied::from)
 			});
-			if let Err(error) = emptied.await.unwrap_or_else(|error| Err(error.to_string()))
+			if let Err(failure) = emptied.await.unwrap_or_else(|error| Err(error.into()))
 				&& self.emptying().failing.insert(id.clone())
 			{
-				tracing::error!(console = id, "Cannot empty the console after its use: {error}");
-				self.tell(&id, Some(error));
+				tracing::error!(
+					console = id,
+					"Cannot empty the console after its use: {}",
+					failure.reason
+				);
+				self.tell(&id, Some(failure));
 			}
 		}
 	}
@@ -872,6 +930,29 @@ mod tests {
 		);
 	}
 
+	/// The files of all consoles are out of sight in the short view, also for one without shared games.
+	#[tokio::test]
+	async fn no_console_with_the_short_view_sees_the_files_of_another() {
+		let folder = tempfile::tempdir().unwrap();
+		let disk = folder.path().join("disk");
+		std::fs::create_dir(&disk).unwrap();
+		std::fs::write(
+			folder.path().join("state.toml"),
+			"unique_id = 'u'\n[consoles.alex]\nview = 'short'\nshared_games = 'none'\n[consoles.sam]\nview = 'whole'\n",
+		)
+		.unwrap();
+		let state = PersistentState::load(folder.path().join("state.toml")).unwrap();
+		let config = format!(
+			"[consoles]\nextra_folders = ['{0}:rw']\nlayers_dir = '{0}/consoles'\n",
+			disk.display()
+		);
+		let upkeep = ConsoleUpkeep::with(&state, &toml::from_str(&config).unwrap(), None);
+		let hide = upkeep.prepare("alex").await.unwrap().hide;
+		assert_eq!(hide, [folder.path().to_path_buf(), disk.join("consoles")]);
+		assert!(disk.join("consoles").is_dir(), "so that it can be covered");
+		assert_eq!(upkeep.prepare("sam").await.unwrap(), LaunchFolders::default());
+	}
+
 	#[tokio::test]
 	async fn a_console_whose_games_cannot_be_prepared_does_not_start_without_them() {
 		let (upkeep, _folder, root) = pc("[consoles.alex]\nname = 'Alex'\nshared_games = 'all'\n");
@@ -1150,7 +1231,11 @@ mod tests {
 		let news = soon(upkeep.emptied()).await;
 		assert_eq!(news.len(), 1, "told once: {news:?}");
 		upkeep.tell("guest", news[0].failure.clone());
-		assert!(news[0].failure.as_ref().unwrap().contains("is a link"), "{news:?}");
+		let told = news[0].failure.as_ref().unwrap();
+		assert!(
+			told.reason.contains("is a link") && told.hint.contains("Without the link"),
+			"{news:?}"
+		);
 		let failure = upkeep.prepare("guest").await.unwrap_err();
 		assert_eq!(failure.code, "console_not_emptied");
 		assert!(failure.message.contains("\"Guest\"") && failure.message.contains("is a link"));

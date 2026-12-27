@@ -118,6 +118,12 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
+name = "sandbox::launcher::view_tests::a_console_does_not_reach_the_files_of_another_through_an_extra_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::a_layer_never_changes_the_shared_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
@@ -489,4 +495,10 @@ timeout = 120
 name = "session::stream::video::pipeline::nvenc::failure_tests::nvenc_keeps_buffers_the_driver_did_not_give_back"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
+name = "untrusted::tests::nothing_that_is_mounted_is_removed"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60

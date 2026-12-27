@@ -40,8 +40,8 @@ pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
 pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
+pub(crate) use self::upkeep::Emptied;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
-pub(crate) use self::upkeep::{Emptied, NOT_EMPTIED_HINT};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
 
 /// The longest name of a console, in characters.
@@ -343,19 +343,25 @@ impl Consoles {
 	/// Add to `removed` what earlier attempts left of the files of the console `id`. What a reset should
 	/// have kept and could not stays, unless `with_games`.
 	fn take_leftovers(&self, id: &str, with_games: bool, removed: &mut Removed) {
-		let nowhere = || self.files.join(id).join("none");
-		let without_games = |home: &Path, layers: &Path| {
-			let folders = |folders: sync::ConsoleFolders| sync::ConsoleFolders {
-				home: home.into(),
-				layers: layers.into(),
+		let folders = || self.folders(id).ok();
+		let is_needless_home = |old: &Path| {
+			let old = folders().map(|folders| sync::ConsoleFolders {
+				home: old.into(),
 				..folders
-			};
-			with_games || self.folders(id).map(folders).is_ok_and(|folders| !folders.has_games())
+			});
+			with_games || old.is_some_and(|old| !old.has_games_in_home())
 		};
-		removed.take_leftovers(&self.home(id), &|old| without_games(old, &nowhere()));
+		let are_needless_layers = |old: &Path| {
+			let old = folders().map(|folders| sync::ConsoleFolders {
+				layers: old.into(),
+				..folders
+			});
+			with_games || old.is_some_and(|old| !old.has_games_in_layers())
+		};
+		removed.take_leftovers(&self.home(id), &is_needless_home);
 		// Not what a link leads to.
 		if sync::linked_layers(&self.layers(id)).is_none() {
-			removed.take_leftovers(&self.layers(id), &|old| without_games(&nowhere(), old));
+			removed.take_leftovers(&self.layers(id), &are_needless_layers);
 			removed.take_leftovers(&self.sync_record(id), &|_| true);
 		}
 	}
@@ -452,18 +458,18 @@ impl Consoles {
 		Ok(())
 	}
 
-	/// The files that an earlier run could not finish deleting.
+	/// The files that an earlier run could not finish deleting. Blocking, and to be called with the
+	/// [`Self::turn`]: it looks for games in them.
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
 		let mut ids = files::names_left_in(&self.homes);
 		ids.extend(others.filter_map(|entry| entry.file_name().into_string().ok()));
 		ids.retain(|id| validate_id(id).is_ok());
 		let left_of = |id: String| {
-			// Of one that keeps no games, or is gone itself, nothing is to stay.
-			let with_games = match self.get(&id) {
-				Ok(console) => console.is_none_or(|console| console.settings.empties_itself),
-				Err(_) => false,
-			};
+			// Also of one that nothing names: a power cut in the middle of a reset leaves a console
+			// without a record like that. Deleting one leaves only what goes anyway.
+			let console = self.get(&id).ok().flatten();
+			let with_games = console.is_some_and(|console| console.settings.empties_itself);
 			let mut removed = Removed::default();
 			self.take_leftovers(&id, with_games, &mut removed);
 			removed.also_if_empty(self.files.join(&id));

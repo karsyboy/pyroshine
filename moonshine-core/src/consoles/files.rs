@@ -6,6 +6,7 @@
 //! console's; what a crash leaves of them goes at the next start.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -36,6 +37,8 @@ pub(crate) struct Removed {
 	paths: Vec<PathBuf>,
 	/// Folders that held them and go too if nothing else is in them.
 	holders: Vec<PathBuf>,
+	/// What stays although it should not, and what helps, each in sentences for the operator.
+	left: Vec<String>,
 }
 
 impl Removed {
@@ -56,7 +59,12 @@ impl Removed {
 	}
 
 	pub(super) fn is_empty(&self) -> bool {
-		self.paths.is_empty()
+		self.paths.is_empty() && self.left.is_empty()
+	}
+
+	/// What stays although it should not, for the operator.
+	pub(crate) fn take_left(&mut self) -> Vec<String> {
+		std::mem::take(&mut self.left)
 	}
 
 	/// Delete them by a thread that nobody waits for: what a restart interrupts goes at the next
@@ -90,11 +98,11 @@ impl Removed {
 			if kind == REMOVED {
 				self.paths.push(old);
 			} else if !is_needless(&old) {
-				tracing::warn!(
-					path = %old.display(),
-					"A reset of a console was interrupted, and games that it should have kept are in this folder. A reset \
-					 together with the games deletes it"
-				);
+				self.left.push(format!(
+					"Games that an earlier reset should have kept are still in {}, with the console's former files. A \
+					 reset together with the games, or deleting the console, removes that folder.",
+					old.display()
+				));
 			} else if let Err(error) = self.set_aside(&old) {
 				tracing::warn!("{error}");
 			}
@@ -124,7 +132,9 @@ fn leftovers_of(path: &Path) -> Vec<(PathBuf, &'static str)> {
 		.collect()
 }
 
-/// The former name of what [`rename_to`] called `name`, and the start of the new one.
+/// The former name of what [`rename_to`] called `name`, and the start of the new one. That is an id of
+/// a console, or one of the names in its other files. Whatever has a name of this form is deleted, so
+/// no other code may use it: a folder in the making for something else needs another start.
 fn left_name(name: &str) -> Option<(&str, &'static str)> {
 	[REMOVED, EMPTIED].into_iter().find_map(|kind| {
 		let (of, id) = name.strip_prefix(kind)?.rsplit_once('-')?;
@@ -134,8 +144,14 @@ fn left_name(name: &str) -> Option<(&str, &'static str)> {
 			Some((first, id)) if kind == REMOVED && is_id(id) => first,
 			_ => of,
 		};
-		is_id(id).then_some((of, kind))
+		(is_id(id) && super::validate_id(of).is_ok()).then_some((of, kind))
 	})
+}
+
+/// Whether [`empty`] gave this name to something that it could not take out of a folder.
+pub(super) fn is_set_aside(name: &OsStr) -> bool {
+	let id = name.to_str().and_then(|name| name.strip_prefix(REMOVED));
+	id.is_some_and(|id| id.len() == 32 && id.bytes().all(|digit| digit.is_ascii_hexdigit()))
 }
 
 /// Empty the folder at `path`, a home or the layers of a console, but for what stays by `fates`, by
@@ -166,33 +182,43 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 	};
 	make(path).map_err(|error| not_kept(path.to_path_buf(), error))?;
 	let mut result = Ok(());
+	// What should go and could only get another name where it was, with that name.
+	let mut aside: Vec<(&Path, PathBuf)> = Vec::new();
 	// What is in a folder comes after it.
 	for (moved, fate) in fates {
-		let (from, to) = match fate {
-			Fate::Stays => (old.as_path(), path),
-			Fate::Goes => (path, old.as_path()),
+		let is_in = |(place, _): &&(&Path, PathBuf)| moved.starts_with(place);
+		let (from, source, to) = match (fate, aside.iter().rev().find(is_in)) {
+			(Fate::Goes, _) => (path, moved.clone(), old.as_path()),
+			(Fate::Stays, None) => (old.as_path(), moved.clone(), path),
+			(Fate::Stays, Some((place, new))) => {
+				let inside = moved.strip_prefix(place).unwrap_or(Path::new(""));
+				(path, new.join(inside), path)
+			},
 		};
-		let to_its_place = || {
+		let mut renamed = None;
+		let mut to_its_place = || {
 			#[cfg(test)]
 			tests::fail_if_told()?;
 			// Neither way through a link.
-			let Some((from, name)) = Folder::open(from)?.parent_of(moved)? else {
+			let Some((from, name)) = Folder::open(from)?.parent_of(&source)? else {
 				return Ok(());
 			};
 			let to = Folder::open(to)?.make(moved.parent().unwrap_or(Path::new("")))?;
 			from.move_to(name, &to).or_else(|error| match fate {
 				Fate::Stays => Err(error),
-				// A subvolume that cannot be moved is no game's folder any more under another name.
+				// Out of a btrfs subvolume nothing moves, and one that nobody may read or change does
+				// not either. Under another name it is no game's folder any more.
 				Fate::Goes => {
 					let new = format!("{REMOVED}{}", uuid::Uuid::new_v4().simple());
 					from.rename(name, new.as_ref())?;
-					let path = path.join(moved).with_file_name(new);
-					tracing::warn!(path = %path.display(), %error, "Cannot delete a folder of a console");
+					renamed = Some(moved.with_file_name(new));
 					Ok(())
 				},
 			})
 		};
-		if let Err(error) = to_its_place() {
+		let done = to_its_place();
+		aside.extend(renamed.map(|new| (moved.as_path(), new)));
+		if let Err(error) = done {
 			let error = match fate {
 				Fate::Stays => not_kept(path.join(moved), error),
 				Fate::Goes => failed("delete", &path.join(moved), error),
@@ -203,6 +229,20 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 	}
 	result?;
 	removed.set_aside(&old)?;
+	// Now what stays is out of them. Not later: nobody else knows them.
+	for (_, new) in aside.iter().rev() {
+		let deleted = Folder::open(path).and_then(|folder| match folder.parent_of(new)? {
+			Some((parent, name)) => parent.remove_all(name),
+			None => Ok(()),
+		});
+		if let Err(error) = deleted {
+			let error = failed("delete", &path.join(new), error);
+			tracing::warn!("{error}");
+			removed.left.push(format!(
+				"{error} It has files that the reset should have deleted. An administrator of this PC can delete it."
+			));
+		}
+	}
 	Ok(())
 }
 

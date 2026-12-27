@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use moonshine_management::dto::SharedGames;
 use serde::{Deserialize, Serialize};
 
-use super::files::{Fate, Fates};
+use super::files::{Fate, Fates, is_set_aside};
 use super::layer::{self, Changes};
 use super::libraries::{self, App, Apps, SharedLibrary, TOOLS, Version, digest};
 use super::moment::Moment;
@@ -265,6 +265,15 @@ fn keep_games(
 	};
 	let inside = inside.join("common");
 	fates.insert(inside.clone(), Fate::Stays);
+	// What an earlier reset could not delete.
+	if let Ok(names) = common.names() {
+		let aside = names.flatten().filter(|name| is_set_aside(name));
+		fates.extend(
+			aside
+				.take(steam_files::MOST_APPS)
+				.map(|name| (inside.join(name), Fate::Goes)),
+		);
+	}
 
 	let apps = libraries::own_apps(&steamapps).unwrap_or_default();
 	let mut shared: BTreeMap<PathBuf, bool> = BTreeMap::new();
@@ -593,10 +602,14 @@ impl ConsoleFolders {
 		self.games_through(Folder::walk_unlocked)
 	}
 
-	/// Whether a game that a reset keeps is in the console.
-	pub fn has_games(&self) -> bool {
-		let games = self.games_unlocked();
-		holds(&self.home, &games.home) || holds(&self.layers, &games.layers)
+	/// Whether a game that a reset keeps is in the home.
+	pub fn has_games_in_home(&self) -> bool {
+		holds(&self.home, &self.games_unlocked().home)
+	}
+
+	/// The same for the layers.
+	pub fn has_games_in_layers(&self) -> bool {
+		holds(&self.layers, &self.games_unlocked().layers)
 	}
 
 	fn games_through(&self, walk: Walk) -> Games {

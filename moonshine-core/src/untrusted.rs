@@ -18,7 +18,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, Stat, XattrFlags};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, Stat, StatxFlags, XattrFlags};
 use rustix::io::Errno;
 
 /// How many folders inside each other are looked at. No game has as many.
@@ -150,18 +150,29 @@ impl Folder {
 	}
 
 	/// As [`Self::walk`], also through folders that a program took its own rights to away. The rights
-	/// to these and to the one at `path` are back afterwards.
+	/// to these and to the one at `path` are back afterwards, but not to what is mounted there: no
+	/// program in the sandbox can do that.
 	pub fn walk_unlocked(&self, path: &Path) -> io::Result<Option<Self>> {
 		self.make_writable()?;
+		let mount = self.mount("")?;
 		let mut current = Self(self.0.try_clone()?);
 		for part in parts(path)? {
 			match current.folder(part)? {
 				Some(next) => current = next,
 				None => return Ok(None),
 			}
-			current.make_writable()?;
+			if current.mount("")? == mount {
+				current.make_writable()?;
+			}
 		}
 		Ok(Some(current))
+	}
+
+	/// The number of the mount that `name` in the folder is on, or with no name the folder.
+	fn mount(&self, name: &str) -> io::Result<u64> {
+		let wanted = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
+		let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW;
+		Ok(rustix::fs::statx(&self.0, name, flags, wanted)?.stx_mnt_id)
 	}
 
 	/// The folder at `path` below this one, made with its parents if it is not there.
@@ -324,8 +335,8 @@ impl Folder {
 		std::fs::read_link(self.as_path())
 	}
 
-	/// Remove `name` with everything in it, however deep that is. What cannot be removed does not
-	/// keep the rest; the last error is returned.
+	/// Remove `name` with everything in it, however deep that is, but nothing that is mounted there.
+	/// What cannot be removed does not keep the rest; the last error is returned.
 	pub fn remove_all(&self, name: &OsStr) -> io::Result<()> {
 		let Some(found) = self.find(name)? else {
 			return Ok(());
@@ -336,6 +347,7 @@ impl Folder {
 		let Some(top) = self.folder(name)? else {
 			return self.remove_file(name);
 		};
+		self.refuse_mounted(&top)?;
 		loop {
 			let mut moved = false;
 			let result = top.empty(&top, DEEPEST, &mut moved);
@@ -345,6 +357,14 @@ impl Folder {
 					false => Err(io::ErrorKind::DirectoryNotEmpty.into()),
 				});
 			}
+		}
+	}
+
+	/// An error if `inside`, a folder in this one, is another disk or folder that somebody mounted there.
+	fn refuse_mounted(&self, inside: &Self) -> io::Result<()> {
+		match inside.mount("")? == self.mount("")? {
+			true => Ok(()),
+			false => Err(io::ErrorKind::CrossesDevices.into()),
 		}
 	}
 
@@ -359,6 +379,7 @@ impl Folder {
 				let Some(folder) = self.folder(&name)? else {
 					return self.remove_file(&name);
 				};
+				self.refuse_mounted(&folder)?;
 				if depth == 0 {
 					folder.make_writable()?;
 					let new = OsString::from(uuid::Uuid::new_v4().simple().to_string());
@@ -392,7 +413,7 @@ impl Folder {
 
 	/// A program can make a folder of its own a part of a btrfs file system in which nobody may
 	/// change anything, also not its owner. The owner may take that back, but not if nobody may read the
-	/// folder either: that takes an administrator.
+	/// folder either: that takes an administrator. One that is mounted here is not a program's.
 	fn make_subvolume_writable(&self) {
 		/// The number of the top folder of every such part, and of a file at most elsewhere.
 		const TOP: u64 = 256;
@@ -400,6 +421,10 @@ impl Folder {
 		const SET_FLAGS: u32 = 0x4008_941a;
 		let is_top = || rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH).is_ok_and(|found| found.st_ino == TOP);
 		if !is_top() || !self.is_on(BTRFS) {
+			return;
+		}
+		let is_mounted = || Ok::<_, io::Error>(self.mount("")? != self.mount("..")?);
+		if is_mounted().unwrap_or(true) {
 			return;
 		}
 		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -588,5 +613,44 @@ mod tests {
 		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
 		Folder::open(folder.path()).unwrap().remove_all(name("tree")).unwrap();
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+	}
+
+	/// What an administrator mounted into a folder is not the folder's. The test starts itself in
+	/// namespaces of its own, in which it may mount something.
+	#[test]
+	#[ignore = "needs user namespaces: MOONSHINE_TEST_SANDBOX=1"]
+	fn nothing_that_is_mounted_is_removed() {
+		const NAME: &str = "untrusted::tests::nothing_that_is_mounted_is_removed";
+		let Some(root) = std::env::var_os("MOONSHINE_TEST_MOUNTED") else {
+			let root = tempfile::tempdir().unwrap();
+			std::fs::create_dir_all(root.path().join("home/games/disk")).unwrap();
+			std::fs::write(root.path().join("home/save"), "x").unwrap();
+			let script = "mount -t tmpfs none \"$1/home/games/disk\" && mkdir \"$1/home/games/disk/locked\" && \
+			              echo keep > \"$1/home/games/disk/file\" && chmod 500 \"$1/home/games/disk/locked\" && \
+			              MOONSHINE_TEST_MOUNTED=\"$1\" exec \"$2\" --exact \"$3\" --ignored";
+			let done = std::process::Command::new("unshare")
+				.args(["--user", "--map-root-user", "--mount", "sh", "-c", script, "sh"])
+				.arg(root.path())
+				.arg(std::env::current_exe().unwrap())
+				.arg(NAME)
+				.output()
+				.unwrap();
+			let output = String::from_utf8_lossy(&done.stdout);
+			assert!(done.status.success() && output.contains("1 passed"), "{output}");
+			return;
+		};
+		let root = PathBuf::from(root);
+		let disk = root.join("home/games/disk");
+		let mode = |path: &Path| {
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+		};
+		let folder = Folder::open(&root).unwrap();
+		let locked = Path::new("home/games/disk/locked");
+		assert!(folder.walk_unlocked(locked).unwrap().is_some());
+		assert_eq!(mode(&root.join(locked)), 0o500);
+		assert!(folder.remove_all(OsStr::new("home")).is_err());
+		assert_eq!(std::fs::read_to_string(disk.join("file")).unwrap(), "keep\n");
+		assert!(!root.join("home/save").exists(), "the rest goes");
 	}
 }
