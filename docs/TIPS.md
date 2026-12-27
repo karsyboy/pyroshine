@@ -425,10 +425,12 @@ console = "alex"
 ```
 
 The other scanners take a `console` too (see
-[configuration](CONFIGURATION.md#application_scanner)). Each console has its
-own Steam library, so it downloads its games again unless it [shares the
-PC's](MANAGEMENT.md#create-a-console), and Steam lets one account play one game at a
-time.
+[configuration](CONFIGURATION.md#application_scanner)). A console that you
+only name here has no games at first and downloads its own. To let it play the PC's
+installed games, set its **Shared games** on the web interface's **Consoles** page
+(see [share this PC's games with
+consoles](MANAGEMENT.md#share-this-pcs-games-with-consoles)). Steam lets one account play
+one game at a time.
 
 #### Give a device its own Steam account
 
