@@ -281,6 +281,8 @@ pub struct TestSandbox {
 	pub post_commands: Vec<Vec<String>>,
 	/// The home folder of a profile.
 	pub home: Option<PathBuf>,
+	/// Whether it is a console, not a profile.
+	pub console: bool,
 	pub view: view::View,
 	pub folders: Vec<view::OwnFolder>,
 	pub layers: Vec<layers::LayerMount>,
@@ -320,6 +322,7 @@ pub async fn run_test_sandbox(
 		host_gamepads: test.host_gamepads,
 		steam_integration: test.steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
+		console: test.console,
 		profile_home: test.home,
 		view: test.view,
 		folders: test.folders,

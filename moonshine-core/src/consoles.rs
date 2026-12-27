@@ -109,6 +109,14 @@ pub(crate) struct ConsoleRecord {
 	pub created_at: Option<u64>,
 }
 
+impl ConsoleRecord {
+	/// Whether it was made as a console, not as a sandbox profile of an earlier version, which keeps
+	/// what it always had. There was no short view then.
+	pub(crate) fn is_console(&self) -> bool {
+		self.created_at.is_some() || self.settings.view == ConsoleView::Short
+	}
+}
+
 /// An application or a scanner that always runs in one console.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pinned {

@@ -147,7 +147,12 @@ impl Application {
 		.await
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
-		let LaunchFolders { view, folders, layers } = launch_folders(&config, context.consoles.as_ref()).await?;
+		let LaunchFolders {
+			console,
+			view,
+			folders,
+			layers,
+		} = launch_folders(&config, context.consoles.as_ref()).await?;
 
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
@@ -170,6 +175,7 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
+			console,
 			view,
 			folders,
 			layers,
@@ -892,6 +898,7 @@ mod tests {
 			for consoles in [None, Some(&consoles)] {
 				let folders = super::launch_folders(&config, consoles).await.unwrap();
 				assert_eq!(folders.view, crate::sandbox::view::View::Whole);
+				assert!(!folders.console);
 				assert_eq!((folders.folders, folders.layers), (Vec::new(), Vec::new()));
 			}
 		}

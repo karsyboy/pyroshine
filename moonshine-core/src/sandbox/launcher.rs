@@ -116,6 +116,9 @@ pub(crate) struct LaunchSpec {
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
+	/// Whether the application runs in a console, which is kept from the services of the PC. A profile of
+	/// an earlier version is none, and needs a `profile_home` too.
+	pub console: bool,
 	/// How much of the computer's files the application sees.
 	pub view: View,
 	/// Folders of the application's own, shown at other paths. The layers are mounted after them.
@@ -618,7 +621,7 @@ async fn start_sandbox(
 			.uinput_proxy
 			.as_ref()
 			.map(|proxy| proxy.node().to_path_buf()),
-		control_groups: (spec.profile_home.is_some() && Path::new(CONTROL_GROUPS).is_dir()).then(|| {
+		control_groups: (spec.console && Path::new(CONTROL_GROUPS).is_dir()).then(|| {
 			process
 				.resources
 				.cgroup
@@ -951,6 +954,7 @@ mod tests {
 			steam_integration: false,
 			launch_timeout: Duration::ZERO,
 			profile_home: None,
+			console: false,
 			view: View::Whole,
 			folders: Vec::new(),
 			layers: Vec::new(),

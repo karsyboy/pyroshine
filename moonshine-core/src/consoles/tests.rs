@@ -97,7 +97,15 @@ fn profiles_are_consoles_that_work_as_before() {
 	settings.name = "Alex".into();
 	fixture.consoles.change("alex", settings.clone()).unwrap();
 	let changed = fixture.consoles.get("alex").unwrap().unwrap();
-	assert_eq!((changed.settings, changed.created_at), (settings, None));
+	assert_eq!((&changed.settings, changed.created_at), (&settings, None));
+
+	// It keeps what a profile sees of the PC until it is changed to what only consoles have.
+	assert!(!changed.is_console());
+	settings.view = ConsoleView::Short;
+	assert!(fixture.consoles.change("alex", settings).unwrap().is_console());
+	let mut made = named("Robin");
+	made.view = ConsoleView::Whole;
+	assert!(fixture.consoles.create(made).unwrap().is_console());
 }
 
 /// The launch and the scanners find a home by its profile, not through the registry.

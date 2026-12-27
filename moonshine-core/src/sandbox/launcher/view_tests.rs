@@ -56,6 +56,7 @@ impl Console {
 		spec.command = vec!["bash".into(), "-c".into(), script.into()];
 		spec.envs.push(format!("HOME={}", self.home.display()));
 		spec.profile_home = Some(self.path("home"));
+		spec.console = true;
 		if short {
 			spec.view = View::Short { extra: Vec::new() };
 		}
@@ -585,6 +586,7 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 		let mut spec = console.spec(short, false, "");
 		if !profile {
 			spec.profile_home = None;
+			spec.console = false;
 		}
 		spec.runtime_folder = Some(dirs::runtime_dir().unwrap().join(&own.tag));
 		spec.x11_display = Some(own.display);
@@ -655,6 +657,7 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 				let mut spec = console.spec(short, false, "");
 				if !profile {
 					spec.profile_home = None;
+					spec.console = false;
 				}
 				spec.command = vec![
 					"bash".into(),
@@ -844,6 +847,7 @@ async fn only_a_steam_in_a_console_leaves_the_hosts_folders_alone() {
 			let mut spec = console.spec(short, false, "");
 			if !profile {
 				spec.profile_home = None;
+				spec.console = false;
 			}
 			spec.command = command(container, &tag);
 			sandboxes.push(spec.registry_name.clone());

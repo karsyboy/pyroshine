@@ -92,6 +92,8 @@ impl Turns {
 /// application outside of consoles sees.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaunchFolders {
+	/// See [`ConsoleRecord::is_console`].
+	pub console: bool,
 	pub view: View,
 	pub folders: Vec<OwnFolder>,
 	pub layers: Vec<LayerMount>,
@@ -167,6 +169,7 @@ impl ConsoleUpkeep {
 			tracing::error!(console = id, %error, "Cannot read the console's settings");
 			SessionFailure::see_log("console_unavailable", "The console's settings could not be read.")
 		})?;
+		let is_console = console.is_console();
 		let settings = console.settings;
 		let view = match settings.view {
 			ConsoleView::Whole => View::Whole,
@@ -176,6 +179,7 @@ impl ConsoleUpkeep {
 		};
 		if !self.has_games(id, &settings.shared_games) {
 			return Ok(LaunchFolders {
+				console: is_console,
 				view,
 				..Default::default()
 			});
@@ -224,6 +228,7 @@ impl ConsoleUpkeep {
 			.into_iter()
 			.map(|library| library_folder(library, &view));
 		let mut folders = LaunchFolders {
+			console: is_console,
 			folders: libraries.chain(synced.folders).collect(),
 			view,
 			layers: synced.layers,
