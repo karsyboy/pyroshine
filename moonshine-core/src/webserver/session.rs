@@ -17,6 +17,7 @@ use hyper::{
 	header::{self, HeaderValue},
 };
 use std::{
+	borrow::Cow,
 	collections::HashMap,
 	net::{IpAddr, SocketAddr},
 };
@@ -45,13 +46,15 @@ impl From<Rejection> for LaunchError {
 #[derive(Debug)]
 pub(super) struct ClientWarning {
 	pub(super) code: &'static str,
-	message: &'static str,
+	pub(super) message: Cow<'static, str>,
 }
 
 const STEAM_ACCOUNT_KEPT: ClientWarning = ClientWarning {
 	code: "steam_account_kept",
-	message: "This game runs with the Steam account it started with, not with the one for this device. \
-	          To change that, quit the game and start it again.",
+	message: Cow::Borrowed(
+		"This game runs with the Steam account it started with, not with the one for this device. \
+		 To change that, quit the game and start it again.",
+	),
 };
 
 /// The answer to a request for a session that the client may not touch.
@@ -103,13 +106,26 @@ impl Webserver {
 	}
 
 	/// What `client`, which resumed the session, should know: Steam runs with
-	/// another account than if this client had started it.
+	/// another account than if this client had started it, or games changed on
+	/// this PC under the session's console.
 	pub(super) async fn resume_warning(&self, client: &str) -> Option<ClientWarning> {
 		let session = self.session_manager.get_session_context().await?;
 		let catalog = self.library.catalog();
 		let entry = catalog.find(session.application_id)?;
 		let differs = self.profile_for(&entry.application, Some(client)) != session.application.profile;
-		(differs && runs_steam(&session.application.command)).then_some(STEAM_ACCOUNT_KEPT)
+		if differs && runs_steam(&session.application.command) {
+			return Some(STEAM_ACCOUNT_KEPT);
+		}
+		let consoles = self.session_manager.consoles()?;
+		let games = consoles.replaced_games(session.application.profile.as_deref());
+		(!games.is_empty()).then(|| ClientWarning {
+			code: "shared_game_changed",
+			message: format!(
+				"{} changed on this PC in the meantime. If it does not work, quit it and start it again.",
+				games.join(", ")
+			)
+			.into(),
+		})
 	}
 
 	/// Apply the stored permissions of the session's client, which may send no
@@ -204,7 +220,7 @@ impl Webserver {
 			)
 		});
 		let warning = warning.map_or_else(String::new, |ClientWarning { code, message }| {
-			let message = escape_xml(message);
+			let message = escape_xml(&message);
 			format!("<clientWarning>{code}</clientWarning><clientWarningMessage>{message}</clientWarningMessage>")
 		});
 		// Keep GameStream's element order.

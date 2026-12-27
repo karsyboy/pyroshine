@@ -1,0 +1,610 @@
+//! The sync of a console with a shared library of its own making. The tests with real layers need
+//! a kernel that lets a user mount them: `MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core
+//! sync_tests -- --ignored`.
+
+use std::os::unix::fs::symlink;
+
+use moonshine_management::dto::SharedGames;
+
+use super::libraries::SharedLibrary;
+use super::steam_files::new_library_list;
+use super::sync::{ConsoleFolders, SyncError, Synced};
+use super::*;
+use crate::sandbox::layers::{LayerMount, run_in};
+
+const STEAM: &str = ".local/share/Steam";
+const RACER: u32 = 10;
+const KITCHEN: u32 = 20;
+
+/// The host's Steam, and one console.
+struct Pc {
+	root: tempfile::TempDir,
+	console: ConsoleFolders,
+	library: PathBuf,
+}
+
+/// The text of a manifest. A build has one part with the same number.
+fn manifest(id: u32, folder: &str, build: u64, flags: u64) -> String {
+	format!(
+		"\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n\t\"name\"\t\t\"{folder}\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"installdir\"\t\t\"{folder}\"\n\t\"SizeOnDisk\"\t\t\"12\"\n\t\"buildid\"\t\t\"{build}\"\n\t\"InstalledDepots\"\n\t{{\n\t\t\"{id}1\"\n\t\t{{\n\t\t\t\"manifest\"\t\t\"{build}\"\n\t\t\t\"size\"\t\t\"12\"\n\t\t}}\n\t}}\n}}\n"
+	)
+}
+
+fn write(path: &Path, content: &str) {
+	std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+	std::fs::write(path, content).unwrap();
+}
+
+/// Every file below `root` with its content, but for the folders that only the kernel uses.
+fn files(root: &Path) -> BTreeMap<String, String> {
+	walkdir::WalkDir::new(root)
+		.into_iter()
+		.filter_entry(|entry| entry.file_name() != "work")
+		.map(Result::unwrap)
+		.filter(|entry| !entry.file_type().is_dir())
+		.map(|entry| {
+			let path = entry.path().strip_prefix(root).unwrap().to_str().unwrap().to_string();
+			let content = match std::fs::read_link(entry.path()) {
+				Ok(target) => format!("-> {}", target.display()),
+				Err(_) if entry.file_type().is_file() => std::fs::read_to_string(entry.path()).unwrap(),
+				Err(_) => "deleted".into(),
+			};
+			(path, content)
+		})
+		.collect()
+}
+
+fn pairs(files: &[(&str, &str)]) -> BTreeMap<String, String> {
+	files
+		.iter()
+		.map(|(path, content)| (path.to_string(), content.to_string()))
+		.collect()
+}
+
+impl Pc {
+	fn new() -> Self {
+		Self::with_library(&format!("host/{STEAM}"))
+	}
+
+	fn with_library(library: &str) -> Self {
+		let root = tempfile::tempdir().unwrap();
+		let path = root.path().canonicalize().unwrap();
+		let pc = Self {
+			console: ConsoleFolders {
+				home: path.join("data/profiles/alex"),
+				layers: path.join("data/consoles/alex/layers"),
+				record: path.join("data/consoles/alex/shared.toml"),
+				host_home: path.join("host"),
+			},
+			library: path.join(library),
+			root,
+		};
+		pc.install(RACER, "Meadow Racer", 1, &[("game", "v1"), ("data/level", "level 1")]);
+		pc.install(100, "Proton 1.0", 1, &[("toolmanifest.vdf", ""), ("proton", "v1")]);
+		pc
+	}
+
+	/// Install a game in the shared library, or another build of it.
+	fn install(&self, id: u32, folder: &str, build: u64, files: &[(&str, &str)]) {
+		let place = self.shared(folder);
+		let _ = std::fs::remove_dir_all(&place);
+		std::fs::create_dir_all(&place).unwrap();
+		for (name, content) in files {
+			write(&place.join(name), content);
+		}
+		let path = self.library.join(format!("steamapps/appmanifest_{id}.acf"));
+		write(&path, &manifest(id, folder, build, 4));
+	}
+
+	fn uninstall(&self, id: u32, folder: &str) {
+		std::fs::remove_dir_all(self.shared(folder)).unwrap();
+		std::fs::remove_file(self.library.join(format!("steamapps/appmanifest_{id}.acf"))).unwrap();
+	}
+
+	fn shared(&self, folder: &str) -> PathBuf {
+		self.library.join("steamapps/common").join(folder)
+	}
+
+	/// In the console's library at the same place as the shared one in the host's home.
+	fn own(&self, path: &str) -> PathBuf {
+		self.console.home.join(STEAM).join("steamapps").join(path)
+	}
+
+	fn own_files(&self, folder: &str) -> BTreeMap<String, String> {
+		files(&self.own("common").join(folder))
+	}
+
+	/// The build that the console's Steam knows.
+	fn build(&self, id: u32) -> Option<u64> {
+		let apps = libraries::apps(&self.console.home.join(STEAM))?;
+		Some(apps.get(&id)?.as_ref().unwrap().version.build)
+	}
+
+	/// What the console's Steam does when it updates a game itself.
+	fn set_build(&self, id: u32, folder: &str, build: u64) {
+		write(
+			&self.own(&format!("appmanifest_{id}.acf")),
+			&manifest(id, folder, build, 4),
+		);
+	}
+
+	fn libraries(&self) -> Vec<SharedLibrary> {
+		let config = ConsolesConfig {
+			shared_libraries: SharedLibraries::Folders(vec![self.library.clone()]),
+			..Default::default()
+		};
+		libraries::shared(&config, &self.console.host_home).unwrap()
+	}
+
+	fn try_sync(&self, games: &SharedGames) -> Result<Synced, SyncError> {
+		let before = files(&self.library);
+		let synced = self.console.sync(Some(self.libraries()), games);
+		assert_eq!(files(&self.library), before, "the shared library is only read");
+		synced
+	}
+
+	fn sync(&self, games: &SharedGames) -> Synced {
+		self.try_sync(games).unwrap()
+	}
+
+	fn drop_copies(&self) -> u64 {
+		let before = files(&self.library);
+		let freed = self
+			.console
+			.drop_copies(self.libraries(), &SharedGames::All, &|| false)
+			.unwrap()
+			.unwrap();
+		assert_eq!(files(&self.library), before);
+		freed
+	}
+
+	/// Run a script in the console's games, as its Steam and games see them.
+	fn play(&self, script: &str) -> String {
+		let synced = self.sync(&SharedGames::All);
+		self.play_in(&synced.layers[0], script)
+	}
+
+	fn play_in(&self, layer: &LayerMount, script: &str) -> String {
+		let before = files(&self.library);
+		let output = run_in(layer, script).unwrap();
+		let error = String::from_utf8_lossy(&output.stderr);
+		assert!(output.status.success(), "{script}: {error}");
+		assert_eq!(files(&self.library), before, "{script}");
+		String::from_utf8(output.stdout).unwrap()
+	}
+}
+
+fn require_layers() {
+	assert!(
+		std::env::var_os("MOONSHINE_TEST_SANDBOX").is_some(),
+		"set MOONSHINE_TEST_SANDBOX=1"
+	);
+}
+
+#[test]
+fn a_console_gets_the_games_and_what_they_need() {
+	let pc = Pc::new();
+	pc.install(KITCHEN, "Star Kitchen", 3, &[("game", "v3")]);
+	let synced = pc.sync(&SharedGames::Only(vec![RACER]));
+	assert_eq!(
+		(pc.build(RACER), pc.build(100), pc.build(KITCHEN)),
+		(Some(1), Some(1), None)
+	);
+	assert!(pc.own_files("").is_empty(), "no game is copied");
+	let own = std::fs::read(pc.own("appmanifest_10.acf")).unwrap();
+	assert_eq!(
+		own,
+		std::fs::read(pc.library.join("steamapps/appmanifest_10.acf")).unwrap()
+	);
+	let list = std::fs::read_to_string(pc.own("libraryfolders.vdf")).unwrap();
+	assert_eq!(list, new_library_list(pc.library.to_str().unwrap()));
+
+	// The application sees the shared games, with the console's changes on top, at their path.
+	let expected = LayerMount {
+		shared: pc.library.join("steamapps/common"),
+		own: pc.own("common"),
+		work: synced.layers[0].work.clone(),
+		at: pc.library.join("steamapps/common"),
+	};
+	assert_eq!(synced.layers, [expected]);
+	assert!(synced.folders.is_empty() && synced.libraries.is_empty());
+	assert!(synced.layers[0].work.starts_with(&pc.console.layers));
+}
+
+/// Row by row, what a sync does to a game that the console has.
+#[test]
+fn the_newer_installation_wins_unless_the_console_is_ahead() {
+	let version = |build: u64, depots: &str| libraries::Version {
+		build,
+		depots: depots.into(),
+	};
+	use super::sync::{Decision, decide};
+	let (one, two) = (version(1, "a"), version(2, "b"));
+	for (shared, mine, given, expected) in [
+		// The console does not have the game.
+		(&one, None, None, Decision::Take),
+		(&one, None, Some(&one), Decision::Take),
+		(&one, Some(&one), None, Decision::Same),
+		(&one, Some(&one), Some(&two), Decision::Same),
+		// The shared library is ahead.
+		(&two, Some(&one), Some(&one), Decision::Take),
+		(&two, Some(&one), None, Decision::Take),
+		// The console updated it first.
+		(&one, Some(&two), Some(&one), Decision::Leave),
+		(&one, Some(&two), None, Decision::Leave),
+		// The host went back to an older version, and the console did not change it.
+		(&one, Some(&two), Some(&two), Decision::Take),
+		// The host added a DLC, or the console did.
+		(&version(1, "a+"), Some(&one), Some(&one), Decision::Take),
+		(&one, Some(&version(1, "a+")), Some(&one), Decision::Leave),
+	] {
+		assert_eq!(decide(shared, mine, given), expected, "{shared:?} {mine:?} {given:?}");
+	}
+}
+
+#[test]
+fn a_second_sync_does_nothing() {
+	let pc = Pc::new();
+	assert!(pc.sync(&SharedGames::All).changed);
+	let data = pc.root.path().join("data");
+	let times = || {
+		let entries = walkdir::WalkDir::new(&data).into_iter().map(Result::unwrap);
+		entries
+			.map(|entry| {
+				(
+					entry.path().to_path_buf(),
+					entry.metadata().unwrap().modified().unwrap(),
+				)
+			})
+			.collect::<Vec<_>>()
+	};
+	let before = times();
+	let again = pc.sync(&SharedGames::All);
+	assert!(!again.changed);
+	assert_eq!(again.given.len(), 2);
+	assert_eq!(times(), before);
+	// Something else to go by, and it looks again.
+	assert!(pc.sync(&SharedGames::Only(vec![RACER])).changed);
+	pc.install(KITCHEN, "Star Kitchen", 3, &[]);
+	assert!(pc.sync(&SharedGames::Only(vec![RACER])).changed);
+	std::fs::remove_file(pc.own("appmanifest_10.acf")).unwrap();
+	assert!(pc.sync(&SharedGames::Only(vec![RACER])).changed);
+	assert_eq!(pc.build(RACER), Some(1));
+}
+
+#[test]
+fn a_new_build_replaces_copies_and_keeps_what_the_game_wrote() {
+	let pc = Pc::new();
+	pc.sync(&SharedGames::All);
+	let own = pc.own("common/Meadow Racer");
+	write(&own.join("game"), "patched");
+	write(&own.join("data/level"), "level 1");
+	write(&own.join("saves/slot1"), "gold: 7");
+	let prefix = pc.own("compatdata/10/pfx/save");
+	write(&prefix, "x");
+	pc.install(RACER, "Meadow Racer", 2, &[("game", "v2"), ("data/level", "level 2")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(RACER), Some(2));
+	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("saves/slot1", "gold: 7")]));
+	assert!(prefix.exists());
+}
+
+#[test]
+fn a_game_that_the_console_updated_first_is_left_alone() {
+	let pc = Pc::new();
+	pc.sync(&SharedGames::All);
+	write(&pc.own("common/Meadow Racer/game"), "v2");
+	pc.set_build(RACER, "Meadow Racer", 2);
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(RACER), Some(2));
+	assert_eq!(pc.drop_copies(), 0);
+	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("game", "v2")]));
+
+	// The shared library catches up: the space comes back.
+	pc.install(RACER, "Meadow Racer", 2, &[("game", "v2"), ("data/level", "level 2")]);
+	pc.sync(&SharedGames::All);
+	assert!(pc.drop_copies() > 0);
+	assert!(!pc.own("common/Meadow Racer").exists());
+	// From here on the console has the shared installation again.
+	pc.install(RACER, "Meadow Racer", 3, &[("game", "v3")]);
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(RACER), Some(3));
+}
+
+#[test]
+fn a_game_goes_with_the_shared_one_and_its_saves_stay() {
+	let pc = Pc::new();
+	pc.install(KITCHEN, "Star Kitchen", 3, &[("game", "v3")]);
+	pc.sync(&SharedGames::All);
+	// One that the console installed itself is its own.
+	pc.set_build(30, "Quiet Harbor", 5);
+	write(&pc.own("common/Quiet Harbor/game"), "own");
+	for folder in ["Meadow Racer", "Star Kitchen"] {
+		write(&pc.own("common").join(folder).join("save"), "7");
+	}
+	write(&pc.own("common/Star Kitchen/game"), "changed");
+	write(&pc.own("compatdata/10/save"), "x");
+	pc.uninstall(RACER, "Meadow Racer");
+	// The operator takes another one off the console's list.
+	pc.sync(&SharedGames::Only(vec![RACER]));
+	assert_eq!(
+		(pc.build(RACER), pc.build(KITCHEN), pc.build(30)),
+		(None, None, Some(5))
+	);
+	assert_eq!(pc.build(100), Some(1));
+	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("save", "7")]));
+	assert_eq!(pc.own_files("Star Kitchen"), pairs(&[("save", "7")]));
+	assert!(pc.own("compatdata/10/save").exists());
+
+	// Without shared games, only the console's own are left, and no trace of the others.
+	let synced = pc.sync(&SharedGames::None);
+	assert!(synced.layers.is_empty() && synced.libraries.is_empty() && synced.given.is_empty());
+	assert_eq!((pc.build(30), pc.build(100)), (Some(5), None));
+	assert!(!pc.console.record.exists());
+}
+
+/// A profile from before there were consoles may have the same games in full.
+#[test]
+fn a_console_that_had_the_games_itself_gives_the_space_back() {
+	let pc = Pc::new();
+	pc.install(KITCHEN, "Star Kitchen", 3, &[("game", "v3"), ("old file", "x")]);
+	for (name, content) in [("game", "v1"), ("data/level", "level 1"), ("data/mine", "track")] {
+		write(&pc.own("common/Meadow Racer").join(name), content);
+	}
+	pc.set_build(RACER, "Meadow Racer", 1);
+	write(&pc.own("common/Star Kitchen/game"), "version four");
+	pc.set_build(KITCHEN, "Star Kitchen", 4);
+	pc.sync(&SharedGames::All);
+	pc.drop_copies();
+	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("data/mine", "track")]));
+	// The newer one is complete without the shared files, which must not mix with it.
+	assert_eq!(pc.own_files("Star Kitchen"), pairs(&[("game", "version four")]));
+	let mut value = [0; 1];
+	let opaque = rustix::fs::lgetxattr(pc.own("common/Star Kitchen"), "user.overlay.opaque", &mut value);
+	assert_eq!((opaque, value), (Ok(1), *b"y"));
+}
+
+#[test]
+fn a_disk_that_is_not_connected_changes_nothing() {
+	let pc = Pc::with_library("disk/Games");
+	pc.sync(&SharedGames::All);
+	let own = || files(&pc.root.path().join("data"));
+	let before = own();
+	let away = pc.root.path().join("away");
+	std::fs::rename(pc.library.parent().unwrap(), &away).unwrap();
+	let synced = pc.console.sync(Some(pc.libraries()), &SharedGames::All).unwrap();
+	assert!(synced.layers.is_empty() && synced.libraries.is_empty());
+	let without_record = |mut files: BTreeMap<String, String>| {
+		files.remove("consoles/alex/shared.toml");
+		files
+	};
+	assert_eq!(without_record(own()), without_record(before));
+	std::fs::rename(&away, pc.library.parent().unwrap()).unwrap();
+	assert_eq!(pc.sync(&SharedGames::All).layers.len(), 1);
+	// The same goes for a list of libraries that cannot be read.
+	assert_eq!(pc.console.sync(None, &SharedGames::All).unwrap().layers.len(), 1);
+}
+
+#[test]
+fn a_library_outside_the_home_has_the_consoles_own_files_in_its_layers() {
+	let pc = Pc::with_library("disk/Games");
+	let synced = pc.sync(&SharedGames::All);
+	let own = synced.libraries[0].own.join("steamapps");
+	assert!(own.starts_with(&pc.console.layers) && synced.folders.is_empty());
+	assert!(own.join("appmanifest_10.acf").is_file());
+	assert_eq!(synced.libraries[0].at, pc.library);
+	assert_eq!(
+		(&synced.layers[0].own, &synced.layers[0].at),
+		(&own.join("common"), &pc.library.join("steamapps/common"))
+	);
+	// Steam learns about the library, and forgets it when it is not shared any more.
+	let steam = pc.console.home.join(STEAM);
+	let paths = || {
+		let steam = steamlocate::SteamDir::from_dir(&steam).unwrap();
+		steam.library_paths().unwrap()
+	};
+	let host_steam = pc.console.host_home.join(STEAM);
+	assert_eq!(paths(), [host_steam.clone(), pc.library.clone()]);
+	pc.console.sync(Some(Vec::new()), &SharedGames::All).unwrap();
+	assert_eq!(paths(), [host_steam]);
+	assert!(!own.join("appmanifest_10.acf").exists());
+}
+
+#[test]
+fn custom_proton_versions_come_with_the_games() {
+	let pc = Pc::new();
+	let tool = |root: &Path, version: &str| {
+		for name in ["compatibilitytool.vdf", "toolmanifest.vdf"] {
+			write(&root.join("compatibilitytools.d/Proton-X").join(name), "{}");
+		}
+		write(&root.join("compatibilitytools.d/Proton-X/version"), version);
+	};
+	tool(&pc.library, "1");
+	let layer = pc.sync(&SharedGames::All).layers[1].clone();
+	let own = pc.console.home.join(STEAM).join("compatibilitytools.d");
+	assert_eq!(
+		(&layer.own, &layer.at),
+		(&own, &pc.library.join("compatibilitytools.d"))
+	);
+	write(&own.join("Proton-X/dist.lock"), "");
+	write(&own.join("Proton-X/version"), "1");
+	pc.sync(&SharedGames::All);
+	assert!(own.join("Proton-X/version").exists());
+	tool(&pc.library, "2");
+	pc.sync(&SharedGames::All);
+	assert!(!own.join("Proton-X/version").exists());
+	// One that the person installed with the same name is not mixed with it.
+	std::fs::remove_file(&pc.console.record).unwrap();
+	tool(&pc.console.home.join(STEAM), "3");
+	pc.sync(&SharedGames::All);
+	assert_eq!(std::fs::read_to_string(own.join("Proton-X/version")).unwrap(), "3");
+}
+
+#[test]
+fn a_game_that_steam_is_working_on_waits() {
+	let pc = Pc::new();
+	pc.sync(&SharedGames::All);
+	let path = pc.library.join("steamapps/appmanifest_10.acf");
+	// The files are being replaced, or the manifest is half written.
+	std::fs::write(&path, manifest(RACER, "Meadow Racer", 1, 4 | 1 << 22)).unwrap();
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(RACER), Some(1));
+	std::fs::write(&path, "\"AppState\"\n{").unwrap();
+	pc.sync(&SharedGames::All);
+	assert_eq!(pc.build(RACER), Some(1));
+	// An update that waits is the host's.
+	std::fs::write(&path, manifest(RACER, "Meadow Racer", 2, 6)).unwrap();
+	pc.sync(&SharedGames::All);
+	let own = std::fs::read_to_string(pc.own("appmanifest_10.acf")).unwrap();
+	assert_eq!(own, manifest(RACER, "Meadow Racer", 2, 4));
+}
+
+#[test]
+fn folders_that_are_not_the_consoles_are_refused() {
+	let pc = Pc::new();
+	std::fs::create_dir_all(pc.own("")).unwrap();
+	symlink(pc.library.join("steamapps/common"), pc.own("common")).unwrap();
+	assert!(matches!(pc.try_sync(&SharedGames::All), Err(SyncError::Linked(_))));
+
+	// Another console's games as the shared library.
+	let mut pc = Pc::new();
+	pc.library = pc.console.home.join(STEAM);
+	pc.install(RACER, "Meadow Racer", 1, &[("game", "v1")]);
+	pc.console.host_home = pc.console.home.clone();
+	assert!(matches!(pc.try_sync(&SharedGames::All), Err(SyncError::Nested { .. })));
+}
+
+#[test]
+fn a_changed_shared_game_is_named_while_the_console_is_on() {
+	let pc = Pc::new();
+	let given = pc.sync(&SharedGames::All).given;
+	let replaced = || {
+		let names = pc.console.replaced(pc.libraries(), &given);
+		names.into_values().collect::<Vec<_>>()
+	};
+	assert_eq!(replaced(), Vec::<String>::new());
+	pc.install(RACER, "Meadow Racer", 2, &[]);
+	assert_eq!(replaced(), ["Meadow Racer"]);
+	pc.uninstall(RACER, "Meadow Racer");
+	assert_eq!(replaced(), ["Meadow Racer"]);
+}
+
+/// Everything that Steam and a game do in a library, on real layers, and what a sync makes of it
+/// in each case.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn a_layer_is_cleaned_by_the_rules() {
+	require_layers();
+	const CHANGES: &str = "cd 'Meadow Racer' && echo mine > game && rm data/level && rm -r extras && mkdir extras \
+	                       && echo new > extras/new && mv logo logo.bak && mkdir saves && echo 7 > saves/slot1 \
+	                       && touch same";
+	const VIEW: &str = "cd 'Meadow Racer' && find . -type f | LC_ALL=C sort | xargs grep -H .";
+	let game = |version: &'static str| {
+		[
+			("game", version),
+			("data/level", "level"),
+			("extras/a", "a"),
+			("extras/b", "b"),
+			("logo", "logo"),
+			("same", "same"),
+		]
+	};
+	let pc = Pc::new();
+	pc.install(RACER, "Meadow Racer", 1, &game("v1"));
+	pc.play(CHANGES);
+	let mine = "./extras/new:new\n./game:mine\n./logo.bak:logo\n./same:same\n./saves/slot1:7\n";
+	assert_eq!(pc.play(VIEW), mine);
+
+	// The same build: the console sees no difference, and only the copy goes.
+	assert_eq!(pc.play("cat 'Meadow Racer/same'"), "same");
+	assert!(pc.own("common/Meadow Racer/same").exists());
+	pc.drop_copies();
+	assert!(!pc.own("common/Meadow Racer/same").exists());
+	assert_eq!(pc.play(VIEW), mine);
+	pc.drop_copies();
+	assert_eq!(pc.play(VIEW), mine);
+
+	// A newer build: all of it shows, and what only the console has stays.
+	pc.install(RACER, "Meadow Racer", 2, &game("v2"));
+	let all = "./data/level:level\n./extras/a:a\n./extras/b:b\n./extras/new:new\n./game:v2\n./logo:logo\n\
+	           ./logo.bak:logo\n./same:same\n./saves/slot1:7\n";
+	assert_eq!(pc.play(VIEW), all);
+	assert_eq!(
+		pc.own_files("Meadow Racer"),
+		pairs(&[("extras/new", "new\n"), ("logo.bak", "logo"), ("saves/slot1", "7\n")])
+	);
+
+	// The console's Steam is ahead: nothing changes.
+	pc.play("cd 'Meadow Racer' && echo v3 > game && rm -r extras");
+	pc.set_build(RACER, "Meadow Racer", 3);
+	let ahead = pc.play(VIEW);
+	pc.drop_copies();
+	assert_eq!(pc.play(VIEW), ahead);
+	assert!(ahead.contains("./game:v3") && !ahead.contains("extras"), "{ahead}");
+
+	// The host removes the game: its copies and deletions go too.
+	pc.uninstall(RACER, "Meadow Racer");
+	let left = pc.play(VIEW);
+	assert!(left.contains("./saves/slot1:7") && !left.contains("level"), "{left}");
+	assert!(
+		!pc.own_files("Meadow Racer")
+			.values()
+			.any(|content| content == "deleted")
+	);
+
+	// And installs it again.
+	pc.install(RACER, "Meadow Racer", 4, &game("v4"));
+	let back = pc.play(VIEW);
+	assert!(back.contains("./extras/a:a") && back.contains("./game:v4"), "{back}");
+}
+
+/// The console's Steam removes a game and installs it again, which hides the whole shared folder.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn a_game_installed_again_in_a_console_gives_its_space_back() {
+	require_layers();
+	let pc = Pc::new();
+	const AGAIN: &str = "cp -r 'Meadow Racer' copy && rm -r 'Meadow Racer' && mkdir 'Meadow Racer' && \
+	                     cp -r copy/* 'Meadow Racer' && rm -r copy && echo 7 > 'Meadow Racer/data/save'";
+	const VIEW: &str = "cd 'Meadow Racer' && find . -type f | LC_ALL=C sort | xargs grep -H .";
+	pc.play(AGAIN);
+	assert_eq!(pc.own_files("Meadow Racer").len(), 3);
+	let before = pc.play(VIEW);
+	assert!(pc.drop_copies() > 0);
+	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("data/save", "7\n")]));
+	assert_eq!(pc.play(VIEW), before);
+
+	// With a shared file deleted afterwards, the shared folder must stay hidden.
+	pc.play(&format!("{AGAIN} && rm 'Meadow Racer/data/level'"));
+	let before = pc.play(VIEW);
+	pc.drop_copies();
+	assert_eq!(pc.play(VIEW), before);
+	assert!(!before.contains("level"), "{before}");
+	// Until there is a newer build.
+	pc.install(RACER, "Meadow Racer", 2, &[("game", "v2"), ("data/level", "level 2")]);
+	assert!(pc.play(VIEW).contains("data/level:level 2"));
+
+	// Removed in the console, it is back with the next start, as long as it is chosen.
+	pc.play("rm -r 'Meadow Racer'");
+	std::fs::remove_file(pc.own("appmanifest_10.acf")).unwrap();
+	assert!(pc.play(VIEW).contains("./game:v2"));
+}
+
+/// Steam's runtime links its own files into a folder of its own at each start.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn a_runtimes_copies_stay_until_it_changes() {
+	require_layers();
+	let pc = Pc::new();
+	const START: &str = "cd 'Proton 1.0' && rm -rf var && mkdir var && ln proton var/proton";
+	pc.play(START);
+	let copies = pc.own_files("Proton 1.0");
+	assert_eq!(copies, pairs(&[("proton", "v1"), ("var/proton", "v1")]));
+	assert_eq!(pc.drop_copies(), 0);
+	assert_eq!(pc.own_files("Proton 1.0"), copies);
+	pc.play(START);
+
+	pc.install(100, "Proton 1.0", 2, &[("toolmanifest.vdf", ""), ("proton", "v2")]);
+	assert_eq!(pc.play("cat 'Proton 1.0/proton'"), "v2");
+	assert!(!pc.own("common/Proton 1.0").exists());
+}

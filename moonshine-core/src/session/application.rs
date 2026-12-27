@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use tokio::task::JoinHandle;
 
+use crate::consoles::{ConsoleUpkeep, LaunchFolders};
 use crate::sandbox::{LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
 
 use crate::session::failure::{SessionFailure, StopCauseSlot};
@@ -51,6 +52,8 @@ pub(crate) struct ApplicationContext {
 	pub extra_env: HashMap<String, String>,
 	/// Frame limit for this launch (`None`: the application launches unchanged).
 	pub frame_limit: Option<crate::session::frame_limit::FrameLimit>,
+	/// What consoles see of this PC. `None`: what applications outside of consoles see.
+	pub consoles: Option<ConsoleUpkeep>,
 }
 
 /// A launched application in its sandbox, and its exit monitor.
@@ -142,6 +145,8 @@ impl Application {
 		.await
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
+		let LaunchFolders { view, folders, layers } = launch_folders(&config, context.consoles.as_ref()).await?;
+
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
 			sandbox: context.sandbox,
@@ -161,9 +166,9 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
-			view: crate::sandbox::view::View::Whole,
-			folders: Vec::new(),
-			layers: Vec::new(),
+			view,
+			folders,
+			layers,
 			seat_input: context.seat_input,
 		})
 		.await
@@ -195,6 +200,18 @@ impl Drop for Application {
 		if let Some(handle) = self.exit_monitor.take() {
 			handle.abort();
 		}
+	}
+}
+
+/// What the application sees of this PC's files besides its home folder: for one outside of
+/// consoles, and in a console from before there were any, everything.
+async fn launch_folders(
+	config: &ApplicationConfig,
+	consoles: Option<&ConsoleUpkeep>,
+) -> Result<LaunchFolders, SessionFailure> {
+	match (consoles, &config.profile) {
+		(Some(consoles), Some(console)) => consoles.prepare(console).await,
+		_ => Ok(LaunchFolders::default()),
 	}
 }
 
@@ -349,6 +366,7 @@ mod tests {
 			hdr: true,
 			extra_env: Default::default(),
 			frame_limit: None,
+			consoles: None,
 		}
 	}
 
@@ -487,6 +505,7 @@ mod tests {
 				hdr: false,
 				extra_env: Default::default(),
 				frame_limit: None,
+				consoles: None,
 			}
 		}
 
@@ -853,6 +872,24 @@ mod tests {
 			ExitStatus::from(&ExitOutcome::Unknown("gone".into())).describe(),
 			"exited"
 		);
+	}
+
+	/// Outside of consoles nothing about the sandbox depends on them.
+	#[tokio::test]
+	async fn an_application_of_the_host_sees_everything() {
+		let folder = tempfile::tempdir().unwrap();
+		let state = crate::state::PersistentState::isolated(folder.path().join("state.toml"));
+		let consoles = crate::consoles::ConsoleUpkeep::open(&state, &Default::default());
+		let mut config = ApplicationConfig::default();
+		for profile in [None, Some("bob".to_string())] {
+			config.profile = profile;
+			for consoles in [None, Some(&consoles)] {
+				let folders = super::launch_folders(&config, consoles).await.unwrap();
+				assert_eq!(folders.view, crate::sandbox::view::View::Whole);
+				assert_eq!((folders.folders, folders.layers), (Vec::new(), Vec::new()));
+			}
+		}
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
 	}
 
 	#[test]

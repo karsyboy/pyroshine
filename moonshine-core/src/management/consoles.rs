@@ -155,6 +155,9 @@ impl Management {
 			if changed {
 				self.hub.publish(EventKind::Consoles, json(&snapshot));
 				*published = snapshot;
+				if let Some(consoles) = self.sessions.consoles() {
+					consoles.consoles_changed();
+				}
 			}
 			changed
 		});
@@ -266,6 +269,10 @@ impl Management {
 		.map_err(|error| ManagementError::Failed(format!("The operation was interrupted: {error}.")))??;
 		self.consoles.sizes.lock().unwrap().remove(id);
 		self.publish_consoles();
+		// A console that was reset has no shared games until the next sync.
+		if let Some(consoles) = self.sessions.consoles() {
+			consoles.consoles_changed();
+		}
 		Ok(())
 	}
 

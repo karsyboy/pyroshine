@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use super::ConsoleError;
 
 const REMOVED: &str = ".pyroshine-removed-";
-/// Where Steam lives in a home folder, and its first library.
-const STEAM: &str = ".local/share/Steam";
+/// Where Steam usually lives in a home folder, and its first library.
+pub(super) const STEAM: &str = ".local/share/Steam";
 
 /// Folders on their way out. [`Self::delete`] takes them off the disk.
 #[derive(Debug, Default)]
@@ -121,7 +121,7 @@ fn is_real_folder(base: &Path, relative: &Path) -> bool {
 /// to it: what stays when the home is emptied. `host_home` is the path that the home has in the
 /// console, which its Steam knows its libraries by.
 pub(super) fn games(home: &Path, host_home: Option<&Path>) -> BTreeSet<PathBuf> {
-	let steam = Path::new(STEAM);
+	let steam = super::libraries::steam_folder(home, host_home);
 	let mut libraries = BTreeSet::from([steam.to_path_buf()]);
 	if let Some(host_home) = host_home
 		&& let Ok(paths) = steamlocate::SteamDir::from_dir(&home.join(steam)).and_then(|steam| steam.library_paths())
@@ -144,7 +144,7 @@ pub(super) fn games(home: &Path, host_home: Option<&Path>) -> BTreeSet<PathBuf> 
 		}
 	}
 	// The Proton versions that Steam did not install.
-	let tools = steam.join("compatibilitytools.d");
+	let tools = steam.join(super::libraries::TOOLS);
 	if is_real_folder(home, &tools) {
 		games.insert(tools);
 	}

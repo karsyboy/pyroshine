@@ -23,9 +23,18 @@ use crate::state::{PersistentState, StateError};
 
 pub(crate) mod config;
 mod files;
+mod layer;
+mod libraries;
+mod steam_files;
+mod sync;
+#[cfg(test)]
+mod sync_tests;
+mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
+pub(crate) use self::upkeep::LaunchFolders;
+pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 
 /// The longest name of a console, in characters.
 const MAX_NAME: usize = 40;
@@ -101,6 +110,8 @@ pub(crate) struct Consoles {
 	pinned: Arc<[Pinned]>,
 	/// Held while a name or id is checked and then taken.
 	changes: Arc<Mutex<()>>,
+	/// To change files of a console.
+	turns: Arc<upkeep::Turns>,
 }
 
 impl Consoles {
@@ -114,6 +125,7 @@ impl Consoles {
 			files: files.unwrap_or_else(|| data.join(FILES)),
 			pinned: pinned(config).into(),
 			changes: Default::default(),
+			turns: upkeep::Turns::of(data),
 		}
 	}
 
@@ -245,6 +257,7 @@ impl Consoles {
 	/// [`Removed::delete`] deletes them.
 	pub(crate) fn reset(&self, id: &str, remove_games: bool) -> Result<Removed, ConsoleError> {
 		self.existing(id)?;
+		let _turn = self.turns.wait();
 		let home = self.home(id);
 		let mut removed = Removed::default();
 		let keep = if remove_games {
@@ -281,6 +294,7 @@ impl Consoles {
 				return Err(ConsoleError::UsedByClients(users));
 			}
 		}
+		let _turn = self.turns.wait();
 		let home = self.home(id);
 		files::refuse_link(&home)?;
 		let mut removed = Removed::default();
