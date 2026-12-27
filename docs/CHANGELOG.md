@@ -114,6 +114,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Session history shows every session after the clock was corrected.** When the PC's clock went back between sessions, **Show older sessions** left some out and repeated others.
 - **A session that ends is no longer shown as running** in a session history that was open meanwhile, also when the page lost its connection for a while. Until now it stayed so until you refreshed the page.
 - **Changing the release channel during an update check** no longer offers a prerelease to somebody who just chose stable releases, or the other way round.
+- **The picture comes back when the graphics card's video encoder stops working** (H.264, HEVC and AV1). After the driver reset the video engine, as seen on Intel graphics, the stream stayed without a picture for minutes, and reconnecting did not help. Pyroshine now creates a new encoder after two to three seconds, and the client goes on without reconnecting. If new ones keep failing for about half a minute, the stream ends and says why.
 
 ### Security
 

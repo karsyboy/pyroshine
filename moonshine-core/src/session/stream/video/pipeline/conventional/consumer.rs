@@ -21,8 +21,8 @@ use crate::session::stream::video::transport::packetizer::{FrameInfo, FrameType,
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{BatchObserver, FrameCredits, NetworkCredit, QueueDepth};
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -132,7 +132,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		loss_reports,
 		authorization,
 		fec,
-		failures: FailurePolicy::default(),
+		failures: FailurePolicy::replacing_encoder(),
 		network_queue: Arc::new(QueueDepth::default()),
 		frame_number,
 		sequence_number,
@@ -153,6 +153,9 @@ pub(in crate::session::stream::video::pipeline) struct EncoderLink {
 	pub parity_level: Arc<AtomicU8>,
 	/// Returns bitstream buffers to the encoder.
 	pub packet_buffers: Option<pixelforge::PacketBufferPool>,
+	/// Set here once the encoder must be replaced, with the reason. The consumer
+	/// goes on, so commands that arrive meanwhile keep their order.
+	pub done: Arc<OnceLock<String>>,
 }
 
 struct PacketConsumer {
@@ -450,7 +453,13 @@ impl PacketConsumer {
 	}
 
 	fn frame_failed(&mut self, failure: &EncodeFailure) -> Result<Recovery, String> {
-		apply_failure(&mut self.failures, failure, None).map_err(|error| error.to_string())
+		match apply_failure(&mut self.failures, failure, None) {
+			Err(error) if error.replace_encoder => {
+				let _ = self.encoder.done.set(error.message);
+				Ok(failure.recovery)
+			},
+			result => result.map_err(|error| error.to_string()),
+		}
 	}
 
 	/// Drop rate-control padding and add the HDR metadata of a key frame.

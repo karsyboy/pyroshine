@@ -10,6 +10,7 @@ use async_shutdown::ShutdownManager;
 
 use super::VideoPipelineInner;
 use super::demand::{DemandTracker, PAUSED_WAKE_BOUND};
+use super::error::LoopError;
 use super::io::PipelineIo;
 
 /// A request to activate the next client epoch: the authorization generation
@@ -29,6 +30,9 @@ pub(super) enum LoopExit {
 	/// No client received frames for [`DETACHED_ENCODER_RELEASE`](super::demand::DETACHED_ENCODER_RELEASE): drop the
 	/// encoder until the next epoch.
 	Release,
+	/// The encoder stopped working for this reason, and everything it was
+	/// given is done: carry on with a new one.
+	ReplaceEncoder(LoopError),
 }
 
 /// After a [`LoopExit::Release`], sleep until a client's epoch arrives (a
