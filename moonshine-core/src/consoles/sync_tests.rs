@@ -726,3 +726,135 @@ fn files_changed_during_an_update_are_not_taken_for_the_shared_ones() {
 	pc.sync(&SharedGames::All);
 	assert!(!pc.own("common/Meadow Racer").exists());
 }
+
+/// Taking a game off a console's list, or the host removing it, costs a player nothing.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn a_players_files_outlast_the_game() {
+	require_layers();
+	const VIEW: &str = "cd 'Meadow Racer' && cat progress.sav game late.sav";
+	let shipped = [
+		("game", "v1 "),
+		("progress.sav", "new"),
+		("late.sav", " empty"),
+		("same", "same"),
+	];
+	let pc = Pc::new();
+	pc.install(KITCHEN, "Star Kitchen", 1, &[]);
+	pc.install(RACER, "Meadow Racer", 1, &shipped);
+	pc.play("cd 'Meadow Racer' && printf 'gold ' > progress.sav && touch same && rm game");
+	pc.sync(&SharedGames::All);
+	// Written after the last sync, so nobody can tell whose it is.
+	write(&pc.own("common/Meadow Racer/late.sav"), " late");
+	pc.sync(&SharedGames::Only(vec![KITCHEN]));
+	assert_eq!(pc.build(RACER), None);
+	pc.drop_copies();
+	let kept = pairs(&[("progress.sav", "gold ")]);
+	assert_eq!(pc.own_files("Meadow Racer"), kept, "without copies and deletions");
+	// Chosen again, it goes on, also after a time without any shared game.
+	assert_eq!(pc.play(VIEW), "gold v1  empty");
+	pc.sync(&SharedGames::None);
+	pc.drop_copies();
+	assert_eq!((pc.build(RACER), pc.own_files("Meadow Racer")), (None, kept.clone()));
+	assert_eq!(pc.play(VIEW), "gold v1  empty");
+
+	// The host removes the game and installs it again: every file is a new one.
+	pc.sync(&SharedGames::All);
+	pc.drop_copies();
+	pc.uninstall(RACER, "Meadow Racer");
+	pc.sync(&SharedGames::All);
+	assert_eq!((pc.build(RACER), pc.own_files("Meadow Racer")), (None, kept));
+	pc.update(RACER, "Meadow Racer", 2, &shipped);
+	assert_eq!(pc.play(VIEW), "gold v1  empty");
+	// With another one in the game, that one wins.
+	pc.uninstall(RACER, "Meadow Racer");
+	pc.sync(&SharedGames::All);
+	pc.update(RACER, "Meadow Racer", 3, &shipped);
+	pc.update(RACER, "Meadow Racer", 3, &[("progress.sav", "neu")]);
+	assert_eq!(pc.play(VIEW), "neuv1  empty");
+}
+
+/// The application list reads what the sync wrote.
+#[test]
+fn a_console_is_offered_exactly_the_games_that_it_was_given() {
+	use crate::app_scanner::console::ConsoleFolders as Reader;
+	for (linked, whole) in [(false, false), (false, true), (true, false), (true, true)] {
+		let pc = Pc::with_library("disk/Games");
+		pc.install(KITCHEN, "Star Kitchen", 1, &[]);
+		let link = pc.root.path().join("link");
+		symlink(&pc.library, &link).unwrap();
+		let shared = if linked { link } else { pc.library.clone() };
+		let config = ConsolesConfig {
+			shared_libraries: SharedLibraries::Folders(vec![shared.clone()]),
+			..Default::default()
+		};
+		let libraries = libraries::shared(&config, &pc.console.host_home).unwrap();
+		let synced = pc
+			.console
+			.sync(Some(libraries), &SharedGames::Only(vec![RACER]))
+			.unwrap();
+		// One that the console's Steam installed there itself.
+		let own = synced.libraries[0].own.join("steamapps/appmanifest_30.acf");
+		write(&own, &manifest(30, "Quiet Harbor", 1, 4));
+		let scanner = crate::app_scanner::steam::tests::config(&pc.console.host_home.join(STEAM));
+		for shared in [Some(vec![shared]), None] {
+			let reader = Reader {
+				id: "alex".into(),
+				host_home: pc.console.host_home.clone(),
+				home: pc.console.home.clone(),
+				layers: Some(pc.console.layers.clone()),
+				shared,
+				visible: (!whole).then(Vec::new),
+			};
+			let found = reader.scan(&scanner, &[]).applications().into_iter();
+			let mut titles: Vec<_> = found.map(|game| game.title).collect();
+			titles.sort();
+			assert_eq!(titles, ["Meadow Racer", "Quiet Harbor"], "{linked} {whole}");
+		}
+	}
+}
+
+/// A scanner that the configuration runs in a console finds the console's games.
+#[tokio::test]
+async fn a_scanner_of_a_console_finds_the_games_of_the_console() {
+	use crate::app_scanner::service::{ConsoleFiles, LibraryPaths};
+	use crate::app_scanner::{ApplicationScannerConfig, Library};
+	let mut pc = Pc::with_library("disk/Games");
+	// Whose path the scanner's one starts with. Nothing in it is read.
+	pc.console.host_home = dirs::home_dir().unwrap();
+	pc.install(KITCHEN, "Star Kitchen", 1, &[]);
+	let state = pc.root.path().join("data/state.toml");
+	write(&state, "[consoles.alex]\nview = 'whole'\nshared_games = [10]\n");
+	let synced = pc.sync(&SharedGames::Only(vec![RACER]));
+	// Also where temporary folders are in the home folder.
+	let own = synced.layers[0].own.with_file_name("appmanifest_30.acf");
+	write(&own, &manifest(30, "Quiet Harbor", 1, 4));
+
+	let steam = pc.console.host_home.join(STEAM);
+	let mut scanner = crate::app_scanner::steam::tests::config(&steam);
+	scanner.profile = Some("alex".into());
+	let files = ConsoleFiles {
+		state,
+		config: ConsolesConfig {
+			shared_libraries: SharedLibraries::Folders(vec![pc.library.clone()]),
+			..Default::default()
+		},
+	};
+	let library = Library::start(
+		Vec::new(),
+		vec![ApplicationScannerConfig::Steam(scanner)],
+		Default::default(),
+		LibraryPaths {
+			consoles: Some(files),
+			..Default::default()
+		},
+	);
+	assert!(library.ready(std::time::Duration::from_secs(10)).await);
+	let catalog = library.catalog();
+	let mut found: Vec<_> = catalog
+		.offered()
+		.map(|entry| (entry.application.title.as_str(), entry.application.profile.as_deref()))
+		.collect();
+	found.sort();
+	assert_eq!(found, [("Meadow Racer", Some("alex")), ("Quiet Harbor", Some("alex"))]);
+}

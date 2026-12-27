@@ -145,6 +145,10 @@ outside the home folder that Steam lists, a shared one is read from the console'
 another one only if the console sees it. Until Steam has downloaded a game's art in the console,
 the host's is used.
 
+A Steam scanner that the configuration runs in a console with shared games or the short view
+reads the same folders (`ConsoleFiles`), so it finds the games that the console has. In a console
+without either it reads the home folder as a profile's.
+
 ## Shared games
 
 A console plays the games that are installed in the shared libraries, and stores only what it
@@ -189,15 +193,18 @@ in the shared library, in the console, and as `shared.toml` says the last sync g
 | The same installation in both | Nothing. Later, in the background, files of the layer that are the same as the shared ones are deleted, which gives their space back |
 | The shared library has a newer build, or any other one while the console still has the one it was given | It gets the new manifest and the shared files: its copies and deletions of them go. Files that only the console has stay, and so does its version of a file that the update did not change |
 | The console's Steam updated the game first | It is left alone, until the shared library catches up |
-| The host removed the game, or it is no longer chosen for the console | Its manifest and the copies of shared files go. Files that only the console has stay, and so do prefixes and saves |
+| The host removed the game, or it is no longer chosen for the console | Its manifest and the copies of shared files go. Files that only the console has stay, and so do its versions of files that the update rule would keep, prefixes and saves |
 
 - A file that a game ships and also writes, such as a save or settings file in its own folder,
   follows Steam's own rule: an update replaces it only if the update changed it. While both have the same
   installation, the sync records for each file that the console has its own version of the size
-  and time of the shared one (`layers/changes.toml`). If the shared file is still that one after an
-  update, the console's version stays. Without a record the shared file wins. That is so for a file that a
+  and time of the shared one (`layers/changes.toml`). In the background it adds a digest of the content, for files up to 64 MiB.
+  If the shared file is still that one after an update, the console's version stays. Without a record the shared file wins. That is so for a file that a
   player changed for the first time in a session during which the PC updated the game, and for
   the files that the console's own Steam updated.
+- The versions that stay are kept with their record when a game leaves a console. If the console gets
+  it again, they are on top again, unless the shared file is another one by then. The digest
+  tells that also after the host installed the game again.
 - A shared file that a player deleted comes back with an update. No data is lost by that, and the
   game is complete.
 - A game that a person removes in a console is back with its next start, as long as it is chosen.
@@ -312,9 +319,9 @@ transports have in common.
 Sizes are measured off the request path: asking for the consoles starts it when they are missing
 or older than ten minutes, and `ConsolesChanged` brings them. Reading the attributes of every file
 would disturb a game, so nothing is measured while a session runs. Whether this PC can layer
-folders is tried then too, once, and only if a console has shared games:
-`shared_games_unavailable` has the reason when it cannot. The health check reports the same as
-**Shared games**.
+folders is tried then too, only if a console has shared games: once if it works, and at most
+every 30 seconds while it does not. `shared_games_unavailable` then has the reason for the
+administrator; the log has the technical one. The health check reports the same as **Shared games**.
 
 The running session (`SessionDetails::console`) and the session history
 (`HistoryEntry::console`) name the console by id and by the name it had then. A settings backup

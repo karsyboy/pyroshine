@@ -71,6 +71,11 @@ impl SharedLibrary {
 		Self { configured, path }
 	}
 
+	/// What records know it by.
+	pub fn name(&self) -> String {
+		self.path.to_string_lossy().into_owned()
+	}
+
 	pub fn steamapps(&self) -> PathBuf {
 		self.path.join("steamapps")
 	}

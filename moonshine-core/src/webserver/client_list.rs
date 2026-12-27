@@ -5,10 +5,9 @@
 //! console gets the games of that console's Steam instead of this PC's; one with choices also
 //! gets an entry for each of them, which opens that console and makes it the client's.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use moonshine_management::dto::{ClientSettings, ConsoleView, HOST_CONSOLE, SharedGames};
+use moonshine_management::dto::{ClientSettings, HOST_CONSOLE};
 
 use super::Webserver;
 use crate::app_scanner::catalog::console_entry_id;
@@ -17,7 +16,7 @@ use crate::app_scanner::play_data::PlayDataReader;
 use crate::app_scanner::updates::GameUpdates;
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Cover, EntryState, Library, Origin};
 use crate::config::Config;
-use crate::consoles::{ConsoleRecord, Consoles};
+use crate::consoles::{ConsoleRecord, Consoles, ConsolesConfig};
 use crate::session::SessionContext;
 use crate::session::application::ApplicationConfig;
 use crate::session::steam_instance::runs_steam;
@@ -32,9 +31,7 @@ const CONSOLE_KEY: &str = "console:";
 #[derive(Clone)]
 pub(super) struct ClientConsoles {
 	pub(super) registry: Consoles,
-	/// `None`: the libraries of this PC's Steam.
-	shared_libraries: Option<Arc<[PathBuf]>>,
-	extra_folders: Arc<[PathBuf]>,
+	config: Arc<ConsolesConfig>,
 }
 
 /// How current a list has to be.
@@ -58,13 +55,9 @@ pub(super) struct ClientList {
 
 impl ClientConsoles {
 	pub(super) fn new(state: &PersistentState, config: &Config) -> Self {
-		// The configuration was checked when it was read.
-		let shared_libraries = config.consoles.library_folders().unwrap_or_default();
-		let extra_folders = config.consoles.extra_folders().unwrap_or_default();
 		Self {
 			registry: Consoles::open(state, config),
-			shared_libraries: shared_libraries.map(Into::into),
-			extra_folders: extra_folders.into_iter().map(|folder| folder.path).collect(),
+			config: Arc::new(config.consoles.clone()),
 		}
 	}
 
@@ -76,14 +69,8 @@ impl ClientConsoles {
 			.inspect_err(|error| tracing::error!(%error, "Cannot read the consoles"))
 			.ok()?
 			.settings;
-		Some(ConsoleFolders {
-			id: id.to_owned(),
-			host_home: dirs::home_dir()?,
-			home: self.registry.home(id),
-			layers: (settings.shared_games != SharedGames::None).then(|| self.registry.layers(id)),
-			shared: self.shared_libraries.as_ref().map(|folders| folders.to_vec()),
-			visible: (settings.view == ConsoleView::Short).then(|| self.extra_folders.to_vec()),
-		})
+		let (home, layers) = (self.registry.home(id), self.registry.layers(id));
+		ConsoleFolders::new(id, &settings, home, layers, &self.config)
 	}
 
 	/// The entries that open the consoles in `choices`, with IDs that nothing in `catalog` has.

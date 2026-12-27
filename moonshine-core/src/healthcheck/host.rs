@@ -234,7 +234,7 @@ pub(super) fn check_shared_games(report: &mut HealthReport, config: &Config) {
 		Some(Ok(())) => report.add_passed("Shared games", "Consoles can use this PC's games".into(), elapsed),
 		Some(Err(reason)) => report.add_warn(
 			"Shared games",
-			format!("  Consoles cannot use this PC's games, so they do not start. {reason}\n  Until that is solved, set their shared games to none."),
+			format!("  {reason}\n  Until that is solved, a console starts only with its shared games set to none."),
 			elapsed,
 		),
 	}

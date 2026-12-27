@@ -275,7 +275,8 @@ on every Linux file system. A console that you create has all of them unless you
 - Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
   neither are the installed games: what a console changes is kept in the console.
 - Some old games keep saves or settings in their own folder. An update on the PC leaves a
-  console's version of such a file alone, unless the update itself changes that file.
+  console's version of such a file alone, unless the update itself changes that file. It also
+  stays when you take the game away from the console, and is there again when you give it back.
 - Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs**
   says so, and Nightjar when it continues the session: end the session and start the game again.
 - A new console needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows
@@ -301,7 +302,7 @@ deleted only after you change that entry under **Applications** and restart Pyro
 
 | Problem | What to do |
 | --- | --- |
-| **This PC cannot share its games with consoles** | The message says why. Once that is solved, restart Pyroshine. Until then, set the console's shared games to **None** and install games in its own Steam |
+| **This PC cannot share its games with consoles** | The message says why. Once that is solved, open the page again. Until then, set the console's shared games to **None** and install games in its own Steam |
 | A console does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
 | A device lists no Steam games | Its console does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
 | A console you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |

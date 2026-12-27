@@ -19,6 +19,7 @@ use moonshine_management::dto::{ClientSettings, ConsoleSettings, ConsoleView, Ne
 use serde::de::DeserializeOwned;
 
 use crate::config::Config;
+use crate::sandbox::layers::{Obstacle, Unsupported};
 use crate::state::{PersistentState, StateError};
 
 pub(crate) mod config;
@@ -33,6 +34,7 @@ mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
+pub(crate) use self::sync::own_library;
 pub(crate) use self::upkeep::LaunchFolders;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 
@@ -339,8 +341,8 @@ impl Consoles {
 		))
 	}
 
-	/// Whether consoles can have shared games on this PC, and the reason when they cannot. Tries
-	/// it where the consoles' files are. Blocking.
+	/// Whether consoles can have shared games on this PC, and when they cannot, the reason for the
+	/// administrator. The log has the details. Tries it where the consoles' files are. Blocking.
 	pub(crate) fn try_layers(&self) -> Result<(), String> {
 		try_layers(crate::durable::directory(&self.homes), &self.files)
 	}
@@ -505,19 +507,91 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 }
 
 fn try_layers(data: &Path, files: &Path) -> Result<(), String> {
-	crate::sandbox::layers::supported_in(data)?;
-	if files.starts_with(data) {
-		return Ok(());
+	let try_in = |folder: &Path, own: bool| {
+		let tried = std::fs::create_dir_all(folder)
+			.map_err(|error| Unsupported {
+				obstacle: Obstacle::Folder,
+				detail: format!("Cannot create {}: {error}", folder.display()),
+			})
+			.and_then(|()| crate::sandbox::layers::supported_in(folder));
+		tried.map_err(|error| {
+			tracing::warn!(folder = %folder.display(), "Consoles cannot have shared games: {error}");
+			explain(error.obstacle, folder, own)
+		})
+	};
+	if files != data.join(FILES) {
+		try_in(files, false)?;
 	}
-	std::fs::create_dir_all(files).map_err(|e| format!("Cannot create {}: {e}", files.display()))?;
-	crate::sandbox::layers::supported_in(files)
+	try_in(data, true)
+}
+
+/// Why consoles cannot have shared games, for a person who does not know Linux. `own`: `folder`
+/// is the one with all of Pyroshine's data, and not the one of the setting.
+fn explain(obstacle: Obstacle, folder: &Path, own: bool) -> String {
+	const WHAT: &str = "Consoles cannot use the games that are installed on this PC";
+	let folder = folder.display();
+	let (name, other) = if own {
+		(
+			"Pyroshine's own folder",
+			"Move it to one that has, such as the disk of the system.",
+		)
+	} else {
+		(
+			"the folder for changed games",
+			"Choose a folder on another disk in the settings, under \"Folder for changed games\".",
+		)
+	};
+	match obstacle {
+		Obstacle::Folder => format!(
+			"{WHAT}, because Pyroshine cannot write to {name} ({folder}). Check that it exists and belongs to the \
+			 account that runs Pyroshine, and that its disk is not full."
+		),
+		Obstacle::FileSystem => format!(
+			"{WHAT}, because the disk with {name} ({folder}) does not have a Linux file system such as ext4, XFS or \
+			 btrfs. {other}"
+		),
+		Obstacle::Permission => format!(
+			"{WHAT}, because the security settings of this PC do not allow it. Install Pyroshine from its package, which \
+			 brings the permission, and restart the PC."
+		),
+		Obstacle::Kernel => format!(
+			"{WHAT}, because the Linux on this PC is too old or lacks a part that this needs. Update the system and \
+			 restart the PC."
+		),
+		Obstacle::Other => format!("{WHAT}. The log of Pyroshine says why; the health check may help, too."),
+	}
+}
+
+/// The records in the state file at `state`, for who runs without the server's state.
+fn records_in(state: &Path) -> Option<toml::Table> {
+	let state: toml::Table = std::fs::read_to_string(state).ok()?.parse().ok()?;
+	state.get("consoles")?.as_table().cloned()
+}
+
+/// A console as the files on the disk have it.
+pub(crate) struct ConsoleOnDisk {
+	pub settings: ConsoleSettings,
+	pub home: PathBuf,
+	pub layers: PathBuf,
+}
+
+/// The console `id` of the state file at `state`, with the settings of a profile if there is
+/// no record of it.
+pub(crate) fn on_disk(state: &Path, config: &ConsolesConfig, id: &str) -> ConsoleOnDisk {
+	let records = records_in(state).unwrap_or_default();
+	let data = crate::durable::directory(state);
+	let files = config.layers_dir().ok().flatten();
+	ConsoleOnDisk {
+		settings: read(id, records.get(id).and_then(toml::Value::as_table)).settings,
+		home: data.join(HOMES).join(id),
+		layers: files.unwrap_or_else(|| data.join(FILES)).join(id).join(LAYERS),
+	}
 }
 
 /// [`Consoles::try_layers`] for the health check, which runs without the server's state. `None`
 /// when no console in the state file at `state` has shared games.
 pub(crate) fn check_layers(state: &Path, config: &ConsolesConfig) -> Option<Result<(), String>> {
-	let state_file: toml::Table = std::fs::read_to_string(state).ok()?.parse().ok()?;
-	let records = state_file.get("consoles")?.as_table()?;
+	let records = records_in(state)?;
 	records
 		.iter()
 		.any(|(id, record)| has_shared_games(&read(id, record.as_table()).settings))

@@ -44,6 +44,7 @@ async fn start() -> Server {
 	let mut config = Config::default();
 	config.consoles.shared_libraries =
 		crate::consoles::SharedLibraries::Folders(vec![directory.path().join("library")]);
+	config.consoles.layers_dir = directory.path().join("changed").display().to_string();
 	config.webserver.enable_pairing = true;
 	let facts = ServerFacts {
 		version: "test".into(),
@@ -517,6 +518,46 @@ fn session_of(application: crate::session::application::ApplicationConfig) -> cr
 			RemoteInputKeyId::new(1),
 		)),
 	}
+}
+
+/// The reason that this PC cannot share its games goes away once the operator solved it.
+#[tokio::test]
+async fn sharing_games_is_tried_again_after_it_failed() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	// A file where the folder for changed games belongs.
+	let blocked = server._directory.path().join("changed");
+	std::fs::write(&blocked, "").unwrap();
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let mut reason = Value::Null;
+	for _ in 0..500 {
+		reason = browser.get("/api/v1/consoles").await.json()["shared_games_unavailable"].clone();
+		if !reason.is_null() {
+			break;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	}
+	assert!(
+		reason.as_str().unwrap().contains("the folder for changed games"),
+		"{reason}"
+	);
+
+	std::fs::remove_file(&blocked).unwrap();
+	assert_eq!(
+		browser.get("/api/v1/consoles").await.json()["shared_games_unavailable"],
+		reason
+	);
+	server.management.sharing_was_tried_long_ago();
+	for _ in 0..500 {
+		// Where the tests run, there may be another reason.
+		if browser.get("/api/v1/consoles").await.json()["shared_games_unavailable"] != reason {
+			assert!(blocked.is_dir());
+			return;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	}
+	panic!("not tried again");
 }
 
 #[tokio::test]

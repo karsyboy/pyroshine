@@ -377,9 +377,17 @@ impl ConsoleUpkeep {
 		shutdown: &ShutdownManager<ShutdownReason>,
 		used: &mut BTreeSet<String>,
 	) -> bool {
-		let consoles = self.consoles_with_games();
-		used.retain(|id| consoles.contains(id));
+		let mut consoles = self.consoles_with_games();
 		let any = !consoles.is_empty();
+		// One that has just given its games back may still have copies.
+		let recorded = super::recorded(&self.0.consoles.state).unwrap_or_default();
+		used.retain(|id| recorded.contains_key(id));
+		consoles.extend(
+			used.iter()
+				.filter(|id| !consoles.contains(id))
+				.cloned()
+				.collect::<Vec<_>>(),
+		);
 		for id in consoles {
 			let (upkeep, sessions, shutdown) = (self.clone(), sessions.clone(), shutdown.clone());
 			let (console, was_used) = (id.clone(), used.contains(&id));

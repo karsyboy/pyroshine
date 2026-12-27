@@ -58,6 +58,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "consoles::sync_tests::a_players_files_outlast_the_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "consoles::sync_tests::a_runtimes_copies_stay_until_it_changes"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
