@@ -19,7 +19,7 @@ const OWN_STEAM = "This PC's own Steam";
 /// What the device plays with, for the field's help.
 export function consoleHelp(console: string | null, consoles: Console[]): string {
   if (console === null) return "Steam and its games use this PC's own sign-in and saves.";
-  return `Steam and its games use the sign-in and saves of ${labelOf(console, consoles)}. Applies to the next game this device starts.`;
+  return `This device lists and plays the Steam games of ${labelOf(console, consoles)}, with that console's sign-in and saves. Applies to the next game it starts.`;
 }
 
 export function ClientConsole({
@@ -37,7 +37,8 @@ export function ClientConsole({
   const ids = consoles.map((candidate) => candidate.id);
   // What the settings name but this PC does not have can still be taken out.
   const listed = [HOST_CONSOLE, ...ids, ...choices.filter((id) => id !== HOST_CONSOLE && !ids.includes(id))];
-  const offered = console !== null || choices.length > 0;
+  // A console that is gone has no entry on the device.
+  const offered = console !== null || choices.some((id) => id === HOST_CONSOLE || ids.includes(id));
 
   const select = (
     <TextField
@@ -66,7 +67,7 @@ export function ClientConsole({
     </TextField>
   );
   // Without consoles there is nothing to switch between or to be limited to.
-  if (consoles.length === 0 && !offered && !only) return select;
+  if (consoles.length === 0 && console === null && choices.length === 0 && !only) return select;
 
   return (
     <Stack component="section" aria-label="Console" sx={{ gridColumn: "1 / -1", gap: 2, borderTop: 1, borderColor: "divider", pt: 2.5 }}>
@@ -74,8 +75,8 @@ export function ClientConsole({
       <Box>
         <Typography variant="body2">May switch between</Typography>
         <Typography variant="caption" color="text.secondary" component="p">
-          Each one is an entry at the top of the device's list of games. Starting it there changes this device's console. Choose none to leave the
-          list as it is.
+          Each one is an entry at the top of the device's list of games. Starting it opens Steam in that console, and the device then lists that
+          console's games. Choose none to leave the list without them.
         </Typography>
         <FormGroup row sx={{ columnGap: 1 }}>
           {listed.map((id) => (
@@ -92,6 +93,11 @@ export function ClientConsole({
             />
           ))}
         </FormGroup>
+        {only && choices.includes(HOST_CONSOLE) && (
+          <Typography variant="caption" color="text.secondary" component="p">
+            With This PC chosen, this limited device can still open this PC's own Steam.
+          </Typography>
+        )}
         {choices.length > 0 && !choices.includes(console ?? HOST_CONSOLE) && (
           <Typography variant="caption" color="text.secondary" component="p">
             {labelOf(console ?? HOST_CONSOLE, consoles)} is not chosen here, so the device cannot switch back to it.

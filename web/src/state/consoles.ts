@@ -47,14 +47,18 @@ export function labelOf(id: string, consoles: Console[]): string {
   return console ? consoleLabel(console, consoles) : `${id} (not on this PC)`;
 }
 
+/// Less than Steam's own files: what Pyroshine puts in a home folder before its first start, or
+/// after a reset.
+const BARE = 50 * 2 ** 20;
+
 /// How much space a console uses.
 export function sizeText(sizes: ConsoleSizes): string {
   const total = sizes.home_bytes + sizes.games_bytes;
-  if (total === 0) return "Nothing yet. Its first start downloads Steam (about 3 GB).";
+  if (total < BARE) return "Nothing yet. Steam takes about 4 GB after its first start.";
   const own = `${bytes(sizes.home_bytes)} of Steam, settings and saves`;
   const games = `${bytes(sizes.games_bytes)} of games`;
   if (sizes.games_bytes === 0) return own;
-  return sizes.home_bytes === 0 ? games : `${bytes(total)}: ${own}, ${games}`;
+  return sizes.home_bytes < BARE ? games : `${bytes(total)}: ${own}, ${games}`;
 }
 
 export function deviceName(device: { label: string | null }): string {

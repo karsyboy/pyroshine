@@ -24,7 +24,7 @@ import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
 
 const EXPLANATION =
-  "A console is a separate Steam on this PC for one person, with its own sign-in and saves. It uses the PC's installed games, so nothing is stored twice.";
+  "A console is a separate Steam on this PC for one person, with its own sign-in and saves. It can play the games that are installed on this PC, without storing them again.";
 
 function sharedText(console: Console): string {
   const games = console.shared_games;
@@ -38,7 +38,7 @@ function obstacle(console: Console): string | null {
   if (console.in_session) return "It is being played now. End the session on Home to reset or delete it.";
   if (console.applications.length > 0) {
     const several = console.applications.length > 1;
-    return `The settings always run ${list(console.applications)} in it. To delete it, first change ${several ? "those entries" : "that entry"} under Applications.`;
+    return `The settings always run ${list(console.applications)} in it. To delete it, first change ${several ? "those entries" : "that entry"} under Applications and restart Pyroshine.`;
   }
   return null;
 }
@@ -262,11 +262,13 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const chosen = consoles.find((console) => console.id === dialog?.id);
 
   // Asking for the consoles makes the server measure sizes that are missing or old; they arrive with
-  // the live state. It measures only while nothing streams.
+  // the live state. It measures only while nothing streams. The same question makes it try, once,
+  // whether this PC can share its games, as soon as a console wants them.
   const unmeasured = consoles.filter((console) => !console.sizes).map((console) => console.id).join("/");
+  const sharing = consoles.some((console) => console.shared_games !== "none");
   useEffect(() => {
     if (daemon.connected && !streaming) api.consoles().catch(() => {});
-  }, [daemon.connected, streaming, unmeasured]);
+  }, [daemon.connected, streaming, unmeasured, sharing]);
 
   const create = (
     <Button variant="contained" startIcon={<Add />} onClick={() => setDialog({ kind: "new" })}>
@@ -281,7 +283,8 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
           <AlertTitle>This PC cannot share its games with consoles</AlertTitle>
           <Hint text={unavailable} />
           <Typography variant="body2" sx={{ mt: 0.5 }}>
-            A console can still install its own games: change its shared games to None.
+            Once that is solved, restart Pyroshine. Until then, a console works only with its shared games set to None: change it, and it can
+            install its own.
           </Typography>
         </Alert>
       )}

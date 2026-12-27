@@ -218,9 +218,9 @@ example night mode only on the TV or a lower bitrate only on the phone:
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
 | **Frame limit** | For games this device starts. A game's own limit comes first |
-| **Console** | The [console](#consoles) whose Steam sign-in and saves this device uses for Steam and its games. **This PC's own Steam** is the usual one |
-| **May switch between** | Shown once there are consoles. Each one you tick is an entry at the top of the device's list of games; starting it there changes this device's console |
-| **Only this console** | The device is offered only what runs in its console, for example on a child's tablet: no other applications of this PC and no Desktop Mode |
+| **Console** | The [console](#consoles) whose Steam games this device lists and plays, with that console's sign-in and saves. **This PC's own Steam** is the usual one |
+| **May switch between** | Shown once there are consoles. Each one you tick is an entry at the top of the device's list of games. Starting it opens Steam in that console and makes it the device's |
+| **Only this console** | The device is offered only what runs in its console, for example on a child's tablet: no other applications of this PC and no Desktop Mode. It can still open the consoles you ticked, and this PC's own Steam if you ticked **This PC** |
 
 **PC default** follows [the configuration](CONFIGURATION.md). A change is saved at once
 and applies the next time the device connects; the frame limit and the console apply
@@ -232,7 +232,7 @@ For certificate details and revoking from a terminal, see
 ## Consoles
 
 A console is a separate Steam on this PC for one person, with its own sign-in and
-saves. It uses the PC's installed games, so nothing is stored twice. You do not need
+saves. It can play the games that are installed on this PC, without storing them again. You do not need
 one: without a console, Steam runs in the PC's own account, and a new console changes
 nothing until you choose it for a device.
 
@@ -246,21 +246,42 @@ nothing until you choose it for a device.
    | --- | --- |
    | **All installed games** | Every Steam game installed on this PC, also the ones you install later |
    | **Only the games I choose** | The games you tick |
-   | **None** | No games. The person installs their own, which take their own space |
+   | **None** | No games at first. The person installs their own, which take their own space |
 
 4. Select **Create console**. It appears as a card.
 5. Open **Clients**, select **Stream settings** of the person's device and choose the
    console under **Console**.
-6. Start Steam from that device. The first start downloads Steam (about 3 GB). The
+6. Start **Steam** from that device. The first start downloads Steam's own files. The
    person signs in to their own Steam account in the stream, once.
 
-It worked when the device is listed on the console's card and Steam shows that
-person's account. A shared game starts only if that account has it, or gets it through
-Steam Families. The PC's own Steam can stay open on the desktop meanwhile.
+It worked when Steam shows that person's account with the shared games as installed. The
+device now lists the Steam games of its console instead of the PC's; everything that is not a
+Steam game stays in its list. The PC's own Steam can stay open on the desktop meanwhile.
 
 For a device that several people use, such as a TV, tick their consoles under **May
-switch between** instead. Each person then starts their own console from the device's
-list of games.
+switch between** instead. The device's list then begins with an entry for each console.
+Starting one opens Steam in it, and the device lists that console's games until somebody
+opens another one.
+
+### Share this PC's games with consoles
+
+A console can play the Steam games that are installed on this PC without storing them again,
+on every Linux file system. A console that you create has all of them unless you choose otherwise.
+
+- Install and update games with the PC's own Steam, as always. A console has the new games and
+  versions with its next start. If its own Steam downloads an update first, the console
+  keeps its own copy of the changed files until the PC has the update too.
+- Each person needs the games in their own Steam account, or through Steam Families.
+- Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
+  neither are the installed games: what a console changes is kept in the console.
+- Some old games keep saves or settings in their own folder. An update on the PC leaves a
+  console's version of such a file alone, unless the update itself changes that file.
+- Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs**
+  says so, and Nightjar when it continues the session: end the session and start the game again.
+- A new console needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows
+  game that is played in it.
+
+`[consoles]` in the [configuration](CONFIGURATION.md#consoles) changes which libraries are shared.
 
 ### Change, reset or delete a console
 
@@ -276,11 +297,13 @@ takes. The space is measured while nothing streams.
 Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's
 own games and saves are never touched. Both wait until the session in the console has
 ended. A console that an application or launcher in the settings always uses can be
-deleted only after you change that entry under **Applications**.
+deleted only after you change that entry under **Applications** and restart Pyroshine.
 
 | Problem | What to do |
 | --- | --- |
-| **This PC cannot share its games with consoles** | The message says why. Until that is solved, set the console's shared games to **None** and install games in its own Steam |
+| **This PC cannot share its games with consoles** | The message says why. Once that is solved, restart Pyroshine. Until then, set the console's shared games to **None** and install games in its own Steam |
+| A console does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
+| A device lists no Steam games | Its console does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
 | A console you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |
 | Two consoles have the same name | A restored backup can cause this. The page then adds each console's own ID; give one another name with **Change** |
 
@@ -441,35 +464,6 @@ says why and what to do. Its games stay offered from the last good scan
 
 Application and launcher changes are saved to the configuration file with the
 same checks as **Settings**, and apply after a restart (**Restart now**).
-
-## Share this PC's games with consoles
-
-A [console](CONSOLES.md) can play the Steam games that are installed on this PC without
-installing them again. A console that you create has all of them.
-
-1. Install games with the PC's own Steam, as always. Every game in one of its library folders is
-   shared, on every Linux file system.
-2. Give the console all games, none, or the ones you pick.
-3. Start Steam in the console from the client, and sign in within the stream. The shared games show as
-   installed.
-
-Good to know:
-
-- Each person needs the games in their own Steam account, or through Steam Families.
-- Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
-  neither are the installed games: what a console changes is kept in the console.
-- Some old games keep saves or settings in their own folder. An update on the PC leaves a console's version of
-  such a file alone, unless the update itself changes that file.
-- Update games with the PC's Steam. A console has the new version with its next start. If its Steam downloads an
-  update first, the console keeps its own copy of the changed files until the PC has the update too.
-- Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs** says so, and
-  Nightjar when it continues the session: end the session and start the game again.
-- A new console needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows game that is
-  played in it.
-- If a console does not start because its shared games cannot be prepared, the message says why. Set its
-  shared games to none to start it without them.
-
-`[consoles]` in the [configuration](CONFIGURATION.md#consoles) changes which libraries are shared.
 
 ## Settings
 

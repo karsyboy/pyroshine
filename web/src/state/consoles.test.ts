@@ -39,6 +39,7 @@ it("says what a console's space is used for", () => {
   expect(sizeText({ ...alex.sizes!, games_bytes: 0 })).toBe("5.0 GiB of Steam, settings and saves");
   expect(sizeText({ ...alex.sizes!, home_bytes: 0 })).toBe("1.0 GiB of games");
   expect(sizeText(sam.sizes!)).toContain("Nothing yet");
+  expect(sizeText({ ...sam.sizes!, home_bytes: 40_000 })).toContain("Nothing yet");
 });
 
 it("keeps a device's choices in the order that this PC lists them", () => {
