@@ -701,6 +701,8 @@ export interface HistoryEntry {
   foreground_application?: string | null;
   client_address?: string | null;
   client_label?: string | null;
+  /** The console it ran in, by the name it had then; absent when it ran in this PC's own account. */
+  console?: SessionConsole | null;
   started_at_ms: number;
   ended_at_ms?: number | null;
   requested?: { width: number; height: number; refresh_rate: number; hdr: boolean } | null;

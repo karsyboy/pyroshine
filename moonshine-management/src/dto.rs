@@ -1345,6 +1345,10 @@ pub struct HistoryEntry {
 	/// when it is known.
 	#[serde(default)]
 	pub client_label: Option<String>,
+	/// The console it ran in, by the name it had then. Absent when it ran in the account that
+	/// runs Pyroshine, and from older records.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub console: Option<SessionConsole>,
 	pub started_at_ms: u64,
 	/// Absent while the session runs.
 	#[serde(default)]
