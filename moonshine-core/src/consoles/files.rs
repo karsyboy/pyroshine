@@ -6,7 +6,7 @@
 //! console's; what a crash leaves of them goes at the next start.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,9 @@ pub(crate) struct Removed {
 	paths: Vec<PathBuf>,
 	/// Folders that held them and go too if nothing else is in them.
 	holders: Vec<PathBuf>,
+	/// Folders in what stays that go, too: where they are, as an opened folder and the name in it, and
+	/// their path for people.
+	inside: Vec<(Folder, OsString, PathBuf)>,
 	/// What stays although it should not, and what helps, each in sentences for the operator.
 	left: Vec<String>,
 }
@@ -59,11 +62,22 @@ impl Removed {
 	}
 
 	pub(super) fn is_empty(&self) -> bool {
-		self.paths.is_empty() && self.left.is_empty()
+		self.paths.is_empty() && self.inside.is_empty() && self.left.is_empty()
 	}
 
-	/// What stays although it should not, for the operator.
-	pub(crate) fn take_left(&mut self) -> Vec<String> {
+	/// Delete what is in folders that stay, and return what stays although it should not, for the
+	/// operator. Blocking, and slow for many files.
+	pub(crate) fn delete_inside(&mut self) -> Vec<String> {
+		for (folder, name, path) in std::mem::take(&mut self.inside) {
+			if let Err(error) = folder.remove_all(&name) {
+				tracing::warn!(path = %path.display(), %error, "Cannot delete files that a reset should have deleted");
+				self.left.push(format!(
+					"Cannot delete {}: {error}. It has files that the reset should have deleted. An administrator of this \
+					 PC can delete it.",
+					path.display()
+				));
+			}
+		}
 		std::mem::take(&mut self.left)
 	}
 
@@ -75,7 +89,8 @@ impl Removed {
 	}
 
 	/// Delete them. Blocking, and slow for a home with many files.
-	pub(crate) fn delete(self) {
+	pub(crate) fn delete(mut self) {
+		self.delete_inside();
 		for path in self.paths {
 			let name = path.file_name().unwrap_or_default();
 			let removed = Folder::open(crate::durable::directory(&path)).and_then(|folder| folder.remove_all(name));
@@ -90,7 +105,8 @@ impl Removed {
 
 	/// Take over what earlier attempts left of `path`: what they could not delete, and of the folders
 	/// that they could not empty the ones in which `is_needless` finds nothing to keep.
-	pub(super) fn take_leftovers(&mut self, path: &Path, is_needless: &dyn Fn(&Path) -> bool) {
+	/// `known`: a console has these files, so that somebody can reset or delete it.
+	pub(super) fn take_leftovers(&mut self, path: &Path, known: bool, is_needless: &dyn Fn(&Path) -> bool) {
 		for (old, kind) in leftovers_of(path) {
 			if self.paths.contains(&old) {
 				continue;
@@ -98,9 +114,15 @@ impl Removed {
 			if kind == REMOVED {
 				self.paths.push(old);
 			} else if !is_needless(&old) {
+				let advice = match known {
+					true => "A reset together with the games, or deleting the console, removes that folder.".into(),
+					false => format!(
+						"No console has them now: rename the folder to {} to get the console's files back, or delete it.",
+						path.display()
+					),
+				};
 				self.left.push(format!(
-					"Games that an earlier reset should have kept are still in {}, with the console's former files. A \
-					 reset together with the games, or deleting the console, removes that folder.",
+					"Games that an earlier reset should have kept are still in {}, with the console's former files. {advice}",
 					old.display()
 				));
 			} else if let Err(error) = self.set_aside(&old) {
@@ -182,17 +204,20 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 	};
 	make(path).map_err(|error| not_kept(path.to_path_buf(), error))?;
 	let mut result = Ok(());
-	// What should go and could only get another name where it was, with that name.
-	let mut aside: Vec<(&Path, PathBuf)> = Vec::new();
+	// What should go and could only get another name where it was: its opened parent and that name.
+	let mut aside: Vec<(&Path, Folder, OsString)> = Vec::new();
 	// What is in a folder comes after it.
 	for (moved, fate) in fates {
-		let is_in = |(place, _): &&(&Path, PathBuf)| moved.starts_with(place);
-		let (from, source, to) = match (fate, aside.iter().rev().find(is_in)) {
+		let taken_from = aside
+			.iter()
+			.rposition(|(place, ..)| *fate == Fate::Stays && moved.starts_with(place));
+		let (from, source, to) = match (fate, taken_from) {
 			(Fate::Goes, _) => (path, moved.clone(), old.as_path()),
 			(Fate::Stays, None) => (old.as_path(), moved.clone(), path),
-			(Fate::Stays, Some((place, new))) => {
+			(Fate::Stays, Some(index)) => {
+				let (place, _, new) = &aside[index];
 				let inside = moved.strip_prefix(place).unwrap_or(Path::new(""));
-				(path, new.join(inside), path)
+				(path, place.with_file_name(new).join(inside), path)
 			},
 		};
 		let mut renamed = None;
@@ -211,15 +236,28 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 				Fate::Goes => {
 					let new = format!("{REMOVED}{}", uuid::Uuid::new_v4().simple());
 					from.rename(name, new.as_ref())?;
-					renamed = Some(moved.with_file_name(new));
+					renamed = Some((moved.as_path(), from, new.into()));
 					Ok(())
 				},
 			})
 		};
 		let done = to_its_place();
-		aside.extend(renamed.map(|new| (moved.as_path(), new)));
+		aside.extend(renamed);
 		if let Err(error) = done {
 			let error = match fate {
+				Fate::Stays if let Some(index) = taken_from => {
+					// It is still in there, so the folder gets a name that no reset deletes.
+					let (place, parent, name) = &mut aside[index];
+					let new = OsString::from(format!("{EMPTIED}{}", uuid::Uuid::new_v4().simple()));
+					if parent.rename(name, &new).is_ok() {
+						*name = new;
+					}
+					ConsoleError::NotKept {
+						path: path.join(moved),
+						old: path.join(place.with_file_name(name)),
+						source: error,
+					}
+				},
 				Fate::Stays => not_kept(path.join(moved), error),
 				Fate::Goes => failed("delete", &path.join(moved), error),
 			};
@@ -229,20 +267,12 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 	}
 	result?;
 	removed.set_aside(&old)?;
-	// Now what stays is out of them. Not later: nobody else knows them.
-	for (_, new) in aside.iter().rev() {
-		let deleted = Folder::open(path).and_then(|folder| match folder.parent_of(new)? {
-			Some((parent, name)) => parent.remove_all(name),
-			None => Ok(()),
-		});
-		if let Err(error) = deleted {
-			let error = failed("delete", &path.join(new), error);
-			tracing::warn!("{error}");
-			removed.left.push(format!(
-				"{error} It has files that the reset should have deleted. An administrator of this PC can delete it."
-			));
-		}
-	}
+	// What stays is out of them now. The inner ones first.
+	let inside = aside.into_iter().rev().map(|(place, parent, name)| {
+		let path = path.join(place.with_file_name(&name));
+		(parent, name, path)
+	});
+	removed.inside.extend(inside);
 	Ok(())
 }
 
@@ -305,13 +335,16 @@ mod tests {
 	use std::os::unix::fs::PermissionsExt;
 
 	thread_local! {
-		static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+		/// The move that fails, counted down.
+		static FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 	}
 
 	pub(super) fn fail_if_told() -> std::io::Result<()> {
-		match FAIL.take() {
-			true => Err(std::io::ErrorKind::StorageFull.into()),
-			false => Ok(()),
+		let left = FAIL.get();
+		FAIL.set(left.saturating_sub(1));
+		match left {
+			1 => Err(std::io::ErrorKind::StorageFull.into()),
+			_ => Ok(()),
 		}
 	}
 
@@ -340,7 +373,7 @@ mod tests {
 
 		// The rest is beside it until it is deleted, also by a later run.
 		let mut left = Removed::default();
-		left.take_leftovers(&home, &|_| true);
+		left.take_leftovers(&home, true, &|_| true);
 		assert_eq!(left.paths, removed.paths);
 		left.delete();
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
@@ -402,7 +435,7 @@ mod tests {
 			.map(|path| (path.into(), Fate::Stays))
 			.into();
 		let mut removed = Removed::default();
-		FAIL.set(true);
+		FAIL.set(1);
 		let error = empty(&home, &keep, &mut removed).unwrap_err();
 		assert!(matches!(&error, ConsoleError::NotKept { .. }), "{error}");
 		assert!(
@@ -411,7 +444,7 @@ mod tests {
 		);
 		removed.delete();
 		let mut left = Removed::default();
-		left.take_leftovers(&home, &|_| false);
+		left.take_leftovers(&home, true, &|_| false);
 		left.delete();
 		let old = std::fs::read_dir(folder.path())
 			.unwrap()
@@ -422,11 +455,45 @@ mod tests {
 		assert!(error.to_string().contains(old[0].to_str().unwrap()), "{error}");
 		assert_eq!(names_left_in(folder.path()), BTreeSet::from(["alex".into()]));
 		let mut left = Removed::default();
-		left.take_leftovers(&folder.path().join("al"), &|_| true);
+		left.take_leftovers(&folder.path().join("al"), true, &|_| true);
 		assert!(left.paths.is_empty(), "another console's");
-		left.take_leftovers(&home, &|_| true);
+		left.take_leftovers(&home, true, &|_| true);
 		left.delete();
 		assert!(!old[0].exists());
+	}
+
+	/// A shared game's folder in a subvolume, from which a game of the console's own cannot be taken.
+	#[test]
+	#[ignore = "needs MOONSHINE_TEST_BTRFS naming a folder on btrfs, and the btrfs program"]
+	fn a_game_that_cannot_be_taken_out_is_not_deleted() {
+		let place = std::env::var_os("MOONSHINE_TEST_BTRFS").expect("set MOONSHINE_TEST_BTRFS");
+		let folder = tempfile::tempdir_in(place).unwrap();
+		let home = folder.path().join("alex");
+		std::fs::create_dir(&home).unwrap();
+		let common = home.join("common");
+		let made = std::process::Command::new("btrfs")
+			.args(["subvolume", "create"])
+			.arg(&common)
+			.output();
+		assert!(made.unwrap().status.success());
+		write(&common.join("Shared/save"));
+		write(&common.join("Shared/Own/game"));
+		let fates = [
+			("common", Fate::Stays),
+			("common/Shared", Fate::Goes),
+			("common/Shared/Own", Fate::Stays),
+		];
+		let fates = fates.map(|(path, fate)| (path.into(), fate)).into();
+		FAIL.set(3);
+		let error = empty(&home, &fates, &mut Removed::default()).unwrap_err();
+		let ConsoleError::NotKept { old, .. } = &error else {
+			panic!("{error}");
+		};
+		assert!(old.starts_with(&common) && old.join("Own/game").exists(), "{error}");
+		assert!(
+			!is_set_aside(old.file_name().unwrap()),
+			"the next reset would delete it"
+		);
 	}
 
 	#[test]

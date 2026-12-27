@@ -989,8 +989,8 @@ settings are what all of them share. They change nothing while there are no cons
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `shared_libraries` | `"auto"` or array of paths, `"auto"` | The Steam library folders whose games consoles can play without installing them again. `"auto"`: every library of the Steam of the account that runs Pyroshine, and its custom Proton versions. Pyroshine only reads them. `[]` shares no games. Each folder is one that Steam lists under **Settings → Storage**, with a `steamapps` folder in it. |
-| `extra_folders` | array of strings, `[]` | More folders that a console with the short folder list sees. `"/path"` can only be read; `"/path:rw"` can be written too. The files of the consoles themselves, `layers_dir` and Pyroshine's data folder, stay hidden in them. |
-| `layers_dir` | path string, `""` | Where consoles keep what they change in shared libraries outside your home folder, in `<layers_dir>/<ID>/`. Empty: `~/.local/share/moonshine/consoles`. The folder must be on a Linux file system such as ext4, XFS or btrfs. Pyroshine does not move what is in the former folder. |
+| `extra_folders` | array of strings, `[]` | More folders that a console with the short folder list sees. `"/path"` can only be read; `"/path:rw"` can be written too. The files of the consoles themselves, `layers_dir` and Pyroshine's data folder, stay hidden in them, and one that is such a folder or in it is not shown at all, with a line in the log. If the same disk is mounted a second time, or has snapshots, below one of these folders, the files are still seen there. |
+| `layers_dir` | path string, `""` | Where consoles keep what they change in shared libraries outside your home folder, in `<layers_dir>/<ID>/`. Give it a folder of its own: consoles that see only their own files see nothing else in it but the shared libraries. Empty: `~/.local/share/moonshine/consoles`. The folder must be on a Linux file system such as ext4, XFS or btrfs. Pyroshine does not move what is in the former folder. |
 
 `~` and `$VARIABLES` are expanded in all of them. A path that is then not absolute, or that
 contains `..`, is refused.

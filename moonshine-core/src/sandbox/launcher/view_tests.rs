@@ -429,7 +429,7 @@ async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder()
 	spec.view = folders.view;
 	spec.folders = folders.folders;
 	spec.layers = folders.layers;
-	spec.sandbox.hide.extend(folders.hide);
+	spec.covered = folders.covered;
 	spec.profile_home = Some(disk.join("data/profiles/guest"));
 	let list = |at: &Path| {
 		let at = at.display();
@@ -456,6 +456,87 @@ async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder()
 		"{own:?}"
 	);
 	assert!(!game.join("save").exists());
+}
+
+/// A shared library in the folder that also has the consoles' changes: the console sees the library, and
+/// nothing else of that folder.
+async fn see_a_library_beside_the_layers(extra: Option<&str>) {
+	let console = Console::new();
+	let disk = console.path("disk");
+	let game = disk.join("games/Library/steamapps/common/Meadow Racer");
+	let alex = disk.join("games/alex/layers/Library/save");
+	for (file, content) in [
+		(game.join("game"), "v1\n"),
+		(alex.clone(), "Alex's"),
+		(
+			disk.join("games/Library/steamapps/appmanifest_10.acf"),
+			"\"AppState\" { \"appid\" \"10\" \"name\" \"Racer\" \"installdir\" \"Meadow Racer\" \"StateFlags\" \"4\" }",
+		),
+		(
+			console.path("data/state.toml"),
+			"unique_id = 'u'\n[consoles.guest]\nview = 'short'\nshared_games = 'all'\n",
+		),
+	] {
+		std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+		std::fs::write(file, content).unwrap();
+	}
+	let config = format!(
+		"[consoles]\nshared_libraries = ['{0}/games/Library']\nextra_folders = [{1}]\nlayers_dir = '{0}/games'\n",
+		disk.display(),
+		extra.map_or_else(String::new, |mode| format!("'{}{mode}'", disk.display()))
+	);
+	let state = crate::state::PersistentState::load(console.path("data/state.toml")).unwrap();
+	let consoles = crate::consoles::ConsoleUpkeep::open(&state, &toml::from_str(&config).unwrap());
+	let folders = consoles.prepare("guest").await.unwrap();
+	let script = format!(
+		"cat '{}/game'; ls {disk}/games; cat {} 2>/dev/null; echo mine > '{}/save'; echo end",
+		game.display(),
+		alex.display(),
+		game.display(),
+		disk = disk.display(),
+	);
+	let mut spec = console.spec(true, false, &script);
+	spec.view = folders.view;
+	spec.covered = folders.covered;
+	spec.folders = folders.folders;
+	spec.layers = folders.layers;
+	spec.profile_home = Some(console.path("data/profiles/guest"));
+	assert_eq!(console.finish(spec).await, "v1\nLibrary\nend\n", "{extra:?}");
+	assert!(!game.join("save").exists());
+	// The kernel leaves a folder that nobody may look into.
+	crate::sandbox::layers::remove_work_folder(&disk.join("games/guest/layers/work")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_library_beside_the_layers_is_seen_in_an_extra_folder() {
+	require_sandbox();
+	see_a_library_beside_the_layers(Some(":rw")).await;
+	see_a_library_beside_the_layers(Some("")).await;
+}
+
+/// The same in `/opt`, which the short view always shows. The test starts itself in namespaces of its
+/// own, with an `/opt` for its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_library_beside_the_layers_is_seen_among_the_systems_folders() {
+	require_sandbox();
+	if std::env::var_os("MOONSHINE_TEST_OPT").is_some() {
+		return see_a_library_beside_the_layers(None).await;
+	}
+	let name = concat!(
+		"sandbox::launcher::view_tests::",
+		"a_library_beside_the_layers_is_seen_among_the_systems_folders"
+	);
+	let script = "mount -t tmpfs none /opt && MOONSHINE_TEST_OPT=1 TMPDIR=/opt exec \"$1\" --exact \"$2\" --ignored";
+	let done = std::process::Command::new("unshare")
+		.args(["--user", "--map-root-user", "--mount", "sh", "-c", script, "sh"])
+		.arg(std::env::current_exe().unwrap())
+		.arg(name)
+		.output()
+		.unwrap();
+	let output = String::from_utf8_lossy(&done.stdout);
+	assert!(done.status.success() && output.contains("1 passed"), "{output}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

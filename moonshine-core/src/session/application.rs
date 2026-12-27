@@ -149,14 +149,12 @@ impl Application {
 			view,
 			folders,
 			layers,
-			hide,
+			covered,
 		} = launch_folders(&config, context.consoles.as_ref()).await?;
-		let mut sandbox = context.sandbox;
-		sandbox.hide.extend(hide);
 
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
-			sandbox,
+			sandbox: context.sandbox,
 			registry_name: context.unit_name.clone(),
 			name: config.title.clone(),
 			session_name: context.session_name,
@@ -174,6 +172,7 @@ impl Application {
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
 			view,
+			covered,
 			folders,
 			layers,
 			seat_input: context.seat_input,

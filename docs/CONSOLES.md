@@ -336,7 +336,7 @@ the new files.
 - File systems that are mounted inside `common` do not show through the layer, and a link out of
   the library leads nowhere in the short view, unless `extra_folders` has its target.
 - With the whole view, a console sees the changes of all consoles if `layers_dir` is outside of the host's home folder.
-  In the short view they are covered (`LaunchFolders::hide`), with Pyroshine's data folder, wherever an extra folder
+  In the short view they are covered (`LaunchFolders::covered`), with Pyroshine's data folder, wherever an extra folder
   has them: who may write there could leave a program for another person.
 - Steam cannot rename a shared game's folder with one system call.
 

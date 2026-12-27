@@ -83,6 +83,11 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "consoles::files::tests::a_game_that_cannot_be_taken_out_is_not_deleted"
+requires = ["btrfs"]
+timeout = 60
+
+[[test]]
 name = "consoles::tests::read_only_subvolumes_go_and_stay_like_folders"
 requires = ["btrfs"]
 timeout = 60
@@ -131,6 +136,18 @@ timeout = 60
 
 [[test]]
 name = "sandbox::launcher::view_tests::a_layer_that_the_kernel_refuses_fails_the_launch"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_library_beside_the_layers_is_seen_among_the_systems_folders"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_library_beside_the_layers_is_seen_in_an_extra_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60

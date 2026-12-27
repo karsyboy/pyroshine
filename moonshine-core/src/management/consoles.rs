@@ -119,7 +119,7 @@ pub(super) async fn delete_leftovers(management: &Management) {
 		registry.leftovers()
 	});
 	for mut removed in leftovers.await.unwrap_or_default() {
-		for left in removed.take_left() {
+		for left in removed.delete_inside() {
 			management.tell_left(left);
 		}
 		removed.delete_in_background();
@@ -296,10 +296,10 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let at_rest = self.console_at_rest(id).await?;
 		let registry = self.consoles.registry.clone();
-		self.remove_files(id, at_rest, move |id| registry.reset(id, remove_games))
-			.await?;
+		let work = move |id: &str| registry.reset(id, remove_games);
+		let left = self.remove_files(id, at_rest, work).await?;
 		tracing::info!(actor, console = id, remove_games, "Console reset");
-		Ok(())
+		self.answer(left)
 	}
 
 	/// Delete a console with its files. `clear_clients` also takes it out of the settings of
@@ -312,26 +312,27 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let at_rest = self.console_at_rest(id).await?;
 		let registry = self.consoles.registry.clone();
-		self.remove_files(id, at_rest, move |id| registry.remove(id, clear_clients))
-			.await?;
+		let work = move |id: &str| registry.remove(id, clear_clients);
+		let left = self.remove_files(id, at_rest, work).await?;
 		tracing::info!(actor, console = id, "Console deleted");
 		self.clients.announce_settings();
-		Ok(())
+		self.answer(left)
 	}
 
 	/// Run `work`, and delete what it moved out of the way. Both finish also if nobody waits for
-	/// the answer any more. An error that begins with "This is done" names files that are left.
+	/// the answer any more. Nobody else waits for what has to be deleted before it. Returns what is
+	/// left, in sentences.
 	async fn remove_files(
 		&self,
 		id: &str,
 		at_rest: AtRest,
 		work: impl FnOnce(&str) -> Result<crate::consoles::Removed, ConsoleError> + Send + 'static,
-	) -> Result<(), ManagementError> {
+	) -> Result<Vec<String>, ManagementError> {
 		let console = id.to_string();
 		let left = tokio::task::spawn_blocking(move || {
 			let mut removed = work(&console)?;
 			drop(at_rest);
-			let left = removed.take_left();
+			let left = removed.delete_inside();
 			removed.delete_in_background();
 			Ok::<_, ConsoleError>(left)
 		})
@@ -343,16 +344,18 @@ impl Management {
 		if let Some(consoles) = self.sessions.consoles() {
 			consoles.consoles_changed();
 		}
-		for left in &left {
-			self.tell_left(left.clone());
+		Ok(left)
+	}
+
+	/// The answer to an operation that is done, with what is `left`. That is an error, so that whoever
+	/// asked reads it.
+	fn answer(&self, left: Vec<String>) -> Result<(), ManagementError> {
+		if left.is_empty() {
+			return Ok(());
 		}
-		match left.is_empty() {
-			true => Ok(()),
-			false => Err(ManagementError::Failed(format!(
-				"This is done, but: {}",
-				left.join(" ")
-			))),
-		}
+		let message = format!("This is done, but: {}", left.join(" "));
+		left.into_iter().for_each(|left| self.tell_left(left));
+		Err(ManagementError::Failed(message))
 	}
 
 	/// Tell about files of a console that should be gone.

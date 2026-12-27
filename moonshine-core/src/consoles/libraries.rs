@@ -249,7 +249,10 @@ fn apps_in(
 			continue;
 		}
 		let content = read(&name);
-		bytes += content.as_ref().map_or(0, |content| content.len() as u64);
+		// One that is too long was read up to the limit.
+		bytes += content
+			.as_ref()
+			.map_or(LONGEST_MANIFEST, |content| content.len() as u64);
 		let manifest = match content {
 			Ok(content) => String::from_utf8(content).ok().and_then(|text| Manifest::read(&text)),
 			Err(error) => {
@@ -315,6 +318,23 @@ fn is_ready(flags: u64) -> bool {
 mod tests {
 	use super::*;
 	use crate::app_scanner::steam::tests::{install, steam_root};
+
+	/// Also of manifests that are too long, which are read up to the limit.
+	#[test]
+	fn a_library_is_read_up_to_a_limit() {
+		let folder = tempfile::tempdir().unwrap();
+		let most = (MOST_MANIFEST_BYTES / LONGEST_MANIFEST) as usize;
+		for app in 0..most + 50 {
+			std::fs::write(folder.path().join(format!("appmanifest_{app}.acf")), "").unwrap();
+		}
+		let reads = std::cell::Cell::new(0);
+		let read = |_: &OsStr| {
+			reads.set(reads.get() + 1);
+			Err(io::ErrorKind::FileTooLarge.into())
+		};
+		let apps = apps_in(&Folder::open(folder.path()).unwrap(), &read, &|_| false).unwrap();
+		assert_eq!((apps.len(), reads.get()), (most + 50, most + 1), "each is still known");
+	}
 
 	#[test]
 	fn the_libraries_are_steams_or_the_configured_ones() {

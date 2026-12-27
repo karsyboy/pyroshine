@@ -358,11 +358,12 @@ impl Consoles {
 			});
 			with_games || old.is_some_and(|old| !old.has_games_in_layers())
 		};
-		removed.take_leftovers(&self.home(id), &is_needless_home);
+		let known = self.get(id).is_ok_and(|console| console.is_some());
+		removed.take_leftovers(&self.home(id), known, &is_needless_home);
 		// Not what a link leads to.
 		if sync::linked_layers(&self.layers(id)).is_none() {
-			removed.take_leftovers(&self.layers(id), &are_needless_layers);
-			removed.take_leftovers(&self.sync_record(id), &|_| true);
+			removed.take_leftovers(&self.layers(id), known, &are_needless_layers);
+			removed.take_leftovers(&self.sync_record(id), known, &|_| true);
 		}
 	}
 

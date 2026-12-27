@@ -99,7 +99,7 @@ pub(crate) struct LaunchFolders {
 	pub folders: Vec<OwnFolder>,
 	pub layers: Vec<LayerMount>,
 	/// What it does not see, wherever another folder would show it.
-	pub hide: Vec<PathBuf>,
+	pub covered: Vec<PathBuf>,
 }
 
 /// The session that runs in a console with shared games.
@@ -259,11 +259,11 @@ impl ConsoleUpkeep {
 				extra: self.extra_folders(),
 			},
 		};
-		let hide = self.hidden_from(&view);
+		let covered = self.hidden_from(&view);
 		if !self.has_games(id, &settings.shared_games) {
 			return Ok(LaunchFolders {
 				view,
-				hide,
+				covered,
 				..Default::default()
 			});
 		}
@@ -314,7 +314,7 @@ impl ConsoleUpkeep {
 			folders: libraries.chain(synced.folders).collect(),
 			view,
 			layers: synced.layers,
-			hide,
+			covered,
 		};
 		self.cover_work_folders(id, &mut folders);
 		Ok(folders)
@@ -947,8 +947,8 @@ mod tests {
 			disk.display()
 		);
 		let upkeep = ConsoleUpkeep::with(&state, &toml::from_str(&config).unwrap(), None);
-		let hide = upkeep.prepare("alex").await.unwrap().hide;
-		assert_eq!(hide, [folder.path().to_path_buf(), disk.join("consoles")]);
+		let covered = upkeep.prepare("alex").await.unwrap().covered;
+		assert_eq!(covered, [folder.path().to_path_buf(), disk.join("consoles")]);
 		assert!(disk.join("consoles").is_dir(), "so that it can be covered");
 		assert_eq!(upkeep.prepare("sam").await.unwrap(), LaunchFolders::default());
 	}

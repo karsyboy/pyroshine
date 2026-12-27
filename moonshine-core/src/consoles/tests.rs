@@ -462,9 +462,18 @@ fn a_later_reset_and_the_next_start_clean_up_after_an_earlier_one() {
 	fixture.consoles.reset("alex", true).unwrap().delete();
 	assert_eq!(exist(&paths), [false, true, true, true, true, false]);
 	make();
-	for removed in fixture.consoles.leftovers() {
+	let mut told = Vec::new();
+	for mut removed in fixture.consoles.leftovers() {
+		told.extend(removed.delete_inside());
 		removed.delete();
 	}
+	let told_of = |of: &str| {
+		told.iter()
+			.find(|left| left.contains(&format!("-emptied-{of}-")))
+			.unwrap()
+	};
+	assert!(told_of("alex").contains("deleting the console"), "{told:?}");
+	assert!(told_of("gone").contains("rename the folder to"), "{told:?}");
 	assert_eq!(
 		exist(&paths),
 		[false, false, false, true, false, true],
@@ -504,11 +513,11 @@ fn a_look_at_leftovers_follows_no_link_beside_them() {
 		.consoles
 		.leftovers()
 		.iter_mut()
-		.map(|left| left.take_left().len())
+		.map(|left| left.delete_inside().len())
 		.sum();
 	assert_eq!(left, 2);
 	let mut removed = fixture.consoles.reset("alex", false).unwrap();
-	assert_eq!(removed.take_left().len(), 2);
+	assert_eq!(removed.delete_inside().len(), 2);
 	removed.delete();
 	assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o500);
 	std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -582,7 +591,10 @@ fn read_only_subvolumes_go_and_stay_like_folders() {
 		std::fs::write(common.join(file), "x").unwrap();
 	}
 	let mut removed = fixture.consoles.reset("alex", false).unwrap();
-	assert_eq!(removed.take_left(), Vec::<String>::new());
+	let count = || std::fs::read_dir(&common).unwrap().count();
+	assert_eq!(count(), 3, "nobody waited for the files to be deleted");
+	assert_eq!(removed.delete_inside(), Vec::<String>::new());
+	assert_eq!(count(), 2);
 	let left = walkdir::WalkDir::new(&common)
 		.min_depth(1)
 		.sort_by_file_name()
@@ -616,7 +628,7 @@ fn read_only_subvolumes_go_and_stay_like_folders() {
 	set_flags(2);
 	for _ in 0..2 {
 		let mut removed = fixture.consoles.reset("alex", false).unwrap();
-		let left = removed.take_left();
+		let left = removed.delete_inside();
 		assert!(
 			matches!(&left[..], [left] if left.contains("An administrator")),
 			"{left:?}"
