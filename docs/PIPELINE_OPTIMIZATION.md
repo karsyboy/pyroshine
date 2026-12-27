@@ -179,8 +179,9 @@ such as a video player's NV12 surface, is composited (`direct_reject_format`).
 Composition submits GLES and hands the frame to the encoder at once with the
 render's completion fence as a `sync_file` (`ExportedFrame::ready`); the
 encoder waits for it, at most 5 s, before it reads the buffer, and the slot
-stays owned until then. The compositor thread, which also dispatches input and
-frame callbacks, no longer waits: behind a GPU-bound 4K game that wait averaged
+stays owned until then. The conventional pipeline imports the buffer and takes
+its input slot during that wait; it submits nothing before the fence signals.
+The compositor thread, which also dispatches input and frame callbacks, no longer waits: behind a GPU-bound 4K game that wait averaged
 10.7 ms (up to 14.6 ms) per composited capture on an RX 9070 XT. The frame
 callbacks and presentation feedback of that capture are sent when the fence
 signals (a calloop source), or at the next capture if that comes first, so a

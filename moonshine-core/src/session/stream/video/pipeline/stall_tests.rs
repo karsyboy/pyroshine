@@ -1,6 +1,7 @@
 //! A GPU that stops in the middle of a conversion, on real hardware: nothing
 //! the pending work uses is freed, and the stream still ends with its cause.
 
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -244,8 +245,12 @@ impl Stream {
 	/// Hand over a capture; `request` runs just before, while the encoding
 	/// thread already waits for it.
 	pub(super) fn send_after(&self, request: impl FnOnce()) -> Arc<AtomicBool> {
+		self.send_changed(|_| request())
+	}
+
+	fn send_changed(&self, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
 		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
-		self.send_with(credit, request)
+		self.send_with(credit, change)
 	}
 
 	/// The client resumes with the same settings, as the session manager passes it on.
@@ -260,11 +265,11 @@ impl Stream {
 	/// Hand over a capture if one is requested.
 	pub(super) fn offer(&self) {
 		if let Some(credit) = self.frames.try_acquire() {
-			self.send_with(credit, || ());
+			self.send_with(credit, |_| ());
 		}
 	}
 
-	fn send_with(&self, credit: CaptureCredit, before: impl FnOnce()) -> Arc<AtomicBool> {
+	fn send_with(&self, credit: CaptureCredit, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
 		let consumed = Arc::new(AtomicBool::new(false));
 		let mut frame = ExportedFrame::from_dmabuf(&dmabuf(SIZE), 0, consumed.clone(), FrameColorSpace::Srgb, None);
 		frame.overlays[0] = Some(FrameOverlay {
@@ -276,7 +281,7 @@ impl Stream {
 			y: 8,
 			opacity: 1.0,
 		});
-		before();
+		change(&mut frame);
 		// A new epoch may have dropped the request meanwhile.
 		let _ = self.frames.try_send(frame, credit);
 		consumed
@@ -386,7 +391,36 @@ fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
 	crate::kept::exit_process(0);
 }
 
-/// The same for the converter's self-check, whose source image is its own.
+/// A composited capture arrives while the compositor still renders into it:
+/// nothing reads it before its fence signals, and it is encoded after that.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core unfinished_render -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
+fn an_unfinished_render_is_not_encoded_on_gpu() {
+	let runtime = tokio::runtime::Runtime::new().unwrap();
+	let _runtime = runtime.enter();
+	let mut stream = Stream::start(&context(), EncoderPreference::Vulkan);
+	assert!(read(&stream.send()));
+	let sent = |stream: &mut Stream, limit| until(limit, || stream.stats.try_recv().ok()).is_some();
+	assert!(sent(&mut stream, Duration::from_secs(5)));
+
+	// Readable once written, like the fence of a finished render.
+	let (fence, finish) = std::io::pipe().unwrap();
+	let consumed = stream.send_changed(|frame| frame.ready = Some(fence.into()));
+	assert!(
+		!sent(&mut stream, Duration::from_millis(80)),
+		"encoded during the render"
+	);
+	assert!(!consumed.load(Ordering::Acquire), "released during the render");
+	(&finish).write_all(&[1]).unwrap();
+	assert!(sent(&mut stream, Duration::from_secs(5)));
+	assert!(read(&consumed));
+	let _ = stream.stop.trigger_shutdown(SessionShutdownReason::VideoEncoderStopped);
+	let ended = stream.ended.recv_timeout(Duration::from_secs(5)).expect("a clean end");
+	assert!(ended.cause.is_none());
+}
+
+/// A stalled conversion of the converter's self-check, whose source image is its own.
 /// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core stalled_self_check -- --ignored --nocapture`
 #[test]
 #[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]

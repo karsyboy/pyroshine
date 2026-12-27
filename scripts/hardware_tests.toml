@@ -359,6 +359,12 @@ env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
 
 [[test]]
+name = "session::stream::video::pipeline::stall_tests::an_unfinished_render_is_not_encoded_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu"
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }

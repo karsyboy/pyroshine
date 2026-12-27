@@ -89,7 +89,6 @@ struct EncodeInput {
 	layers: LayerImports,
 	/// The encoder's image the conversion writes.
 	target: Target,
-	imported_at: Instant,
 	/// Time the encoder's pipeline depth held the frame back.
 	slot_wait: Duration,
 }
@@ -710,17 +709,20 @@ impl<'a> ConventionalEpoch<'a> {
 		}
 
 		let received_at = Instant::now();
-		// A composited capture is handed over before its render finished.
+		// A composited capture is handed over before its render finished. Importing
+		// it reads nothing, so that is done while the render still runs. Only this
+		// thread submits to the encoders' device, and nothing until the conversion,
+		// so no other work is made to wait for the render.
+		let Some(input) = self.acquire_input(&frame)? else {
+			return Ok(NEXT);
+		};
 		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
 			let failure = EncodeFailure::new(EncodeStage::Import, Recovery::Terminal, SourceAccess::Unknown, error);
 			self.drop_capture(&frame, &failure)?;
 			return Ok(NEXT);
 		}
-		let Some(input) = self.acquire_input(&frame)? else {
-			return Ok(NEXT);
-		};
-		let imported_at = input.imported_at;
-		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, imported_at);
+		let ready_at = Instant::now();
+		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, ready_at);
 
 		self.collect_requests();
 		let display_order = self.encoder.next_display_order();
@@ -783,7 +785,7 @@ impl<'a> ConventionalEpoch<'a> {
 					vrr_capture: frame.vrr_capture,
 					capture_origin: frame.origin,
 					channel_wait: received_at.duration_since(frame.created_at),
-					import: imported_at.duration_since(received_at),
+					import: ready_at.duration_since(received_at).saturating_sub(slot_wait),
 					convert: conversion.convert,
 					slot_wait,
 					outstanding: 0,
@@ -848,7 +850,6 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
-		let imported_at = Instant::now();
 		let (color_space, white_nits) = self.follow_color(frame)?;
 		self.converter
 			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
@@ -887,7 +888,6 @@ impl<'a> ConventionalEpoch<'a> {
 			format,
 			layers,
 			target,
-			imported_at,
 			slot_wait: slot_started.elapsed(),
 		}))
 	}
