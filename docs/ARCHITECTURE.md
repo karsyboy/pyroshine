@@ -82,7 +82,7 @@ flowchart LR
 | `session/manager.rs`, `session/manager/` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
 | `session/system.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
 | `session/application.rs`, `session/application/` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
-| `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles; a registry by name for the teardown | Session lifecycle |
+| `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles, [views and layered folders](#what-an-application-sees); a registry by name for the teardown | Session lifecycle |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
@@ -244,6 +244,46 @@ sequenceDiagram
    unchanged settings or reconfigure.
 6. **Stop.** `/cancel`, application exit, a worker failure, a failed transition
    or service shutdown starts exactly one teardown.
+
+## What an application sees
+
+`sandbox::launcher::LaunchSpec` decides which files an application sees. The
+application's launch asks for the whole view without layers, so what is below
+applies only to a caller that sets the fields.
+
+| Field | Effect |
+| --- | --- |
+| `profile_home` | This folder is mounted over the user's home path; `/tmp` and `/dev/shm` are fresh |
+| `view: View::Whole` | The whole disk, writable where the user may write (the default) |
+| `view: View::Short` | The system's files, read-only; `/sys`; the private runtime folder and the entries of `/run` for the system bus, name resolution and drivers; the profile's home; and the `extra` folders. Nothing else: not the user's home, other disks or Docker's socket. Needs `profile_home` |
+| `folders` | Folders of the application's own, shown at other paths |
+| `layers` | Shared folders with a folder of the application's own on top (`LayerMount`) |
+
+`sandbox/view.rs` holds the short list. It takes what exists, so that it holds with
+a merged `/usr`, with `/home` or `/opt` under `/var`, and on NixOS. An extra folder
+that holds one of the sandbox's own mounts, such as `/home`, goes under them; every
+other one goes on top, also below `/run/media`. The `hide` setting is applied last
+and also hides a path that a layer would show again.
+
+A layer is an overlay mount with the `userxattr` option (`sandbox/layers.rs`).
+Between fork and exec, the child that becomes `bwrap` enters a user and mount
+namespace of its own, which maps only the user's ID to itself, and mounts each layer
+on its own folder; `bwrap` then binds that folder where the application sees it. So:
+
+- it needs neither bubblewrap's `--overlay` (Ubuntu 24.04 has 0.9) nor a helper with
+  more privileges, and `bwrap` runs without capabilities, as it does without layers;
+- the shared folder is never written, the host does not see the mount, and the mount
+  goes away with the sandbox;
+- files under the mount are out of the application's reach. Do not change the own
+  folder or the work folder while the sandbox runs;
+- a refused mount fails the launch (`LaunchError::Layers`). It never starts without
+  the layer.
+
+`rename` of a folder that comes from the shared folder fails with `EXDEV`, a hard
+link to a shared file copies it into the own folder first, and file systems mounted
+inside a shared folder are not part of it. The kernel leaves a folder without
+permissions in the work folder; `layers::remove_work_folder` deletes both.
+`layers::supported` tries a layer once and gives the reason when it cannot be made.
 
 ## Session lifecycle and negotiation
 
