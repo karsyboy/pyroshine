@@ -285,6 +285,28 @@ on every Linux file system. A console that you create has all of them unless you
 
 `[consoles]` in the [configuration](CONFIGURATION.md#consoles) changes which libraries are shared.
 
+### A console for visitors
+
+Tick **Empties itself after each use** when you create or change a console. When a session in it has ended,
+Pyroshine then does what **Reset** does:
+
+| Deleted | Kept |
+| --- | --- |
+| The Steam sign-in, all settings and all saves. Saves in Steam Cloud are there again wherever the person signs in | The console's name, devices and settings, and the games it installed itself. In a few old games, saves among the game's own files stay with them |
+
+- A break does not end a session: disconnecting, a lost connection or a paused game deletes nothing. Quitting
+  the game in Nightjar or Moonlight and **End session** do, and so does **End the game after a disconnect**
+  if you set it.
+- The next visitor signs in to Steam again, and waits some minutes: Steam first downloads about 1 GB of its own
+  files again.
+- If the PC was turned off during a session, the console is emptied when Pyroshine starts again.
+- If you turn this on for a console that somebody used, what is in it now goes after its next session. The page
+  says how much that is and asks first.
+- A game that a visitor installs stays for the others, with everything the visitor put in its folder. If you do
+  not know your visitors, use **Reset** with the games from time to time.
+
+The bell at the top of the page says when a console was emptied.
+
 ### Change, reset or delete a console
 
 Each card shows the devices that use the console, its shared games and the space it

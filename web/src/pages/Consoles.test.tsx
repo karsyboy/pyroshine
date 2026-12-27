@@ -75,6 +75,11 @@ describe("console card", () => {
     expect(text(card(sam))).toContain("Choose a device");
   });
 
+  it("shows a mark if it empties itself, and nothing about that otherwise", () => {
+    expect(text(card({ ...sam, empties_itself: true }))).toMatch(/After each use\s*Empties itself/);
+    for (const console of [alex, family, sam]) expect(text(card(console))).not.toContain("After each use");
+  });
+
   it("cannot be reset or deleted while it is on", () => {
     expect(disabled(card(alex))).toEqual(["Reset", "Delete"]);
     expect(card(alex)).toContain("End the session on Home");

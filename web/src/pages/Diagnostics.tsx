@@ -112,7 +112,7 @@ function HealthCard({ health, running, now }: { health: HealthReport | null; run
 }
 
 function EventsCard({ events, now }: { events: ServerEvent[]; now: number }) {
-  const newest = [...events].reverse();
+  const newest = events.filter((event) => event.level !== "info").reverse();
   return (
     <Card>
       <CardContent>

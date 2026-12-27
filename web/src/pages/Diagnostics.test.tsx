@@ -74,7 +74,7 @@ describe("recent problems", () => {
     const html = renderToStaticMarkup(<DiagnosticsPage />);
     expect(html.indexOf("Newer problem")).toBeLessThan(html.indexOf("Older problem"));
     expect(html).toContain("Choose H.264.");
-    daemon.events = [];
+    daemon.events = [{ level: "info", code: "console_emptied", message: "The console was emptied.", at_ms: 1_000_000 }];
     expect(renderToStaticMarkup(<DiagnosticsPage />)).toContain("No problems since Pyroshine started");
   });
 });

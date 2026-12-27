@@ -11,6 +11,7 @@ import FormControlLabel from "@mui/material/FormControlLabel";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
 import Add from "@mui/icons-material/Add";
+import CleaningServicesOutlined from "@mui/icons-material/CleaningServicesOutlined";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
 import RestartAlt from "@mui/icons-material/RestartAlt";
@@ -106,6 +107,9 @@ export function ConsoleCard({
             ["Shared games", sharedText(console)],
             ["Files", console.view === "short" ? "Sees only its own" : "Sees this PC's too, except your home folder"],
             ["Space", sizes],
+            ...(console.empties_itself
+              ? [["After each use", <Chip key="empties" size="small" variant="outlined" icon={<CleaningServicesOutlined />} label="Empties itself" />] as [string, ReactNode]]
+              : []),
           ]}
         />
         {blocked && (

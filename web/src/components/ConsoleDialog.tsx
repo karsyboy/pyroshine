@@ -23,6 +23,7 @@ import type { Console, ConsoleSettings, SharedGame } from "../api/types";
 import { matches } from "../config/sections";
 import { consoleLabel, freeColor } from "../state/consoles";
 import { bytes } from "../util/format";
+import { ConfirmDialog } from "./common";
 import { ColorPicker } from "./ConsoleParts";
 
 const MAX_NAME = 40;
@@ -31,19 +32,25 @@ export const SHOWN_GAMES = 100;
 
 type Games = "all" | "chosen" | "none";
 
-interface Draft extends Omit<ConsoleSettings, "shared_games"> {
+interface Draft extends Omit<ConsoleSettings, "shared_games" | "empties_itself"> {
+  emptiesItself: boolean;
   games: Games;
   /// Kept while another choice is selected, so that trying one out loses nothing.
   chosen: number[];
 }
 
-export function draftOf({ name, color, view, shared_games }: ConsoleSettings): Draft {
+export function draftOf({ name, color, view, shared_games, empties_itself = false }: ConsoleSettings): Draft {
   const listed = typeof shared_games !== "string";
-  return { name, color, view, games: listed ? "chosen" : shared_games, chosen: listed ? shared_games : [] };
+  return { name, color, view, emptiesItself: empties_itself, games: listed ? "chosen" : shared_games, chosen: listed ? shared_games : [] };
 }
 
-export function settingsOf({ games, chosen, ...rest }: Draft): ConsoleSettings {
-  return { ...rest, name: rest.name.trim(), shared_games: games === "chosen" ? chosen : games };
+export function settingsOf({ games, chosen, emptiesItself, ...rest }: Draft): ConsoleSettings {
+  return { ...rest, name: rest.name.trim(), shared_games: games === "chosen" ? chosen : games, ...(emptiesItself && { empties_itself: true }) };
+}
+
+/// Whether saving the draft makes `editing` lose files that it has, or may have, after its next use.
+export function losesFiles(draft: Draft, editing?: Console): boolean {
+  return editing !== undefined && draft.emptiesItself && !editing.empties_itself && editing.sizes?.home_bytes !== 0;
 }
 
 /// What a new console starts with: its own files, and the PC's games if this PC can share them.
@@ -225,6 +232,24 @@ export function ConsoleForm({
           </Alert>
         )}
       </Group>
+      <Group title="For visitors">
+        <FormControlLabel
+          sx={{ mr: 0 }}
+          control={<Checkbox size="small" checked={draft.emptiesItself} onChange={(event) => onChange({ emptiesItself: event.target.checked })} />}
+          label={<Typography variant="body2">Empties itself after each use</Typography>}
+        />
+        <Typography variant="caption" color="text.secondary" component="div" sx={{ pl: 4 }}>
+          <p style={{ margin: 0 }}>
+            <b>Deleted</b> when a session in it has ended: the Steam sign-in, all settings and all saves. A break or a lost connection does not end
+            a session. Saves in Steam Cloud are there again wherever the person signs in.
+          </p>
+          <p style={{ margin: "6px 0 0" }}>
+            <b>Kept:</b> its name, devices and settings, and the games it installed itself. A few old games keep saves among their own files: in those
+            games they stay, too.
+          </p>
+          <p style={{ margin: "6px 0 0" }}>Each start then takes some minutes: Steam downloads about 1 GB of its own files again and asks for a sign-in.</p>
+        </Typography>
+      </Group>
       {editing && (
         <Group title="Files it sees">
           <RadioGroup value={draft.view} onChange={(_, value) => onChange({ view: value as ConsoleSettings["view"] })}>
@@ -240,6 +265,20 @@ export function ConsoleForm({
           </Typography>
         </Group>
       )}
+    </Stack>
+  );
+}
+
+/// What goes when a console that was used starts to empty itself.
+export function LosesFilesText({ console }: { console: Console }) {
+  const size = console.sizes ? ` (${bytes(console.sizes.home_bytes)})` : "";
+  return (
+    <Stack sx={{ gap: 1.5 }}>
+      <span>
+        What is in it now goes, too, when its next session has ended: the Steam sign-in, all settings and all saves{size}. Only saves in Steam
+        Cloud come back. This cannot be undone.
+      </span>
+      <span>The games it installed itself stay.</span>
     </Stack>
   );
 }
@@ -263,6 +302,7 @@ export function ConsoleDialog({
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
   const wrong = problem(draft, consoles.filter((console) => console.id !== editing?.id));
 
   const choosing = draft.games === "chosen";
@@ -278,9 +318,11 @@ export function ConsoleDialog({
     };
   }, [choosing, games]);
 
-  const save = async () => {
+  const save = async (agreed: boolean) => {
     setTried(true);
     if (wrong) return;
+    setAsking(!agreed && losesFiles(draft, editing));
+    if (!agreed && losesFiles(draft, editing)) return;
     setBusy(true);
     setError(null);
     try {
@@ -299,7 +341,7 @@ export function ConsoleDialog({
         noValidate
         onSubmit={(event) => {
           event.preventDefault();
-          void save();
+          void save(false);
         }}
         sx={{ display: "contents" }}
       >
@@ -326,6 +368,18 @@ export function ConsoleDialog({
           </Button>
         </DialogActions>
       </Box>
+      {editing && (
+        <ConfirmDialog
+          open={asking}
+          title={`Empty ${consoleLabel(editing, consoles)} after each use?`}
+          confirm="Save"
+          destructive
+          onConfirm={() => void save(true)}
+          onClose={() => setAsking(false)}
+        >
+          <LosesFilesText console={editing} />
+        </ConfirmDialog>
+      )}
     </Dialog>
   );
 }
