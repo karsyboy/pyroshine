@@ -720,6 +720,10 @@ async fn a_console_that_empties_itself_is_set_shown_and_told() {
 	on["empties_itself"] = json!("yes");
 	assert_eq!(browser.post(path, change(&on)).await.status, 400);
 	on["empties_itself"] = json!(true);
+	on["view"] = json!("whole");
+	let refused = browser.post(path, change(&on)).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (422, "invalid"));
+	on["view"] = json!("short");
 	assert_eq!(browser.post(path, change(&on)).await.status, 200);
 
 	let consoles = server.management.sessions.consoles().unwrap();

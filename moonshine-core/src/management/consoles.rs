@@ -414,7 +414,7 @@ pub(super) async fn follow_emptied(management: &Management) {
 				code: code.into(),
 				message,
 				at_ms: unix_millis(SystemTime::now()),
-				hint: failure.map(|_| "Pyroshine tries again before the console starts. You can also reset it.".into()),
+				hint: failure.map(|_| consoles::NOT_EMPTIED_HINT.into()),
 			});
 		}
 		management.publish_consoles();

@@ -269,9 +269,37 @@ fn a_console_that_empties_itself_still_does_after_an_older_version_ran() {
 	assert_eq!(consoles.to_empty().unwrap(), ["alex"]);
 }
 
-/// What it does is a reset without the games, and nothing where there was no use.
+/// What a visitor leaves elsewhere on the PC, no reset takes away.
 #[test]
-fn a_used_console_is_emptied_once_and_keeps_its_games() {
+fn a_console_that_empties_itself_sees_only_its_own_files() {
+	let fixture = fixture("", "");
+	let mut new = named("Guest");
+	new.empties_itself = true;
+	new.view = ConsoleView::Whole;
+	let refused = |result: Result<ConsoleRecord, ConsoleError>| match result {
+		Err(ConsoleError::Invalid(reason)) => assert!(reason.contains("only its own files"), "{reason}"),
+		other => panic!("{other:?}"),
+	};
+	refused(fixture.consoles.create(new.clone()));
+	new.view = ConsoleView::Short;
+	let guest = fixture.consoles.create(new).unwrap();
+	let mut whole = guest.settings.clone();
+	whole.view = ConsoleView::Whole;
+	refused(fixture.consoles.change("guest", whole.clone()));
+	let restored = fixture.consoles.restore("guest", &whole, None);
+	assert!(matches!(restored, Err(ConsoleError::Invalid(_))));
+	assert_eq!(fixture.consoles.get("guest").unwrap().unwrap(), guest);
+	whole.empties_itself = false;
+	fixture.consoles.change("guest", whole).unwrap();
+
+	// A record that somebody wrote by hand.
+	let by_hand = "empties_itself = true\nview = 'whole'".parse().unwrap();
+	assert_eq!(read("guest", Some(&by_hand)).settings.view, ConsoleView::Short);
+}
+
+/// What it does is a reset with the games, and nothing where there was no use.
+#[test]
+fn a_used_console_is_emptied_once_with_its_games() {
 	let fixture = fixture(
 		"[consoles.alex]\nempties_itself = true\n[consoles.sam]\nto_empty = true\n",
 		"",
@@ -288,7 +316,7 @@ fn a_used_console_is_emptied_once_and_keeps_its_games() {
 	}
 	fixture.consoles.note_use("alex").unwrap();
 	fixture.consoles.empty_after_use("alex").unwrap().unwrap().delete();
-	assert_eq!([&save, &game, &other].map(|path| path.exists()), [false, true, true]);
+	assert_eq!([&save, &game, &other].map(|path| path.exists()), [false, false, true]);
 	assert!(fixture.consoles.empty_after_use("alex").unwrap().is_none());
 	let settings = fixture.consoles.record("alex").unwrap().settings;
 	assert!(settings.empties_itself, "also after the next use");

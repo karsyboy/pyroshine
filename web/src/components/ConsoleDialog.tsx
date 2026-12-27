@@ -19,7 +19,7 @@ import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import Search from "@mui/icons-material/Search";
 import { api, errorMessage } from "../api/client";
-import type { Console, ConsoleSettings, SharedGame } from "../api/types";
+import type { Console, ConsoleSettings, ConsoleSizes, SharedGame } from "../api/types";
 import { matches } from "../config/sections";
 import { consoleLabel, freeColor } from "../state/consoles";
 import { bytes } from "../util/format";
@@ -48,9 +48,13 @@ export function settingsOf({ games, chosen, emptiesItself, ...rest }: Draft): Co
   return { ...rest, name: rest.name.trim(), shared_games: games === "chosen" ? chosen : games, ...(emptiesItself && { empties_itself: true }) };
 }
 
+function sizeOf(sizes: ConsoleSizes): number {
+  return sizes.home_bytes + sizes.games_bytes;
+}
+
 /// Whether saving the draft makes `editing` lose files that it has, or may have, after its next use.
 export function losesFiles(draft: Draft, editing?: Console): boolean {
-  return editing !== undefined && draft.emptiesItself && !editing.empties_itself && editing.sizes?.home_bytes !== 0;
+  return editing !== undefined && draft.emptiesItself && !editing.empties_itself && (editing.sizes === null || sizeOf(editing.sizes) > 0);
 }
 
 /// What a new console starts with: its own files, and the PC's games if this PC can share them.
@@ -67,10 +71,11 @@ export function problem(draft: Draft, others: Console[]): string | null {
   return null;
 }
 
-function Option({ value, label, help }: { value: string; label: string; help: string }) {
+function Option({ value, label, help, disabled }: { value: string; label: string; help: string; disabled?: boolean }) {
   return (
     <FormControlLabel
       value={value}
+      disabled={disabled}
       control={<Radio size="small" />}
       sx={{ alignItems: "flex-start", mr: 0, mb: 0.5 }}
       label={
@@ -235,17 +240,22 @@ export function ConsoleForm({
       <Group title="For visitors">
         <FormControlLabel
           sx={{ mr: 0 }}
+          disabled={draft.view === "whole"}
           control={<Checkbox size="small" checked={draft.emptiesItself} onChange={(event) => onChange({ emptiesItself: event.target.checked })} />}
           label={<Typography variant="body2">Empties itself after each use</Typography>}
         />
         <Typography variant="caption" color="text.secondary" component="div" sx={{ pl: 4 }}>
+          {draft.view === "whole" && (
+            <p style={{ margin: "0 0 6px" }}>
+              Not possible while it sees this PC's files too: what a visitor leaves there would stay. First choose <b>Only its own files</b> below.
+            </p>
+          )}
           <p style={{ margin: 0 }}>
-            <b>Deleted</b> when a session in it has ended: the Steam sign-in, all settings and all saves. A break or a lost connection does not end
-            a session. Saves in Steam Cloud are there again wherever the person signs in.
+            <b>Deleted</b> when a session in it has ended: the Steam sign-in, all settings, all saves and the games it installed itself. A break or a
+            lost connection does not end a session. Saves in Steam Cloud are there again wherever the person signs in.
           </p>
           <p style={{ margin: "6px 0 0" }}>
-            <b>Kept:</b> its name, devices and settings, and the games it installed itself. A few old games keep saves among their own files: in those
-            games they stay, too.
+            <b>Kept:</b> its name, devices and settings. This PC's own games never change, and the shared ones are there for the next visitor.
           </p>
           <p style={{ margin: "6px 0 0" }}>Each start then takes some minutes: Steam downloads about 1 GB of its own files again and asks for a sign-in.</p>
         </Typography>
@@ -257,7 +267,12 @@ export function ConsoleForm({
             <Option
               value="whole"
               label="This PC's files too"
-              help="Everything except your home folder, other disks included. For programs that need files from elsewhere on this PC."
+              disabled={draft.emptiesItself}
+              help={
+                draft.emptiesItself
+                  ? "Not possible while it empties itself after each use: what a visitor leaves there would stay."
+                  : "Everything except your home folder, other disks included. For programs that need files from elsewhere on this PC."
+              }
             />
           </RadioGroup>
           <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1.5, overflowWrap: "anywhere" }}>
@@ -271,14 +286,14 @@ export function ConsoleForm({
 
 /// What goes when a console that was used starts to empty itself.
 export function LosesFilesText({ console }: { console: Console }) {
-  const size = console.sizes ? ` (${bytes(console.sizes.home_bytes)})` : "";
+  const size = console.sizes ? ` (${bytes(sizeOf(console.sizes))})` : "";
   return (
     <Stack sx={{ gap: 1.5 }}>
       <span>
-        What is in it now goes, too, when its next session has ended: the Steam sign-in, all settings and all saves{size}. Only saves in Steam
-        Cloud come back. This cannot be undone.
+        What is in it now goes, too, when its next session has ended: the Steam sign-in, all settings, all saves and the games it installed itself
+        {size}. Only saves in Steam Cloud come back. This cannot be undone.
       </span>
-      <span>The games it installed itself stay.</span>
+      <span>This PC's own games and saves stay.</span>
     </Stack>
   );
 }

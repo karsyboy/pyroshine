@@ -109,6 +109,11 @@ struct Running {
 	replaced: Vec<String>,
 }
 
+/// What helps when a console cannot be emptied. Deleting it also takes links in the place of its
+/// folders away.
+pub(crate) const NOT_EMPTIED_HINT: &str = "Start it again. If it still cannot be emptied, delete the console on the \
+                                           Consoles page and create a new one.";
+
 /// A console that was emptied after its use, or was not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Emptied {
@@ -122,7 +127,7 @@ pub(crate) struct Emptied {
 struct Emptying {
 	/// The console whose files are being taken away now.
 	now: Option<String>,
-	/// What nobody asked for yet, at most one for each console.
+	/// What nobody asked for yet, at most the last failure and the last success of each console.
 	news: Vec<Emptied>,
 	/// The consoles whose failure was told. It is tried again and again.
 	failing: BTreeSet<String>,
@@ -299,7 +304,7 @@ impl ConsoleUpkeep {
 				"console_not_emptied",
 				format!("Pyroshine could not empty the console \"{name}\" after its last use: {error}"),
 			)
-			.with_hint("Start it again, or reset it on the Consoles page.")
+			.with_hint(NOT_EMPTIED_HINT)
 		})
 	}
 
@@ -330,7 +335,10 @@ impl ConsoleUpkeep {
 			failure,
 		};
 		let mut emptying = self.emptying();
-		emptying.news.retain(|old| old.console != id);
+		// A failure stays until somebody read it: its files may still be there.
+		emptying
+			.news
+			.retain(|old| old.console != id || (old.failure.is_some() && news.failure.is_none()));
 		emptying.news.push(news);
 		self.0.emptied.notify_one();
 	}
@@ -755,7 +763,7 @@ mod tests {
 	}
 
 	fn everything(root: &Path) -> Vec<PathBuf> {
-		let entries = walkdir::WalkDir::new(root).into_iter();
+		let entries = walkdir::WalkDir::new(root).into_iter().filter(|_| root.exists());
 		let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path().to_path_buf()).collect();
 		paths.sort();
 		paths
@@ -917,7 +925,7 @@ mod tests {
 		[0, 1, 2].map(|index| files[index].exists())
 	}
 
-	const EMPTIED: [bool; 3] = [false, false, true];
+	const EMPTIED: [bool; 3] = [false; 3];
 
 	async fn soon<T>(what: impl Future<Output = T>) -> T {
 		tokio::time::timeout(Duration::from_secs(20), what)
@@ -1105,6 +1113,7 @@ mod tests {
 		std::fs::create_dir_all(&deep).unwrap();
 		std::fs::write(root.join("consoles/guest/layers/note"), "the visitor's").unwrap();
 		for locked in [
+			steam.join("steamapps/common"),
 			steam.join("config"),
 			home.join(".config"),
 			home.join(".local"),
@@ -1140,6 +1149,7 @@ mod tests {
 		rest(&upkeep, &sessions).await;
 		let news = soon(upkeep.emptied()).await;
 		assert_eq!(news.len(), 1, "told once: {news:?}");
+		upkeep.tell("guest", news[0].failure.clone());
 		assert!(news[0].failure.as_ref().unwrap().contains("is a link"), "{news:?}");
 		let failure = upkeep.prepare("guest").await.unwrap_err();
 		assert_eq!(failure.code, "console_not_emptied");
@@ -1149,11 +1159,20 @@ mod tests {
 		std::fs::remove_file(&layers).unwrap();
 		upkeep.prepare("guest").await.unwrap();
 		assert_eq!(exist(&files), EMPTIED);
-		assert_eq!(soon(upkeep.emptied()).await[0].failure, None);
+		let failures: Vec<_> = soon(upkeep.emptied())
+			.await
+			.into_iter()
+			.map(|news| news.failure)
+			.collect();
+		assert!(
+			matches!(&failures[..], [Some(_), None]),
+			"nobody had read the first: {failures:?}"
+		);
 	}
 
-	/// On layers as a session mounts them: the visitor's changes to a shared game go, a game that they
-	/// installed stays, and the shared library is as before.
+	/// On layers as a session mounts them: the visitor's changes to a shared game go, also when they say
+	/// that the game is the console's own, and so does a game that they installed. The shared library is as
+	/// before, and the next visitor has its game as it is there.
 	#[tokio::test]
 	#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
 	async fn a_visitors_changes_to_shared_games_go_with_them() {
@@ -1169,7 +1188,7 @@ mod tests {
 			let folders = upkeep.prepare("guest").await.unwrap();
 			let files = play(&root);
 			let script = "cat 'Meadow Racer/game' && ls 'Meadow Racer' && echo mine > 'Meadow Racer/save' && \
-			              rm 'Meadow Racer/game' && mkdir -p Quarry && echo v1 > Quarry/game";
+			              echo mine > 'Meadow Racer/game' && mkdir Quarry && echo v1 > Quarry/game";
 			let output = crate::sandbox::layers::run_in(&folders.layers[0], script).unwrap();
 			assert!(output.status.success(), "{output:?}");
 			assert_eq!(
@@ -1177,10 +1196,21 @@ mod tests {
 				"v1game\n",
 				"as if nobody had been here"
 			);
+			let own = root.join("profiles/guest/.local/share/Steam/steamapps");
+			let manifest = std::fs::read_to_string(own.join("appmanifest_10.acf")).unwrap();
+			let newer = manifest.replace("\"installdir\"", "\"buildid\" \"999\" \"installdir\"");
+			assert_ne!(newer, manifest);
+			std::fs::write(own.join("appmanifest_10.acf"), &newer).unwrap();
+			std::fs::write(own.join("appmanifest_999.acf"), newer.replace("10", "999")).unwrap();
 			rest(&upkeep, &sessions).await;
 			assert_eq!(exist(&files), EMPTIED);
-			let own = root.join("profiles/guest/.local/share/Steam/steamapps/common");
-			assert!(own.join("Quarry/game").exists() && !own.join("Meadow Racer").exists());
+			let left = everything(&own.join("common")).len();
+			assert!(left <= 1, "nothing of its own is in the folder of the games");
+			assert_eq!(
+				std::fs::read_to_string(own.join("appmanifest_10.acf")).unwrap(),
+				manifest
+			);
+			assert!(!own.join("appmanifest_999.acf").exists());
 			assert_eq!(std::fs::read_to_string(shared.join("Meadow Racer/game")).unwrap(), "v1");
 			assert!(!shared.join("Quarry").exists());
 		}

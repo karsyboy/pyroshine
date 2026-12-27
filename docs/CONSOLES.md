@@ -67,7 +67,7 @@ created_at = 1766772000
 | `color` | `#rrggbb`, optional | Shown with the name |
 | `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder |
 | `shared_games` | `"all"`, `"none"`, list of Steam app IDs | Which games of `[consoles] shared_libraries` the console has |
-| `empties_itself` | `true`, or absent | The console is [emptied after each use](#emptied-after-each-use) |
+| `empties_itself` | `true`, or absent | The console is [emptied after each use](#emptied-after-each-use). Only with the short view |
 | `to_empty` | `true`, or absent | Not a setting: it was used and not emptied since |
 | `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles |
 
@@ -402,17 +402,32 @@ client switches, without overwriting another change.
   whole disk could make, is refused by everything that works on these folders. Deleting the console removes the link
   itself, and nothing that it leads to.
 - Until everything that a reset keeps is in its new place, the old folder is called
-  `.pyroshine-emptied-…`, which nothing deletes. If something cannot be moved, the others are, and the
-  error names that folder.
+  `.pyroshine-emptied-…`. If something cannot be moved, the others are, and the error names that folder. While a
+  game to keep is in it, only a reset with the games, or deleting the console, takes it away; without one, also the next
+  reset that works and the next start of the server. A reset with the games never needs such a folder.
+- What a reset without the games keeps, it keeps as it is: games, Proton versions and runtimes that the console
+  installed or updated itself, with everything in their folders. A program in the console decides that, because it can
+  change the manifests: it can also make a shared game, or a shared Proton, one that the console updated, with files of its own.
+  These run when the next person starts the game. So a console that goes to somebody else is reset with the games.
+- A program can take away its own rights to a folder, so that the games in it seem not to be there. A reset
+  takes them back on its way to the games, and a new home folder always has the mode 0700.
+- On btrfs a program can make a read-only subvolume in its home. A reset or delete makes it writable and deletes
+  it. If nobody may read it either, that takes an administrator (`btrfs subvolume delete`): it leaves the console, or
+  gets the name `.pyroshine-removed-…` if it is in the place of a shared game, and stays on the disk with a line in the log.
+- A reset without the games keeps at most 20,000 manifests of each library.
 - Nobody waits for a sync while holding the gate: a reset or delete first takes the turn to change
   consoles' files, and gives up if the gate is not free soon after.
 
 ## Emptied after each use
 
 A console with `empties_itself` is for visitors. After a session in it has ended, `ConsoleUpkeep`
-calls the same `Consoles::reset` as **Reset** without the games, with the same rules for what goes and
-what stays. There is no second way to empty a console.
+calls the same `Consoles::reset` as **Reset** with the games: everything goes but the record. There is no second
+way to empty a console. The games go too because a visitor can leave a program in the folder of any game that
+stays, and it would run for the next one. The shared games cost nothing to bring back: the next sync lists them again.
 
+- It needs the short view, and `checked` refuses the whole one: no reset reaches what a program left elsewhere on
+  the PC. A record that says otherwise is read as the short view. What a visitor writes to `[consoles]
+  extra_folders` with write access stays, too.
 - A launch in it writes `to_empty` to its record right before the application starts, and the reset takes
   that away. The mark is in the state file, which no program in a console sees. It outlasts a server that is
   stopped, crashes or loses its power: the next one empties the console when it starts.
@@ -429,14 +444,6 @@ what stays. There is no second way to empty a console.
 - A launch that fails after the console was prepared counts as a use.
 - The registry tells `Management` (`ConsoleUpkeep::emptied`), which sends an event: `console_emptied` with the
   level `info`, or `console_not_emptied`.
-
-A visitor can change the games that stay, and leave a program in their folders or among the custom Proton
-versions. Only a reset with the games removes these. Nothing of a shared game stays.
-
-On btrfs, a program can make a subvolume in its home that is read-only also for the account that runs Pyroshine. It
-leaves the console like everything else, but cannot be deleted: `.pyroshine-removed-…` stays on the
-disk beside the homes, with a line in the log, until an administrator runs `btrfs subvolume delete`. That is so
-after every reset and delete.
 
 ## Configuration
 

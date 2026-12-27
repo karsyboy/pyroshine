@@ -29,12 +29,13 @@ describe("console settings", () => {
     const on = { ...draftOf(alex), emptiesItself: true };
     expect(losesFiles(on, alex)).toBe(true);
     expect(losesFiles(on, { ...alex, sizes: null })).toBe(true);
-    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 5, measured_at_ms: 1 } })).toBe(false);
+    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 0, measured_at_ms: 1 } })).toBe(false);
+    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 5, measured_at_ms: 1 } })).toBe(true);
     expect(losesFiles(on, { ...alex, empties_itself: true })).toBe(false);
     expect(losesFiles(on)).toBe(false);
     expect(losesFiles(draftOf(alex), alex)).toBe(false);
     const html = renderToStaticMarkup(<LosesFilesText console={alex} />);
-    expect(html).toContain("all saves (5.0 GiB)");
+    expect(html).toContain("the games it installed itself (6.0 GiB)");
     expect(html).toContain("cannot be undone");
   });
 
@@ -73,9 +74,20 @@ describe("console form", () => {
 
   it("says what emptying itself means before it is chosen", () => {
     const html = form();
-    for (const text of ["Empties itself after each use", "the Steam sign-in, all settings and all saves", "the games it installed itself", "does not end"]) {
+    for (const text of ["Empties itself after each use", "the Steam sign-in, all settings, all saves and the games it installed itself", "does not end"]) {
       expect(html).toContain(text);
     }
+  });
+
+  it("lets a console either empty itself or see this PC's files, and says why", () => {
+    const disabled = (html: string) => (html.match(/<input[^>]*disabled=""[^>]*>/g) ?? []).map((input) => input.match(/type="(\w+)"/)![1]);
+    const whole = form({ draft: { ...draftOf(alex), view: "whole" }, editing: alex });
+    expect(disabled(whole)).toEqual(["checkbox"]);
+    expect(whole).toContain("First choose");
+    const empties = form({ draft: { ...draftOf(alex), emptiesItself: true }, editing: alex });
+    expect(disabled(empties)).toEqual(["radio"]);
+    expect(empties).toContain("Not possible while it empties itself");
+    expect(disabled(form({ draft: draftOf(alex), editing: alex }))).toEqual([]);
   });
 
   it("offers an existing one what it sees, and says where its files are", () => {

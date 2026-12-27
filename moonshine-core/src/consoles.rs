@@ -40,8 +40,8 @@ pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
 pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
-pub(crate) use self::upkeep::Emptied;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
+pub(crate) use self::upkeep::{Emptied, NOT_EMPTIED_HINT};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
 
 /// The longest name of a console, in characters.
@@ -377,13 +377,14 @@ impl Consoles {
 		Ok(due.map(|(id, _)| id).collect())
 	}
 
-	/// Reset the console `id`, but for its games, if it empties itself and was used since. `None` if
-	/// not. The same rules as for [`Self::reset`] apply. After an error it is still to be emptied.
+	/// Reset the console `id` with its games, if it empties itself and was used since: in a game that
+	/// stays, a visitor could leave a program for the next one. `None` if not. The same rules as for
+	/// [`Self::reset`] apply. After an error it is still to be emptied.
 	fn empty_after_use(&self, id: &str) -> Result<Option<Removed>, ConsoleError> {
 		if !self.state.console(id)?.is_some_and(|record| is_to_empty(id, &record)) {
 			return Ok(None);
 		}
-		let removed = self.reset(id, false)?;
+		let removed = self.reset(id, true)?;
 		// Not before: after an interruption, a console that is empty is emptied again.
 		self.state.change_console(id, |record| {
 			record.remove(TO_EMPTY);
@@ -626,7 +627,11 @@ fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
 		settings: ConsoleSettings {
 			name: field(id, record, "name").unwrap_or_else(|| id.to_string()),
 			color: field(id, record, "color"),
-			view: field(id, record, "view").unwrap_or(ConsoleView::Whole),
+			// Whoever wrote the record: elsewhere on the PC, nobody empties anything.
+			view: match empties_itself {
+				true => ConsoleView::Short,
+				false => field(id, record, "view").unwrap_or(ConsoleView::Whole),
+			},
 			shared_games: field(id, record, "shared_games").unwrap_or(SharedGames::None),
 			empties_itself,
 		},
@@ -650,6 +655,13 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 	}
 	if name.chars().any(char::is_control) {
 		return Err("A console's name cannot contain control characters.".into());
+	}
+	if settings.empties_itself && settings.view == ConsoleView::Whole {
+		return Err(
+			"A console that empties itself after each use can see only its own files: what a visitor leaves elsewhere on \
+			 this PC would stay."
+				.into(),
+		);
 	}
 	let is_color = |color: &String| {
 		let digits = color.strip_prefix('#').unwrap_or_default();

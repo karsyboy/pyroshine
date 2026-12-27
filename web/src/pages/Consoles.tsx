@@ -148,7 +148,9 @@ export function ResetText({ console, games, onGames, busy }: { console: Console;
       </span>
       <span>
         <b>Kept:</b> the console, its devices{games ? "" : ", the games it installed"} and this PC's own games. The person signs in to Steam again.
-        {games ? "" : " A few old games keep saves among their own files: in games that the console installed or updated itself, those stay, too."}
+        {games
+          ? ""
+          : " Games, Proton versions and runtimes that the console installed or updated itself stay with everything in their folders, a few old games' saves included, and run when the next person starts them. Is the console for somebody else now? Then delete them, too."}
       </span>
       <FormControlLabel
         control={<Checkbox checked={games} disabled={busy} onChange={(event) => onGames(event.target.checked)} />}
