@@ -59,6 +59,13 @@ impl Removed {
 		self.paths.is_empty()
 	}
 
+	/// Delete them by a thread that nobody waits for: what a restart interrupts goes at the next
+	/// start.
+	pub(crate) fn delete_in_background(self) {
+		// Not a Tokio worker: the server's exit would wait for it.
+		std::thread::spawn(move || self.delete());
+	}
+
 	/// Delete them. Blocking, and slow for a home with many files.
 	pub(crate) fn delete(self) {
 		for path in self.paths {

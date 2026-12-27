@@ -82,6 +82,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "consoles::upkeep::tests::a_visitors_changes_to_shared_games_go_with_them"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "consoles::sync_tests::a_runtimes_copies_stay_until_it_changes"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

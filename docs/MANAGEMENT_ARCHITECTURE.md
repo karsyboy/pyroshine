@@ -255,7 +255,8 @@ a terminal encoder error. The first cause recorded before the stop wins; teardow
 `StopRecord`, and `LastStop` reports it as `detail` and `hint`. RTSP
 negotiation rejections, which stock clients show only as a status code, and
 launch failures are reported through `SessionManager::report_problem`.
-Management keeps the last 50 problems and unexpected stops as `ServerEvent`s
+Management keeps the last 50 problems and unexpected stops, and with the level
+`info` the consoles that were [emptied after a use](CONSOLES.md#emptied-after-each-use), as `ServerEvent`s
 (`GetEvents`), emits each as `ServerEvent`, and includes them in
 `GetDiagnosticReport` with the server, health, session, latest statistics and
 host facts (kernel, OS, CPU, memory, GPUs, service unit).

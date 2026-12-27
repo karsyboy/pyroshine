@@ -206,6 +206,91 @@ fn a_record_keeps_what_this_version_does_not_know() {
 	assert_eq!(restarted.console("alex").unwrap(), Some(record));
 }
 
+/// Consoles that do not empty themselves are recorded, in the state file and its copy, as before that
+/// could be set.
+#[test]
+fn only_a_console_that_empties_itself_has_a_word_about_it() {
+	let fixture = fixture(
+		"[consoles.alex]\nname = 'Alex'\nview = 'short'\nshared_games = 'all'\ncreated_at = 5\n",
+		"",
+	);
+	let texts = || {
+		let copy = fixture.state.path().with_file_name("consoles.toml");
+		(fixture.text(), std::fs::read_to_string(copy).unwrap())
+	};
+	let mut settings = fixture.consoles.record("alex").unwrap().settings;
+	settings.color = Some("#3f7fd0".into());
+	fixture.consoles.change("alex", settings.clone()).unwrap();
+	let record = "[consoles.alex]\ncolor = \"#3f7fd0\"\ncreated_at = 5\nname = \"Alex\"\nshared_games = \"all\"\n\
+	              view = \"short\"\n";
+	let before = texts();
+	assert!(before.0.contains(record) && before.1.ends_with(record), "{before:?}");
+	assert!(fixture.consoles.to_empty().unwrap().is_empty());
+
+	settings.empties_itself = true;
+	let changed = fixture.consoles.change("alex", settings.clone()).unwrap();
+	assert!(changed.settings.empties_itself);
+	assert_eq!(fixture.consoles.get("alex").unwrap().unwrap(), changed);
+	assert!(
+		fixture.consoles.to_empty().unwrap().is_empty(),
+		"what is in it stays until it is used"
+	);
+	fixture.consoles.note_use("alex").unwrap();
+	assert_eq!(fixture.consoles.to_empty().unwrap(), ["alex"]);
+
+	// Other changes keep that in mind. Turning it off keeps the files, also later.
+	settings.name = "Guest".into();
+	fixture.consoles.change("alex", settings.clone()).unwrap();
+	assert_eq!(fixture.consoles.to_empty().unwrap(), ["alex"]);
+	settings.name = "Alex".into();
+	settings.empties_itself = false;
+	fixture.consoles.change("alex", settings.clone()).unwrap();
+	assert_eq!(texts(), before);
+	settings.empties_itself = true;
+	fixture.consoles.change("alex", settings).unwrap();
+	assert!(fixture.consoles.to_empty().unwrap().is_empty());
+}
+
+#[test]
+fn a_console_that_empties_itself_still_does_after_an_older_version_ran() {
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\nempties_itself = true\n", "");
+	fixture.consoles.note_use("alex").unwrap();
+	let mut state: toml::Table = fixture.text().parse().unwrap();
+	for name in ["consoles", "consoles_saved"] {
+		state.remove(name).unwrap();
+	}
+	std::fs::write(fixture.state.path(), state.to_string()).unwrap();
+	let state = PersistentState::load(fixture.state.path().to_path_buf()).unwrap();
+	let consoles = Consoles::open(&state, &Config::default());
+	assert!(consoles.record("alex").unwrap().settings.empties_itself);
+	assert_eq!(consoles.to_empty().unwrap(), ["alex"]);
+}
+
+/// What it does is a reset without the games, and nothing where there was no use.
+#[test]
+fn a_used_console_is_emptied_once_and_keeps_its_games() {
+	let fixture = fixture(
+		"[consoles.alex]\nempties_itself = true\n[consoles.sam]\nto_empty = true\n",
+		"",
+	);
+	let save = fixture.folder("profiles/alex/.config").join("save");
+	let game = fixture
+		.folder("profiles/alex/.local/share/Steam/steamapps/common/Harbor")
+		.join("game");
+	let other = fixture.folder("profiles/sam").join("save");
+	let write = || [&save, &game, &other].map(|path| std::fs::write(path, "x").unwrap());
+	write();
+	for id in ["alex", "sam", "nobody"] {
+		assert!(fixture.consoles.empty_after_use(id).unwrap().is_none(), "{id}");
+	}
+	fixture.consoles.note_use("alex").unwrap();
+	fixture.consoles.empty_after_use("alex").unwrap().unwrap().delete();
+	assert_eq!([&save, &game, &other].map(|path| path.exists()), [false, true, true]);
+	assert!(fixture.consoles.empty_after_use("alex").unwrap().is_none());
+	let settings = fixture.consoles.record("alex").unwrap().settings;
+	assert!(settings.empties_itself, "also after the next use");
+}
+
 #[test]
 fn clients_get_only_consoles_that_exist() {
 	let fixture = fixture("", "");

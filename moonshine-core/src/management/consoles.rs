@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, SharedGamesSnapshot,
+	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, ServerEvent,
+	SharedGamesSnapshot,
 };
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
 
@@ -23,7 +24,7 @@ use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
-use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles};
+use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles, Emptied};
 use crate::state::StateError;
 
 /// Older sizes are measured again when somebody asks for the consoles.
@@ -111,13 +112,8 @@ impl From<ConsoleError> for ManagementError {
 /// Delete the files that earlier runs could not finish deleting.
 pub(super) fn delete_leftovers(consoles: &Consoles) {
 	for removed in consoles.leftovers() {
-		delete(removed);
+		removed.delete_in_background();
 	}
-}
-
-fn delete(removed: crate::consoles::Removed) {
-	// Not a Tokio worker: the server's exit would wait for it.
-	std::thread::spawn(move || removed.delete());
 }
 
 impl Management {
@@ -321,7 +317,7 @@ impl Management {
 		tokio::task::spawn_blocking(move || {
 			let removed = work(&console)?;
 			drop(at_rest);
-			delete(removed);
+			removed.delete_in_background();
 			Ok::<_, ConsoleError>(())
 		})
 		.await
@@ -388,6 +384,38 @@ pub(super) async fn follow_consoles(management: &Management) {
 			};
 			management.consoles.sizes.lock().unwrap().insert(id, sizes);
 			management.publish_consoles();
+		}
+		management.publish_consoles();
+	}
+}
+
+/// Tell about the consoles that were emptied after their use.
+pub(super) async fn follow_emptied(management: &Management) {
+	let Some(consoles) = management.sessions.consoles() else {
+		return;
+	};
+	loop {
+		for Emptied { console, name, failure } in consoles.emptied().await {
+			management.consoles.sizes.lock().unwrap().remove(&console);
+			let (level, code, message) = match &failure {
+				None => (
+					"info",
+					"console_emptied",
+					format!("The console \"{name}\" was emptied after its use."),
+				),
+				Some(error) => (
+					"error",
+					"console_not_emptied",
+					format!("The console \"{name}\" could not be emptied after its use: {error}"),
+				),
+			};
+			management.publish_event(ServerEvent {
+				level: level.into(),
+				code: code.into(),
+				message,
+				at_ms: unix_millis(SystemTime::now()),
+				hint: failure.map(|_| "Pyroshine tries again before the console starts. You can also reset it.".into()),
+			});
 		}
 		management.publish_consoles();
 	}

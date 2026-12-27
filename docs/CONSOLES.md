@@ -67,6 +67,8 @@ created_at = 1766772000
 | `color` | `#rrggbb`, optional | Shown with the name |
 | `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder |
 | `shared_games` | `"all"`, `"none"`, list of Steam app IDs | Which games of `[consoles] shared_libraries` the console has |
+| `empties_itself` | `true`, or absent | The console is [emptied after each use](#emptied-after-each-use) |
+| `to_empty` | `true`, or absent | Not a setting: it was used and not emptied since |
 | `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles |
 
 Names in a record that this version does not know stay in the file. A value that it cannot read
@@ -120,6 +122,8 @@ to this version must not show a console more of the PC, or free a limited client
   fingerprint, and drops the clients that are not paired.
 - The copy is written before the state file, and deleted before the mark goes, so that a deleted
   console does not come back after an interruption.
+- A console that empties itself still does, and one that was to be emptied still is. What an older
+  version runs in it is not noted, so that goes only after the next use here.
 - Without a record, a limited client or one with choices there is neither copy nor mark. A console in a
   client's settings alone is what older versions know.
 
@@ -366,7 +370,7 @@ state and the checked configuration.
 | `measure(id, cancelled)` | The space of the home and of the games in it |
 
 `ConsoleUpkeep` (`consoles/upkeep.rs`) has the registry's other half. `prepare(id)` is what a
-launch calls: it syncs the console and returns the view, folders and layers for its
+launch calls: it empties the console if that is due, syncs it and returns the view, folders and layers for its
 `LaunchSpec`. Its task in the background syncs and cleans while no session runs. Whoever changes
 the files of a console waits for its turn (`Turns`), and slow work in the background gives way to
 a launch, a reset or a delete.
@@ -402,6 +406,37 @@ client switches, without overwriting another change.
   error names that folder.
 - Nobody waits for a sync while holding the gate: a reset or delete first takes the turn to change
   consoles' files, and gives up if the gate is not free soon after.
+
+## Emptied after each use
+
+A console with `empties_itself` is for visitors. After a session in it has ended, `ConsoleUpkeep`
+calls the same `Consoles::reset` as **Reset** without the games, with the same rules for what goes and
+what stays. There is no second way to empty a console.
+
+- A launch in it writes `to_empty` to its record right before the application starts, and the reset takes
+  that away. The mark is in the state file, which no program in a console sees. It outlasts a server that is
+  stopped, crashes or loses its power: the next one empties the console when it starts.
+- The console is emptied while the session manager is idle, which it is only once the application's sandbox
+  is gone. A pause, a client that disconnects, resumes or is given another console, and a session that
+  continues are no end. The client's session has ended by then, so it waits for nothing.
+- If another session starts too soon, the console is emptied once that has ended, but at the latest before
+  the next launch in it: `prepare` empties it first. A launch that comes while it is being emptied waits for
+  the turn, as it does for a sync. Only the renames take that time; the old files are deleted in the background.
+- If it cannot be emptied, the launch is refused (`console_not_emptied`). Nobody gets the files of the one before.
+- What is in the console when the setting is turned on stays for its next session. A session that
+  runs then is not counted. Turning it off takes `to_empty` away, so the files stay, those of a running
+  session too.
+- A launch that fails after the console was prepared counts as a use.
+- The registry tells `Management` (`ConsoleUpkeep::emptied`), which sends an event: `console_emptied` with the
+  level `info`, or `console_not_emptied`.
+
+A visitor can change the games that stay, and leave a program in their folders or among the custom Proton
+versions. Only a reset with the games removes these. Nothing of a shared game stays.
+
+On btrfs, a program can make a subvolume in its home that is read-only also for the account that runs Pyroshine. It
+leaves the console like everything else, but cannot be deleted: `.pyroshine-removed-…` stays on the
+disk beside the homes, with a line in the log, until an administrator runs `btrfs subvolume delete`. That is so
+after every reset and delete.
 
 ## Configuration
 
@@ -449,6 +484,9 @@ holds the records but no console's files. A support bundle shows ids and names a
   reset keeps, links, sizes, and that an install without consoles has and writes nothing.
 - `state.rs` and `clients/settings.rs`: a state file from before consoles keeps its meaning and
   its bytes; both names of the console are read.
+- `consoles/tests.rs`, `consoles/upkeep.rs`: a console that empties itself is emptied after an ended
+  session, a restart and before a launch, not during a session; a launch waits; what a program leaves to
+  prevent it. The ignored test does it on real layers.
 - `state/console_copy.rs`: a state file as older versions leave it gives back everything; the
   deleted and the revoked stay gone; without consoles there is no copy and no mark.
 - `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and what

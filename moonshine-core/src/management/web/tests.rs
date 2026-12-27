@@ -33,7 +33,6 @@ async fn start() -> Server {
 	let config_path = directory.path().join("config.toml");
 	std::fs::write(&config_path, CONFIG).unwrap();
 	let shutdown = async_shutdown::ShutdownManager::new();
-	let sessions = SessionManager::for_test(shutdown.clone());
 	let certificate = rcgen::generate_simple_self_signed(vec!["host".into()])
 		.unwrap()
 		.cert
@@ -46,6 +45,8 @@ async fn start() -> Server {
 		crate::consoles::SharedLibraries::Folders(vec![directory.path().join("library")]);
 	config.consoles.layers_dir = directory.path().join("changed").display().to_string();
 	config.webserver.enable_pairing = true;
+	let consoles = crate::consoles::ConsoleUpkeep::open(clients.persistent_state(), &config);
+	let sessions = SessionManager::with_consoles_for_test(shutdown.clone(), Some(consoles));
 	let facts = ServerFacts {
 		version: "test".into(),
 		config_path,
@@ -699,6 +700,50 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	assert_eq!(browser.get("/api/v1/consoles").await.json(), none);
 	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
 	assert_eq!(browser.post("/api/v1/consoles/delete", delete(true)).await.status, 404);
+}
+
+/// The setting comes and goes with a change, and whoever follows the consoles hears of an emptied one.
+#[tokio::test]
+async fn a_console_that_empties_itself_is_set_shown_and_told() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let body = json!({ "name": "Visitors", "shared_games": "none", "empties_itself": true });
+	let created = browser.post("/api/v1/consoles", body).await.json();
+	assert_eq!(created["empties_itself"], json!(true));
+	let settings = json!({ "name": "Visitors", "view": "short", "shared_games": "none" });
+	let change = |settings: &Value| json!({ "id": "visitors", "settings": settings });
+	let path = "/api/v1/consoles/change";
+	let changed = browser.post(path, change(&settings)).await.json();
+	assert!(changed.get("empties_itself").is_none(), "{changed}");
+	let mut on = settings.clone();
+	on["empties_itself"] = json!("yes");
+	assert_eq!(browser.post(path, change(&on)).await.status, 400);
+	on["empties_itself"] = json!(true);
+	assert_eq!(browser.post(path, change(&on)).await.status, 200);
+
+	let consoles = server.management.sessions.consoles().unwrap();
+	consoles.prepare("visitors").await.unwrap();
+	let save = std::path::PathBuf::from(created["home"].as_str().unwrap()).join("save");
+	std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+	std::fs::write(&save, "x").unwrap();
+	consoles.prepare("visitors").await.unwrap();
+	assert!(!save.exists());
+	let events = tokio::time::timeout(Duration::from_secs(5), async {
+		loop {
+			let events = browser.get("/api/v1/events/recent").await.json();
+			if events.as_array().is_some_and(|events| !events.is_empty()) {
+				break events;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	});
+	let events = events.await.unwrap();
+	assert_eq!(
+		(&events[0]["level"], &events[0]["code"]),
+		(&json!("info"), &json!("console_emptied"))
+	);
+	assert!(events[0]["message"].as_str().unwrap().contains("\"Visitors\""));
 }
 
 #[tokio::test]
