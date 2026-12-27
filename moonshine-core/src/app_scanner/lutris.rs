@@ -349,7 +349,7 @@ mod tests {
 
 	#[test]
 	fn a_pipe_beside_the_database_holds_nothing_up() {
-		let directory = tempfile::tempdir().unwrap();
+		let directory = super::super::tests::outside_home();
 		let db = directory.path().join("pga.db");
 		database(&db, &[(1, "Lantern", "lantern", true)]);
 		for suffix in ["-journal", "-wal", "-shm"] {
@@ -368,7 +368,7 @@ mod tests {
 
 	#[test]
 	fn a_consoles_database_is_read_without_its_journals() {
-		let directory = tempfile::tempdir().unwrap();
+		let directory = super::super::tests::outside_home();
 		let db = directory.path().join("pga.db");
 		let writer = Connection::open(&db).unwrap();
 		writer.pragma_update(None, "journal_mode", "wal").unwrap();
@@ -393,7 +393,7 @@ mod tests {
 
 	#[test]
 	fn a_database_that_never_ends_is_given_up() {
-		let directory = tempfile::tempdir().unwrap();
+		let directory = super::super::tests::outside_home();
 		// The view gives a game for every number that `which` lets through.
 		let view = |name: &str, which: &str| {
 			let db = directory.path().join(name);

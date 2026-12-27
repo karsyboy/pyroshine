@@ -569,7 +569,18 @@ fn bottles_shortcut_target(command: &[String]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	/// A temporary folder that is not in the home folder, where a path would mean the console's.
+	pub(crate) fn outside_home() -> tempfile::TempDir {
+		let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
+		[std::env::temp_dir(), "/var/tmp".into(), "/dev/shm".into()]
+			.into_iter()
+			.filter_map(|folder| folder.canonicalize().ok())
+			.filter(|folder| home.as_ref().is_none_or(|home| !folder.starts_with(home)))
+			.find_map(|folder| tempfile::tempdir_in(folder).ok())
+			.expect("a folder for temporary files outside the home folder")
+	}
+
 	#[test]
 	fn paths_in_the_home_folder_move_into_the_profile() {
 		use std::path::{Path, PathBuf};
@@ -598,7 +609,7 @@ mod tests {
 	/// A program in a console can write any launcher's files.
 	#[test]
 	fn a_launcher_in_a_console_has_a_limited_number_of_games() {
-		let directory = tempfile::tempdir().unwrap();
+		let directory = outside_home();
 		let root = directory.path();
 		let games = MOST_IN_CONSOLE + 100;
 		let heroic: Vec<_> = (0..games)

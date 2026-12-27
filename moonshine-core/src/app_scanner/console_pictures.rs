@@ -128,10 +128,11 @@ fn keep_own_and<'a>(units: impl Iterator<Item = &'a mut Vec<Discovered>>, owner:
 		.layers
 		.as_ref()
 		.and_then(|layers| layers.parent()?.parent()?.canonicalize().ok());
-	let seen = owner
-		.visible
-		.as_ref()
-		.map(|visible| real(visible.iter().chain(&owner.data).cloned().collect()));
+	let seen = owner.visible.as_ref().map(|visible| {
+		// In its home, the console decides where a folder leads.
+		let data = owner.data.iter().filter(|folder| !folder.starts_with(&owner.home));
+		real(visible.iter().chain(data).cloned().collect())
+	});
 
 	let is_in = |path: &Path, folders: &[PathBuf]| folders.iter().any(|folder| path.starts_with(folder));
 	let of_another = |path: &Path| {

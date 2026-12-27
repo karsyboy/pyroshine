@@ -233,7 +233,7 @@ fn an_accepted_icon_is_no_way_to_another_picture() {
 #[tokio::test]
 async fn covers_on_another_disk_are_shown() {
 	use sha2::Digest;
-	let directory = tempfile::tempdir().unwrap();
+	let directory = super::super::tests::outside_home();
 	let root = directory.path().canonicalize().unwrap();
 	let cover = |steam: &Path| steam.join("appcache/librarycache/7001/library_600x900.jpg");
 	let (disk, linked) = (root.join("disk/Steam"), root.join("other/Steam"));
@@ -311,9 +311,11 @@ fn a_console_names_only_what_it_sees() {
 	let whole = alex(&root);
 	let short = Owner {
 		visible: Some(vec![root.join("extra")]),
-		data: vec![root.join("disk/data")],
+		data: vec![root.join("disk/data"), root.join("profiles/alex/apps")],
 		..alex(&root)
 	};
+	// A program in the console made a link of its own scanned folder.
+	link(&root.join("disk/photos"), &root.join("profiles/alex/apps"));
 	// As Flatpak exports the icon of a program.
 	picture(&root.join("flatpak/app/game/files/icon.png"), ALEX);
 	link(
