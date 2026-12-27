@@ -423,7 +423,8 @@ sync, launch, reset and delete know nothing of the original.
 | Sizes, history, covers | Made for the copy, by its own id |
 
 - With `reset` only what a reset of the original would keep is copied (`ConsoleFolders::games`). Nothing has to
-  be taken out of the copy.
+  be taken out of the copy. The folders above the games are new ones with mode 0700, because a program may have made the
+  old ones unusable. If one of them cannot be read, `games_left_out` says that games may be missing.
 - Files keep their content, permissions, times, `user.*` attributes, holes and, within the home and
   within the layers, their hard links. They belong to the account that runs Pyroshine. Other attributes, such as access control
   lists, are not copied.
@@ -435,7 +436,8 @@ sync, launch, reset and delete know nothing of the original.
   `copy_bytes` in the sizes is what the parts without shared space take, at most.
 - That says nothing for certain about each file, and a program in the console can make files that take
   much more space again. So whatever was expected, each step first compares what it writes with the free
-  space (`Disk::check`), counting what the copy wrote and the disk does not show yet. 1 GiB and 20,000 files stay free. Otherwise
+  space (`Disk::check`), counting what the copy wrote and the disk does not show yet. The home and the layers each go by their own
+  disk; what is written counts for both if these are one, by its device or, for the subvolumes of btrfs, by the file system's ID. 1 GiB and 20,000 files stay free. Otherwise
   the copy ends with an error, and its files go.
 
 A copy only reads the original, and takes long. So it holds the turn and the authorization gate only

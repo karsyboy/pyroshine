@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::time::UNIX_EPOCH;
 
 use moonshine_management::dto::{ClientSettings, ConsoleView, SharedGames};
 
@@ -23,12 +24,19 @@ fn called(name: &str) -> NewConsoleCopy {
 }
 
 thread_local! {
-	/// How much is free on every disk, in bytes.
-	pub(super) static FREE: Cell<Option<u64>> = const { Cell::new(None) };
+	/// How much is free in these folders, in bytes.
+	static FREE: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+	/// The home folders and the other files are on two disks of the same size.
+	pub(super) static TWO_DISKS: Cell<bool> = const { Cell::new(false) };
 	/// As on a file system without shared space.
 	pub(super) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
 	/// Before which step of [`Consoles::settle_as`] something goes wrong, counted from 1.
 	static INTERRUPT: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn free(folder: &Folder) -> Option<u64> {
+	let path = folder.real_path().unwrap();
+	FREE.with_borrow(|free| Some(free.iter().find(|(inside, _)| path.starts_with(inside))?.1))
 }
 
 pub(super) fn interrupt() -> io::Result<()> {
@@ -200,7 +208,7 @@ fn a_copy_is_a_console_of_its_own() {
 		let (copied, removed) = pc.copy();
 		removed.delete();
 		let copied = copied.unwrap();
-		assert_eq!((copied.id.as_str(), copied.left_out), ("alex-copy", 0));
+		assert_eq!((copied.id.as_str(), copied.left_out.entries), ("alex-copy", 0));
 		assert_eq!(pc.ids(), ["alex", "alex-copy"]);
 		assert_eq!(pc.others(), ["alex-copy", "alex-copy"], "nothing else is there");
 
@@ -306,7 +314,7 @@ fn what_programs_left_is_copied_as_it_is_and_never_followed() {
 		let (copied, removed) = pc.copy();
 		removed.delete();
 		assert_eq!(
-			copied.unwrap().left_out,
+			copied.unwrap().left_out.entries,
 			4,
 			"a pipe, a socket, and what nobody may read in a folder and a file"
 		);
@@ -350,7 +358,7 @@ fn a_home_that_nobody_may_use_is_copied_like_that() {
 		std::fs::set_permissions(pc.home(), std::fs::Permissions::from_mode(mode)).unwrap();
 		let (copied, removed) = pc.copy();
 		removed.delete();
-		assert_eq!(copied.unwrap().left_out, left_out);
+		assert_eq!(copied.unwrap().left_out.entries, left_out);
 		let copy = pc.consoles.home("alex-copy");
 		assert_eq!(std::fs::metadata(copy).unwrap().mode() & 0o777, mode);
 		pc.consoles.remove("alex-copy", false).unwrap().delete();
@@ -375,7 +383,7 @@ fn folders_without_an_end_are_left_out() {
 	}
 	let (copied, removed) = pc.copy();
 	removed.delete();
-	assert_eq!(copied.unwrap().left_out, 2);
+	assert_eq!(copied.unwrap().left_out.entries, 2);
 	for id in ["alex", "alex-copy"] {
 		pc.consoles.remove(id, true).unwrap().delete();
 	}
@@ -557,6 +565,61 @@ fn a_copy_gets_the_color_that_it_is_given() {
 	assert_eq!((color("alex").as_str(), color("sam").as_str()), ("#3f7fd0", "#d05a3f"));
 }
 
+/// A program may have made a folder above the games unusable. That is not for the next person.
+#[test]
+fn a_copy_of_the_games_has_usable_folders_above_them() {
+	let pc = Pc::with_files();
+	let steam = ".local/share/Steam";
+	let set = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+	let on_the_way = ["", ".local", ".local/share", steam];
+	for path in on_the_way {
+		let none = rustix::fs::XattrFlags::empty();
+		rustix::fs::setxattr(pc.home().join(path), "user.test", b"x", none).unwrap();
+		File::open(pc.home().join(path))
+			.unwrap()
+			.set_modified(UNIX_EPOCH)
+			.unwrap();
+	}
+	let copy = |name: &str| {
+		let new = NewConsoleCopy {
+			reset: true,
+			..called(name)
+		};
+		let (copied, removed) = pc.consoles.begin_copy("alex", new).unwrap().run(&|| false);
+		removed.delete();
+		let copied = copied.unwrap();
+		(pc.consoles.home(&copied.id), copied.left_out)
+	};
+	let is_new = |home: &Path, path: &str| {
+		let about = std::fs::metadata(home.join(path)).unwrap();
+		assert_eq!(about.mode() & 0o7777, 0o700, "{path}");
+		assert!(about.modified().unwrap() > UNIX_EPOCH, "{path}");
+		assert!(
+			rustix::fs::getxattr(home.join(path), "user.test", &mut [0; 9][..]).is_err(),
+			"{path}"
+		);
+	};
+
+	// Nothing may be written to it, or listed in it.
+	for (name, mode) in [("Sam", 0o555), ("Sam 2", 0o311)] {
+		set(&pc.home().join(steam), mode);
+		let (home, left_out) = copy(name);
+		on_the_way.iter().for_each(|path| is_new(&home, path));
+		let games = home.join(steam).join("steamapps/common/Harbor/game");
+		assert_eq!((games.exists(), left_out.games), (mode == 0o555, mode != 0o555));
+	}
+
+	// One that hides the games.
+	for path in [steam, ".local"] {
+		set(&pc.home().join(path), 0o000);
+		let (home, left_out) = copy(path.rsplit('/').next().unwrap());
+		assert_eq!((left_out.entries, left_out.games), (1, true), "{path}");
+		is_new(&home, "");
+		assert!(!home.join(steam).join("steamapps/common/Harbor").exists());
+		set(&pc.home().join(path), 0o755);
+	}
+}
+
 /// Names go to the log and to the administrator.
 #[test]
 fn an_error_names_a_file_without_control_characters() {
@@ -680,10 +743,10 @@ fn a_copy_leaves_space_on_the_disk() {
 			continue;
 		}
 		NO_SHARING.set(!sharing);
-		FREE.set(Some(free));
+		FREE.set(vec![(pc.root.clone(), free)]);
 		let (result, removed) = pc.copy();
 		NO_SHARING.set(false);
-		FREE.set(None);
+		FREE.take();
 		removed.delete();
 		assert_eq!(
 			(result.is_ok(), no_space(&result)),
@@ -700,22 +763,94 @@ fn a_copy_leaves_space_on_the_disk() {
 	}
 	let copy = pc.consoles.begin_copy("alex", called("Sam")).unwrap();
 	let (state, mut removed) = (copy.state(), Removed::default());
-	let disk = Rc::new(Disk {
+	let disk = Disk {
 		free: RESERVE + 250_000,
 		..Disk::of(&pc.root).unwrap()
-	});
+	};
 	NO_SHARING.set(true);
 	let result = copy.part(
 		&pc.consoles.homes,
 		(disk, None),
 		&|| false,
-		&mut removed,
+		(&mut removed, &mut LeftOut::default()),
 		|copier, homes, new| copier.top(&own_folder(homes, OsStr::new("alex"))?.unwrap(), new, NEW, WORK),
 	);
 	NO_SHARING.set(false);
 	assert!(no_space(&result.map(|_| unreachable!())));
 	assert_eq!(state.progress().0, 0, "no total yet");
 	removed.delete();
+}
+
+/// Each part goes by the space of its own disk, also if both disks have the same size.
+#[test]
+fn each_part_has_its_own_disk() {
+	const PLENTY: u64 = RESERVE + (1 << 30);
+	const LITTLE: u64 = RESERVE + 100_000;
+	for (two, home_free, files_free, fits) in [
+		(true, PLENTY, LITTLE, false),
+		(true, LITTLE, PLENTY, true),
+		(true, RESERVE, PLENTY, false),
+		(false, PLENTY, PLENTY, true),
+		// On one disk both together have to fit.
+		(false, RESERVE + 330_000, RESERVE + 330_000, false),
+	] {
+		let pc = Pc::new();
+		write(&pc.home().join("file"), &"x".repeat(50_000));
+		write(&pc.consoles.layers("alex").join("games/file"), &"x".repeat(300_000));
+		FREE.set(vec![
+			(pc.consoles.homes.clone(), home_free),
+			(pc.consoles.files.clone(), files_free),
+		]);
+		NO_SHARING.set(true);
+		TWO_DISKS.set(two);
+		let (result, removed) = pc.copy();
+		NO_SHARING.set(false);
+		TWO_DISKS.set(false);
+		FREE.take();
+		removed.delete();
+		assert_eq!(
+			(result.is_ok(), no_space(&result)),
+			(fits, !fits),
+			"{two} {home_free} {files_free}: {result:?}"
+		);
+	}
+	let folder = tempfile::tempdir().unwrap();
+	let (first, mut second) = (Disk::of(folder.path()).unwrap(), Disk::of(folder.path()).unwrap());
+	assert!(second.join(&first));
+	first.written.set(5);
+	assert_eq!(second.written.get(), 5);
+	let (mut other, sizes) = (Disk::of(Path::new("/proc")).unwrap(), Disk::of(folder.path()).unwrap());
+	assert!(!other.join(&sizes));
+}
+
+/// One file can have many of them.
+#[test]
+fn attributes_are_copied_with_a_look_at_the_space_and_at_who_waits() {
+	let pc = Pc::new();
+	write(&pc.home().join("file"), "x");
+	for name in ["a", "b", "c"] {
+		let none = rustix::fs::XattrFlags::empty();
+		rustix::fs::setxattr(pc.home().join("file"), format!("user.{name}"), &[1; 1000], none).unwrap();
+	}
+	let source = File::open(pc.home().join("file")).unwrap();
+	let mut buffer = vec![0; LONGEST_ATTRIBUTE];
+	for allowed in 0..4 {
+		let copy = tempfile::NamedTempFile::new_in(&pc.root).unwrap();
+		let mut asked = 0;
+		let result = finish_file_like(&source, copy.as_file(), &mut buffer, |length| {
+			assert_eq!(length, 1000);
+			asked += 1;
+			if asked > allowed {
+				Err(Interrupted::Stopped)
+			} else {
+				Ok(())
+			}
+		});
+		assert_eq!(result.is_ok(), allowed == 3);
+		let length = rustix::fs::listxattr(copy.path(), &mut buffer[..]).unwrap();
+		let names = buffer[..length].split(|byte| *byte == 0);
+		assert_eq!(names.filter(|name| name.starts_with(b"user.")).count(), allowed.min(3));
+	}
 }
 
 /// btrfs shares nothing between a file that is written in place and one that is not.
@@ -914,7 +1049,10 @@ fn a_copied_layer_shows_the_same_game() {
 			copied.unwrap(),
 			Copied {
 				id: "alex-copy".into(),
-				left_out: 1
+				left_out: LeftOut {
+					entries: 1,
+					games: false
+				}
 			}
 		);
 		assert_same(&all("alex"), &before, "the original is as it was");

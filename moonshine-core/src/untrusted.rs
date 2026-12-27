@@ -90,6 +90,11 @@ impl Found {
 		format!("{:x}:{:x}", self.0.st_dev, self.0.st_ino)
 	}
 
+	/// The device that it is on.
+	pub fn device(&self) -> u64 {
+		self.0.st_dev
+	}
+
 	/// When it was last read and written.
 	fn times(&self) -> Timestamps {
 		#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
@@ -316,11 +321,17 @@ impl Folder {
 	}
 
 	/// Give the folder the attributes of `like`, and the permissions and times that it was `found` with.
-	/// Nothing may be added to it afterwards. Returns whether it has all attributes that it may read.
-	pub fn finish_like(&self, like: &Self, found: &Found, buffer: &mut [u8]) -> io::Result<bool> {
-		let all = copy_attributes(like.as_fd(), self.as_fd(), buffer)?;
+	/// Nothing may be added to it afterwards. `before` and the result are as for [`finish_file_like`].
+	pub fn finish_like<E: From<io::Error>>(
+		&self,
+		like: &Self,
+		found: &Found,
+		buffer: &mut [u8],
+		before: impl FnMut(usize) -> Result<(), E>,
+	) -> Result<bool, E> {
+		let all = copy_attributes(like.as_fd(), self.as_fd(), buffer, before)?;
 		self.set_mode(found.mode())?;
-		rustix::fs::utimensat(CWD, self.as_path(), &found.times(), AtFlags::empty())?;
+		rustix::fs::utimensat(CWD, self.as_path(), &found.times(), AtFlags::empty()).map_err(io::Error::from)?;
 		Ok(all)
 	}
 
@@ -491,13 +502,19 @@ impl AsFd for Folder {
 	}
 }
 
-/// Give the new file `to` the attributes, permissions and times of `from`. Returns whether it has all
-/// attributes that it may read.
-pub(crate) fn finish_file_like(from: &File, to: &File, buffer: &mut [u8]) -> io::Result<bool> {
-	let all = copy_attributes(from.as_fd(), to.as_fd(), buffer)?;
-	let found = Found(rustix::fs::fstat(from)?);
-	rustix::fs::fchmod(to, Mode::from_raw_mode(found.mode() & 0o7777))?;
-	rustix::fs::futimens(to, &found.times())?;
+/// Give the new file `to` the attributes, permissions and times of `from`. `before` is called with the
+/// length of each attribute before it is written: one file can have hundreds of MB of them. Returns whether
+/// all could be read.
+pub(crate) fn finish_file_like<E: From<io::Error>>(
+	from: &File,
+	to: &File,
+	buffer: &mut [u8],
+	before: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+	let all = copy_attributes(from.as_fd(), to.as_fd(), buffer, before)?;
+	let found = Found(rustix::fs::fstat(from).map_err(io::Error::from)?);
+	rustix::fs::fchmod(to, Mode::from_raw_mode(found.mode() & 0o7777)).map_err(io::Error::from)?;
+	rustix::fs::futimens(to, &found.times()).map_err(io::Error::from)?;
 	Ok(all)
 }
 
@@ -505,8 +522,13 @@ pub(crate) fn finish_file_like(from: &File, to: &File, buffer: &mut [u8]) -> io:
 pub(crate) const LONGEST_ATTRIBUTE: usize = 64 << 10;
 
 /// Copy the attributes that programs set, the ones of an overlay among them, but not which overlay it
-/// is. `buffer` has [`LONGEST_ATTRIBUTE`] bytes. Returns whether all of them could be read.
-fn copy_attributes(from: BorrowedFd<'_>, to: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<bool> {
+/// is. `buffer` has [`LONGEST_ATTRIBUTE`] bytes. `before` and the result are as for [`finish_file_like`].
+fn copy_attributes<E: From<io::Error>>(
+	from: BorrowedFd<'_>,
+	to: BorrowedFd<'_>,
+	buffer: &mut [u8],
+	mut before: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
 	const PROGRAMS: &[u8] = b"user.";
 	// Two may be mounted at once.
 	const OVERLAY: &[u8] = b"user.overlay.uuid";
@@ -515,7 +537,7 @@ fn copy_attributes(from: BorrowedFd<'_>, to: BorrowedFd<'_>, buffer: &mut [u8]) 
 		Ok(length) => length,
 		// None are possible on this file system.
 		Err(Errno::OPNOTSUPP) => 0,
-		Err(error) => return Err(error.into()),
+		Err(error) => return Err(io::Error::from(error).into()),
 	};
 	if length == 0 {
 		return Ok(true);
@@ -532,9 +554,10 @@ fn copy_attributes(from: BorrowedFd<'_>, to: BorrowedFd<'_>, buffer: &mut [u8]) 
 				all = false;
 				continue;
 			},
-			Err(error) => return Err(error.into()),
+			Err(error) => return Err(io::Error::from(error).into()),
 		};
-		rustix::fs::setxattr(&to, name, &buffer[..length], XattrFlags::empty())?;
+		before(length)?;
+		rustix::fs::setxattr(&to, name, &buffer[..length], XattrFlags::empty()).map_err(io::Error::from)?;
 	}
 	Ok(all)
 }

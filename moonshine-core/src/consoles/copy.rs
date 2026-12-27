@@ -72,8 +72,16 @@ pub(crate) enum NotCopied {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Copied {
 	pub id: String,
+	pub left_out: LeftOut,
+}
+
+/// What a copy does not have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeftOut {
 	/// Pipes, sockets, devices and files that nobody may read, and what is in folders too deep.
-	pub left_out: u64,
+	pub entries: u64,
+	/// A copy of only the games may lack some, because a folder could not be read.
+	pub games: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,10 +441,13 @@ struct Disk {
 	folder: Folder,
 	/// What was free before the copy, in bytes.
 	free: u64,
-	/// What the copy wrote. The disk may not say so yet.
-	written: Cell<u64>,
-	/// How large it is, which tells whether two folders are on the same one.
-	blocks: u64,
+	/// What the copy wrote. The disk may not say so yet. Two folders on one disk have this together.
+	written: Rc<Cell<u64>>,
+	/// What the kernel calls it.
+	device: u64,
+	/// What the file system calls itself. Its first half is the same for all subvolumes of btrfs, which
+	/// have devices of their own.
+	file_system: u32,
 }
 
 impl Disk {
@@ -446,17 +457,32 @@ impl Disk {
 		let room = Self::room(&folder)?;
 		Ok(Self {
 			free: room.f_bavail.saturating_mul(room.f_frsize),
-			written: Cell::new(0),
-			blocks: room.f_blocks,
+			written: Rc::default(),
+			device: folder.itself()?.device(),
+			file_system: room.f_fsid as u32,
 			folder,
 		})
+	}
+
+	/// Count what is written together with `other`, if that is the same disk. Returns whether it is. If that
+	/// is wrong, less is copied than fits, and never more.
+	fn join(&mut self, other: &Self) -> bool {
+		#[cfg(test)]
+		if tests::TWO_DISKS.get() {
+			return false;
+		}
+		let is_one = self.device == other.device || self.file_system != 0 && self.file_system == other.file_system;
+		if is_one {
+			self.written = other.written.clone();
+		}
+		is_one
 	}
 
 	fn room(folder: &Folder) -> io::Result<rustix::fs::StatVfs> {
 		#[allow(unused_mut, reason = "only a test changes it")]
 		let mut room = rustix::fs::fstatvfs(folder)?;
 		#[cfg(test)]
-		if let Some(free) = tests::FREE.get() {
+		if let Some(free) = tests::free(folder) {
 			room.f_bavail = free / room.f_frsize;
 		}
 		Ok(room)
@@ -546,10 +572,8 @@ impl Copy {
 		);
 
 		let disk = |folder: &Path| Disk::of(folder).map_err(failed("look at the space of", folder));
-		let home_disk = Rc::new(disk(&consoles.homes)?);
-		let files_disk = Rc::new(disk(&consoles.files)?);
-		let is_one = home_disk.blocks == files_disk.blocks;
-		let files_disk = if is_one { home_disk.clone() } else { files_disk };
+		let (home_disk, mut files_disk) = (disk(&consoles.homes)?, disk(&consoles.files)?);
+		let is_one = files_disk.join(&home_disk);
 		let (mut total, mut stored) = (0, 0);
 		for (part, kept, disk) in consoles
 			.parts(&folders)
@@ -567,11 +591,16 @@ impl Copy {
 		}
 		self.state.total.store(total, Ordering::Relaxed);
 
-		let (home, mut left_out) = self.part(
+		let mut left_out = LeftOut {
+			entries: 0,
+			games: kept.as_ref().is_some_and(|kept| kept.is_incomplete),
+		};
+		left_out.entries += u64::from(left_out.games);
+		let home = self.part(
 			&consoles.homes,
 			(home_disk, home_kept),
 			&stop,
-			removed,
+			(removed, &mut left_out),
 			|copier, homes, new| {
 				match own_folder(homes, source)? {
 					Some(home) => copier.top(&home, new, NEW, WORK_IN_HOME),
@@ -582,11 +611,11 @@ impl Copy {
 		)?;
 		let mut files = None;
 		if super::exists(&consoles.files.join(source)) {
-			let (copied, more) = self.part(
+			let copied = self.part(
 				&consoles.files,
 				(files_disk, files_kept),
 				&stop,
-				removed,
+				(removed, &mut left_out),
 				|copier, all, new| {
 					let new = new.make_new(OsStr::new(NEW))?;
 					if let Some(own) = own_folder(all, source)? {
@@ -598,7 +627,7 @@ impl Copy {
 					Ok(new)
 				},
 			)?;
-			left_out += more;
+
 			files = Some(copied);
 		}
 		self.state.released.send_replace(true);
@@ -620,15 +649,15 @@ impl Copy {
 	}
 
 	/// Let `copy` copy one part in `parent`, or what is `kept` of it, to a new folder there, out of sight. It
-	/// returns the folder that it made. Also returns how many files were left out.
+	/// returns the folder that it made. Adds to what is left out.
 	fn part(
 		&self,
 		parent: &Path,
-		(disk, kept): (Rc<Disk>, Option<&Fates>),
+		(disk, kept): (Disk, Option<&Fates>),
 		stop: &dyn Fn() -> bool,
-		removed: &mut Removed,
+		(removed, left_out): (&mut Removed, &mut LeftOut),
 		copy: impl FnOnce(&mut Copier, &Folder, &Folder) -> Result<Folder, Interrupted>,
-	) -> Result<(Complete, u64), NotCopied> {
+	) -> Result<Complete, NotCopied> {
 		let name = format!("{UNFINISHED}{}", uuid::Uuid::new_v4().simple());
 		let path = parent.join(&name);
 		let run = || {
@@ -643,12 +672,12 @@ impl Copy {
 				names: holder.make_new(OsStr::new(NAMES))?,
 				inside: PathBuf::new(),
 				kept: kept.map(Kept::new),
-				left_out: 0,
+				left_out,
 				buffer: vec![0; CHUNK],
 			};
 			let new = copy(&mut copier, &folder, &holder)?;
 			let path = path.join(NEW);
-			Ok((Complete { holder, new, path }, copier.left_out))
+			Ok(Complete { holder, new, path })
 		};
 		run().map_err(|interrupted| match interrupted {
 			Interrupted::Stopped => self.why_stopped(),
@@ -691,13 +720,13 @@ struct Copier<'a> {
 	stop: &'a dyn Fn() -> bool,
 	/// Has how much is copied.
 	state: &'a Copying,
-	disk: Rc<Disk>,
+	disk: Disk,
 	/// Has one name of each new file that has several, called by the identity of the old one.
 	names: Folder,
 	/// Where it is in the part.
 	inside: PathBuf,
 	kept: Option<Kept<'a>>,
-	left_out: u64,
+	left_out: &'a mut LeftOut,
 	/// As long as a [`CHUNK`], and longer than any attribute.
 	buffer: Vec<u8>,
 }
@@ -742,8 +771,38 @@ impl Copier<'_> {
 		}
 	}
 
+	/// Something in a folder, or the folder, could not be read.
+	fn leave_out_forbidden(&mut self) {
+		self.left_out.entries += 1;
+		self.left_out.games |= self.kept.is_some();
+	}
+
 	fn copied(&self, bytes: u64) {
 		self.state.done.fetch_add(bytes, Ordering::Relaxed);
+	}
+
+	/// For `finish`, which gives a file or folder its attributes: `finish` gets the buffer, and what to call
+	/// before each one.
+	fn attributes(
+		&mut self,
+		name: &OsStr,
+		finish: impl FnOnce(&mut [u8], &mut dyn FnMut(usize) -> Result<(), Interrupted>) -> Result<bool, Interrupted>,
+	) -> Result<(), Interrupted> {
+		let mut buffer = std::mem::take(&mut self.buffer);
+		let finished = finish(&mut buffer, &mut |length| {
+			self.go_on()?;
+			self.check_space(length as u64)?;
+			self.disk.written.set(self.disk.written.get() + length as u64);
+			Ok(())
+		});
+		self.buffer = buffer;
+		match finished {
+			Ok(true) => {},
+			Ok(false) => self.left_out.entries += 1,
+			Err(Interrupted::Failed(error)) => return Err(named(name)(error).into()),
+			Err(interrupted) => return Err(interrupted),
+		}
+		Ok(())
 	}
 
 	/// An error unless `bytes` more fit on the disk.
@@ -778,7 +837,7 @@ impl Copier<'_> {
 		without: Option<&OsStr>,
 	) -> Result<Folder, Interrupted> {
 		let copy = to.make_new(new).map_err(named(new))?;
-		let mut is_whole = true;
+		let mut is_readable = true;
 		match from.names() {
 			Ok(names) => {
 				for name in names {
@@ -790,14 +849,24 @@ impl Copier<'_> {
 					}
 				}
 			},
-			Err(error) if is_forbidden(&error) => is_whole = false,
+			Err(error) if is_forbidden(&error) => {
+				self.leave_out_forbidden();
+				is_readable = false;
+			},
 			Err(error) => return Err(named(new)(error).into()),
 		}
-		// Last, because what is added to it changes its times, and it may be one that nobody writes to.
-		is_whole &= copy
-			.finish_like(from, &from.itself()?, &mut self.buffer)
-			.map_err(named(new))?;
-		self.left_out += u64::from(!is_whole);
+		// One that is only on the way to something kept is a new one, as after a reset: with what a program did
+		// to the old one, such as taking all permissions away, nothing might start.
+		if place.stays {
+			// Last, because what is added to it changes its times, and it may be one that nobody writes to.
+			let found = from.itself()?;
+			let before = self.left_out.entries;
+			self.attributes(new, |buffer, before| copy.finish_like(from, &found, buffer, before))?;
+			if !is_readable {
+				// It counts once.
+				self.left_out.entries = before;
+			}
+		}
 		Ok(copy)
 	}
 
@@ -824,7 +893,7 @@ impl Copier<'_> {
 			Ok(Some(found)) => found,
 			Ok(None) => return Ok(()),
 			Err(error) if is_forbidden(&error) => {
-				self.left_out += 1;
+				self.leave_out_forbidden();
 				return Ok(());
 			},
 			Err(error) => return Err(named(name)(error).into()),
@@ -837,7 +906,7 @@ impl Copier<'_> {
 			let is_near = place.depth < DEEPEST_FOLDER && self.inside.as_os_str().len() < LONGEST_PATH;
 			let folder = from.folder(name).map_err(named(name))?;
 			let Some(folder) = folder.filter(|_| is_near) else {
-				self.left_out += 1;
+				self.left_out.entries += 1;
 				return Ok(());
 			};
 			return self.folder(&folder, to, name, place, None).map(drop);
@@ -854,7 +923,7 @@ impl Copier<'_> {
 		} else if found.is_whiteout() {
 			to.make_whiteout(name).map_err(named(name))?;
 		} else {
-			self.left_out += 1;
+			self.left_out.entries += 1;
 		}
 		self.copied(found.space());
 		Ok(())
@@ -871,7 +940,7 @@ impl Copier<'_> {
 			Ok(Some(source)) => source,
 			Ok(None) => return Ok(()),
 			Err(error) if is_forbidden(&error) => {
-				self.left_out += 1;
+				self.leave_out_forbidden();
 				return Ok(());
 			},
 			Err(error) => return Err(named(name)(error).into()),
@@ -882,9 +951,7 @@ impl Copier<'_> {
 			self.check_space(found.space())?;
 			self.content(&source, &copy, name, found.space(), &mut told)?;
 		}
-		if !finish_file_like(&source, &copy, &mut self.buffer).map_err(named(name))? {
-			self.left_out += 1;
-		}
+		self.attributes(name, |buffer, before| finish_file_like(&source, &copy, buffer, before))?;
 		if let Some(known) = &known {
 			// One with as many names as are possible is copied again.
 			match to.name_again(name, &self.names, known) {

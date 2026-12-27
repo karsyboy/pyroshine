@@ -23,6 +23,7 @@ const copy: ConsoleCopy = {
   total_bytes: 8 * 2 ** 30,
   id: null,
   left_out: 0,
+  games_left_out: false,
   error: null,
 };
 const page = (consoles: ConsolesSnapshot | null) => {
@@ -70,6 +71,8 @@ describe("consoles page", () => {
     const finished = shown({ state: "finished", id: "sam-copy", left_out: 3 });
     expect(finished).toContain("“Sam copy” is ready");
     expect(finished).toContain("3 files could not be copied.");
+    expect(finished).toContain("That is normal");
+    expect(shown({ state: "finished", id: "sam-copy", left_out: 1, games_left_out: true })).toContain("1 file could not be copied. A folder could not be read, so games may be missing.");
     expect(finished).not.toContain("Copying to");
     expect(shown({ state: "failed", error: "The disk is full." })).toContain("There is no console “Sam copy”The disk is full.");
   });
@@ -152,6 +155,7 @@ describe("what an action does", () => {
     expect(shown(alex)).toContain("signed in with the same Steam account. Two consoles with one account cannot play at the same time");
     expect(shown(alex, true)).toContain("Space: Up to 1.0 GiB.");
     expect(shown(alex, true)).toContain("The person signs in to Steam in the copy.");
+    expect(shown(alex, true)).toContain("For somebody you do not know, make a new console instead.");
     expect(shown(sam)).toContain("Space: Usually none.");
     expect(shown(family)).toContain("Space: Measuring…");
     expect(shown(family, false, true)).toContain("It is measured when nothing streams.");

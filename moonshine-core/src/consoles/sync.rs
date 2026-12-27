@@ -209,16 +209,27 @@ pub(super) type Given = BTreeMap<(PathBuf, u32), Version>;
 pub(super) struct Games {
 	pub home: Fates,
 	pub layers: Fates,
+	/// A folder in the way could not be read, so there may be games that are not in these.
+	pub is_incomplete: bool,
 }
 
 /// Add what stays of the library at `inside` in `base`: all of its games, whether a manifest names
 /// them or not, but for the folders that hold only changes to shared games. `given` says which
-/// apps the console has as they were given.
-fn keep_games(base: &Path, inside: &Path, given: &BTreeMap<String, Version>, known: &KnownFolders, fates: &mut Fates) {
+/// apps the console has as they were given. Returns whether everything on the way could be read.
+fn keep_games(
+	base: &Path,
+	inside: &Path,
+	given: &BTreeMap<String, Version>,
+	known: &KnownFolders,
+	fates: &mut Fates,
+) -> bool {
 	let inside = inside.join(STEAMAPPS);
 	let open = || Folder::open(base)?.walk(&inside);
-	let Ok(Some(steamapps)) = open() else {
-		return;
+	let readable = |error: &io::Error| error.kind() != io::ErrorKind::PermissionDenied;
+	let steamapps = match open() {
+		Ok(Some(steamapps)) => steamapps,
+		Ok(None) => return true,
+		Err(error) => return readable(&error),
 	};
 	if let Ok(names) = steamapps.names() {
 		let manifests = names.flatten().filter(|name| {
@@ -227,8 +238,10 @@ fn keep_games(base: &Path, inside: &Path, given: &BTreeMap<String, Version>, kno
 		});
 		fates.extend(manifests.map(|name| (inside.join(name), Fate::Stays)));
 	}
-	let Ok(Some(common)) = steamapps.folder(OsStr::new("common")) else {
-		return;
+	let common = match steamapps.folder(OsStr::new("common")) {
+		Ok(Some(common)) => common,
+		Ok(None) => return true,
+		Err(error) => return readable(&error),
 	};
 	let inside = inside.join("common");
 	fates.insert(inside.clone(), Fate::Stays);
@@ -273,6 +286,7 @@ fn keep_games(base: &Path, inside: &Path, given: &BTreeMap<String, Version>, kno
 			fates.insert(inside.join(folder), fate);
 		}
 	}
+	true
 }
 
 /// How a console uses the shared games from now on.
@@ -582,17 +596,19 @@ impl ConsoleFolders {
 			libraries.insert(place.inside, Some(name));
 		}
 		let (nothing, unknown) = (BTreeMap::new(), KnownFolders::new());
-		let keep = |base: &Path, libraries: BTreeMap<PathBuf, Option<&String>>, fates: &mut Fates| {
+		let mut is_incomplete = false;
+		let mut keep = |base: &Path, libraries: BTreeMap<PathBuf, Option<&String>>, fates: &mut Fates| {
 			for (inside, name) in libraries {
 				let given = name.and_then(|name| given.get(name)).copied().unwrap_or(&nothing);
 				let known = name.and_then(|name| record.folders.get(name)).unwrap_or(&unknown);
-				keep_games(base, &inside, given, known, fates);
+				is_incomplete |= !keep_games(base, &inside, given, known, fates);
 			}
 		};
 		keep(&self.home, in_home, &mut games.home);
 		if !linked {
 			keep(&self.layers, in_layers, &mut games.layers);
 		}
+		games.is_incomplete = is_incomplete;
 		// The Proton versions that Steam did not install.
 		if let Ok(Some(tools)) = self.open_steam(TOOLS) {
 			let given = |name: &OsStr| {

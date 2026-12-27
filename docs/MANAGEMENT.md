@@ -317,6 +317,11 @@ time, and Steam may ask to sign in again. For another person, tick **Copy withou
 settings and saves**: the copy then has what a [reset](#change-copy-reset-or-delete-a-console) keeps, such as
 the games that the console installed.
 
+The games come with everything in their folders. A program that the first person's games or Steam put there
+can run when the next person starts such a game, and Steam's file for each game names the
+account that installed it. So use this for people who trust each other; for somebody you do not know, create a new
+console instead.
+
 You can go on using the PC meanwhile. While something streams, the copy waits. Starting the console
 that is copied stops the copy, and so does **Stop copying**; nothing is left of it then. Until it is
 done, that console cannot be reset or deleted.

@@ -227,7 +227,7 @@ export function CopyText({
     <Stack sx={{ gap: 1.5 }}>
       <span>
         {reset
-          ? "The copy is a new console with the same settings and the games that this one installed. No device uses it yet."
+          ? "The copy is a new console with the same settings and the games that this one installed, with everything in their folders, whoever put it there. For somebody you do not know, make a new console instead. No device uses it yet."
           : "The copy is a new console with the same settings, games and saves. No device uses it yet."}
       </span>
       <span>
@@ -262,7 +262,7 @@ export function CopyResult({ copy, navigate, onClose }: { copy: ConsoleCopy; nav
       <AlertTitle>“{copy.name}” is ready</AlertTitle>
       Choose the devices that use it under Clients.
       {copy.left_out > 0 &&
-        ` ${copy.left_out === 1 ? "1 file" : `${copy.left_out} files`} could not be copied. That is normal for files that programs use only while they run.`}
+        ` ${copy.left_out === 1 ? "1 file" : `${copy.left_out} files`} could not be copied. ${copy.games_left_out ? "A folder could not be read, so games may be missing." : "That is normal for files that programs use only while they run."}`}
       <Box sx={{ mt: 1 }}>
         <Button size="small" color="inherit" variant="outlined" onClick={() => navigate("clients")}>
           Choose a device

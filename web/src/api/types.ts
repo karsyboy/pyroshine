@@ -371,7 +371,9 @@ export interface ConsoleCopy {
   /** The new console, once it is finished. */
   id: string | null;
   /** Files that cannot be copied: pipes, sockets, and what nobody may read. */
-  left_out: number;
+    left_out: number;
+  /** A copy of only the games may lack some, because a folder could not be read. */
+  games_left_out: boolean;
   error: string | null;
 }
 

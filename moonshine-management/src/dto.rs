@@ -674,6 +674,9 @@ pub struct ConsoleCopy {
 	pub id: Option<String>,
 	/// How many entries were left out: pipes, sockets, devices and files that nobody may read.
 	pub left_out: u64,
+	/// A copy of only the games may lack some, because a folder could not be read.
+	#[serde(default)]
+	pub games_left_out: bool,
 	/// Why it failed, in sentences for the administrator.
 	pub error: Option<String>,
 }

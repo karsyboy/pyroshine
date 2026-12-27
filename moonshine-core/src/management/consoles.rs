@@ -27,7 +27,7 @@ use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
-use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, NotCopied};
+use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, LeftOut, NotCopied};
 use crate::state::StateError;
 
 /// Older sizes are measured again when somebody asks for the consoles.
@@ -89,9 +89,13 @@ impl Copies {
 		}
 		self.running = None;
 		self.last = match result {
-			Ok(Copied { id, left_out }) => Some(ConsoleCopy {
+			Ok(Copied {
+				id,
+				left_out: LeftOut { entries, games },
+			}) => Some(ConsoleCopy {
 				id: Some(id),
-				left_out,
+				left_out: entries,
+				games_left_out: games,
 				..document(copy, ConsoleCopyState::Finished)
 			}),
 			Err(NotCopied::Cancelled) => None,
@@ -113,6 +117,7 @@ fn document(copy: &Copying, state: ConsoleCopyState) -> ConsoleCopy {
 		total_bytes,
 		id: None,
 		left_out: 0,
+		games_left_out: false,
 		error: None,
 	}
 }
@@ -562,7 +567,8 @@ pub(super) async fn follow_copies(management: &Management) {
 			Ok(copied) => tracing::info!(
 				console = state.source,
 				copy = copied.id,
-				left_out = copied.left_out,
+				left_out = copied.left_out.entries,
+				games_left_out = copied.left_out.games,
 				"Console copied"
 			),
 			Err(error) => tracing::warn!(console = state.source, "No copy of the console: {error}"),
