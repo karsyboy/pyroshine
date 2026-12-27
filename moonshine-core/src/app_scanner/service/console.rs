@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::catalog::{CatalogSnapshot, Origin, SourceInput, UnitInput, reconcile_in_console};
-use super::super::console::ConsoleFolders;
+use super::super::console::{ConsoleFolders, Scanner, steam_scanners};
 use super::super::console_pictures::{Owner, entries, keep_own};
 use super::super::play_data::PlayDataReader;
 use super::super::updates::GameUpdates;
@@ -115,6 +115,7 @@ impl Worker {
 			.filter(|source| follows_client(&source.config))
 			.flat_map(|source| source.units.iter().map(|unit| PathBuf::from(&unit.key)))
 			.collect();
+		let beside = steam_scanners(self.sources.iter().map(|source| &source.config), None);
 		for (index, source) in self.sources.iter().enumerate() {
 			let ApplicationScannerConfig::Steam(config) = &source.config else {
 				continue;
@@ -122,12 +123,16 @@ impl Worker {
 			if !follows_client(&source.config) {
 				continue;
 			}
+			let scanner = Scanner {
+				config,
+				beside: &beside,
+			};
 			let (units, read) = state.steam.entry(index).or_default();
-			let current = fingerprint(&state.folders.watch_targets(config, &host_libraries));
+			let current = fingerprint(&state.folders.watch_targets(scanner, &host_libraries));
 			if *read == Some(current) {
 				continue;
 			}
-			let mut result = state.folders.scan(config, &host_libraries);
+			let mut result = state.folders.scan(scanner, &host_libraries);
 			let owner = Owner {
 				host_home: Some(state.folders.host_home.clone()),
 				home: state.folders.home.clone(),

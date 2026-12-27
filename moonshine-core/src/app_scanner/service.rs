@@ -38,12 +38,13 @@ use tokio::sync::watch;
 use super::artwork::{ArtworkCache, Picture};
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
 pub use super::console::ConsoleFiles;
-use super::console::ConsoleFolders;
+use super::console::{ConsoleFolders, Scanner, steam_scanners};
 use super::console_pictures::{ConsolePlaces, Owner, entries, keep_own};
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
 use super::play_data::PlayDataReader;
+use super::steam::SteamApplicationScannerConfig;
 use super::updates::GameUpdates;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, SourceScan, UnitError};
@@ -646,10 +647,25 @@ fn owner_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> 
 	})
 }
 
-/// What a source reads.
-fn targets_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Vec<WatchTarget> {
+/// The Steam scanners that the configuration runs in the same console as `config`.
+fn beside<'a>(sources: &'a [Source], config: &SteamApplicationScannerConfig) -> Vec<&'a SteamApplicationScannerConfig> {
+	steam_scanners(sources.iter().map(|source| &source.config), config.profile.as_deref())
+}
+
+/// What the source at `index` reads.
+fn targets_of(sources: &[Source], index: usize, files: Option<&ConsoleFiles>) -> Vec<WatchTarget> {
+	let config = &sources[index].config;
 	let mut targets = match (config, console_of(config, files)) {
-		(ApplicationScannerConfig::Steam(steam), Some(console)) => console.watch_targets(steam, &[]),
+		(ApplicationScannerConfig::Steam(config), Some(console)) => {
+			let beside = beside(sources, config);
+			console.watch_targets(
+				Scanner {
+					config,
+					beside: &beside,
+				},
+				&[],
+			)
+		},
 		_ => config.watch_targets(),
 	};
 	if let Some(files) = files.filter(|_| config.kind() == ScannerKind::Steam && config.profile().is_some()) {
@@ -829,9 +845,10 @@ impl Worker {
 			}
 		}
 		for index in changes.rearm {
-			if let Some(source) = self.sources.get_mut(index) {
-				source.targets = targets_of(&source.config, self.console_files.as_ref());
-				watcher.arm(index, &source.targets);
+			if index < self.sources.len() {
+				let targets = targets_of(&self.sources, index, self.console_files.as_ref());
+				watcher.arm(index, &targets);
+				self.sources[index].targets = targets;
 			}
 		}
 	}
@@ -839,8 +856,9 @@ impl Worker {
 	/// The periodic check: scan sources whose metadata fingerprint changed.
 	fn poll(&mut self) {
 		self.last_poll = Instant::now();
-		for (index, source) in self.sources.iter_mut().enumerate() {
-			let targets = targets_of(&source.config, self.console_files.as_ref());
+		for index in 0..self.sources.len() {
+			let targets = targets_of(&self.sources, index, self.console_files.as_ref());
+			let source = &mut self.sources[index];
 			let current = fingerprint(&targets);
 			if source.fingerprint != Some(current) {
 				tracing::debug!(scanner = index, "Library metadata changed since the last check");
@@ -907,7 +925,16 @@ impl Worker {
 		let config = &self.sources[index].config;
 		let console = console_of(config, self.console_files.as_ref());
 		let mut result = match (config, &console) {
-			(ApplicationScannerConfig::Steam(steam), Some(console)) => console.scan(steam, &[]),
+			(ApplicationScannerConfig::Steam(config), Some(console)) => {
+				let beside = beside(&self.sources, config);
+				console.scan(
+					Scanner {
+						config,
+						beside: &beside,
+					},
+					&[],
+				)
+			},
 			_ => config.scan(&mut self.icons),
 		};
 		// A program in a console can have named any picture.
@@ -960,7 +987,9 @@ impl Worker {
 		} else {
 			None
 		};
-		source.targets = targets_of(&source.config, self.console_files.as_ref());
+		let targets = targets_of(&self.sources, index, self.console_files.as_ref());
+		let source = &mut self.sources[index];
+		source.targets = targets;
 		source.fingerprint = Some(fingerprint(&source.targets));
 		if let Some(watcher) = self.watcher.as_mut() {
 			watcher.arm(index, &source.targets);
