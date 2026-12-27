@@ -374,7 +374,7 @@ function Content({ page, params, navigate }: { page: Page; params: URLSearchPara
     case "play":
       return <PlayPage />;
     case "clients":
-      return <ClientsPage request={params.get("request")} />;
+      return <ClientsPage request={params.get("request")} opened={params.get("client")} />;
     case "consoles":
       return <ConsolesPage navigate={navigate} />;
     case "library":
