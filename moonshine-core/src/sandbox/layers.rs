@@ -30,6 +30,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 /// A shared folder with a folder of the application's own on top.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,12 +383,36 @@ pub fn supported() -> Result<(), String> {
 		.clone()
 }
 
+/// The name of the folder that [`supported_in`] tries a layer in begins with this.
+const PROBE_PREFIX: &str = ".layer-test-";
+
+/// A test folder older than this is from a Pyroshine that was stopped during the test.
+const PROBE_LEFTOVER_AGE: Duration = Duration::from_secs(600);
+
+/// Removes the folders that an interrupted [`supported_in`] left in `dir`. The kernel's work
+/// folder in them has no permissions, so nothing else can delete them. A link with such a name is
+/// left alone, and so is a folder that another test may still be using.
+fn remove_old_tests(dir: &Path, older_than: Duration) {
+	let Ok(entries) = std::fs::read_dir(dir) else { return };
+	for entry in entries.filter_map(Result::ok) {
+		let old = || {
+			let metadata = entry.metadata().ok()?;
+			let age = metadata.modified().ok()?.elapsed().ok()?;
+			Some(metadata.is_dir() && age >= older_than)
+		};
+		if entry.file_name().to_string_lossy().starts_with(PROBE_PREFIX) && old() == Some(true) {
+			let _ = remove_work_folder(&entry.path());
+		}
+	}
+}
+
 /// Whether a folder in `dir` can be layered: mounts one, and changes and deletes a shared file
 /// through it. Blocking.
 pub fn supported_in(dir: &Path) -> Result<(), Unsupported> {
 	let unusable = |detail| Unsupported::new(Obstacle::Folder, detail);
+	remove_old_tests(dir, PROBE_LEFTOVER_AGE);
 	let folder = tempfile::Builder::new()
-		.prefix(".layer-test-")
+		.prefix(PROBE_PREFIX)
 		.tempdir_in(dir)
 		.map_err(|e| unusable(format!("Cannot create a folder in {}: {e}", dir.display())))?;
 	let path = |name: &str| folder.path().join(name);
@@ -464,6 +489,29 @@ pub fn remove_work_folder(work: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_test_folder_from_an_interrupted_test_is_removed() {
+		use std::os::unix::fs::PermissionsExt;
+		let root = tempfile::tempdir().unwrap();
+		let target = root.path().join("target");
+		std::fs::create_dir_all(target.join("kept")).unwrap();
+		let left = root.path().join(".layer-test-left");
+		// As the kernel leaves it: a work folder without permissions.
+		std::fs::create_dir_all(left.join("work/work")).unwrap();
+		std::fs::set_permissions(left.join("work/work"), std::fs::Permissions::from_mode(0o000)).unwrap();
+		std::os::unix::fs::symlink(&target, root.path().join(".layer-test-link")).unwrap();
+		std::fs::create_dir(root.path().join("other")).unwrap();
+
+		remove_old_tests(root.path(), Duration::from_secs(3600));
+		assert!(left.exists(), "a test that may still run is left alone");
+
+		remove_old_tests(root.path(), Duration::ZERO);
+		assert!(!left.exists());
+		assert!(target.join("kept").exists(), "a link is not followed");
+		assert!(root.path().join(".layer-test-link").is_symlink());
+		assert!(root.path().join("other").exists());
+	}
 
 	fn layer(root: &Path) -> LayerMount {
 		LayerMount {
