@@ -41,6 +41,7 @@ keeps it. `@host` stands for the host where a list of consoles needs it, and can
 | `consoles/<id>/layers/work/` | A folder for each layer that only the kernel uses |
 | `consoles/<id>/shared.toml` | What the last sync with the shared libraries did |
 | `state.toml`, `[consoles.<id>]` | The record |
+| `consoles.toml` | [A copy](#running-an-older-version) of the records and of the client settings about consoles |
 
 `[consoles] layers_dir` moves `consoles/`. It may be a folder that also holds other things, so
 Pyroshine only ever deletes `layers` and `shared.toml` in `<layers_dir>/<id>/`.
@@ -89,7 +90,7 @@ keeps the result. Three
 
 | Setting | Type | Meaning |
 | --- | --- | --- |
-| `console` | optional id | Where Steam runs for the client. `steam_profile`, the former name, is still read from the state file, backups and API requests; only `console` is written |
+| `console` | optional id | Where Steam runs for the client. `steam_profile`, the former name, is still read from backups and API requests; only `console` is written there. In the state file it is stored as `steam_profile`, which older versions read |
 | `console_choices` | list of ids and `@host` | The consoles the client may switch between from its application list. Empty: the list has no console entries |
 | `console_only` | boolean | The client is offered only what runs in its console: nothing of the host, no Desktop Mode. Without a console it is offered only its `console_choices` |
 
@@ -100,6 +101,32 @@ host. For the same reason it stays when the client's console is deleted.
 The state file may name a console that is gone. That is not an error: a launch makes a new, empty
 home for it, as for a profile. Through the management interface a client can only be given a console that
 exists; restoring a backup is exempt, because the console may come later.
+
+## Running an older version
+
+A version writes `state.toml` with the names that it knows, so an older one drops the rest: every
+version before consoles the records, and one before settings for clients those settings too. Coming back
+to this version must not show a console more of the PC, or free a limited client.
+
+- `state/console_copy.rs` keeps the records and the client settings about consoles in
+  `consoles.toml` too, a file that older versions never touch.
+- `state.toml` then has `consoles_saved = true`. Older versions drop this mark. While it is there
+  the state file is right, whatever the copy says. Without it, what is missing comes back from the
+  copy at the next start, with a line in the log.
+- What the older version changed counts: the console that it set for a client, or cleared. To
+  tell cleared from dropped, a client with a console has `console_only` in the state file even if it
+  is false; a version that knows `steam_profile` keeps that name.
+- A client that was revoked meanwhile gets nothing back. The copy goes by the certificate's
+  fingerprint, and drops the clients that are not paired.
+- The copy is written before the state file, and deleted before the mark goes, so that a deleted
+  console does not come back after an interruption.
+- Without a record, a limited client or one with choices there is neither copy nor mark. A console in a
+  client's settings alone is what older versions know.
+
+While the older version runs, a client's Steam still uses the console's home folder if that
+version has Steam profiles for clients, but always with the whole view and without the shared
+games. The client is not limited. Bitrate and other settings and the permissions of clients are
+not in the copy: a version that does not know them drops them for good.
 
 ## What a client is offered
 
@@ -389,7 +416,9 @@ holds the records but no console's files. A support bundle shows ids and names a
 - `consoles/tests.rs` and `consoles/files.rs`: ids, records, unknown names, every refusal, what a
   reset keeps, links, sizes, and that an install without consoles has and writes nothing.
 - `state.rs` and `clients/settings.rs`: a state file from before consoles keeps its meaning and
-  its bytes; the former name is read and replaced.
+  its bytes; both names of the console are read.
+- `state/console_copy.rs`: a state file as older versions leave it gives back everything; the
+  deleted and the revoked stay gone; without consoles there is no copy and no mark.
 - `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and what
   each setting changes, in `/applist` and the native library alike; who may open which console.
 - `app_scanner/console_tests.rs`, `app_scanner/service_tests.rs`: which games a console has, links and

@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
 
+mod console_copy;
+
+pub(crate) use console_copy::consoles_in;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StateData {
 	unique_id: String,
@@ -16,6 +20,10 @@ struct StateData {
 	clients: HashSet<String>,
 	#[serde(default)]
 	paired_certs: HashSet<String>,
+	/// What the state has about consoles is also in their copy (see [`console_copy`]). Older
+	/// versions drop this name, which shows that one of them wrote the file.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	consoles_saved: bool,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
 	client_certs: HashMap<String, HashSet<String>>,
@@ -87,6 +95,7 @@ impl StateData {
 			unique_id: uuid::Uuid::new_v4().to_string(),
 			clients: Default::default(),
 			paired_certs: Default::default(),
+			consoles_saved: false,
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
@@ -104,7 +113,9 @@ impl StateData {
 		if !self.paired_certs.contains(fingerprint) {
 			return Err(StateError::UnknownClient);
 		}
-		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
+		let mut before = self.client_settings.remove(fingerprint).unwrap_or_default();
+		// Writing the state marks them again, which is no change of theirs.
+		settings::mark(&mut before, false);
 		let mut settings = settings::read(Some(&before));
 		change(&mut settings);
 		let mut stored = before.clone();
@@ -134,15 +145,21 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 	Some(dirs::data_dir()?.join("moonshine").join("state.toml"))
 }
 
+/// The state file at `path`, with what an older version dropped from it, without locking or
+/// changing anything.
+fn read_only(path: &std::path::Path) -> Option<StateData> {
+	let text = std::fs::read_to_string(path).ok()?;
+	let mut data: StateData = toml::from_str(&text).ok()?;
+	data.recover_consoles(path);
+	Some(data)
+}
+
 /// Values in the state file that identify this host or its clients, with
 /// the placeholder a support report shows instead: the server ID, client IDs,
 /// operator-assigned client names, and the ids and names of consoles. Reads the
 /// file without locking or rewriting it, so it is safe while the server runs.
 pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)> {
-	let Some(data) = std::fs::read_to_string(path)
-		.ok()
-		.and_then(|text| toml::from_str::<StateData>(&text).ok())
-	else {
+	let Some(data) = read_only(path) else {
 		return Vec::new();
 	};
 	let mut values = vec![(data.unique_id, "<server-id>".to_string())];
@@ -278,12 +295,20 @@ impl PersistentState {
 		let data = if exists {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|source| StateError::file("read", &path, source))?;
-			let data: StateData = toml::from_str(&serialized).map_err(|source| StateError::Parse {
+			let mut data: StateData = toml::from_str(&serialized).map_err(|source| StateError::Parse {
 				path: path.clone(),
 				source: Box::new(source),
 			})?;
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
+			let recovered = data.recover_consoles(&path);
+			if recovered != Default::default() {
+				tracing::info!(
+					consoles = recovered.consoles,
+					clients = recovered.clients,
+					"An older Pyroshine ran with this state and dropped settings of consoles and clients; they are back"
+				);
+			}
 
 			data
 		} else {
@@ -311,7 +336,8 @@ impl PersistentState {
 		Ok(data.unique_id.clone())
 	}
 
-	fn persist(&self, data: &StateData) -> Result<(), StateError> {
+	fn persist(&self, data: &mut StateData) -> Result<(), StateError> {
+		data.save_consoles(&self.path)?;
 		let serialized = toml::to_string_pretty(data)?;
 		crate::durable::replace(&self.path, serialized.as_bytes()).map_err(|e| {
 			// A directory sync failure after rename has an uncertain durable outcome.
@@ -323,8 +349,8 @@ impl PersistentState {
 	}
 
 	pub(crate) fn save(&self) -> Result<(), StateError> {
-		let data = self.data.write().map_err(|_| StateError::Poisoned)?;
-		self.persist(&data)
+		let mut data = self.data.write().map_err(|_| StateError::Poisoned)?;
+		self.persist(&mut data)
 	}
 
 	fn transaction(&self, mutate: impl FnOnce(&mut StateData) -> Result<bool, StateError>) -> Result<bool, StateError> {
@@ -335,7 +361,7 @@ impl PersistentState {
 		let mut next = data.clone();
 		let changed = mutate(&mut next)?;
 		if changed {
-			self.persist(&next)?;
+			self.persist(&mut next)?;
 			*data = next;
 		}
 		Ok(changed)
