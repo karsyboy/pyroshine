@@ -64,7 +64,7 @@ impl MoonshineCompositor {
 			self.send_cursor_callbacks();
 		}
 		self.refresh_scene();
-		let wanted = self.recycle_scanout_buffers();
+		let wanted = self.recycle_scanout_buffers() && !self.pacing.game_frame_imminent(Instant::now());
 
 		// Preserve the one-second keepalive for an actually static screen.
 		let credit = if wanted {

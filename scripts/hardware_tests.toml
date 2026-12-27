@@ -195,6 +195,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::capture_timing_tests::a_moving_cursor_adds_no_captures_between_the_frames_of_a_slower_game"
+requires = ["render-node", "xwayland"]
+timeout = 60
+
+[[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
 requires = ["render-node", "xwayland"]
 timeout = 120

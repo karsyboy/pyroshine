@@ -22,6 +22,17 @@ fn detached_callbacks_due(elapsed: Duration, rate: u32, refresh: Duration) -> bo
 	elapsed >= Duration::from_secs_f64(1.0 / f64::from(rate.max(1))).saturating_sub(refresh / 2)
 }
 
+/// Whether the next frame of an application that presented at `last`,
+/// `between` after the frame before, is due too soon after `now` for another
+/// capture in between: within three quarters of a stream `interval`. A frame
+/// that is a quarter late is no longer waited for.
+fn frame_imminent(last: Instant, between: Option<Duration>, interval: Duration, now: Instant) -> bool {
+	between.is_some_and(|between| {
+		let next = last + between;
+		now + interval * 3 / 4 > next && now < next + interval / 4
+	})
+}
+
 /// When captures happen: on fixed refresh slots, or with the application's own
 /// presentation for a client that requested VRR.
 pub(crate) struct CapturePacer {
@@ -48,7 +59,10 @@ pub(crate) struct CapturePacer {
 	pub(super) content_changed_at: Option<Instant>,
 	/// Latch time of the application's newest frame not yet captured, for
 	/// diagnostics only. Unlike `content_changed_at`, a held flip keeps it.
-	pub(in crate::session::compositor) game_latched_at: Option<Instant>,
+	game_latched_at: Option<Instant>,
+	/// The application's last frame, captured or not, and the time between its
+	/// last two.
+	last_game_frame: Option<(Instant, Option<Duration>)>,
 
 	/// VRR: limits flips (capture opportunity plus frame callbacks) to the
 	/// negotiated rate.
@@ -90,6 +104,7 @@ impl CapturePacer {
 			source_commit_generation: 0,
 			content_changed_at: None,
 			game_latched_at: None,
+			last_game_frame: None,
 			limiter: PresentationLimiter::new(refresh),
 			last_flip_at: None,
 			flip_scheduled: false,
@@ -120,6 +135,27 @@ impl CapturePacer {
 			self.schedule.defer(self.deadline, self.commit_generation);
 			self.cadence.deferred_slots += 1;
 		}
+	}
+
+	/// The application's next frame is ready to be captured.
+	pub(in crate::session::compositor) fn game_latched(&mut self, now: Instant) {
+		self.game_latched_at = Some(now);
+		let interval = self
+			.last_game_frame
+			.map(|(last, _)| now.saturating_duration_since(last));
+		self.last_game_frame = Some((now, interval));
+	}
+
+	/// Whether the idle heartbeat at `now` leaves the capture to the
+	/// application's next frame. A drawn cursor that moves makes every
+	/// heartbeat a capture; for a game a little slower than the stream it came
+	/// just before the game's own frame, which then waited behind it, and the
+	/// stream went above its rate.
+	pub(super) fn game_frame_imminent(&self, now: Instant) -> bool {
+		self.trigger == CaptureTrigger::Heartbeat
+			&& self
+				.last_game_frame
+				.is_some_and(|(last, interval)| frame_imminent(last, interval, self.limiter.interval(), now))
 	}
 
 	/// How long the application's newest frame has waited for a capture at `now`.
@@ -496,6 +532,30 @@ pub(super) fn refresh_interval_for(mode: Option<Mode>) -> Duration {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// On a 120 FPS stream the heartbeat comes 8.3 ms after a flip. It leaves a
+	/// frame of a 100 or 80 FPS game alone, and still captures the cursor
+	/// between the frames of a slow game, or when the game stops.
+	#[test]
+	fn heartbeat_captures_keep_clear_of_the_next_game_frame() {
+		let start = Instant::now();
+		let stream = Duration::from_micros(8_333);
+		let imminent = |game_us, now_us| {
+			frame_imminent(
+				start,
+				Some(Duration::from_micros(game_us)),
+				stream,
+				start + Duration::from_micros(now_us),
+			)
+		};
+		assert!(imminent(10_000, 8_333));
+		assert!(imminent(12_500, 8_333));
+		assert!(!imminent(10_000, 16_666), "the game stopped");
+		assert!(!imminent(16_667, 8_333), "60 FPS leaves room for one capture");
+		assert!(!imminent(33_333, 8_333));
+		assert!(!imminent(33_333, 16_666));
+		assert!(!frame_imminent(start, None, stream, start + stream));
+	}
 
 	#[test]
 	fn detached_callbacks_follow_the_configured_rate_on_the_refresh_grid() {

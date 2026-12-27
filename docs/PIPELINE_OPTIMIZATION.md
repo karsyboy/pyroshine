@@ -76,7 +76,11 @@ maximum refresh is the stream rate:
   rates beyond the stream rate.
 - The refresh timer becomes an idle heartbeat: it flips only after a full
   interval without one (cursor movement, keepalive, idle callbacks) and never
-  consumes limiter credit.
+  consumes limiter credit. When the application's next frame is due within
+  three quarters of an interval, judged by the time between its last two, the
+  heartbeat sends its callbacks but leaves the capture to that frame: a moving
+  drawn cursor otherwise made it capture just before every frame of a game a
+  little slower than the stream.
 
 Every exported frame carries its content time (`ExportedFrame::source_time`):
 the sampled refresh deadline under fixed pacing; under VRR pacing the latch
