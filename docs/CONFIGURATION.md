@@ -108,7 +108,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `name` | string, `"Pyroshine"` | Host name shown to clients and advertised through discovery. |
-| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. With a specific non-loopback address, an extra loopback listener on the HTTP port serves only host-local revocation (`POST /unpair`). |
+| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. |
 | `inhibit_sleep` | boolean, `true` | Ask logind to block suspend while streaming. Requires the shipped polkit rule and `pyroshine` group access; the packaged service grants that group. Failure logs a warning and does not prevent streaming. |
 | `application` | array of tables, Steam entry | Static applications exposed to clients; see below. |
 | `application_scanner` | array of tables, Steam scanner in generated config; `[]` if omitted from an existing file | Discover installed applications and keep them current while Pyroshine runs; see below. |
@@ -135,7 +135,7 @@ private_key = "$HOME/.config/moonshine/key.pem"
 
 | Setting | Type / default when table is omitted | Effect |
 | --- | --- | --- |
-| `port` | integer, `47989` | HTTP GameStream API port (TCP), also used for host-local revocation (`POST /unpair`). Required in an explicit table. |
+| `port` | integer, `47989` | HTTP GameStream API port (TCP). Required in an explicit table. |
 | `port_https` | integer, `47984` | HTTPS GameStream API port (TCP). Required in an explicit table. |
 | `enable_pairing` | boolean, `true` | Allow new clients to pair. Set `false` after pairing to disable new pairings. |
 | `certificate` | path string, `$HOME/.config/moonshine/cert.pem` | TLS certificate file, created if needed. Required in an explicit table. Supports `~` and environment-variable expansion. |
