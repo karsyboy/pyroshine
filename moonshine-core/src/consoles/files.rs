@@ -5,7 +5,7 @@
 //! waits for no deletion and never sees half of it. Names that start with [`REMOVED`] are no
 //! console's; what a crash leaves of them goes at the next start.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,16 @@ const REMOVED: &str = ".pyroshine-removed-";
 const EMPTIED: &str = ".pyroshine-emptied-";
 /// Where Steam usually lives in a home folder, and its first library.
 pub(super) const STEAM: &str = ".local/share/Steam";
+
+/// What [`empty`] does with a path. The deepest one says it, and what is in none of them goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fate {
+	Stays,
+	/// Although it is in something that stays.
+	Goes,
+}
+
+pub(super) type Fates = BTreeMap<PathBuf, Fate>;
 
 /// Folders on their way out. [`Self::delete`] takes them off the disk.
 #[derive(Debug, Default)]
@@ -87,12 +97,12 @@ impl Removed {
 	}
 }
 
-/// Empty the folder at `path`, a home or the layers of a console, but for `keep`, the paths in it
-/// that stay.
+/// Empty the folder at `path`, a home or the layers of a console, but for what stays by `fates`, by
+/// the paths in it.
 ///
 /// Until all of these are in the new folder, the old one has a name that nothing deletes. If one
 /// cannot be moved, the old folder keeps that name, and the error says where it is.
-pub(super) fn empty(path: &Path, keep: &BTreeSet<PathBuf>, removed: &mut Removed) -> Result<(), ConsoleError> {
+pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result<(), ConsoleError> {
 	refuse_link(path)?;
 	let failed = |action, path: &Path, source| ConsoleError::Files {
 		action,
@@ -111,19 +121,27 @@ pub(super) fn empty(path: &Path, keep: &BTreeSet<PathBuf>, removed: &mut Removed
 		.and_then(|()| std::fs::set_permissions(path, std::fs::metadata(&old)?.permissions()))
 		.map_err(|error| not_kept(path.to_path_buf(), error))?;
 	let mut result = Ok(());
-	for kept in keep {
-		let keep = || {
+	// What is in a folder comes after it.
+	for (moved, fate) in fates {
+		let (from, to) = match fate {
+			Fate::Stays => (old.as_path(), path),
+			Fate::Goes => (path, old.as_path()),
+		};
+		let to_its_place = || {
 			#[cfg(test)]
 			tests::fail_if_told()?;
 			// Neither way through a link.
-			let Some((from, name)) = Folder::open(&old)?.parent_of(kept)? else {
+			let Some((from, name)) = Folder::open(from)?.parent_of(moved)? else {
 				return Ok(());
 			};
-			let to = Folder::open(path)?.make(kept.parent().unwrap_or(Path::new("")))?;
+			let to = Folder::open(to)?.make(moved.parent().unwrap_or(Path::new("")))?;
 			from.move_to(name, &to)
 		};
-		if let Err(error) = keep() {
-			let error = not_kept(path.join(kept), error);
+		if let Err(error) = to_its_place() {
+			let error = match fate {
+				Fate::Stays => not_kept(path.join(moved), error),
+				Fate::Goes => failed("delete", &path.join(moved), error),
+			};
 			tracing::error!("{error}");
 			result = result.and(Err(error));
 		}
@@ -211,7 +229,9 @@ mod tests {
 		}
 		std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
 		std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-		let keep = ["games/a", "link/file", "games/none/file"].map(PathBuf::from).into();
+		let keep = ["games/a", "link/file", "games/none/file"]
+			.map(|path| (path.into(), Fate::Stays))
+			.into();
 		let mut removed = Removed::default();
 		empty(&home, &keep, &mut removed).unwrap();
 		assert!(home.join("games/a/file").exists());
@@ -227,7 +247,7 @@ mod tests {
 		// A home that is a link itself is left to its owner.
 		let link = folder.path().join("sam");
 		std::os::unix::fs::symlink(&outside, &link).unwrap();
-		let refused = empty(&link, &BTreeSet::new(), &mut Removed::default());
+		let refused = empty(&link, &Fates::new(), &mut Removed::default());
 		assert!(matches!(refused, Err(ConsoleError::Linked(_))));
 		assert!(outside.join("file").exists());
 	}
@@ -242,7 +262,9 @@ mod tests {
 		for locked in ["tools/store", "tools"] {
 			std::fs::set_permissions(home.join(locked), std::fs::Permissions::from_mode(0o555)).unwrap();
 		}
-		let keep = ["tools/store", "tools/zebra"].map(PathBuf::from).into();
+		let keep = ["tools/store", "tools/zebra"]
+			.map(|path| (path.into(), Fate::Stays))
+			.into();
 		let mut removed = Removed::default();
 		empty(&home, &keep, &mut removed).unwrap();
 		removed.delete();
@@ -261,7 +283,9 @@ mod tests {
 		for path in ["a/game", "b/game", "c/game", "save"] {
 			write(&home.join(path));
 		}
-		let keep = ["a/game", "b/game", "c/game"].map(PathBuf::from).into();
+		let keep = ["a/game", "b/game", "c/game"]
+			.map(|path| (path.into(), Fate::Stays))
+			.into();
 		let mut removed = Removed::default();
 		FAIL.set(true);
 		let error = empty(&home, &keep, &mut removed).unwrap_err();

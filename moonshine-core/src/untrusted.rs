@@ -91,6 +91,16 @@ fn missing<T>(error: Errno) -> io::Result<Option<T>> {
 	}
 }
 
+/// Whether `path`, which a program may have written, can be the one of something in a folder: it
+/// leads only downwards, and is short enough to compare with others, folder by folder.
+pub(crate) fn is_inside(path: &Path) -> bool {
+	const LONGEST: usize = 4096;
+	path.file_name().is_some()
+		&& path.as_os_str().len() <= LONGEST
+		&& path.components().count() <= 2 * DEEPEST
+		&& parts(path).is_ok()
+}
+
 /// The parts of `path`, if it leads only downwards.
 fn parts(path: &Path) -> io::Result<impl Iterator<Item = &OsStr>> {
 	if path.components().any(|part| !matches!(part, Component::Normal(_))) {

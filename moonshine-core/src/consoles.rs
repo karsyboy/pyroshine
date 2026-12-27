@@ -34,6 +34,7 @@ mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::files::Removed;
+use self::files::{Fate, Fates};
 pub(crate) use self::sync::{linked_layers, own_library};
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
@@ -304,7 +305,7 @@ impl Consoles {
 		let folders = self.folders(id)?;
 		let mut removed = Removed::default();
 		if remove_games {
-			files::empty(&home, &BTreeSet::new(), &mut removed)?;
+			files::empty(&home, &Fates::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
 			let games = folders.games();
@@ -399,14 +400,21 @@ impl Consoles {
 		};
 		let games = folders.games();
 		let layers = folders.layers;
-		let in_home = games.home.iter().map(|path| home.join(path));
-		let games: Vec<_> = in_home
-			.chain(games.layers.iter().map(|path| layers.join(path)))
-			.collect();
-		let except = games.iter().cloned().collect();
+		// Each part of the files without the parts in it that have the other fate.
+		let (mut stays, mut goes) = (Vec::new(), vec![home.clone(), layers.clone()]);
+		for (folder, fates) in [(home, games.home), (layers, games.layers)] {
+			for (path, fate) in fates {
+				let part = match fate {
+					Fate::Stays => &mut stays,
+					Fate::Goes => &mut goes,
+				};
+				part.push(folder.join(path));
+			}
+		}
+		let without = |parts: &[PathBuf]| parts.iter().cloned().collect();
 		Some((
-			files::disk_usage(&[home, layers], &except, cancelled)?,
-			files::disk_usage(&games, &HashSet::new(), cancelled)?,
+			files::disk_usage(&goes, &without(&stays), cancelled)?,
+			files::disk_usage(&stays, &without(&goes), cancelled)?,
 		))
 	}
 

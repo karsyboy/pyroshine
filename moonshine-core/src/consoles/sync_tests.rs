@@ -360,11 +360,19 @@ fn a_game_goes_with_the_shared_one_and_its_saves_stay() {
 	assert_eq!(pc.own_files("Star Kitchen"), own);
 	assert!(pc.own("compatdata/10/save").exists());
 
-	// Without shared games, only the console's own are left, and no trace of the others.
+	// Without shared games, only the console's own are left, and the saves of the others.
 	let synced = pc.sync(&SharedGames::None);
 	assert!(synced.layers.is_empty() && synced.libraries.is_empty() && synced.given.is_empty());
 	assert_eq!((pc.build(30), pc.build(100)), (Some(5), None));
-	assert!(!pc.console.record.exists());
+	// A reset still knows whose these are.
+	let common = Path::new(STEAM).join("steamapps/common");
+	let games = pc.console.games().home;
+	let goes: Vec<_> = games
+		.iter()
+		.filter(|(_, fate)| **fate == Fate::Goes)
+		.map(|(path, _)| path.clone())
+		.collect();
+	assert_eq!(goes, [common.join("Meadow Racer"), common.join("Star Kitchen")]);
 }
 
 /// A profile from before there were consoles may have the same games in full.
@@ -887,6 +895,7 @@ fn a_reset_leaves_only_games() {
 	for library in [format!("host/{STEAM}"), "disk/Games".into()] {
 		let pc = Pc::with_library(&library);
 		pc.install(KITCHEN, "Star Kitchen", 1, &[("game", "v1"), ("progress.sav", "new")]);
+		pc.install(50, "Paper Comets", 1, &[("game", "v1")]);
 		let synced = pc.sync(&SharedGames::All);
 		let own = synced.layers[0].own.parent().unwrap().to_path_buf();
 		pc.console.begin().unwrap();
@@ -896,7 +905,10 @@ fn a_reset_leaves_only_games() {
 			("downloading/state", "Alex's"),
 			("common/Star Kitchen/progress.sav", "Alex's"),
 			("common/Star Kitchen/profile", "Alex's"),
-			("common/Gone/save", "Alex's"),
+			// Of a game that the console does not have any more after the next sync.
+			("common/Paper Comets/save", "Alex's"),
+			// Nothing says what it is.
+			("common/Unknown/game", "own"),
 			// One that the console's Steam updated, and one that it installed.
 			("common/Meadow Racer/game", "v2"),
 			("common/Quiet Harbor/game", "own"),
@@ -906,8 +918,10 @@ fn a_reset_leaves_only_games() {
 		write(&own.join("appmanifest_10.acf"), &manifest(RACER, "Meadow Racer", 2, 4));
 		write(&own.join("appmanifest_30.acf"), &manifest(30, "Quiet Harbor", 1, 4));
 		write(&pc.console.home.join(".config/settings"), "Alex's");
+		pc.uninstall(50, "Paper Comets");
 		pc.sync(&SharedGames::All);
 		assert!(pc.console.layers.join("changes.toml").exists());
+		assert!(own.join("common/Paper Comets/save").exists());
 
 		let games = pc.console.games();
 		let mut removed = Removed::default();
@@ -926,13 +940,75 @@ fn a_reset_leaves_only_games() {
 			left,
 			[
 				("Meadow Racer/game".to_string(), "v2".to_string()),
-				("Quiet Harbor/game".to_string(), "own".to_string())
+				("Quiet Harbor/game".to_string(), "own".to_string()),
+				("Unknown/game".to_string(), "own".to_string())
 			],
 			"{library}"
 		);
 		// The next person has the game as new.
 		pc.sync(&SharedGames::All);
 		assert!(!own.join("common/Star Kitchen").exists());
+	}
+}
+
+/// No manifest decides whether a game is deleted: Steam may have been writing it, or it is damaged.
+#[test]
+fn a_reset_keeps_games_whatever_their_manifests_say() {
+	for library in [format!("host/{STEAM}"), "disk/Games".into()] {
+		let pc = Pc::with_library(&library);
+		pc.install(KITCHEN, "Star Kitchen", 1, &[("game", "v1")]);
+		pc.install(40, "Studio", 1, &[("studio", "v1")]);
+		pc.install(50, "Paper Comets", 1, &[("game", "v1")]);
+		let own = pc.sync(&SharedGames::All).layers[0].own.parent().unwrap().to_path_buf();
+		// Two that the console installed, one of them in a shared game's folder, and one that it
+		// updated. Two shared ones, of which one leaves the console and is then installed by it.
+		for (id, folder, build) in [
+			(30, "Quiet Harbor", 1),
+			(60, "Studio/Moss", 1),
+			(RACER, "Meadow Racer", 2),
+		] {
+			write(&own.join(format!("common/{folder}/game")), "own");
+			write(
+				&own.join(format!("appmanifest_{id}.acf")),
+				&manifest(id, folder, build, 4),
+			);
+		}
+		for folder in ["Star Kitchen", "Studio", "Paper Comets"] {
+			write(&own.join("common").join(folder).join("save"), "Alex's");
+		}
+		pc.console.begin().unwrap();
+		pc.uninstall(50, "Paper Comets");
+		pc.sync(&SharedGames::All);
+		write(&own.join("common/Paper Comets/game"), "own");
+		write(&own.join("common/Unknown/game"), "own");
+		let long = "x".repeat(steam_files::LONGEST_MANIFEST as usize + 1);
+		for (id, damaged) in [
+			(30, ""),
+			(60, "\"AppState\" {"),
+			(RACER, &long),
+			(KITCHEN, ""),
+			(50, "?"),
+			(900, ""),
+		] {
+			write(&own.join(format!("appmanifest_{id}.acf")), damaged);
+		}
+
+		let games = pc.console.games();
+		let mut removed = Removed::default();
+		files::empty(&pc.console.home, &games.home, &mut removed).unwrap();
+		files::empty(&pc.console.layers, &games.layers, &mut removed).unwrap();
+		removed.delete();
+		let left = files(&own.join("common"));
+		let kept = [
+			("Meadow Racer/game", "own"),
+			("Paper Comets/game", "own"),
+			("Paper Comets/save", "Alex's"),
+			("Quiet Harbor/game", "own"),
+			("Studio/Moss/game", "own"),
+			("Unknown/game", "own"),
+		];
+		assert_eq!(left, pairs(&kept), "{library}");
+		assert_eq!(std::fs::read(own.join("appmanifest_10.acf")).unwrap().len(), long.len());
 	}
 }
 
@@ -964,7 +1040,7 @@ fn a_reset_without_shared_games_keeps_every_game() {
 		format!("{STEAM}/steamapps/common"),
 		"More/steamapps/common".into(),
 	];
-	assert_eq!(games.home, expected.map(PathBuf::from).into());
+	assert_eq!(games.home, expected.map(|path| (path.into(), Fate::Stays)).into());
 	assert!(games.layers.is_empty());
 }
 
@@ -990,8 +1066,13 @@ fn a_game_in_a_folder_of_a_folder_is_like_any_other() {
 	write(&pc.own("common/Studio/Quiet Harbor/game"), "own");
 	let games = pc.console.games().home;
 	let common = Path::new(STEAM).join("steamapps/common");
-	assert!(games.contains(&common.join("Studio/Quiet Harbor")), "{games:?}");
-	assert!(!games.contains(&common.join(folder)));
+	assert_eq!(games.get(&common), Some(&Fate::Stays), "{games:?}");
+	assert_eq!(games.get(&common.join(folder)), Some(&Fate::Goes), "{games:?}");
+	assert_eq!(
+		games.get(&common.join("Studio/Quiet Harbor")),
+		None,
+		"stays with the others"
+	);
 
 	// A game around another one is not cleaned while the console has the inner one its own way.
 	pc.install(40, "Studio", 1, &[("studio", "v1")]);
@@ -1200,6 +1281,53 @@ mod hostile {
 			pc.drop_copies();
 			assert_eq!(outside(&pc), before);
 		}
+	}
+
+	/// The same for the folders that a reset takes out of the console's library.
+	#[test]
+	fn a_reset_deletes_only_files_of_the_console() {
+		let pc = pc_with_games();
+		let before = outside(&pc);
+		let common = pc.own("common");
+		write(&common.join("Star Kitchen/save"), "Alex's");
+		symlink(pc.root.path(), common.join("link")).unwrap();
+		let root = pc.root.path().canonicalize().unwrap();
+		let up = "../".repeat(
+			common
+				.canonicalize()
+				.unwrap()
+				.strip_prefix(&root)
+				.unwrap()
+				.components()
+				.count(),
+		);
+		let deep = |end: &str| format!("{}{end}", "a/".repeat(1 << 20));
+		let mut record = format!("[folders.'{}']\n", pc.library.display());
+		for folder in [
+			"",
+			".",
+			"..",
+			"/",
+			"link/other",
+			"link",
+			&format!("{up}other"),
+			&deep("b"),
+			&deep("c"),
+		] {
+			record += &format!("'{folder}' = {{ app = 7, shared = true }}\n");
+		}
+		write(&pc.console.record, &record);
+		write(
+			&pc.own("appmanifest_78.acf"),
+			&manifest(78, &"a/".repeat(400_000), 1, 4),
+		);
+		let console = pc.console.clone();
+		let games = soon(move || console.games());
+		let mut removed = Removed::default();
+		files::empty(&pc.console.home, &games.home, &mut removed).unwrap();
+		removed.delete();
+		assert_eq!(outside(&pc), before);
+		assert!(common.join("Star Kitchen/save").exists() && !common.join("link").exists());
 	}
 
 	#[test]

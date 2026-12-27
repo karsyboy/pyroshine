@@ -355,7 +355,7 @@ client switches, without overwriting another change.
 
 | | Deletes | Keeps |
 | --- | --- | --- |
-| Reset | Everything in the home folder and the layers except the games: sign-ins, settings, saves, Proton prefixes, shader caches, and what was changed in shared games that the console has as it was given them | The games that the console installed or updated itself, the `appmanifest_*.acf` files and the record. Without shared games, all of `steamapps/common` in every Steam library of the home folder. The custom Proton versions that are the console's own |
+| Reset | Everything in the home folder and the layers except the games: sign-ins, settings, saves, Proton prefixes, shader caches, and the console's own files in the folders of shared games that it has, or had, as it was given them | Everything else in `steamapps/common` of every Steam library of the console, the `appmanifest_*.acf` files and the record. The custom Proton versions that are the console's own |
 | Reset with the games | The home folder's content, the layers and `shared.toml` | The record |
 | Delete | All files and the record | The shared libraries, which no console can change |
 
@@ -366,6 +366,10 @@ client switches, without overwriting another change.
   deleted in the background. What a restart interrupts is deleted at the next start.
 - Deleting is refused while the configuration names the console, because the next launch would
   make it again, and while a client names it, unless the caller asks to clear those settings too.
+- A game stays whether or not a manifest names it, and whether that manifest can be read: Steam may be
+  writing it, or it is damaged. `shared.toml` records which folders are shared games' (`folders`),
+  also those of games that left the console while saves are in them. The sizes on the page follow
+  the same rule.
 - Links are never followed. A home folder that is a link itself is refused.
 - A link in the place of `<layers_dir>/<id>/` or its `layers`, which a program that sees the
   whole disk could make, is refused by everything that works on these folders. Deleting the console removes the link

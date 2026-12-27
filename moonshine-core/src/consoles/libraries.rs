@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use steamlocate::SteamDir;
@@ -13,7 +13,7 @@ use steamlocate::SteamDir;
 use super::ConsolesConfig;
 use super::steam_files::{LONGEST_MANIFEST, MOST_APPS, Manifest, app_of};
 use crate::app_scanner::steam::is_tool;
-use crate::untrusted::{Folder, read_file};
+use crate::untrusted::{Folder, is_inside, read_file};
 
 /// Where Steam may live in a home folder, the usual place first.
 const STEAM_FOLDERS: [&str; 6] = [
@@ -262,8 +262,7 @@ fn apps_in(
 fn app(id: u32, manifest: Manifest, has_tool_manifest: &dyn Fn(&Path) -> bool) -> Option<App> {
 	// Written in one way only, as it is compared and recorded.
 	let folder: PathBuf = Path::new(&manifest.folder).components().collect();
-	let inside = folder.components().all(|part| matches!(part, Component::Normal(_)));
-	if folder.as_os_str().is_empty() || !inside {
+	if !is_inside(&folder) {
 		tracing::debug!(app = id, folder = %folder.display(), "Ignoring a Steam app with an unusable folder");
 		return None;
 	}

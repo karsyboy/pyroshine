@@ -17,16 +17,17 @@ use std::path::{Component, Path, PathBuf};
 use moonshine_management::dto::SharedGames;
 use serde::{Deserialize, Serialize};
 
+use super::files::{Fate, Fates};
 use super::layer::{self, Changes};
 use super::libraries::{self, App, Apps, SharedLibrary, TOOLS, Version, digest};
 use super::steam_files;
 use crate::app_scanner::watch::{Filter, WatchTarget, fingerprint};
 use crate::sandbox::layers::LayerMount;
 use crate::sandbox::view::OwnFolder;
-use crate::untrusted::{Folder, read_text};
+use crate::untrusted::{Folder, is_inside, read_text};
 
 /// Counts up when a sync does something else than before, so that it runs once more.
-const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION: u32 = 2;
 const LIBRARY_LIST: &str = "libraryfolders.vdf";
 const STEAMAPPS: &str = "steamapps";
 const COMMON: &str = "steamapps/common";
@@ -88,6 +89,22 @@ struct Record {
 	state: String,
 	#[serde(default)]
 	library: Vec<LibraryRecord>,
+	/// By library. Also of games and libraries that the console does not have any more, while
+	/// something of a person's is in their folders.
+	#[serde(default)]
+	folders: BTreeMap<String, KnownFolders>,
+}
+
+/// Whose the folders in a library's `common` are, by their path in it. A manifest that is damaged
+/// or gone does not tell.
+type KnownFolders = BTreeMap<String, KnownFolder>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct KnownFolder {
+	app: u32,
+	/// The console's files in it are only what was changed over the shared game. Otherwise it
+	/// installed or updated the game itself.
+	shared: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,13 +181,14 @@ pub(super) type Given = BTreeMap<(PathBuf, u32), Version>;
 /// What a reset keeps, relative to the console's home and layers.
 #[derive(Debug, Default)]
 pub(super) struct Games {
-	pub home: BTreeSet<PathBuf>,
-	pub layers: BTreeSet<PathBuf>,
+	pub home: Fates,
+	pub layers: Fates,
 }
 
-/// Add what stays of the library at `inside` in `base`. `given` says which apps the console was
-/// given; without it, all games are the console's own.
-fn keep_games(base: &Path, inside: &Path, given: Option<&BTreeMap<String, Version>>, kept: &mut BTreeSet<PathBuf>) {
+/// Add what stays of the library at `inside` in `base`: all of its games, whether a manifest names
+/// them or not, but for the folders that hold only changes to shared games. `given` says which
+/// apps the console has as they were given.
+fn keep_games(base: &Path, inside: &Path, given: &BTreeMap<String, Version>, known: &KnownFolders, fates: &mut Fates) {
 	let inside = inside.join(STEAMAPPS);
 	let open = || Folder::open(base)?.walk(&inside);
 	let Ok(Some(steamapps)) = open() else {
@@ -181,21 +199,52 @@ fn keep_games(base: &Path, inside: &Path, given: Option<&BTreeMap<String, Versio
 			name.to_str().is_some_and(|name| steam_files::app_of(name).is_some())
 				&& matches!(steamapps.find(name), Ok(Some(found)) if found.is_file())
 		});
-		kept.extend(manifests.map(|name| inside.join(name)));
+		fates.extend(manifests.map(|name| (inside.join(name), Fate::Stays)));
 	}
 	let Ok(Some(common)) = steamapps.folder(OsStr::new("common")) else {
 		return;
 	};
-	let Some(given) = given else {
-		kept.insert(inside.join("common"));
-		return;
-	};
-	for (id, app) in libraries::own_apps(&steamapps).unwrap_or_default() {
-		let Some(app) = app.filter(|app| given.get(&id.to_string()) != Some(&app.version)) else {
-			continue;
+	let inside = inside.join("common");
+	fates.insert(inside.clone(), Fate::Stays);
+
+	let apps = libraries::own_apps(&steamapps).unwrap_or_default();
+	let mut shared: BTreeMap<PathBuf, bool> = BTreeMap::new();
+	for (folder, known) in known {
+		// The console may have installed a game itself that it had been given.
+		let own_since = matches!(apps.get(&known.app), Some(None)) && !given.contains_key(&known.app.to_string());
+		shared.insert(folder.into(), known.shared && !own_since);
+	}
+	let as_given = |id: &u32, app: &App| given.get(&id.to_string()) == Some(&app.version);
+	let readable = || apps.iter().filter_map(|(id, app)| Some((id, app.as_ref()?)));
+	// The console's own last, as two apps may have one folder.
+	shared.extend(
+		readable()
+			.filter(|(id, app)| as_given(id, app))
+			.map(|(_, app)| (app.folder.clone(), true)),
+	);
+	shared.extend(
+		readable()
+			.filter(|(id, app)| !as_given(id, app))
+			.map(|(_, app)| (app.folder.clone(), false)),
+	);
+
+	for (folder, is_shared) in &shared {
+		let above = |is_shared| {
+			folder
+				.ancestors()
+				.skip(1)
+				.any(|above| shared.get(above) == Some(&is_shared))
 		};
-		if matches!(common.walk(&app.folder), Ok(Some(_))) {
-			kept.insert(inside.join("common").join(app.folder));
+		let fate = match is_shared {
+			// All that is in a game of the console's own stays with it.
+			_ if above(false) => continue,
+			true if !above(true) => Fate::Goes,
+			false if above(true) => Fate::Stays,
+			_ => continue,
+		};
+		let found = || common.parent_of(folder).ok()??.0.find(folder.file_name()?).ok()?;
+		if found().is_some() {
+			fates.insert(inside.join(folder), fate);
 		}
 	}
 }
@@ -343,7 +392,19 @@ impl ConsoleFolders {
 	}
 
 	fn read_changes(&self) -> AllChanges {
-		self.read(&self.layers.join(CHANGES))
+		let mut changes: AllChanges = self.read(&self.layers.join(CHANGES));
+		for files in changes.values_mut() {
+			files.retain(|path, _| is_inside(Path::new(path)));
+		}
+		changes
+	}
+
+	fn read_record(&self) -> Record {
+		let mut record: Record = self.read(&self.record);
+		for folders in record.folders.values_mut() {
+			folders.retain(|folder, _| is_inside(Path::new(folder)));
+		}
+		record
 	}
 
 	fn write_changes(&self, changes: &AllChanges) -> Result<(), SyncError> {
@@ -391,6 +452,31 @@ impl ConsoleFolders {
 		Ok(())
 	}
 
+	/// Forget the folders that are not there, unless the console has the game.
+	fn forget_folders(
+		&self,
+		folders: &mut BTreeMap<String, KnownFolders>,
+		libraries: &[LibraryRecord],
+	) -> Result<(), SyncError> {
+		for (library, known) in folders.iter_mut() {
+			let Ok(place) = self.place_of(library) else {
+				// Not the console's files any more.
+				known.clear();
+				continue;
+			};
+			let given = libraries.iter().find(|known| known.path == place.library.path);
+			let own = place.open(COMMON)?;
+			known.retain(|folder, known| {
+				given.is_some_and(|given| given.apps.contains_key(&known.app.to_string()))
+					|| own
+						.as_ref()
+						.is_some_and(|own| matches!(own.walk(Path::new(folder)), Ok(Some(_))))
+			});
+		}
+		folders.retain(|_, known| !known.is_empty());
+		Ok(())
+	}
+
 	/// Refuse folders for the console's layers that are a link. Every operation on them starts with
 	/// this: where they are not in the home folder, a program that sees the whole disk can put a
 	/// link there.
@@ -406,14 +492,15 @@ impl ConsoleFolders {
 		written.map_err(failed("write", &self.layers.join(PLAYED)))
 	}
 
-	/// What a reset of the console keeps: the games that it installed or updated itself, and the
-	/// manifests of the others. For a game that it has as it was given, its own files are only what
+	/// What a reset of the console keeps: every game in its libraries, with the manifests, whatever
+	/// these say. For a shared game that it has as it was given, or had, its own files are only what
 	/// was changed over the shared ones, a person's saves among them, and so they go.
 	pub fn games(&self) -> Games {
-		let record: Record = self.read(&self.record);
+		let record = self.read_record();
 		let steam = self.steam();
 		let mut games = Games::default();
-		let mut libraries: BTreeMap<PathBuf, Option<&LibraryRecord>> = BTreeMap::from([(steam.to_path_buf(), None)]);
+		// With what the record knows them by.
+		let mut in_home: BTreeMap<PathBuf, Option<&String>> = BTreeMap::from([(steam.to_path_buf(), None)]);
 		let listed = self.open_steam(STEAMAPPS).ok().flatten().and_then(|folder| {
 			let list = folder
 				.read(OsStr::new(LIBRARY_LIST), steam_files::LONGEST_LIST)
@@ -422,30 +509,38 @@ impl ConsoleFolders {
 		});
 		for path in listed.unwrap_or_default() {
 			if let Ok(inside) = path.strip_prefix(&self.host_home) {
-				libraries.insert(inside.to_path_buf(), None);
+				in_home.insert(inside.to_path_buf(), None);
 			}
 		}
-		let mut in_layers: BTreeMap<PathBuf, Option<&LibraryRecord>> = BTreeMap::new();
-		// Not shared any more, or never listed: there is no record of what was given.
+		let mut in_layers: BTreeMap<PathBuf, Option<&String>> = BTreeMap::new();
 		let linked = self.check().is_err();
 		if !linked && let Ok(names) = Folder::open(&self.layers).and_then(|layers| layers.names()) {
 			in_layers.extend(names.flatten().map(|name| (name.into(), None)));
 		}
-		for known in &record.library {
+		let given: BTreeMap<String, &BTreeMap<String, Version>> = record
+			.library
+			.iter()
+			.map(|known| (known.path.to_string_lossy().into_owned(), &known.apps))
+			.collect();
+		for name in given.keys().chain(record.folders.keys()) {
 			let place = self.place(SharedLibrary {
-				configured: known.configured.clone(),
-				path: known.path.clone(),
+				configured: name.into(),
+				path: name.into(),
 			});
-			let libraries = if place.in_home { &mut libraries } else { &mut in_layers };
-			libraries.insert(place.inside, Some(known));
+			let libraries = if place.in_home { &mut in_home } else { &mut in_layers };
+			libraries.insert(place.inside, Some(name));
 		}
-		for (inside, given) in libraries {
-			keep_games(&self.home, &inside, given.map(|given| &given.apps), &mut games.home);
-		}
-		let nothing = BTreeMap::new();
-		for (inside, given) in in_layers.into_iter().filter(|_| !linked) {
-			let given = given.map_or(&nothing, |given| &given.apps);
-			keep_games(&self.layers, &inside, Some(given), &mut games.layers);
+		let (nothing, unknown) = (BTreeMap::new(), KnownFolders::new());
+		let keep = |base: &Path, libraries: BTreeMap<PathBuf, Option<&String>>, fates: &mut Fates| {
+			for (inside, name) in libraries {
+				let given = name.and_then(|name| given.get(name)).copied().unwrap_or(&nothing);
+				let known = name.and_then(|name| record.folders.get(name)).unwrap_or(&unknown);
+				keep_games(base, &inside, given, known, fates);
+			}
+		};
+		keep(&self.home, in_home, &mut games.home);
+		if !linked {
+			keep(&self.layers, in_layers, &mut games.layers);
 		}
 		// The Proton versions that Steam did not install.
 		if let Ok(Some(tools)) = self.open_steam(TOOLS) {
@@ -455,7 +550,9 @@ impl ConsoleFolders {
 			};
 			if let Ok(names) = tools.names() {
 				let own = names.flatten().filter(|name| !given(name));
-				games.home.extend(own.map(|name| steam.join(TOOLS).join(name)));
+				games
+					.home
+					.extend(own.map(|name| (steam.join(TOOLS).join(name), Fate::Stays)));
 			}
 		}
 		games
@@ -528,7 +625,7 @@ impl ConsoleFolders {
 	/// the last sync.
 	pub fn sync(&self, shared: Option<Vec<SharedLibrary>>, games: &SharedGames) -> Result<Synced, SyncError> {
 		self.check()?;
-		let record: Record = self.read(&self.record);
+		let record = self.read_record();
 		let shared = shared.unwrap_or_else(|| {
 			let known = record.library.iter();
 			known
@@ -572,8 +669,10 @@ impl ConsoleFolders {
 		}
 
 		let mut changes = known.clone();
-		let library = self.apply(&places, &record.library, &mut changes, games)?;
+		let mut folders = record.folders;
+		let library = self.apply(&places, &record.library, &mut changes, &mut folders, games)?;
 		self.forget_missing(&mut changes)?;
+		self.forget_folders(&mut folders, &library)?;
 		if changes != known {
 			self.write_changes(&changes)?;
 		}
@@ -581,8 +680,9 @@ impl ConsoleFolders {
 			version: RECORD_VERSION,
 			state: state(&changes),
 			library,
+			folders,
 		};
-		if new.library.is_empty() && !any_chosen(games) {
+		if new.library.is_empty() && new.folders.is_empty() && !any_chosen(games) {
 			remove(&self.record)?;
 		} else {
 			let text = toml::to_string(&new).map_err(|error| failed("write", &self.record)(io::Error::other(error)))?;
@@ -601,6 +701,7 @@ impl ConsoleFolders {
 		places: &[Place],
 		recorded: &[LibraryRecord],
 		changes: &mut AllChanges,
+		folders: &mut BTreeMap<String, KnownFolders>,
 		games: &SharedGames,
 	) -> Result<Vec<LibraryRecord>, SyncError> {
 		let mut libraries = Vec::new();
@@ -616,6 +717,7 @@ impl ConsoleFolders {
 					tools: BTreeMap::new(),
 				}),
 				changes: changes.remove(&place.library.name()).unwrap_or_default(),
+				folders: folders.remove(&place.library.name()).unwrap_or_default(),
 				first: known.is_none(),
 				place,
 			});
@@ -636,12 +738,15 @@ impl ConsoleFolders {
 				own: place.apps(),
 				record: known.clone(),
 				changes: changes.get(&place.library.name()).cloned().unwrap_or_default(),
+				folders: folders.remove(&place.library.name()).unwrap_or_default(),
 				first: false,
 				place: &place,
 			};
 			library.record_changes()?;
 			library.withdraw(&SharedGames::None)?;
+			library.know_folders();
 			changes.insert(place.library.name(), library.changes);
+			folders.insert(place.library.name(), library.folders);
 			self.sync_tools(&place, &known.tools, BTreeMap::new())?;
 			unlisted.push(place.at.to_string_lossy().into_owned());
 		}
@@ -660,7 +765,9 @@ impl ConsoleFolders {
 		self.give_tools(&mut libraries)?;
 		self.list_libraries(places, &unlisted)?;
 		let mut records = Vec::new();
-		for library in libraries {
+		for mut library in libraries {
+			library.know_folders();
+			folders.insert(library.place.library.name(), library.folders);
 			if !library.changes.is_empty() {
 				changes.insert(library.place.library.name(), library.changes);
 			}
@@ -1041,6 +1148,7 @@ struct LibrarySync<'a> {
 	record: LibraryRecord,
 	/// The shared files that the console has its own version of.
 	changes: Changes,
+	folders: KnownFolders,
 	/// The console did not have this library before, so its games are complete without it.
 	first: bool,
 }
@@ -1120,6 +1228,31 @@ impl LibrarySync<'_> {
 		Ok(())
 	}
 
+	fn know_folder(&mut self, app: u32, installed: &App, shared: bool) {
+		// The record is text.
+		if let Some(folder) = installed.folder.to_str() {
+			self.folders.insert(folder.to_string(), KnownFolder { app, shared });
+		}
+	}
+
+	/// Record whose the folders of the console's games are, for a reset.
+	fn know_folders(&mut self) {
+		let own: Vec<_> = self
+			.own
+			.iter()
+			.filter_map(|(id, app)| Some((*id, app.clone()?)))
+			.collect();
+		let (given, others): (Vec<_>, Vec<_>) = own
+			.into_iter()
+			.partition(|(id, app)| self.given(*id) == Some(&app.version));
+		// The console's own last, as two apps may have one folder.
+		for (apps, shared) in [(given, true), (others, false)] {
+			for (id, app) in apps {
+				self.know_folder(id, &app, shared);
+			}
+		}
+	}
+
 	/// Remove the games that the console was given and that are not shared, or not with it, any
 	/// more. What the console installed itself is not among them. The player's version of a file
 	/// stays with its record, and is on top again if the console gets the game again.
@@ -1144,6 +1277,8 @@ impl LibrarySync<'_> {
 			let app = self.shared.as_ref().and_then(known).or_else(|| known(&self.own));
 			if let Some(app) = app {
 				self.take_back(id, &app)?;
+				// What stays in it is the player's.
+				self.know_folder(id, &app, true);
 			}
 			if let Some(steamapps) = self.place.open(STEAMAPPS)? {
 				steamapps.remove_file(OsStr::new(&manifest_name(id)))?;
