@@ -25,6 +25,7 @@
 #   pipewire             the user's PipeWire socket ($XDG_RUNTIME_DIR/pipewire-0)
 #   systemd-user         a reachable user systemd manager
 #   sandbox              bubblewrap that can nest a sandbox (the application sandbox)
+#   btrfs                the btrfs program and MOONSHINE_TEST_BTRFS naming a folder on btrfs (default: the repository)
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
 #   desktop-takeover     explicit MOONSHINE_TEST_TAKEOVER=1 and a saved desktop input grant
 #   input-devices        writable /dev/uhid
@@ -88,6 +89,22 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "consoles::files::tests::a_game_that_cannot_be_taken_out_is_not_deleted"
+requires = ["btrfs"]
+timeout = 60
+
+[[test]]
+name = "consoles::tests::read_only_subvolumes_go_and_stay_like_folders"
+requires = ["btrfs"]
+timeout = 60
+
+[[test]]
+name = "consoles::upkeep::tests::a_visitors_changes_to_shared_games_go_with_them"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "consoles::sync_tests::a_runtimes_copies_stay_until_it_changes"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
@@ -112,6 +129,12 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
+name = "sandbox::launcher::view_tests::a_console_does_not_reach_the_files_of_another_through_an_extra_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::a_layer_never_changes_the_shared_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
@@ -119,6 +142,18 @@ timeout = 60
 
 [[test]]
 name = "sandbox::launcher::view_tests::a_layer_that_the_kernel_refuses_fails_the_launch"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_library_beside_the_layers_is_seen_among_the_systems_folders"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_library_beside_the_layers_is_seen_in_an_extra_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
@@ -483,4 +518,10 @@ timeout = 120
 name = "session::stream::video::pipeline::nvenc::failure_tests::nvenc_keeps_buffers_the_driver_did_not_give_back"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
+name = "untrusted::tests::nothing_that_is_mounted_is_removed"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60

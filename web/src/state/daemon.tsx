@@ -145,7 +145,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       },
       "config-saved": setConfigSaved,
       "server-event": (event) => {
-        notify(event.level === "error" ? "error" : "warning", event.message);
+        notify(event.level, event.message);
         setEvents((current) => [...current.slice(-(EVENTS - 1)), event]);
       },
       health: (health) =>

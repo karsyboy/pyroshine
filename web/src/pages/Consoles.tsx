@@ -13,6 +13,7 @@ import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import Add from "@mui/icons-material/Add";
+import CleaningServicesOutlined from "@mui/icons-material/CleaningServicesOutlined";
 import ContentCopy from "@mui/icons-material/ContentCopy";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
@@ -150,6 +151,9 @@ export function ConsoleCard({
             ["Shared games", sharedText(console)],
             ["Files", console.view === "short" ? "Sees only its own" : "Sees this PC's too, except your home folder"],
             ["Space", sizes],
+            ...(console.empties_itself
+              ? [["After each use", <Chip key="empties" size="small" variant="outlined" icon={<CleaningServicesOutlined />} label="Empties itself" />] as [string, ReactNode]]
+              : []),
           ]}
         />
         {copied && <CopyProgress copy={copy} onStop={onStopCopy} />}
@@ -192,7 +196,9 @@ export function ResetText({ console, games, onGames, busy }: { console: Console;
       </span>
       <span>
         <b>Kept:</b> the console, its devices{games ? "" : ", the games it installed"} and this PC's own games. The person signs in to Steam again.
-        {games ? "" : " A few old games keep saves among their own files: in games that the console installed or updated itself, those stay, too."}
+        {games
+          ? ""
+          : " Games, Proton versions and runtimes that the console installed or updated itself stay with everything in their folders, a few old games' saves included, and run when the next person starts them. Is the console for somebody else now? Then delete them, too."}
       </span>
       <FormControlLabel
         control={<Checkbox checked={games} disabled={busy} onChange={(event) => onGames(event.target.checked)} />}

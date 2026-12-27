@@ -318,6 +318,8 @@ export interface ConsoleSettings {
   color: string | null;
   view: ConsoleView;
   shared_games: SharedGames;
+  /** After each session in it that ended, it is reset without its games. Absent when it is not. */
+  empties_itself?: boolean;
 }
 
 /// A console to create. The server makes its id, and chooses `short` and `all` unless told.

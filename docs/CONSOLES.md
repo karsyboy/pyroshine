@@ -67,6 +67,8 @@ created_at = 1766772000
 | `color` | `#rrggbb`, optional | Shown with the name |
 | `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder |
 | `shared_games` | `"all"`, `"none"`, list of Steam app IDs | Which games of `[consoles] shared_libraries` the console has |
+| `empties_itself` | `true`, or absent | The console is [emptied after each use](#emptied-after-each-use). Only with the short view |
+| `to_empty` | `true`, or absent | Not a setting: it was used and not emptied since |
 | `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles |
 
 Names in a record that this version does not know stay in the file. A value that it cannot read
@@ -120,6 +122,8 @@ to this version must not show a console more of the PC, or free a limited client
   fingerprint, and drops the clients that are not paired.
 - The copy is written before the state file, and deleted before the mark goes, so that a deleted
   console does not come back after an interruption.
+- A console that empties itself still does, and one that was to be emptied still is. What an older
+  version runs in it is not noted, so that goes only after the next use here.
 - Without a record, a limited client or one with choices there is neither copy nor mark. A console in a
   client's settings alone is what older versions know.
 
@@ -331,6 +335,9 @@ the new files.
 - A person can only start games that their own Steam account owns or gets through Steam Families.
 - File systems that are mounted inside `common` do not show through the layer, and a link out of
   the library leads nowhere in the short view, unless `extra_folders` has its target.
+- With the whole view, a console sees the changes of all consoles if `layers_dir` is outside of the host's home folder.
+  In the short view they are covered (`LaunchFolders::covered`), with Pyroshine's data folder, wherever an extra folder
+  has them: who may write there could leave a program for another person.
 - Steam cannot rename a shared game's folder with one system call.
 
 ## Files that a console wrote
@@ -367,7 +374,7 @@ state and the checked configuration.
 | `measure(id, cancelled)` | The space of the home and of the games in it |
 
 `ConsoleUpkeep` (`consoles/upkeep.rs`) has the registry's other half. `prepare(id)` is what a
-launch calls: it syncs the console and returns the view, folders and layers for its
+launch calls: it empties the console if that is due, syncs it and returns the view, folders and layers for its
 `LaunchSpec`. Its task in the background syncs and cleans while no session runs. Whoever changes
 the files of a console waits for its turn (`Turns`), and slow work in the background gives way to
 a launch, a reset or a delete.
@@ -399,10 +406,58 @@ client switches, without overwriting another change.
   whole disk could make, is refused by everything that works on these folders. Deleting the console removes the link
   itself, and nothing that it leads to.
 - Until everything that a reset keeps is in its new place, the old folder is called
-  `.pyroshine-emptied-…`, which nothing deletes. If something cannot be moved, the others are, and the
-  error names that folder.
+  `.pyroshine-emptied-…`. If something cannot be moved, the others are, and the error names that folder. While a
+  game to keep is in it, only a reset with the games, or deleting the console, takes it away; without one, also the next
+  reset that works and the next start of the server. A reset with the games never needs such a folder.
+- A reset that left something behind says so in its answer: an error that begins with "This is done, but", with the
+  files and what removes them, and the event `console_files_left`. The start of the server sends that event, too.
+- The start does not wait for the look at such leftovers. It runs in the background with the turn, because how
+  many files there are is up to the consoles.
+- Names of the form `.pyroshine-removed-<id>-<32 digits>` are only for this. What has one beside the homes is deleted.
+- What an administrator mounted into a folder of a console is neither changed nor deleted. It stays in the old folder.
+- What a reset without the games keeps, it keeps as it is: games, Proton versions and runtimes that the console
+  installed or updated itself, with everything in their folders. A program in the console decides that, because it can
+  change the manifests: it can also make a shared game, or a shared Proton, one that the console updated, with files of its own.
+  These run when the next person starts the game. So a console that goes to somebody else is reset with the games.
+- A program can take away its own rights to a folder, so that the games in it seem not to be there. A reset
+  takes them back on its way to the games, and a new home folder always has the mode 0700.
+- On btrfs a program can make a read-only subvolume in its home. A reset or delete makes it writable and deletes
+  it. If nobody may read it either, that takes an administrator (`btrfs subvolume delete`): it leaves the console, or
+  gets the name `.pyroshine-removed-…` if it is in the place of a shared game, and stays on the disk with a line in the
+  log. In the second case the answer of the reset names it.
+- Nothing moves out of a btrfs subvolume. If a console's `common` is one, a shared game's folder in it is deleted there.
+  If its `steamapps` is one, a reset without the games cannot take them along and fails; the next one works without them.
+- A reset without the games keeps at most 20,000 manifests of each library. Only names as Steam writes them count, so
+  that an app has one, and of the manifests of one library at most 256 MiB are read.
 - Nobody waits for a sync while holding the gate: a reset or delete first takes the turn to change
   consoles' files, and gives up if the gate is not free soon after.
+
+## Emptied after each use
+
+A console with `empties_itself` is for visitors. After a session in it has ended, `ConsoleUpkeep`
+calls the same `Consoles::reset` as **Reset** with the games: everything goes but the record. There is no second
+way to empty a console. The games go too because a visitor can leave a program in the folder of any game that
+stays, and it would run for the next one. The shared games cost nothing to bring back: the next sync lists them again.
+
+- It needs the short view, and `checked` refuses the whole one: no reset reaches what a program left elsewhere on
+  the PC. A record that says otherwise is read as the short view. What a visitor writes to `[consoles]
+  extra_folders` with write access stays, too.
+- A launch in it writes `to_empty` to its record right before the application starts, and the reset takes
+  that away. The mark is in the state file, which no program in a console sees. It outlasts a server that is
+  stopped, crashes or loses its power: the next one empties the console when it starts.
+- The console is emptied while the session manager is idle, which it is only once the application's sandbox
+  is gone. A pause, a client that disconnects, resumes or is given another console, and a session that
+  continues are no end. The client's session has ended by then, so it waits for nothing.
+- If another session starts too soon, the console is emptied once that has ended, but at the latest before
+  the next launch in it: `prepare` empties it first. A launch that comes while it is being emptied waits for
+  the turn, as it does for a sync. Only the renames take that time; the old files are deleted in the background.
+- If it cannot be emptied, the launch is refused (`console_not_emptied`). Nobody gets the files of the one before.
+- What is in the console when the setting is turned on stays for its next session. A session that
+  runs then is not counted. Turning it off takes `to_empty` away, so the files stay, those of a running
+  session too.
+- A launch that fails after the console was prepared counts as a use.
+- The registry tells `Management` (`ConsoleUpkeep::emptied`), which sends an event: `console_emptied` with the
+  level `info`, or `console_not_emptied`.
 
 ## Copy
 
@@ -516,6 +571,9 @@ holds the records but no console's files. A support bundle shows ids and names a
   reset keeps, links, sizes, and that an install without consoles has and writes nothing.
 - `state.rs` and `clients/settings.rs`: a state file from before consoles keeps its meaning and
   its bytes; both names of the console are read.
+- `consoles/tests.rs`, `consoles/upkeep.rs`: a console that empties itself is emptied after an ended
+  session, a restart and before a launch, not during a session; a launch waits; what a program leaves to
+  prevent it. The ignored test does it on real layers.
 - `state/console_copy.rs`: a state file as older versions leave it gives back everything; the
   deleted and the revoked stay gone; without consoles there is no copy and no mark.
 - `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and what

@@ -471,7 +471,7 @@ Good to know:
 When you choose another console for a device or revoke the device, the console stays on
 this PC with its sign-in and saves; choose it again to go on using it. To delete it with
 everything in it, use **Delete** on its card under **Consoles**. See [change, reset or
-delete a console](MANAGEMENT.md#change-reset-or-delete-a-console).
+delete a console](MANAGEMENT.md#change-copy-reset-or-delete-a-console).
 
 ### Leave a Steam stream from Steam's power menu
 

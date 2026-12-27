@@ -480,6 +480,7 @@ fn a_crash_leaves_a_whole_console_or_none() {
 				color: None,
 				view: ConsoleView::Short,
 				shared_games: SharedGames::None,
+				empties_itself: false,
 			};
 			INTERRUPT.set(step);
 			let mut removed = Removed::default();

@@ -9,7 +9,10 @@ struct Fixture {
 }
 
 fn fixture(state: &str, config: &str) -> Fixture {
-	let folder = tempfile::tempdir().unwrap();
+	fixture_in(tempfile::tempdir().unwrap(), state, config)
+}
+
+fn fixture_in(folder: tempfile::TempDir, state: &str, config: &str) -> Fixture {
 	let path = folder.path().join("state.toml");
 	std::fs::write(&path, format!("unique_id = 'u'\npaired_certs = ['a', 'b']\n{state}")).unwrap();
 	let state = PersistentState::load(path).unwrap();
@@ -206,6 +209,119 @@ fn a_record_keeps_what_this_version_does_not_know() {
 	assert_eq!(restarted.console("alex").unwrap(), Some(record));
 }
 
+/// Consoles that do not empty themselves are recorded, in the state file and its copy, as before that
+/// could be set.
+#[test]
+fn only_a_console_that_empties_itself_has_a_word_about_it() {
+	let fixture = fixture(
+		"[consoles.alex]\nname = 'Alex'\nview = 'short'\nshared_games = 'all'\ncreated_at = 5\n",
+		"",
+	);
+	let texts = || {
+		let copy = fixture.state.path().with_file_name("consoles.toml");
+		(fixture.text(), std::fs::read_to_string(copy).unwrap())
+	};
+	let mut settings = fixture.consoles.record("alex").unwrap().settings;
+	settings.color = Some("#3f7fd0".into());
+	fixture.consoles.change("alex", settings.clone()).unwrap();
+	let record = "[consoles.alex]\ncolor = \"#3f7fd0\"\ncreated_at = 5\nname = \"Alex\"\nshared_games = \"all\"\n\
+	              view = \"short\"\n";
+	let before = texts();
+	assert!(before.0.contains(record) && before.1.ends_with(record), "{before:?}");
+	assert!(fixture.consoles.to_empty().unwrap().is_empty());
+
+	settings.empties_itself = true;
+	let changed = fixture.consoles.change("alex", settings.clone()).unwrap();
+	assert!(changed.settings.empties_itself);
+	assert_eq!(fixture.consoles.get("alex").unwrap().unwrap(), changed);
+	assert!(
+		fixture.consoles.to_empty().unwrap().is_empty(),
+		"what is in it stays until it is used"
+	);
+	fixture.consoles.note_use("alex").unwrap();
+	assert_eq!(fixture.consoles.to_empty().unwrap(), ["alex"]);
+
+	// Other changes keep that in mind. Turning it off keeps the files, also later.
+	settings.name = "Guest".into();
+	fixture.consoles.change("alex", settings.clone()).unwrap();
+	assert_eq!(fixture.consoles.to_empty().unwrap(), ["alex"]);
+	settings.name = "Alex".into();
+	settings.empties_itself = false;
+	fixture.consoles.change("alex", settings.clone()).unwrap();
+	assert_eq!(texts(), before);
+	settings.empties_itself = true;
+	fixture.consoles.change("alex", settings).unwrap();
+	assert!(fixture.consoles.to_empty().unwrap().is_empty());
+}
+
+#[test]
+fn a_console_that_empties_itself_still_does_after_an_older_version_ran() {
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\nempties_itself = true\n", "");
+	fixture.consoles.note_use("alex").unwrap();
+	let mut state: toml::Table = fixture.text().parse().unwrap();
+	for name in ["consoles", "consoles_saved"] {
+		state.remove(name).unwrap();
+	}
+	std::fs::write(fixture.state.path(), state.to_string()).unwrap();
+	let state = PersistentState::load(fixture.state.path().to_path_buf()).unwrap();
+	let consoles = Consoles::open(&state, &Config::default());
+	assert!(consoles.record("alex").unwrap().settings.empties_itself);
+	assert_eq!(consoles.to_empty().unwrap(), ["alex"]);
+}
+
+/// What a visitor leaves elsewhere on the PC, no reset takes away.
+#[test]
+fn a_console_that_empties_itself_sees_only_its_own_files() {
+	let fixture = fixture("", "");
+	let mut new = named("Guest");
+	new.empties_itself = true;
+	new.view = ConsoleView::Whole;
+	let refused = |result: Result<ConsoleRecord, ConsoleError>| match result {
+		Err(ConsoleError::Invalid(reason)) => assert!(reason.contains("only its own files"), "{reason}"),
+		other => panic!("{other:?}"),
+	};
+	refused(fixture.consoles.create(new.clone()));
+	new.view = ConsoleView::Short;
+	let guest = fixture.consoles.create(new).unwrap();
+	let mut whole = guest.settings.clone();
+	whole.view = ConsoleView::Whole;
+	refused(fixture.consoles.change("guest", whole.clone()));
+	let restored = fixture.consoles.restore("guest", &whole, None);
+	assert!(matches!(restored, Err(ConsoleError::Invalid(_))));
+	assert_eq!(fixture.consoles.get("guest").unwrap().unwrap(), guest);
+	whole.empties_itself = false;
+	fixture.consoles.change("guest", whole).unwrap();
+
+	// A record that somebody wrote by hand.
+	let by_hand = "empties_itself = true\nview = 'whole'".parse().unwrap();
+	assert_eq!(read("guest", Some(&by_hand)).settings.view, ConsoleView::Short);
+}
+
+/// What it does is a reset with the games, and nothing where there was no use.
+#[test]
+fn a_used_console_is_emptied_once_with_its_games() {
+	let fixture = fixture(
+		"[consoles.alex]\nempties_itself = true\n[consoles.sam]\nto_empty = true\n",
+		"",
+	);
+	let save = fixture.folder("profiles/alex/.config").join("save");
+	let game = fixture
+		.folder("profiles/alex/.local/share/Steam/steamapps/common/Harbor")
+		.join("game");
+	let other = fixture.folder("profiles/sam").join("save");
+	let write = || [&save, &game, &other].map(|path| std::fs::write(path, "x").unwrap());
+	write();
+	for id in ["alex", "sam", "nobody"] {
+		assert!(fixture.consoles.empty_after_use(id).unwrap().is_none(), "{id}");
+	}
+	fixture.consoles.note_use("alex").unwrap();
+	fixture.consoles.empty_after_use("alex").unwrap().unwrap().delete();
+	assert_eq!([&save, &game, &other].map(|path| path.exists()), [false, false, true]);
+	assert!(fixture.consoles.empty_after_use("alex").unwrap().is_none());
+	let settings = fixture.consoles.record("alex").unwrap().settings;
+	assert!(settings.empties_itself, "also after the next use");
+}
+
 #[test]
 fn clients_get_only_consoles_that_exist() {
 	let fixture = fixture("", "");
@@ -268,6 +384,262 @@ fn a_reset_empties_the_home_and_keeps_the_games_unless_told() {
 		fixture.consoles.reset("nobody", false),
 		Err(ConsoleError::Unknown(_))
 	));
+}
+
+/// A shared game's folder that is the console's, in its library in the home.
+fn with_shared_game(fixture: &Fixture) -> PathBuf {
+	let host = dirs::home_dir().unwrap().join(".local/share/Steam");
+	let record = format!(
+		"[folders.'{}']\nShared = {{ app = 1, shared = true }}\n",
+		host.display()
+	);
+	fixture.folder("consoles/alex/layers");
+	std::fs::write(fixture.consoles.sync_record("alex"), record).unwrap();
+	let common = fixture.folder("profiles/alex/.local/share/Steam/steamapps/common");
+	std::fs::create_dir_all(common.join("Own")).unwrap();
+	std::fs::write(common.join("Own/game"), "x").unwrap();
+	common
+}
+
+/// The folders that a program took its own rights to away are no hiding place, and the console has
+/// them back.
+#[test]
+fn a_reset_looks_into_folders_that_the_console_locked() {
+	use std::os::unix::fs::PermissionsExt;
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\n", "");
+	for locked in ["steamapps/common", "steamapps", "", "../../.."] {
+		let common = with_shared_game(&fixture);
+		std::fs::create_dir_all(common.join("Shared")).unwrap();
+		std::fs::write(common.join("Shared/save"), "x").unwrap();
+		let path = common.parent().unwrap().parent().unwrap().join(locked);
+		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+		fixture.consoles.reset("alex", false).unwrap().delete();
+		assert!(common.join("Own/game").exists(), "{locked:?}");
+		assert!(!common.join("Shared").exists(), "{locked:?}");
+		std::fs::write(common.join("new"), "x").unwrap();
+		assert_eq!(std::fs::read_dir(fixture.folder("profiles")).unwrap().count(), 1);
+		let home = std::fs::metadata(fixture.consoles.home("alex")).unwrap();
+		assert_eq!(home.permissions().mode() & 0o777, 0o700);
+	}
+}
+
+/// What an interrupted attempt left goes with the next one, unless a game to keep is in it.
+#[test]
+fn a_later_reset_and_the_next_start_clean_up_after_an_earlier_one() {
+	let fixture = fixture(
+		"[consoles.alex]\nname = 'Alex'\n[consoles.sam]\nempties_itself = true\n",
+		"",
+	);
+	let id = "0123456789abcdef0123456789abcdef";
+	let left = |kind: &str, of: &str, file: &str| {
+		let path = fixture
+			.folder
+			.path()
+			.join("profiles")
+			.join(format!(".pyroshine-{kind}-{of}-{id}"));
+		let file = path.join(file);
+		std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+		std::fs::write(file, "x").unwrap();
+		path
+	};
+	const GAME: &str = ".local/share/Steam/steamapps/common/Own/game";
+	let make = || {
+		fixture.folder("profiles/alex");
+		[
+			left("removed", "alex", "save"),
+			left("removed", &format!("sam-{id}"), "save"),
+			left("emptied", "sam", GAME),
+			left("emptied", "gone", GAME),
+			left("emptied", "alex-2", "save"),
+			left("emptied", "alex", GAME),
+		]
+	};
+	let exist = |paths: &[PathBuf; 6]| paths.each_ref().map(|path| path.exists());
+
+	let paths = make();
+	fixture.consoles.reset("alex", false).unwrap().delete();
+	assert_eq!(exist(&paths), [false, true, true, true, true, true]);
+	fixture.consoles.reset("alex", true).unwrap().delete();
+	assert_eq!(exist(&paths), [false, true, true, true, true, false]);
+	make();
+	let mut told = Vec::new();
+	for mut removed in fixture.consoles.leftovers() {
+		told.extend(removed.delete_inside());
+		removed.delete();
+	}
+	let told_of = |of: &str| {
+		told.iter()
+			.find(|left| left.contains(&format!("-emptied-{of}-")))
+			.unwrap()
+	};
+	assert!(told_of("alex").contains("deleting the console"), "{told:?}");
+	assert!(told_of("gone").contains("rename the folder to"), "{told:?}");
+	assert_eq!(
+		exist(&paths),
+		[false, false, false, true, false, true],
+		"games of Alex, and of a console that only a home folder told of"
+	);
+	std::fs::remove_file(paths[5].join(GAME)).unwrap();
+	std::fs::remove_dir(paths[5].join(GAME).parent().unwrap()).unwrap();
+	std::fs::write(paths[5].join("save"), "x").unwrap();
+	for removed in fixture.consoles.leftovers() {
+		removed.delete();
+	}
+	assert_eq!(exist(&paths), [false, false, false, true, false, false]);
+}
+
+/// Folders for layers that other programs see can have any names in them.
+#[test]
+fn a_look_at_leftovers_follows_no_link_beside_them() {
+	use std::os::unix::fs::PermissionsExt;
+	let host = tempfile::tempdir().unwrap();
+	let config = format!("[consoles]\nlayers_dir = '{}/consoles'\n", host.path().display());
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\n", &config);
+	let victim = host.path().join("victim");
+	std::fs::create_dir_all(victim.join(".local/share/Steam/steamapps/common")).unwrap();
+	let locked = std::fs::Permissions::from_mode(0o500);
+	std::fs::set_permissions(&victim, locked.clone()).unwrap();
+	let own = host.path().join("consoles/alex");
+	std::fs::create_dir_all(own.join("layers")).unwrap();
+	for name in ["none", "home", "layers/none"] {
+		std::os::unix::fs::symlink(&victim, own.join(name)).unwrap();
+	}
+	let id = "0123456789abcdef0123456789abcdef";
+	fixture.folder(&format!(
+		"profiles/.pyroshine-emptied-alex-{id}/.local/share/Steam/steamapps/common/Own"
+	));
+	std::fs::create_dir_all(own.join(format!(".pyroshine-emptied-layers-{id}/games/steamapps/common/Own"))).unwrap();
+	let left: usize = fixture
+		.consoles
+		.leftovers()
+		.iter_mut()
+		.map(|left| left.delete_inside().len())
+		.sum();
+	assert_eq!(left, 2);
+	let mut removed = fixture.consoles.reset("alex", false).unwrap();
+	assert_eq!(removed.delete_inside().len(), 2);
+	removed.delete();
+	assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o500);
+	std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_reset_does_not_move_manifests_without_an_end() {
+	let fixture = fixture("[consoles.alex]\nname = 'Alex'\n", "");
+	let steamapps = fixture.folder("profiles/alex/.local/share/Steam/steamapps");
+	for app in 0..steam_files::MOST_APPS + 10 {
+		std::fs::write(steamapps.join(format!("appmanifest_{app}.acf")), "").unwrap();
+	}
+	fixture.consoles.reset("alex", false).unwrap().delete();
+	assert_eq!(std::fs::read_dir(steamapps).unwrap().count(), steam_files::MOST_APPS);
+}
+
+/// On btrfs a program can make a folder in which its owner may not change anything, and which does
+/// not move to another folder. One in the place of a shared game must not stop a reset.
+#[test]
+#[ignore = "needs MOONSHINE_TEST_BTRFS naming a folder on btrfs, and the btrfs program"]
+fn read_only_subvolumes_go_and_stay_like_folders() {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::PermissionsExt;
+	let place = std::env::var_os("MOONSHINE_TEST_BTRFS").expect("set MOONSHINE_TEST_BTRFS");
+	let folder = tempfile::tempdir_in(place).unwrap();
+	let fixture = fixture_in(folder, "[consoles.alex]\nname = 'Alex'\n", "");
+	let btrfs = |arguments: &[&str], path: &Path| {
+		let done = std::process::Command::new("btrfs").args(arguments).arg(path).output();
+		assert!(done.unwrap().status.success(), "{arguments:?} {}", path.display());
+	};
+	let read_only = |path: &Path| {
+		btrfs(&["subvolume", "create"], path);
+		std::fs::create_dir(path.join("folder")).unwrap();
+		std::fs::write(path.join("folder/save"), "x").unwrap();
+		let done = std::process::Command::new("btrfs")
+			.args(["property", "set", "-ts"])
+			.arg(path)
+			.args(["ro", "true"])
+			.output();
+		assert!(done.unwrap().status.success());
+		assert!(std::fs::write(path.join("new"), "x").is_err(), "it is read-only");
+	};
+	for remove_games in [false, true] {
+		let common = with_shared_game(&fixture);
+		let steamapps = common.parent().unwrap().to_path_buf();
+		std::fs::rename(&steamapps, steamapps.with_file_name("aside")).unwrap();
+		std::fs::create_dir_all(&common).unwrap();
+		for path in [
+			common.join("Shared"),
+			common.join("Another"),
+			fixture.consoles.home("alex").join("saves"),
+		] {
+			read_only(&path);
+		}
+		fixture.consoles.reset("alex", remove_games).unwrap().delete();
+		assert!(!common.join("Shared").exists());
+		assert_eq!(common.join("Another/folder/save").exists(), !remove_games);
+		let left = std::fs::read_dir(fixture.folder("profiles")).unwrap();
+		assert_eq!(left.count(), 1, "nothing is left beside the home");
+	}
+
+	// Nothing moves out of a subvolume. What should go is deleted in it, and what stays in there does.
+	let common = with_shared_game(&fixture);
+	std::fs::remove_dir_all(&common).unwrap();
+	btrfs(&["subvolume", "create"], &common);
+	let record = fixture.consoles.sync_record("alex");
+	let games = std::fs::read_to_string(&record).unwrap() + "'Shared/Inner' = { app = 2, shared = false }\n";
+	std::fs::write(record, games).unwrap();
+	for file in ["Own/game", "Shared/save", "Shared/Inner/game"] {
+		std::fs::create_dir_all(common.join(file).parent().unwrap()).unwrap();
+		std::fs::write(common.join(file), "x").unwrap();
+	}
+	let mut removed = fixture.consoles.reset("alex", false).unwrap();
+	let count = || std::fs::read_dir(&common).unwrap().count();
+	assert_eq!(count(), 3, "nobody waited for the files to be deleted");
+	assert_eq!(removed.delete_inside(), Vec::<String>::new());
+	assert_eq!(count(), 2);
+	let left = walkdir::WalkDir::new(&common)
+		.min_depth(1)
+		.sort_by_file_name()
+		.into_iter();
+	let left: Vec<_> = left
+		.map(|entry| {
+			entry
+				.unwrap()
+				.path()
+				.strip_prefix(&common)
+				.unwrap()
+				.display()
+				.to_string()
+		})
+		.collect();
+	assert_eq!(left, ["Own", "Own/game", "Shared", "Shared/Inner", "Shared/Inner/game"]);
+	removed.delete();
+	fixture.consoles.reset("alex", true).unwrap().delete();
+
+	// One that its owner cannot even open: it cannot be deleted, but is nobody's game.
+	let common = with_shared_game(&fixture);
+	let shared = common.join("Shared");
+	btrfs(&["subvolume", "create"], &shared);
+	let open = std::fs::File::open(&shared).unwrap();
+	std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o000)).unwrap();
+	let set_flags = |flags: u64| {
+		// SAFETY: `BTRFS_IOC_SUBVOL_SETFLAGS` with a valid descriptor and the 8 bytes that it reads.
+		let done = unsafe { libc::ioctl(open.as_raw_fd(), 0x4008_941a_u32 as _, &raw const flags) };
+		assert_eq!(done, 0);
+	};
+	set_flags(2);
+	for _ in 0..2 {
+		let mut removed = fixture.consoles.reset("alex", false).unwrap();
+		let left = removed.delete_inside();
+		assert!(
+			matches!(&left[..], [left] if left.contains("An administrator")),
+			"{left:?}"
+		);
+		removed.delete();
+		assert!(!shared.exists() && common.join("Own/game").exists());
+		assert_eq!(std::fs::read_dir(fixture.folder("profiles")).unwrap().count(), 1);
+		assert_eq!(std::fs::read_dir(&common).unwrap().count(), 2, "it, and the game");
+	}
+	set_flags(0);
+	open.set_permissions(std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

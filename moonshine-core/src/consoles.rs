@@ -11,6 +11,7 @@
 //! from starting meanwhile (see `management/consoles.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ use serde::de::DeserializeOwned;
 use crate::config::Config;
 use crate::sandbox::layers::{Obstacle, Unsupported};
 use crate::state::{PersistentState, StateError};
+use crate::untrusted::Folder;
 
 pub(crate) mod config;
 mod copy;
@@ -40,6 +42,7 @@ pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
 pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
+pub(crate) use self::upkeep::Emptied;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
 
@@ -58,6 +61,9 @@ const FILES: &str = "consoles";
 const LAYERS: &str = "layers";
 /// In a console's other files: what the last sync with the shared libraries did.
 const SYNC_RECORD: &str = "shared.toml";
+/// In the record of a console that empties itself: something ran in it since it was emptied. No
+/// program in a console sees the state file.
+const TO_EMPTY: &str = "to_empty";
 
 /// Check a console's id. It names the console's folder, so the rules are the ones of a sandbox
 /// profile. The error is a sentence.
@@ -105,7 +111,7 @@ pub(crate) enum ConsoleError {
 	},
 	/// The former files are in `old`, which stays.
 	#[error(
-		"Cannot keep {}: {source}. The console's former files are still in {}; delete that folder when you do not need them.",
+		"Cannot keep {}: {source}. The console's former files are still in {}; a reset together with the games deletes them.",
 		path.display(),
 		old.display()
 	)]
@@ -147,6 +153,7 @@ pub(crate) struct Consoles {
 	state: PersistentState,
 	homes: PathBuf,
 	files: PathBuf,
+	host_home: Option<PathBuf>,
 	pinned: Arc<[Pinned]>,
 	/// Held while a name or id is checked and then taken.
 	changes: Arc<Mutex<()>>,
@@ -157,12 +164,17 @@ pub(crate) struct Consoles {
 impl Consoles {
 	/// The consoles in `state`, with the checked configuration that the server runs with.
 	pub(crate) fn open(state: &PersistentState, config: &Config) -> Self {
+		Self::with(state, config, dirs::home_dir())
+	}
+
+	fn with(state: &PersistentState, config: &Config, host_home: Option<PathBuf>) -> Self {
 		let data = crate::durable::directory(state.path());
 		let files = config.consoles.layers_dir().ok().flatten();
 		Self {
 			state: state.clone(),
 			homes: data.join(HOMES),
 			files: files.unwrap_or_else(|| data.join(FILES)),
+			host_home,
 			pinned: pinned(config).into(),
 			changes: Default::default(),
 			turns: upkeep::Turns::of(data),
@@ -190,7 +202,7 @@ impl Consoles {
 	/// in the place of one that Pyroshine makes: it could lead to anybody's files.
 	fn folders(&self, id: &str) -> Result<sync::ConsoleFolders, ConsoleError> {
 		// Without a home folder of the host, nothing in the console is known by its path.
-		let host_home = dirs::home_dir().unwrap_or_else(|| "/nonexistent".into());
+		let host_home = self.host_home.clone().unwrap_or_else(|| "/nonexistent".into());
 		self.folders_with(id, host_home).map_err(ConsoleError::Linked)
 	}
 
@@ -325,18 +337,88 @@ impl Consoles {
 		self.existing(id)?;
 		let home = self.home(id);
 		files::refuse_link(&home)?;
+		self.unlock_files(id);
 		let folders = self.folders(id)?;
 		let mut removed = Removed::default();
 		if remove_games {
 			files::empty(&home, &Fates::new(), &mut removed)?;
 			self.set_layers_aside(id, &mut removed)?;
 		} else {
-			let games = folders.games();
+			let games = folders.games_unlocked();
 			let emptied = files::empty(&home, &games.home, &mut removed);
 			files::empty(&self.layers(id), &games.layers, &mut removed)?;
 			emptied?;
 		}
+		self.take_leftovers(id, remove_games, &mut removed);
 		Ok(removed)
+	}
+
+	/// A program that saw the folder with the console's layers may have locked it.
+	fn unlock_files(&self, id: &str) {
+		let folder = Folder::open(&self.files).and_then(|files| files.folder(OsStr::new(id)));
+		if let Ok(Some(folder)) = folder {
+			let _ = folder.make_writable();
+		}
+	}
+
+	/// Add to `removed` what earlier attempts left of the files of the console `id`. What a reset should
+	/// have kept and could not stays, unless `with_games`.
+	fn take_leftovers(&self, id: &str, with_games: bool, removed: &mut Removed) {
+		let folders = || self.folders(id).ok();
+		let is_needless_home = |old: &Path| {
+			let old = folders().map(|folders| sync::ConsoleFolders {
+				home: old.into(),
+				..folders
+			});
+			with_games || old.is_some_and(|old| !old.has_games_in_home())
+		};
+		let are_needless_layers = |old: &Path| {
+			let old = folders().map(|folders| sync::ConsoleFolders {
+				layers: old.into(),
+				..folders
+			});
+			with_games || old.is_some_and(|old| !old.has_games_in_layers())
+		};
+		let known = self.get(id).is_ok_and(|console| console.is_some());
+		removed.take_leftovers(&self.home(id), known, &is_needless_home);
+		// Not what a link leads to.
+		if sync::linked_layers(&self.layers(id)).is_none() {
+			removed.take_leftovers(&self.layers(id), known, &are_needless_layers);
+			removed.take_leftovers(&self.sync_record(id), known, &|_| true);
+		}
+	}
+
+	/// Note that something is about to run in the console `id`, which empties itself. It lasts until
+	/// [`Self::empty_after_use`], also if the server or the PC stops before.
+	fn note_use(&self, id: &str) -> Result<(), StateError> {
+		self.state.change_console(id, |record| {
+			record.insert(TO_EMPTY.into(), true.into());
+			Ok(())
+		})?;
+		Ok(())
+	}
+
+	/// The consoles that empty themselves and were used since.
+	fn to_empty(&self) -> Result<Vec<String>, StateError> {
+		let records = self.state.consoles()?.into_iter();
+		let due = records.filter(|(id, record)| validate_id(id).is_ok() && is_to_empty(id, record));
+		Ok(due.map(|(id, _)| id).collect())
+	}
+
+	/// Reset the console `id` with its games, if it empties itself and was used since: in a game that
+	/// stays, a visitor could leave a program for the next one. `None` if not. The same rules as for
+	/// [`Self::reset`] apply. After an error it is still to be emptied.
+	fn empty_after_use(&self, id: &str) -> Result<Option<Removed>, ConsoleError> {
+		if !self.state.console(id)?.is_some_and(|record| is_to_empty(id, &record)) {
+			return Ok(None);
+		}
+		let removed = self.reset(id, true)?;
+		// Not before: after an interruption, a console that is empty is emptied again.
+		self.state.change_console(id, |record| {
+			record.remove(TO_EMPTY);
+			Ok(())
+		})?;
+		Ok(Some(removed))
 	}
 
 	/// Delete the console with its files. While clients name it, that needs `clear_clients`,
@@ -364,10 +446,12 @@ impl Consoles {
 		}
 		let home = self.home(id);
 		files::refuse_link(&home)?;
+		self.unlock_files(id);
 		let mut removed = Removed::default();
 		removed.set_aside(&home)?;
 		self.remove_linked_layers(id)?;
 		self.set_layers_aside(id, &mut removed)?;
+		self.take_leftovers(id, true, &mut removed);
 		self.state.remove_console(id)?;
 		Ok(removed)
 	}
@@ -396,20 +480,26 @@ impl Consoles {
 		Ok(())
 	}
 
-	/// The files that an earlier run could not finish deleting.
+	/// The files that an earlier run could not finish deleting. Blocking, and to be called with the
+	/// [`Self::turn`]: it looks for games in them.
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
-		let copies = self.unfinished_copies();
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
-		std::iter::once(self.homes.clone())
-			// Not what a link leads to, and not what goes as a whole.
-			.chain(
-				others
-					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-					.filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
-					.map(|entry| entry.path()),
-			)
-			.map(|folder| Removed::left_in(&folder))
-			.chain(copies)
+		let mut ids = files::names_left_in(&self.homes);
+		ids.extend(others.filter_map(|entry| entry.file_name().into_string().ok()));
+		ids.retain(|id| validate_id(id).is_ok());
+		let left_of = |id: String| {
+			// Also of one that nothing names: a power cut in the middle of a reset leaves a console
+			// without a record like that. Deleting one leaves only what goes anyway.
+			let console = self.get(&id).ok().flatten();
+			let with_games = console.is_some_and(|console| console.settings.empties_itself);
+			let mut removed = Removed::default();
+			self.take_leftovers(&id, with_games, &mut removed);
+			removed.also_if_empty(self.files.join(&id));
+			removed
+		};
+		let consoles = ids.into_iter().map(left_of);
+		consoles
+			.chain(self.unfinished_copies())
 			.filter(|left| !left.is_empty())
 			.collect()
 	}
@@ -457,7 +547,12 @@ impl Consoles {
 	fn write(&self, id: &str, settings: &ConsoleSettings, created_at: Option<u64>) -> Result<(), ConsoleError> {
 		self.state.change_console(id, |record| {
 			record.remove("color");
+			record.remove("empties_itself");
 			record.extend(toml::Table::try_from(settings)?);
+			// What is in it now stays, whenever it is to empty itself again.
+			if !settings.empties_itself {
+				record.remove(TO_EMPTY);
+			}
 			if let Some(created_at) = created_at {
 				record.insert("created_at".into(), toml::Value::Integer(created_at as i64));
 			}
@@ -565,16 +660,27 @@ fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
 			.map_err(|error| tracing::warn!(console = id, name, %error, "Ignoring an unreadable setting of a console"))
 			.ok()
 	}
+	let empties_itself = field(id, record, "empties_itself").unwrap_or(false);
 	ConsoleRecord {
 		id: id.to_string(),
 		settings: ConsoleSettings {
 			name: field(id, record, "name").unwrap_or_else(|| id.to_string()),
 			color: field(id, record, "color"),
-			view: field(id, record, "view").unwrap_or(ConsoleView::Whole),
+			// Whoever wrote the record: elsewhere on the PC, nobody empties anything.
+			view: match empties_itself {
+				true => ConsoleView::Short,
+				false => field(id, record, "view").unwrap_or(ConsoleView::Whole),
+			},
 			shared_games: field(id, record, "shared_games").unwrap_or(SharedGames::None),
+			empties_itself,
 		},
 		created_at: field(id, record, "created_at"),
 	}
+}
+
+/// Whether the console `id` with this record empties itself and was used since.
+fn is_to_empty(id: &str, record: &toml::Table) -> bool {
+	record.contains_key(TO_EMPTY) && read(id, Some(record)).settings.empties_itself
 }
 
 /// `settings` as they are stored, if they are valid.
@@ -588,6 +694,13 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 	}
 	if name.chars().any(char::is_control) {
 		return Err("A console's name cannot contain control characters.".into());
+	}
+	if settings.empties_itself && settings.view == ConsoleView::Whole {
+		return Err(
+			"A console that empties itself after each use can see only its own files: what a visitor leaves elsewhere on \
+			 this PC would stay."
+				.into(),
+		);
 	}
 	let is_color = |color: &String| {
 		let digits = color.strip_prefix('#').unwrap_or_default();
@@ -613,6 +726,7 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 		color,
 		view: settings.view,
 		shared_games,
+		empties_itself: settings.empties_itself,
 	})
 }
 
