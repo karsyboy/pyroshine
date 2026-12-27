@@ -3,6 +3,7 @@
 use crate::sandbox::SandboxConfig;
 use crate::sandbox::device_helper::HOSTDEV;
 use crate::sandbox::hostdev::Entry;
+use crate::sandbox::view::{self, ExtraFolder, View};
 use std::ffi::OsString;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,13 @@ pub(super) const STEAMOS_SESSION_SELECT: &str = include_str!("../../../../dist/s
 /// What the sandbox mounts, from the host's state.
 #[derive(Debug, Default)]
 pub(in crate::sandbox) struct MountPlan {
+	/// The short view. `None` shows the whole disk.
+	pub short: Option<ShortView>,
+	/// Folders of the application's own and the paths it sees them at: its [`OwnFolder`]s, then its
+	/// layers (whose mount is on their own folder).
+	///
+	/// [`OwnFolder`]: crate::sandbox::view::OwnFolder
+	pub folders: Vec<(PathBuf, PathBuf)>,
 	/// The entries of `/dev` (see [`hostdev`](crate::sandbox::hostdev)), and the configured extra devices.
 	pub devices: Vec<Entry>,
 	/// The session's uinput proxy, bound at `/dev/uinput`.
@@ -45,6 +53,17 @@ pub(in crate::sandbox) struct MountPlan {
 	pub hidden: Vec<Hidden>,
 }
 
+/// The files of the computer in the short view.
+#[derive(Debug, Default)]
+pub(in crate::sandbox) struct ShortView {
+	/// The system's files (see [`view::system_entries`]).
+	pub system: Vec<Entry>,
+	/// The symbolic link at the root that the home folder's path goes through, and its target: on some
+	/// systems `/home` is a link to `/var/home`.
+	pub home_link: Option<(PathBuf, PathBuf)>,
+	pub extra: Vec<ExtraFolder>,
+}
+
 /// A path of the host that the sandbox hides.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::sandbox) enum Hidden {
@@ -53,6 +72,14 @@ pub(in crate::sandbox) enum Hidden {
 	/// Anything else, covered by `/dev/null`. bwrap's `--ro-bind` mounts it `nodev`, so opening the
 	/// file fails with `EACCES`.
 	File(PathBuf),
+}
+
+impl Hidden {
+	fn path(&self) -> &Path {
+		match self {
+			Self::Folder(path) | Self::File(path) => path,
+		}
+	}
 }
 
 /// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
@@ -75,11 +102,48 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		&"--as-pid-1",
 		&"--info-fd",
 		&INFO_FD.to_string(),
-		// The host's files, writable as before: a game can still write to a library on another disk.
-		&"--bind",
-		&"/",
-		&"/",
 	]);
+	match &plan.short {
+		// The host's files, writable as before: a game can still write to a library on another disk.
+		None => push(&[&"--bind", &"/", &"/"]),
+		Some(short) => {
+			// A folder that holds one of the mounts below, such as `/home`, goes under them.
+			for folder in short.extra.iter().filter(|folder| short.goes_first(folder, &plan.home)) {
+				push(&[&bind_option(folder), &folder.path, &folder.path]);
+			}
+			let made = |link: &Path| {
+				!short
+					.extra
+					.iter()
+					.any(|folder| link != folder.path && link.starts_with(&folder.path))
+			};
+			for entry in &short.system {
+				match entry {
+					Entry::Bind(path) => push(&[&"--ro-bind", path, path]),
+					Entry::Symlink(path, target) => push(&[&"--symlink", target, path]),
+				}
+			}
+			for (link, target) in [("/var/run", "/run"), ("/var/lock", "/run/lock")] {
+				if made(Path::new(link)) {
+					push(&[&"--symlink", &target, &link]);
+				}
+			}
+			push(&[
+				&"--perms",
+				&"1777",
+				&"--tmpfs",
+				&"/var/tmp",
+				&"--bind",
+				&"/sys",
+				&"/sys",
+			]);
+			if let Some((link, target)) = &short.home_link {
+				let target = target.strip_prefix("/").unwrap_or(target);
+				// Relative: bwrap follows the link before the sandbox's root is the root.
+				push(&[&"--dir", &Path::new("/").join(target), &"--symlink", &target, link]);
+			}
+		},
+	}
 
 	// A profile has its own home folder, `/tmp` and `/dev/shm`, like another user. Without one, the
 	// application shares them with the host as before (a host wineserver needs both).
@@ -116,6 +180,19 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			Some(target) => push(&[&"--symlink", target, entry]),
 			None => push(&[&"--bind", entry, entry]),
 		}
+	}
+	// After `/run`, which can hold other disks.
+	if let Some(short) = &plan.short {
+		for folder in short
+			.extra
+			.iter()
+			.filter(|folder| !short.goes_first(folder, &plan.home))
+		{
+			push(&[&bind_option(folder), &folder.path, &folder.path]);
+		}
+	}
+	for (own, at) in &plan.folders {
+		push(&[&"--bind", own, at]);
 	}
 	if let Some(runtime) = &plan.private_runtime {
 		push(&[&"--dir", &"/run/user"]);
@@ -172,6 +249,10 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		&"/dev",
 		&HOSTDEV,
 	]);
+	// Only now: the mounts above made their folders in it.
+	if plan.short.is_some() {
+		push(&[&"--remount-ro", &"/"]);
+	}
 
 	if let Some(directory) = &plan.working_directory {
 		push(&[&"--chdir", directory]);
@@ -181,15 +262,164 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	args
 }
 
+fn bind_option(folder: &ExtraFolder) -> &'static str {
+	if folder.writable { "--bind" } else { "--ro-bind" }
+}
+
+impl ShortView {
+	fn new(extra: &[ExtraFolder], home: &Path) -> Self {
+		let top: PathBuf = home.components().take(2).collect();
+		Self {
+			system: view::system_entries(),
+			home_link: top
+				.is_symlink()
+				.then(|| std::fs::read_link(&top).ok())
+				.flatten()
+				.map(|target| (top, target)),
+			extra: view::existing(extra),
+		}
+	}
+
+	/// Whether an extra folder holds a mount point of the sandbox, which it would cover.
+	fn goes_first(&self, folder: &ExtraFolder, home: &Path) -> bool {
+		let holds = |path: &Path| path.starts_with(&folder.path);
+		holds(home)
+			|| ["/dev", "/proc", "/run", "/sys", "/tmp", "/var/tmp"]
+				.iter()
+				.any(|path| holds(Path::new(path)))
+			|| self
+				.system
+				.iter()
+				.any(|entry| matches!(entry, Entry::Bind(path) if *path != folder.path && holds(path)))
+	}
+
+	/// Whether the application sees the host's `path`, outside its home and its own folders.
+	fn shows(&self, path: &Path, run_entries: &[(PathBuf, Option<PathBuf>)]) -> bool {
+		let system = self.system.iter().filter_map(|entry| match entry {
+			Entry::Bind(path) => Some(path.as_path()),
+			Entry::Symlink(..) => None,
+		});
+		system
+			.chain(self.extra.iter().map(|folder| folder.path.as_path()))
+			.chain(run_entries.iter().map(|(entry, _)| entry.as_path()))
+			.chain([Path::new("/sys"), Path::new("/dev")])
+			.any(|shown| path.starts_with(shown))
+	}
+}
+
+/// What the sandbox shows of the computer's files, from the launch's view, folders and layers.
+#[derive(Debug)]
+pub(super) struct Sight {
+	pub short: Option<ShortView>,
+	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
+	pub folders: Vec<(PathBuf, PathBuf)>,
+	pub working_directory: Option<String>,
+	pub hidden: Vec<Hidden>,
+}
+
+impl Sight {
+	pub fn new(spec: &LaunchSpec, home: &Path) -> Self {
+		let mut run_entries = run_entries();
+		let short = match &spec.view {
+			View::Whole => None,
+			View::Short { extra } => {
+				view::keep_run_entries(&mut run_entries);
+				Some(ShortView::new(extra, home))
+			},
+		};
+		let mut hidden = hidden_paths(&spec.sandbox.hide, home, spec.profile_home.is_some());
+		if let Some(short) = &short {
+			hidden.retain(|hidden| short.shows(hidden.path(), &run_entries));
+		}
+		for path in hidden_in_layers(spec, home) {
+			if !hidden.contains(&path) {
+				hidden.push(path);
+			}
+		}
+		let working_directory = start_directory(spec, home).filter(|directory| {
+			let directory = Path::new(directory);
+			let shown = short.as_ref().is_none_or(|short| {
+				directory.starts_with(home)
+					|| in_own_folders(spec, directory).is_some()
+					|| directory
+						.canonicalize()
+						.is_ok_and(|directory| short.shows(&directory, &run_entries))
+			});
+			if !shown {
+				tracing::info!(
+					directory = %directory.display(),
+					"The application does not see this folder; it starts in its home folder"
+				);
+			}
+			shown
+		});
+		let folders = spec
+			.folders
+			.iter()
+			.map(|folder| (folder.own.clone(), folder.at.clone()))
+			.chain(spec.layers.iter().map(|layer| (layer.own.clone(), layer.at.clone())))
+			.collect();
+		Self {
+			short,
+			run_entries,
+			folders,
+			working_directory,
+			hidden,
+		}
+	}
+}
+
+/// Whether `directory` exists in the layer or the application's own folder that it is in. `None` when
+/// it is in none of them.
+fn in_own_folders(spec: &LaunchSpec, directory: &Path) -> Option<bool> {
+	let layer = spec.layers.iter().rev().find_map(|layer| {
+		let inside = directory.strip_prefix(&layer.at).ok()?;
+		Some(layer.own.join(inside).is_dir() || layer.shared.join(inside).is_dir())
+	});
+	layer.or_else(|| {
+		spec.folders.iter().rev().find_map(|folder| {
+			let inside = directory.strip_prefix(&folder.at).ok()?;
+			Some(folder.own.join(inside).is_dir())
+		})
+	})
+}
+
+/// The paths of the `hide` setting that a layer would show again, at the path of the layer.
+fn hidden_in_layers(spec: &LaunchSpec, home: &Path) -> Vec<Hidden> {
+	if spec.layers.is_empty() {
+		return Vec::new();
+	}
+	let hidden = hidden_paths(&spec.sandbox.hide, home, false);
+	spec.layers
+		.iter()
+		.filter_map(|layer| Some((layer, layer.shared.canonicalize().ok()?)))
+		.flat_map(|(layer, shared)| {
+			hidden
+				.iter()
+				.filter_map(move |hidden| {
+					let at = layer.at.join(hidden.path().strip_prefix(&shared).ok()?);
+					Some(match hidden {
+						Hidden::Folder(_) => Hidden::Folder(at),
+						Hidden::File(_) => Hidden::File(at),
+					})
+				})
+				.collect::<Vec<_>>()
+		})
+		.collect()
+}
+
 /// Where the application starts: its working directory, unless that is a folder of the user's home
 /// that the profile does not have. bwrap would refuse to start there; the home folder it is then.
 pub(super) fn start_directory(spec: &LaunchSpec, home: &Path) -> Option<String> {
 	let directory = spec.working_directory.clone()?;
-	let missing = spec.profile_home.as_ref().is_some_and(|profile| {
-		Path::new(&directory)
-			.strip_prefix(home)
-			.is_ok_and(|inside| !profile.join(inside).is_dir())
-	});
+	let missing = match in_own_folders(spec, Path::new(&directory)) {
+		Some(exists) => !exists,
+		None => spec.profile_home.as_ref().is_some_and(|profile| {
+			Path::new(&directory)
+				.strip_prefix(home)
+				.is_ok_and(|inside| !profile.join(inside).is_dir())
+		}),
+	};
 	if missing {
 		tracing::info!(
 			directory,
@@ -343,4 +573,149 @@ pub(super) fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
 		.collect();
 	entries.sort();
 	entries
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Everything that a launch can put in the plan.
+	fn full_plan(profile: bool) -> MountPlan {
+		let runtime = crate::runtime::logind_runtime_dir();
+		MountPlan {
+			devices: vec![
+				Entry::Bind("/dev/dri".into()),
+				Entry::Symlink("/dev/log".into(), "/run/systemd/journal/dev-log".into()),
+			],
+			uinput: Some("/dev/moonshine-uinput-test".into()),
+			run_entries: vec![
+				("/run/dbus".into(), None),
+				("/run/lock".into(), Some("/var/lock".into())),
+				("/run/user".into(), None),
+			],
+			home: "/home/alex".into(),
+			profile_home: profile.then(|| "/data/profiles/sam".into()),
+			working_directory: Some("/home/alex/Games".into()),
+			steam_helpers: true,
+			private_runtime: Some(PrivateRuntime {
+				binds: vec![runtime.join("wayland-1")],
+				dir: runtime,
+			}),
+			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
+			x11_locks: vec!["/tmp/.X1-lock".into()],
+			hidden: vec![Hidden::Folder("/srv/a".into()), Hidden::File("/srv/b".into())],
+			..Default::default()
+		}
+	}
+
+	/// The arguments of an application outside a console, written out: any change to what it sees
+	/// has to change this test.
+	#[test]
+	fn the_whole_view_has_exactly_these_arguments() {
+		for profile in [false, true] {
+			let runtime = crate::runtime::logind_runtime_dir();
+			let runtime = runtime.to_str().unwrap();
+			let (home, shm, lock) = if profile {
+				(" --bind /data/profiles/sam /home/alex --tmpfs /tmp", "", "")
+			} else {
+				(
+					"",
+					" --bind /dev/shm /dev/shm",
+					" --ro-bind /tmp/.X1-lock /tmp/.X1-lock",
+				)
+			};
+			let expected = format!(
+				"--die-with-parent --unshare-user --unshare-pid --as-pid-1 --info-fd 3 --bind / /{home} \
+				 --dev /dev --dir /dev/input{shm} --dev-bind /dev/dri /dev/dri \
+				 --symlink /run/systemd/journal/dev-log /dev/log \
+				 --dev-bind /dev/moonshine-uinput-test /dev/uinput --proc /proc --tmpfs /run \
+				 --bind /run/dbus /run/dbus --symlink /var/lock /run/lock --dir /run/user \
+				 --perms 0700 --tmpfs {runtime} --bind {runtime}/wayland-1 {runtime}/wayland-1 \
+				 --perms 0755 --ro-bind-data 8 /run/moonshine/bin/steamos-session-select \
+				 --perms 1777 --tmpfs /tmp/.X11-unix --bind /tmp/.X11-unix/X1 /tmp/.X11-unix/X1{lock} \
+				 --tmpfs /srv/a --ro-bind /dev/null /srv/b \
+				 --ro-bind-data 6 /run/host/container-manager --ro-bind-fd 5 /run/.moonshine-init \
+				 --dev-bind /dev /run/.moonshine-hostdev --chdir /home/alex/Games"
+			);
+			let arguments = bwrap_args(&full_plan(profile));
+			let arguments: Vec<&str> = arguments.iter().map(|a| a.to_str().unwrap()).collect();
+			assert_eq!(arguments, expected.split(' ').collect::<Vec<_>>(), "profile: {profile}");
+		}
+	}
+
+	fn words(plan: &MountPlan) -> String {
+		let arguments = bwrap_args(plan);
+		arguments
+			.iter()
+			.map(|a| a.to_str().unwrap())
+			.collect::<Vec<_>>()
+			.join(" ")
+	}
+
+	fn extra(path: &str) -> ExtraFolder {
+		ExtraFolder::parse(path).unwrap()
+	}
+
+	#[test]
+	fn the_short_view_replaces_only_the_whole_disk() {
+		let whole = words(&full_plan(true));
+		let mut plan = full_plan(true);
+		plan.short = Some(ShortView {
+			system: vec![
+				Entry::Bind("/etc".into()),
+				Entry::Bind("/usr".into()),
+				Entry::Symlink("/bin".into(), "usr/bin".into()),
+			],
+			home_link: None,
+			extra: Vec::new(),
+		});
+		let expected = whole
+			.replacen(
+				"--bind / /",
+				"--ro-bind /etc /etc --ro-bind /usr /usr --symlink usr/bin /bin --symlink /run /var/run \
+				 --symlink /run/lock /var/lock --perms 1777 --tmpfs /var/tmp --bind /sys /sys",
+				1,
+			)
+			.replacen("--chdir", "--remount-ro / --chdir", 1);
+		assert_eq!(words(&plan), expected);
+	}
+
+	#[test]
+	fn extra_folders_and_layers_are_not_covered_by_the_other_mounts() {
+		let mut plan = full_plan(true);
+		plan.short = Some(ShortView {
+			system: vec![Entry::Bind("/usr".into())],
+			// `/home` is a link on some systems.
+			home_link: Some(("/home".into(), "var/home".into())),
+			extra: vec![
+				extra("/home"),
+				extra("/run/media/disk:rw"),
+				extra("/home/alex/Music"),
+				extra("/usr/local:rw"),
+			],
+		});
+		plan.folders = vec![
+			("/data/own".into(), "/run/media/disk/steamapps".into()),
+			("/data/layer".into(), "/run/media/disk/steamapps/common".into()),
+		];
+		let arguments = words(&plan);
+		let order = [
+			"--ro-bind /home /home",
+			"--ro-bind /usr /usr",
+			"--dir /var/home --symlink var/home /home",
+			"--bind /data/profiles/sam /home/alex",
+			"--tmpfs /run",
+			"--bind /run/media/disk /run/media/disk",
+			"--ro-bind /home/alex/Music /home/alex/Music",
+			"--bind /usr/local /usr/local",
+			"--bind /data/own /run/media/disk/steamapps",
+			"--bind /data/layer /run/media/disk/steamapps/common",
+			"--tmpfs /srv/a",
+		];
+		let places: Vec<usize> = order
+			.iter()
+			.map(|part| arguments.find(part).unwrap_or_else(|| panic!("{part} in {arguments}")))
+			.collect();
+		assert!(places.is_sorted(), "{places:?} in {arguments}");
+	}
 }

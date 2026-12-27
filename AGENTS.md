@@ -63,7 +63,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/application/`, `session/inhibit.rs` | Application launch in its sandbox, its configuration, environment and exit reports; sleep inhibition |
-| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, pausing (`freezer.rs`), host pre/post commands, profiles |
+| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, pausing (`freezer.rs`), host pre/post commands, profiles, how much of the disk an application sees (`view.rs`), layered folders (`layers.rs`) |
 | `session/capture/` | Capture backend seam, start/readiness contract, frame contract (`frame.rs`) and capture admission (`admission.rs`) |
 | `session/compositor/` | Game Mode capture backend: headless Smithay compositor, the capture steps (`state/`: scene, pacing, direct and composited export), protocol handlers (`handlers/`), focus, cursor, clipboard, Steam classification, input injection, XWayland, color management |
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard (`guard.rs`, `guard/`), KDE/GNOME adapters (`native/`), lifecycle RPC, recovery and reconnect grace |
