@@ -15,7 +15,7 @@ use smithay::reexports::wayland_server::Display;
 use super::capture;
 use super::config::{BenchPointer, CompositorConfig, VrrCapture};
 use super::graphics::Graphics;
-use super::handle::{CompositorContext, CompositorOutputs, CompositorReconfigure, CompositorRequests};
+use super::handle::{CompositorContext, CompositorOutputs, CompositorReconfigure, CompositorRequests, StartError};
 use super::input::{drain_pending_text, process_input};
 use super::state::MoonshineCompositor;
 use crate::session::capture::input::CaptureInputEvent;
@@ -33,7 +33,7 @@ pub(super) fn run_compositor(
 	requests: CompositorRequests,
 	scaling_fit: Arc<AtomicBool>,
 	stop: ShutdownManager<SessionShutdownReason>,
-) -> Result<(), String> {
+) -> Result<(), StartError> {
 	let capture_demand = outputs.frame_tx.take_demand_source();
 	let graphics = Graphics::open(&config.gpu, config.hdr)?;
 	outputs.frame_tx.set_context(graphics.capture_context.clone());
@@ -77,7 +77,10 @@ pub(super) fn run_compositor(
 		context.refresh_rate,
 		context.output_scale
 	);
-	state.start_xwayland();
+	if let Err(error) = state.start_xwayland() {
+		tear_down(event_loop, state, display, session_sources);
+		return Err(error);
+	}
 
 	tracing::debug!(
 		shutdown_triggered = stop.is_shutdown_triggered(),

@@ -41,5 +41,5 @@ mod handle;
 mod keyboard;
 
 pub use self::config::{BenchPointer, CaptureMode, CompositorConfig, VirtualConnectorStrategy, VrrCapture};
-pub(crate) use self::handle::{Compositor, CompositorContext, CompositorReady, LaunchedCompositor};
+pub(crate) use self::handle::{Compositor, CompositorContext, CompositorReady, LaunchedCompositor, StartError};
 pub use self::keyboard::KeyboardConfig;

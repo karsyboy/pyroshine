@@ -7,9 +7,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::xwayland::{X11Wm, XWayland};
 
 use super::MoonshineCompositor;
-use crate::session::compositor::CompositorReady;
 use crate::session::compositor::x11_focus::X11Focus;
 use crate::session::compositor::xwayland_process::OwnedChild;
+use crate::session::compositor::{CompositorReady, StartError};
 use crate::session::x11_display::HeldName;
 
 /// The X displays that a session may take.
@@ -63,52 +63,54 @@ fn new_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 	std::fs::File::options().write(true).create_new(true).open(path)
 }
 
-/// Whether Smithay can look at the lock file of `display`. An application that shares the host's `/tmp`
-/// may have left something else there, and opening a pipe would never return.
-fn lock_file_can_be_read(display: u32) -> bool {
-	std::fs::symlink_metadata(format!("/tmp/.X{display}-lock")).map_or(true, |found| found.is_file())
+/// Whether Smithay can look at the lock file of `display` in `folder`. An application that shares the
+/// host's `/tmp` may have left something else there, and opening a pipe would never return.
+fn lock_file_can_be_read(folder: &std::path::Path, display: u32) -> bool {
+	std::fs::symlink_metadata(folder.join(format!(".X{display}-lock"))).map_or(true, |found| found.is_file())
+}
+
+/// `start` with the first free display. It fails with `AddrInUse` for one that is not.
+fn on_free_display<T>(
+	locks: &std::path::Path,
+	mut start: impl FnMut(u32) -> std::io::Result<T>,
+) -> Result<T, StartError> {
+	for display in DISPLAYS.filter(|display| lock_file_can_be_read(locks, *display)) {
+		match start(display) {
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {},
+			result => return result.map_err(|e| StartError::Other(format!("XWayland did not start: {e}"))),
+		}
+	}
+	Err(StartError::NoDisplay)
 }
 
 /// Start XWayland on the first free display, whose abstract socket name the session holds: see
 /// [`crate::session::x11_display`]. The server listens at the socket file only.
-fn spawn_xwayland(display_handle: &DisplayHandle) -> std::io::Result<(HeldName, XWayland, Client)> {
+fn spawn_xwayland(display_handle: &DisplayHandle) -> Result<(HeldName, XWayland, Client), StartError> {
 	// XWayland's output, for debugging.
 	let log = |name: &str| {
 		dirs::runtime_dir()
 			.and_then(|runtime| new_file(&runtime.join(name)).ok())
 			.map_or_else(std::process::Stdio::null, std::process::Stdio::from)
 	};
-	for display in DISPLAYS {
-		if !lock_file_can_be_read(display) {
-			continue;
-		}
-		let result = HeldName::take(display).and_then(|name| {
-			let (xwayland, client) = XWayland::spawn(
-				display_handle,
-				display,
-				std::env::var("MOONSHINE_WAYLAND_DEBUG")
-					.ok()
-					.map(|_| ("WAYLAND_DEBUG", "1")),
-				// Emulate RandR so games can change resolution: without it Xwayland
-				// accepts the request but the mode never changes, leaving games
-				// stuck. Games launched through wlroots/gamescope get this flag.
-				std::iter::once("-force-xrandr-emulation"),
-				false,
-				log("moonshine-xwayland-stdout.log"),
-				log("moonshine-xwayland.log"),
-				|_| (),
-			)?;
-			Ok((name, xwayland, client))
-		});
-		match result {
-			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {},
-			result => return result,
-		}
-	}
-	Err(std::io::Error::new(
-		std::io::ErrorKind::AddrInUse,
-		"every X display is in use",
-	))
+	on_free_display(std::path::Path::new("/tmp"), |display| {
+		let name = HeldName::take(display)?;
+		let (xwayland, client) = XWayland::spawn(
+			display_handle,
+			display,
+			std::env::var("MOONSHINE_WAYLAND_DEBUG")
+				.ok()
+				.map(|_| ("WAYLAND_DEBUG", "1")),
+			// Emulate RandR so games can change resolution: without it Xwayland
+			// accepts the request but the mode never changes, leaving games
+			// stuck. Games launched through wlroots/gamescope get this flag.
+			std::iter::once("-force-xrandr-emulation"),
+			false,
+			log("moonshine-xwayland-stdout.log"),
+			log("moonshine-xwayland.log"),
+			|_| (),
+		)?;
+		Ok((name, xwayland, client))
+	})
 }
 
 impl MoonshineCompositor {
@@ -117,7 +119,7 @@ impl MoonshineCompositor {
 	/// Spawns the XWayland process and registers it as a calloop
 	/// event source. When XWayland signals readiness, the X11 window
 	/// manager is started and DISPLAY is set for child processes.
-	pub fn start_xwayland(&mut self) {
+	pub fn start_xwayland(&mut self) -> Result<(), StartError> {
 		use smithay::wayland::compositor::CompositorHandler;
 		use smithay::xwayland::XWaylandEvent;
 
@@ -131,16 +133,8 @@ impl MoonshineCompositor {
 		// Smithay forks Xwayland from this thread; the before/after snapshot
 		// identifies exactly that child so teardown can own its lifetime.
 		let children_before = crate::session::compositor::xwayland_process::thread_children();
-		let (xwayland, client) = match spawn_xwayland(&self.display_handle) {
-			Ok((name, xwayland, client)) => {
-				self.x11.name = Some(name);
-				(xwayland, client)
-			},
-			Err(e) => {
-				tracing::error!("Failed to spawn XWayland: {e}");
-				return;
-			},
-		};
+		let (name, xwayland, client) = spawn_xwayland(&self.display_handle)?;
+		self.x11.name = Some(name);
 		self.x11.process = match children_before.and_then(|before| OwnedChild::adopt_new_child(&before, "Xwayland")) {
 			Ok(process) => Some(process),
 			Err(error) => {
@@ -206,6 +200,7 @@ impl MoonshineCompositor {
 			Ok(token) => self.x11.source = Some(token),
 			Err(e) => tracing::error!("Failed to insert XWayland source into event loop: {e}"),
 		}
+		Ok(())
 	}
 
 	/// Watch the root window for Steam focus-control changes.
@@ -377,7 +372,7 @@ impl MoonshineCompositor {
 
 #[cfg(test)]
 mod tests {
-	use super::new_file;
+	use super::{DISPLAYS, StartError, new_file, on_free_display};
 	use std::io::Write;
 	use std::os::unix::fs::symlink;
 
@@ -401,5 +396,34 @@ mod tests {
 		);
 		new_file(&log).unwrap();
 		assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+	}
+
+	/// Smithay would wait forever for a pipe, so such a display is not even tried.
+	#[test]
+	fn displays_that_are_all_taken_end_the_launch() {
+		let folder = tempfile::tempdir().unwrap();
+		let lock = |display: u32| folder.path().join(format!(".X{display}-lock"));
+		let mut tried = Vec::new();
+		let used = |display| {
+			tried.push(display);
+			Err::<(), _>(std::io::ErrorKind::AddrInUse.into())
+		};
+		std::fs::write(lock(1), "  12345678\n").unwrap();
+		symlink("/dev/null", lock(2)).unwrap();
+		assert_eq!(on_free_display(folder.path(), used), Err(StartError::NoDisplay));
+		assert_eq!(tried, DISPLAYS.filter(|display| *display != 2).collect::<Vec<_>>());
+
+		for display in DISPLAYS.filter(|display| *display > 2 || *display == 0) {
+			symlink("/dev/null", lock(display)).unwrap();
+		}
+		assert_eq!(on_free_display(folder.path(), Ok), Ok(1));
+		std::fs::remove_file(lock(1)).unwrap();
+		symlink("/dev/null", lock(1)).unwrap();
+		assert_eq!(on_free_display(folder.path(), Ok), Err(StartError::NoDisplay));
+
+		let other = on_free_display(tempfile::tempdir().unwrap().path(), |_| {
+			Err::<(), _>(std::io::ErrorKind::NotFound.into())
+		});
+		assert!(matches!(other, Err(StartError::Other(_))), "{other:?}");
 	}
 }

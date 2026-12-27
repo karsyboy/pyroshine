@@ -49,7 +49,7 @@ use smithay::backend::allocator::Fourcc;
 
 use crate::session::SessionContext;
 use crate::session::capture::input::CaptureInputEvent;
-use crate::session::compositor::{Compositor, CompositorConfig, LaunchedCompositor};
+use crate::session::compositor::{Compositor, CompositorConfig, LaunchedCompositor, StartError};
 use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::lifecycle::WorkerGuard;
@@ -238,18 +238,29 @@ impl CaptureSource {
 	/// why it could not start, for the operator and the client.
 	pub(crate) fn launch(self) -> Result<LiveCapture, SessionFailure> {
 		match self {
-			Self::Isolated(compositor) => compositor.launch().map(LiveCapture::Isolated).map_err(|error| {
-				SessionFailure::new(
-					"compositor_start_failed",
-					format!("The streaming compositor could not start: {error}."),
-				)
-				.with_hint(
-					"Check the GPU selection (gpu in the configuration) and the startup checks on the \
-					 Diagnostics page or with pyroshine healthcheck.",
-				)
-			}),
+			Self::Isolated(compositor) => compositor
+				.launch()
+				.map(LiveCapture::Isolated)
+				.map_err(|error| compositor_failure(&error)),
 			Self::Desktop(capture) => capture.launch().map(LiveCapture::Desktop),
 		}
+	}
+}
+
+fn compositor_failure(error: &StartError) -> SessionFailure {
+	let failure = SessionFailure::new(
+		"compositor_start_failed",
+		format!("The streaming compositor could not start: {error}."),
+	);
+	match error {
+		StartError::NoDisplay => failure.with_hint(
+			"Every number from 0 to 32 is in use, usually by a lock file. Delete those of /tmp/.X0-lock to \
+			 /tmp/.X32-lock that no running X server uses, or restart the PC.",
+		),
+		StartError::Other(_) => failure.with_hint(
+			"Check the GPU selection (gpu in the configuration) and the startup checks on the \
+			 Diagnostics page or with pyroshine healthcheck.",
+		),
 	}
 }
 
