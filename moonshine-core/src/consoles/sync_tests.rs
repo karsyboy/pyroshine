@@ -96,6 +96,19 @@ impl Pc {
 		write(&path, &manifest(id, folder, build, 4));
 	}
 
+	/// What Steam does when it updates a game: only the files that changed are written.
+	fn update(&self, id: u32, folder: &str, build: u64, files: &[(&str, &str)]) {
+		for (name, content) in files {
+			let path = self.shared(folder).join(name);
+			write(&path, content);
+			let written = UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + build);
+			let file = std::fs::File::options().write(true).open(path).unwrap();
+			file.set_modified(written).unwrap();
+		}
+		let path = self.library.join(format!("steamapps/appmanifest_{id}.acf"));
+		write(&path, &manifest(id, folder, build, 4));
+	}
+
 	fn uninstall(&self, id: u32, folder: &str) {
 		std::fs::remove_dir_all(self.shared(folder)).unwrap();
 		std::fs::remove_file(self.library.join(format!("steamapps/appmanifest_{id}.acf"))).unwrap();
@@ -161,6 +174,7 @@ impl Pc {
 	/// Run a script in the console's games, as its Steam and games see them.
 	fn play(&self, script: &str) -> String {
 		let synced = self.sync(&SharedGames::All);
+		self.console.begin().unwrap();
 		self.play_in(&synced.layers[0], script)
 	}
 
@@ -607,4 +621,108 @@ fn a_runtimes_copies_stay_until_it_changes() {
 	pc.install(100, "Proton 1.0", 2, &[("toolmanifest.vdf", ""), ("proton", "v2")]);
 	assert_eq!(pc.play("cat 'Proton 1.0/proton'"), "v2");
 	assert!(!pc.own("common/Proton 1.0").exists());
+}
+
+/// An update replaces a file that the player changed only if it changed that file, as Steam does.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn an_update_keeps_the_players_files_that_it_did_not_change() {
+	require_layers();
+	let pc = Pc::new();
+	const PLAY: &str = "cd 'Meadow Racer' && echo gold > progress.sav && echo fast > data/settings && rm intro";
+	const VIEW: &str = "cd 'Meadow Racer' && cat progress.sav data/settings late.sav";
+	let first = [
+		("game", "v1"),
+		("progress.sav", "new game"),
+		("data/settings", "default"),
+		("late.sav", "empty"),
+		("intro", "film"),
+	];
+	pc.install(RACER, "Meadow Racer", 1, &first);
+	pc.play(PLAY);
+	// The sync after the session sees them. What is written later is unknown to it.
+	pc.sync(&SharedGames::All);
+	pc.play_in(
+		&pc.sync(&SharedGames::All).layers[0],
+		"echo late > 'Meadow Racer/late.sav'",
+	);
+	pc.update(
+		RACER,
+		"Meadow Racer",
+		2,
+		&[("game", "v2"), ("data/settings", "new default\n")],
+	);
+	assert_eq!(pc.play(VIEW), "gold\nnew default\nempty");
+	assert_eq!(pc.play("cat 'Meadow Racer/game' 'Meadow Racer/intro'"), "v2film");
+	assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("progress.sav", "gold\n")]));
+
+	// It stays through more updates, also when the host's own play wrote the shared file.
+	pc.update(RACER, "Meadow Racer", 3, &[("game", "v3")]);
+	assert_eq!(pc.play(VIEW), "gold\nnew default\nempty");
+	write(&pc.shared("Meadow Racer").join("progress.sav"), "the host's progress");
+	pc.sync(&SharedGames::All);
+	pc.update(RACER, "Meadow Racer", 4, &[("game", "v4")]);
+	assert_eq!(pc.play(VIEW), "gold\nnew default\nempty");
+	// Until an update changes it.
+	pc.update(RACER, "Meadow Racer", 5, &[("progress.sav", "new game 2\n")]);
+	assert_eq!(pc.play(VIEW), "new game 2\nnew default\nempty");
+	assert!(!pc.own("common/Meadow Racer").exists());
+	pc.sync(&SharedGames::All);
+	assert!(!pc.sync(&SharedGames::All).changed);
+}
+
+/// The console's Steam is ahead, and its copies are Steam's, not the player's.
+#[test]
+#[ignore = "needs a kernel that lets a user layer folders: MOONSHINE_TEST_SANDBOX=1"]
+fn a_console_that_updated_first_gets_every_file_of_the_newer_build() {
+	require_layers();
+	const VIEW: &str = "cd 'Meadow Racer' && cat game engine level progress.sav";
+	let first = [
+		("game", "v1 "),
+		("engine", "e1 "),
+		("level", "l1 "),
+		("progress.sav", "new"),
+	];
+	// The PC gets the same build as the console, or one after it. That one has the first engine
+	// again, so that its file on the PC never changes.
+	for (build, files, expected) in [
+		(
+			2,
+			vec![("game", "v2 "), ("engine", "e2 "), ("level", "l2 ")],
+			"v2 e2 l2 gold",
+		),
+		(3, vec![("game", "v3 "), ("level", "l3 ")], "v3 e1 l3 gold"),
+	] {
+		let pc = Pc::new();
+		pc.install(RACER, "Meadow Racer", 1, &first);
+		pc.play("printf gold > 'Meadow Racer/progress.sav'");
+		pc.sync(&SharedGames::All);
+		pc.play(
+			"cd 'Meadow Racer' && printf 'v2 ' > game && printf 'e2 ' > new && mv new engine && printf 'l2 ' > level",
+		);
+		pc.set_build(RACER, "Meadow Racer", 2);
+		assert_eq!(pc.play(VIEW), "v2 e2 l2 gold");
+		pc.sync(&SharedGames::All);
+		pc.update(RACER, "Meadow Racer", build, &files);
+		assert_eq!(pc.play(VIEW), expected);
+		assert_eq!(pc.build(RACER), Some(build));
+		pc.drop_copies();
+		assert_eq!(pc.own_files("Meadow Racer"), pairs(&[("progress.sav", "gold")]));
+		assert_eq!(pc.play(VIEW), expected);
+	}
+}
+
+#[test]
+fn files_changed_during_an_update_are_not_taken_for_the_shared_ones() {
+	let pc = Pc::new();
+	pc.sync(&SharedGames::All);
+	write(&pc.own("common/Meadow Racer/data/level"), "mine");
+	// Steam works on the update: the file is new already, the build is not.
+	let path = pc.library.join("steamapps/appmanifest_10.acf");
+	write(&pc.shared("Meadow Racer").join("data/level"), "level 2");
+	std::fs::write(&path, manifest(RACER, "Meadow Racer", 1, 4 | 1024 | 256)).unwrap();
+	pc.sync(&SharedGames::All);
+	pc.update(RACER, "Meadow Racer", 2, &[]);
+	pc.sync(&SharedGames::All);
+	assert!(!pc.own("common/Meadow Racer").exists());
 }

@@ -15,6 +15,7 @@
 //! None of this may run while the layer is mounted. It never follows a link, and never writes to
 //! the shared folder.
 
+use std::collections::BTreeMap;
 use std::fs::Metadata;
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -25,6 +26,13 @@ use rustix::io::Errno;
 
 const OPAQUE: &str = "user.overlay.opaque";
 const COPIED: &str = "user.overlay.origin";
+
+/// What tells whether a shared file is still the one that it was: its size, and when it was last
+/// written, in seconds and nanoseconds.
+pub(super) type Stamp = (u64, i64, i64);
+/// Files that a console has its own version of, by their path in the game's folder, with the
+/// shared file that each one replaces.
+pub(super) type Changes = BTreeMap<String, Stamp>;
 
 /// How much of two files is compared at a time.
 const CHUNK: usize = 1 << 20;
@@ -96,26 +104,87 @@ pub(super) fn keep_apart(own: &Path) -> io::Result<()> {
 	}
 }
 
+fn stamp_of(file: &Metadata) -> Stamp {
+	(file.len(), file.mtime(), file.mtime_nsec())
+}
+
+/// The [`Stamp`] of the file at `path`, if there is one.
+pub(super) fn stamp(path: &Path) -> Option<Stamp> {
+	let file = std::fs::symlink_metadata(path).ok()?;
+	file.is_file().then(|| stamp_of(&file))
+}
+
+/// The files that both `own` and `shared` have. Which of them are the same is not looked at.
+pub(super) fn changes(own: &Path, shared: &Path) -> io::Result<Changes> {
+	let mut changes = Changes::new();
+	if at(own)?.is_some_and(|own| own.is_dir()) && at(shared)?.is_some_and(|shared| shared.is_dir()) {
+		changes_in(own, shared, "", &mut changes)?;
+	}
+	Ok(changes)
+}
+
+fn changes_in(own: &Path, shared: &Path, inside: &str, changes: &mut Changes) -> io::Result<()> {
+	for entry in std::fs::read_dir(own).map_err(named(own))? {
+		let name = entry.map_err(named(own))?.file_name();
+		let (path, other) = (own.join(&name), shared.join(&name));
+		let (Some(mine), Some(theirs)) = (at(&path)?, at(&other)?) else {
+			continue;
+		};
+		// The record is text.
+		let Some(name) = name.to_str().map(|name| joined(inside, name)) else {
+			continue;
+		};
+		if mine.is_dir() && theirs.is_dir() {
+			changes_in(&path, &other, &name, changes)?;
+		} else if mine.is_file() && theirs.is_file() {
+			changes.insert(name, stamp_of(&theirs));
+		}
+	}
+	Ok(())
+}
+
+fn joined(folder: &str, name: &str) -> String {
+	if folder.is_empty() {
+		name.to_string()
+	} else {
+		format!("{folder}/{name}")
+	}
+}
+
 /// Take back what the console changed in the folder `own` over `shared`: its copies and
 /// deletions of shared files go, so that the shared ones show again. What only the console has
 /// stays, such as files that a game wrote; so do folders with such files.
 ///
-/// With `former_copies` also files go that began as copies of shared ones, wherever they are
-/// now. That is for tools, which keep nothing of a person's: a game may have renamed a file of
-/// its own to keep it.
+/// So does the console's version of a file in `keep` while the shared file is the one recorded
+/// there: whatever happened to the others, this one did not change.
 ///
 /// Neither folder has to exist.
-pub(super) fn take_back(own: &Path, shared: &Path, former_copies: bool) -> io::Result<()> {
-	take_back_in(own, Some(shared), former_copies)
+pub(super) fn take_back(own: &Path, shared: &Path, keep: &Changes) -> io::Result<()> {
+	take_back_in(own, Some(shared), Some(("", keep)))
 }
 
-fn take_back_in(own: &Path, shared: Option<&Path>, former_copies: bool) -> io::Result<()> {
+/// [`take_back`] for a tool, which keeps nothing of a person's: files that began as copies of
+/// shared ones go too, wherever they are now. A game may have renamed a file to keep it.
+pub(super) fn take_back_tool(own: &Path, shared: &Path) -> io::Result<()> {
+	take_back_in(own, Some(shared), None)
+}
+
+/// `game` is the path in the game's folder and what to keep, or `None` in a tool.
+fn take_back_in(own: &Path, shared: Option<&Path>, game: Option<(&str, &Changes)>) -> io::Result<()> {
 	let Some(mine) = at(own)? else {
 		return Ok(());
 	};
 	let theirs = shared.map(at).transpose()?.flatten();
 	if !mine.is_dir() {
-		if is_whiteout(&mine) || theirs.is_some() || former_copies && has_attribute(own, COPIED)? {
+		let unchanged = || {
+			let (path, keep) = game?;
+			let theirs = theirs.as_ref().filter(|theirs| theirs.is_file() && mine.is_file())?;
+			(*keep.get(path)? == stamp_of(theirs)).then_some(())
+		};
+		if is_whiteout(&mine)
+			|| theirs.is_some() && unchanged().is_none()
+			|| game.is_none() && has_attribute(own, COPIED)?
+		{
 			std::fs::remove_file(own).map_err(named(own))?;
 		}
 		return Ok(());
@@ -126,7 +195,10 @@ fn take_back_in(own: &Path, shared: Option<&Path>, former_copies: bool) -> io::R
 	for entry in std::fs::read_dir(own).map_err(named(own))? {
 		let name = entry.map_err(named(own))?.file_name();
 		let shared = shared.map(|shared| shared.join(&name));
-		take_back_in(&own.join(&name), shared.as_deref(), former_copies)?;
+		// A name that is not text is not in the record.
+		let inside = game.map(|(path, keep)| (joined(path, &name.to_string_lossy()), keep));
+		let game = inside.as_ref().map(|(path, keep)| (path.as_str(), *keep));
+		take_back_in(&own.join(&name), shared.as_deref(), game)?;
 	}
 	clear_opaque(own).map_err(named(own))?;
 	match std::fs::remove_dir(own) {

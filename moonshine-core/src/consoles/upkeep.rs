@@ -168,7 +168,11 @@ impl ConsoleUpkeep {
 			let (upkeep, id) = (self.clone(), id.to_string());
 			move || {
 				let _turn = upkeep.0.consoles.turns.wait();
-				upkeep.sync(&id, &settings.shared_games)
+				let synced = upkeep.sync(&id, &settings.shared_games)?;
+				if let Some(folders) = upkeep.folders(&id).filter(|_| !synced.layers.is_empty()) {
+					folders.begin()?;
+				}
+				Ok::<_, SyncError>(synced)
 			}
 		})
 		.await

@@ -57,6 +57,8 @@ pub(super) struct App {
 	pub tool: bool,
 	/// Its files are complete and Steam is not replacing them at this moment.
 	pub ready: bool,
+	/// Steam has begun to update it.
+	pub updating: bool,
 }
 
 /// The apps in a library by their ID. `None` for a manifest that cannot be read, for example
@@ -179,6 +181,7 @@ pub(super) fn apps(library: &Path) -> Option<Apps> {
 			return None;
 		}
 		let title = app.name.clone().unwrap_or_else(|| id.to_string());
+		let flags = app.state_flags.map_or(0, |flags| flags.0);
 		let mut depots = String::new();
 		for (depot, installed) in &app.installed_depots {
 			let _ = write!(depots, "{depot}:{};", installed.manifest);
@@ -198,11 +201,15 @@ pub(super) fn apps(library: &Path) -> Option<Apps> {
 				depots: digest(&depots),
 			},
 			size: app.size_on_disk,
-			ready: is_ready(app.state_flags.map_or(0, |flags| flags.0)),
+			ready: is_ready(flags),
+			updating: flags & (UPDATE_RUNNING | UPDATE_STARTED) != 0,
 		})
 	};
 	Some(found.app_ids().iter().map(|&id| (id, read(id))).collect())
 }
+
+const UPDATE_RUNNING: u64 = 1 << 8;
+const UPDATE_STARTED: u64 = 1 << 10;
 
 /// From a manifest's `StateFlags` (Steam's `EAppState`). An installed game stays complete while
 /// Steam downloads an update for it, until it puts the new files in place.

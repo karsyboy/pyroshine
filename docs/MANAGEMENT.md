@@ -458,6 +458,8 @@ Good to know:
 - Each person needs the games in their own Steam account, or through Steam Families.
 - Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
   neither are the installed games: what a console changes is kept in the console.
+- Some old games keep saves or settings in their own folder. An update on the PC leaves a console's version of
+  such a file alone, unless the update itself changes that file.
 - Update games with the PC's Steam. A console has the new version with its next start. If its Steam downloads an
   update first, the console keeps its own copy of the changed files until the PC has the update too.
 - Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs** says so, and
