@@ -20,6 +20,9 @@ pub(super) const STEAM_HELPERS: &str = "/run/moonshine/bin";
 /// menu. Pyroshine's version shuts Steam down, which ends the session.
 pub(super) const STEAMOS_SESSION_SELECT: &str = include_str!("../../../../dist/steamos-session-select");
 
+/// The control groups (cgroup v2).
+pub(super) const CONTROL_GROUPS: &str = "/sys/fs/cgroup";
+
 /// What the sandbox mounts, from the host's state.
 #[derive(Debug, Default)]
 pub(in crate::sandbox) struct MountPlan {
@@ -34,6 +37,9 @@ pub(in crate::sandbox) struct MountPlan {
 	pub devices: Vec<Entry>,
 	/// The session's uinput proxy, bound at `/dev/uinput`.
 	pub uinput: Option<PathBuf>,
+	/// Shows the control groups read-only, but for the sandbox's own (if it has one). `None` leaves
+	/// them writable where the user may write, which are those of every session and of Pyroshine.
+	pub control_groups: Option<Option<PathBuf>>,
 	/// The entries of the host's `/run` (without `udev`), and the target of each symbolic link.
 	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
 	pub home: PathBuf,
@@ -155,6 +161,13 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 				push(&[&"--dir", &Path::new("/").join(target), &"--symlink", &target, link]);
 			}
 		},
+	}
+
+	if let Some(own) = &plan.control_groups {
+		push(&[&"--ro-bind", &CONTROL_GROUPS, &CONTROL_GROUPS]);
+		if let Some(own) = own {
+			push(&[&"--bind", own, own]);
+		}
 	}
 
 	// A profile has its own home folder, `/tmp` and `/dev/shm`, like another user. Without one, the
@@ -759,6 +772,18 @@ mod tests {
 			.replacen(" --dir /run/user", " --perms 1777 --dir /run/lock --dir /run/user", 1)
 			.replacen("--chdir", "--remount-ro / --chdir", 1);
 		assert_eq!(words(&plan), expected);
+	}
+
+	/// The kernel lets the user freeze and kill the processes of all control groups below Pyroshine's.
+	#[test]
+	fn a_console_can_change_its_own_control_group_only() {
+		let mut plan = full_plan(true);
+		plan.control_groups = Some(Some("/sys/fs/cgroup/pyroshine/sandbox".into()));
+		let own = "--bind / / --ro-bind /sys/fs/cgroup /sys/fs/cgroup \
+		           --bind /sys/fs/cgroup/pyroshine/sandbox /sys/fs/cgroup/pyroshine/sandbox --bind /data/profiles/sam";
+		assert!(words(&plan).contains(own));
+		plan.control_groups = Some(None);
+		assert!(words(&plan).contains("--bind / / --ro-bind /sys/fs/cgroup /sys/fs/cgroup --bind /data/profiles/sam"));
 	}
 
 	#[test]

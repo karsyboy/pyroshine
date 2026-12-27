@@ -301,6 +301,7 @@ network. What keeps it from their sockets, in every view:
 | Wayland, sound | The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session, with a name of its own, and removed after it (`session/runtime_folder.rs`) |
 | Management | It is in the runtime folder too, and is not shown |
 | uinput proxy, keyboard and mouse relay | A sandbox gets no node that creates devices but its session's proxy (`sandbox/hostdev.rs`) |
+| Control groups | Where Pyroshine's is delegated, the user may freeze and kill the processes in all of them. A sandbox with a `profile_home` shows them read-only, but for its own |
 | Video, sound, control and microphone ports | They are bound without `SO_REUSEADDR` and `SO_REUSEPORT`, with which another program could bind them too and receive the datagrams |
 
 In the place of every other X socket is `/dev/null`: an X server that the application starts, such as
@@ -308,7 +309,8 @@ Gamescope's, must not take a display number that is in use.
 
 Not kept apart are the abstract
 sockets that the desktop and the applications open themselves, shared memory of the System V kind (the
-X server needs it), and ports on the loopback address.
+session's X server runs outside of the sandbox and uses it with its clients), and ports on the
+loopback address.
 
 ## Session lifecycle and negotiation
 

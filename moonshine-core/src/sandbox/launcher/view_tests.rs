@@ -5,6 +5,7 @@ use super::mounts::{Hidden, Sight, start_directory};
 use super::tests::hook_spec;
 use super::*;
 use crate::sandbox::TestGamepad;
+use crate::sandbox::user_manager::SandboxCgroup;
 use crate::sandbox::view::ExtraFolder;
 use crate::session::x11_display::HeldName;
 use std::os::linux::net::SocketAddrExt;
@@ -696,6 +697,44 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 			);
 		}
 	}
+}
+
+/// The kernel would allow it: every session's processes and control groups are the same user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap and a delegated cgroup: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_cannot_freeze_or_kill_another_session() {
+	require_sandbox();
+	let other = SandboxCgroup::create("other-session").expect("a delegated cgroup");
+	let mut process = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+	std::fs::write(other.path().join("cgroup.procs"), process.id().to_string()).unwrap();
+	for short in [false, true] {
+		let console = Console::new();
+		let script = format!(
+			"own=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)
+			mkdir $own/below && rmdir $own/below && echo own
+			for group in {0} {0}/..; do
+				for file in cgroup.freeze cgroup.kill cgroup.procs; do
+					[ -w $group/$file ] && echo $group/$file
+				done
+				mkdir $group/new && echo $group/new
+			done
+			unshare --user --map-root-user --mount --cgroup sh -c '
+				mount -o remount,bind,rw /sys/fs/cgroup || umount /sys/fs/cgroup
+				echo 1 > {0}/cgroup.kill && echo killed'
+			echo 1 > {0}/cgroup.freeze && echo frozen
+			echo done",
+			other.path().display()
+		);
+		assert_eq!(
+			console.run(short, false, &script).await,
+			"own\ndone\n",
+			"short: {short}"
+		);
+		assert!(process.try_wait().unwrap().is_none(), "short: {short}");
+	}
+	process.kill().unwrap();
+	process.wait().unwrap();
+	assert!(other.remove());
 }
 
 #[tokio::test(flavor = "multi_thread")]

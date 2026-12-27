@@ -106,6 +106,12 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
+name = "sandbox::launcher::view_tests::a_console_cannot_freeze_or_kill_another_session"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::a_layer_never_changes_the_shared_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

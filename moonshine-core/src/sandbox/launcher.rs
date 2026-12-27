@@ -46,7 +46,8 @@ mod process_io;
 mod registry;
 
 use self::mounts::{
-	INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_locks, x11_sockets,
+	CONTROL_GROUPS, INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_locks,
+	x11_sockets,
 };
 pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
@@ -613,6 +614,13 @@ async fn start_sandbox(
 			.uinput_proxy
 			.as_ref()
 			.map(|proxy| proxy.node().to_path_buf()),
+		control_groups: (spec.profile_home.is_some() && Path::new(CONTROL_GROUPS).is_dir()).then(|| {
+			process
+				.resources
+				.cgroup
+				.as_ref()
+				.map(|cgroup| cgroup.path().to_path_buf())
+		}),
 		run_entries: sight.run_entries,
 		home: home.to_path_buf(),
 		profile_home: spec.profile_home.clone(),
