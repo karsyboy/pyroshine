@@ -14,8 +14,14 @@ use crate::session::stream::audio::ListeningChoice;
 const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
 /// The most consoles that one client switches between.
 const MAX_CONSOLE_CHOICES: usize = 32;
-/// The name of `console` before Pyroshine had consoles.
-const FORMER_CONSOLE: &str = "steam_profile";
+/// The name of `console` in the state file: the one from before Pyroshine had consoles, so that an
+/// older version still runs Steam there.
+const STORED_CONSOLE: &str = "steam_profile";
+const CONSOLE: &str = "console";
+const CHOICES: &str = "console_choices";
+/// Written even if false when there is a copy of the consoles' settings. A version that knows
+/// [`STORED_CONSOLE`] keeps it, so without it a missing console was not cleared but dropped.
+const ONLY: &str = "console_only";
 
 /// Check what the settings say by themselves. Whether their consoles exist is up to
 /// [`crate::consoles`]: a backup may name ones that this PC gets later.
@@ -61,9 +67,8 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 		return ClientSettings::default();
 	};
 	let mut current = stored.clone();
-	if current.contains_key(FORMER_CONSOLE) {
-		// Writing the settings drops the former name, so an older version wrote this one later.
-		current.remove("console");
+	if current.contains_key(STORED_CONSOLE) {
+		current.remove(CONSOLE);
 	}
 	current
 		.try_into()
@@ -72,7 +77,7 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 		.unwrap_or_else(|error| {
 			tracing::warn!(error, "Ignoring the unreadable stream settings of a client");
 			ClientSettings {
-				console_only: stored.get("console_only").and_then(toml::Value::as_bool) == Some(true),
+				console_only: stored.get(ONLY).and_then(toml::Value::as_bool) == Some(true),
 				..Default::default()
 			}
 		})
@@ -81,17 +86,58 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 /// Put what `settings` say into `stored`: the ones at their default are left out. Names this
 /// version does not know stay for the version that does.
 pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Result<(), toml::ser::Error> {
-	for name in ClientSettings::NAMES.into_iter().chain([FORMER_CONSOLE]) {
+	for name in ClientSettings::NAMES.into_iter().chain([STORED_CONSOLE]) {
 		stored.remove(name);
 	}
 	let defaults = toml::Table::try_from(ClientSettings::default())?;
-	let settings = toml::Table::try_from(settings)?;
+	let mut settings = toml::Table::try_from(settings)?;
+	if let Some(console) = settings.remove(CONSOLE) {
+		settings.insert(STORED_CONSOLE.into(), console);
+	}
 	stored.extend(
 		settings
 			.into_iter()
 			.filter(|(name, value)| defaults.get(name) != Some(value)),
 	);
 	Ok(())
+}
+
+/// The settings about consoles in `stored`, a table of the state file.
+pub(crate) fn about_consoles(stored: &toml::Table) -> toml::Table {
+	let names = [STORED_CONSOLE, CONSOLE, CHOICES, ONLY];
+	let settings = names.into_iter().filter_map(|name| stored.get_key_value(name));
+	settings.map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+/// Whether `stored` says anything about consoles that versions before them do not know.
+pub(crate) fn is_new_to_older_versions(stored: &toml::Table) -> bool {
+	stored.contains_key(CHOICES) || stored.get(ONLY).and_then(toml::Value::as_bool) == Some(true)
+}
+
+/// Write [`ONLY`] in full or, unless `in_full`, only if it is true.
+pub(crate) fn mark(stored: &mut toml::Table, in_full: bool) {
+	let limited = stored.get(ONLY).is_some_and(|only| only.as_bool() != Some(false));
+	if limited {
+		return;
+	}
+	stored.remove(ONLY);
+	if in_full && !about_consoles(stored).is_empty() {
+		stored.insert(ONLY.into(), false.into());
+	}
+}
+
+/// Put back into `stored` what an older version dropped of `saved`, [`about_consoles`] from before.
+/// Its own change of the console counts. Returns whether anything was missing.
+pub(crate) fn recover(stored: &mut toml::Table, saved: toml::Table) -> bool {
+	if stored.contains_key(ONLY) {
+		return false;
+	}
+	let changed = stored.contains_key(STORED_CONSOLE) || stored.contains_key(CONSOLE);
+	let is_console = |name: &str| name == STORED_CONSOLE || name == CONSOLE;
+	let missing = saved.into_iter().filter(|(name, _)| !(changed && is_console(name)));
+	let before = stored.len();
+	stored.extend(missing);
+	stored.len() > before
 }
 
 /// Whether the client uses the console `id` or may switch to it.
@@ -135,7 +181,7 @@ mod tests {
 		let mut stored = toml::Table::new();
 		write(&mut stored, &all()).unwrap();
 		let mut names: Vec<_> = stored.keys().map(String::as_str).collect();
-		let mut expected = ClientSettings::NAMES.to_vec();
+		let mut expected = ClientSettings::NAMES.map(|name| if name == CONSOLE { STORED_CONSOLE } else { name });
 		names.sort_unstable();
 		expected.sort_unstable();
 		assert_eq!(names, expected);
@@ -181,14 +227,14 @@ mod tests {
 	}
 
 	#[test]
-	fn the_former_name_of_the_console_is_read_and_replaced() {
-		let mut stored = toml::from_str("steam_profile = 'alex'\nfuture = 1").unwrap();
-		let settings = read(Some(&stored));
-		assert_eq!(settings.console.as_deref(), Some("alex"));
-		write(&mut stored, &settings).unwrap();
-		assert_eq!(stored, toml::from_str("console = 'alex'\nfuture = 1").unwrap());
-
-		// An older version changed it after this one.
+	fn the_console_is_stored_by_the_name_that_older_versions_read() {
+		for name in ["steam_profile", "console"] {
+			let mut stored = toml::from_str(&format!("{name} = 'alex'\nfuture = 1")).unwrap();
+			let settings = read(Some(&stored));
+			assert_eq!(settings.console.as_deref(), Some("alex"));
+			write(&mut stored, &settings).unwrap();
+			assert_eq!(stored, toml::from_str("steam_profile = 'alex'\nfuture = 1").unwrap());
+		}
 		let both = toml::from_str("console = 'alex'\nsteam_profile = 'sam'").unwrap();
 		assert_eq!(read(Some(&both)).console.as_deref(), Some("sam"));
 	}

@@ -631,12 +631,6 @@ fn explain(obstacle: Obstacle, folder: &Path, own: bool) -> String {
 	}
 }
 
-/// The records in the state file at `state`, for who runs without the server's state.
-fn records_in(state: &Path) -> Option<toml::Table> {
-	let state: toml::Table = std::fs::read_to_string(state).ok()?.parse().ok()?;
-	state.get("consoles")?.as_table().cloned()
-}
-
 /// A console as the files on the disk have it.
 pub(crate) struct ConsoleOnDisk {
 	pub settings: ConsoleSettings,
@@ -647,11 +641,11 @@ pub(crate) struct ConsoleOnDisk {
 /// The console `id` of the state file at `state`, with the settings of a profile if there is
 /// no record of it.
 pub(crate) fn on_disk(state: &Path, config: &ConsolesConfig, id: &str) -> ConsoleOnDisk {
-	let records = records_in(state).unwrap_or_default();
+	let records = crate::state::consoles_in(state);
 	let data = crate::durable::directory(state);
 	let files = config.layers_dir().ok().flatten();
 	ConsoleOnDisk {
-		settings: read(id, records.get(id).and_then(toml::Value::as_table)).settings,
+		settings: read(id, records.get(id)).settings,
 		home: data.join(HOMES).join(id),
 		layers: files.unwrap_or_else(|| data.join(FILES)).join(id).join(LAYERS),
 	}
@@ -660,10 +654,10 @@ pub(crate) fn on_disk(state: &Path, config: &ConsolesConfig, id: &str) -> Consol
 /// [`Consoles::try_layers`] for the health check, which runs without the server's state. `None`
 /// when no console in the state file at `state` has shared games.
 pub(crate) fn check_layers(state: &Path, config: &ConsolesConfig) -> Option<Result<(), String>> {
-	let records = records_in(state)?;
+	let records = crate::state::consoles_in(state);
 	records
 		.iter()
-		.any(|(id, record)| has_shared_games(&read(id, record.as_table()).settings))
+		.any(|(id, record)| has_shared_games(&read(id, Some(record)).settings))
 		.then(|| {
 			let data = crate::durable::directory(state);
 			let files = config.layers_dir()?;
