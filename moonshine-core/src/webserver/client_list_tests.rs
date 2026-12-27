@@ -531,7 +531,66 @@ async fn a_client_limited_to_consoles_joins_only_their_sessions() {
 	assert!(host.resume().await.contains("No running app to resume"));
 	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 
+	// Its own game goes on being its own when it is no longer in the list, such as after it was
+	// uninstalled, while the client may still open that console.
+	for (console, title, desktop, tv, resumes) in [
+		(Some("alex"), "Gone", false, limited(&[]), true),
+		(Some("sam"), "Gone", false, limited(&["alex", "sam"]), true),
+		(Some("sam"), "Gone", false, limited(&["alex"]), false),
+		(Some("sam"), "Gone", false, settings(None, &["sam"], true), true),
+		(None, "Gone", false, limited(&["@host"]), true),
+		(None, "Gone", false, limited(&[]), false),
+		(None, "Gone", false, settings(None, &[], true), false),
+		(None, "Desktop", true, limited(&["@host"]), false),
+	] {
+		let case = format!("{title} in {console:?} for {tv:?}");
+		let run = |owner: &str| {
+			let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+			context.client_identity = Some(owner.into());
+			context.application_id = 4711;
+			context.application = ApplicationConfig {
+				profile: console.map(str::to_owned),
+				mode: if desktop {
+					SessionMode::Desktop
+				} else {
+					SessionMode::Game
+				},
+				..application(title, &["steam", "steam://rungameid/7099"])
+			};
+			sessions.reporting_session_for_test(context)
+		};
+		host.set(tv);
+		let _foreground = run("tv").await;
+		let answer = host.resume().await;
+		assert_eq!(
+			answer.contains("find application with ID"),
+			!resumes,
+			"{case}: {answer}"
+		);
+		assert_eq!(host.get("tv", "session").await["owner"], "you", "{case}");
+		assert_eq!(
+			host.native(Some("tv"), "POST", "session/continue-here", "", "")
+				.await
+				.status,
+			200,
+			"{case}"
+		);
+		assert_eq!(
+			host.native(Some("tv"), "POST", "session/close-game", "", "")
+				.await
+				.status,
+			200
+		);
+		assert!(!host.runs().await, "{case}");
+		// Another client's is not.
+		let _foreground = run("phone").await;
+		assert!(host.resume().await.contains("find application with ID"), "{case}");
+		assert_eq!(host.get("tv", "session").await["owner"], "other_device", "{case}");
+		sessions.stop_session().await.unwrap();
+	}
+
 	// What it started itself before it was limited, it can still end.
+	host.set(limited(&[]));
 	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
 	context.client_identity = Some("tv".into());
 	let _foreground = sessions.reporting_session_for_test(context).await;
