@@ -111,6 +111,11 @@ name = "session::compositor::xwayland_process::tests::child_process_helper"
 kind = "helper"
 
 [[test]]
+name = "session::compositor::gl_context::tests::the_context_is_told_about_a_reset_and_goes_with_its_renderer"
+requires = ["render-node"]
+timeout = 60
+
+[[test]]
 name = "session::compositor::hostile_tests::a_lost_x_connection_ends_the_session_alone"
 requires = ["render-node", "xwayland"]
 timeout = 120

@@ -16,6 +16,7 @@ mod cursor;
 mod focus;
 mod focus_windows;
 mod foreground;
+mod gl_context;
 mod gpu_timing;
 mod graphics;
 mod handlers;

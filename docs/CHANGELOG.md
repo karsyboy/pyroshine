@@ -142,6 +142,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Video packets carry their priority mark.** When a client asks for it, Pyroshine marks video packets so that Wi-Fi and routers can send them before downloads. Since packets are sent in groups, nearly all of them left without the mark; sound was not affected.
 - **Streaming works over any address of the PC.** When a PC had several addresses in one network, for example a fixed one and one from the router, or a cable and Wi-Fi, Pyroshine always answered from the first. Nightjar showed no picture when it was connected to another one. Video, sound and controls now come from the address that the device connected to.
 - **A session survives a moment without network.** When the PC lost its network for a second, Pyroshine ended the session and the game with it. Now the stream goes on, or can be resumed.
+- **A reset of the graphics card no longer ends Pyroshine itself.** With an AMD card the whole service ended if the reset came while Pyroshine composed the picture. Now only the session ends, and the web interface goes on.
 
 ### Security
 

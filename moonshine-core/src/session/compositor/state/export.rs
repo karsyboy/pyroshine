@@ -25,6 +25,7 @@ use super::scene::{SceneLayers, hidden_behind_focus};
 use crate::session::compositor::admission::{CaptureCredit, CaptureSendError};
 use crate::session::compositor::capture::{DirectReject, prepare_capture_recycling};
 use crate::session::compositor::frame::{CaptureOrigin, CapturePath, ExportedFrame, FrameColorSpace};
+use crate::session::compositor::gl_context;
 
 const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Completion flags kept for reuse.
@@ -209,6 +210,10 @@ impl MoonshineCompositor {
 		};
 		self.convert_colors(&mut elements, color_space);
 		let drawn = self.draw(idx, elements, scale);
+		// A lost context can fail at any call, or at none.
+		if self.stop_if_gpu_was_reset() {
+			return;
+		}
 		self.stats.gpu_timer.end(&mut self.renderer);
 		let Ok((sync, states)) = drawn else {
 			return;
@@ -481,6 +486,15 @@ impl MoonshineCompositor {
 		drop(framebuffer);
 		self.buffers.rendered(idx);
 		drawn
+	}
+
+	fn stop_if_gpu_was_reset(&mut self) -> bool {
+		let lost = gl_context::lost(&mut self.renderer);
+		if let Some(why) = lost {
+			tracing::error!("The GPU was reset: {why}; stopping the session");
+			self.capture_failed = true;
+		}
+		lost.is_some()
 	}
 
 	/// The fence after which the encoder may read the render's buffer, or `None`

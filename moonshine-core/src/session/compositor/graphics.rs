@@ -5,8 +5,7 @@ use std::path::PathBuf;
 
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
-use smithay::backend::egl::context::ContextPriority;
-use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::egl::EGLDisplay;
 use smithay::backend::renderer::gles::{Capability, GlesRenderer};
 
 use super::color_render::ColorShaders;
@@ -89,26 +88,20 @@ fn create_renderer(node: std::fs::File) -> Result<GlesRenderer, String> {
 	let device = GbmDevice::new(node).map_err(|e| format!("Failed to create GBM device for EGL: {e}"))?;
 	// SAFETY: the display owns the GBM device it is created from.
 	let display = unsafe { EGLDisplay::new(device) }.map_err(|e| format!("Failed to create EGL display: {e}"))?;
-	let context = match EGLContext::new_with_priority(&display, ContextPriority::High) {
-		Ok(context) => context,
-		Err(err) => {
-			tracing::debug!("High-priority EGL context unavailable ({err}); falling back to default priority");
-			EGLContext::new(&display).map_err(|e| format!("Failed to create EGL context: {e}"))?
-		},
-	};
-	// Use all supported capabilities except per-texture Fencing.
-	// Moonshine renders with a single non-shared EGL context and the
-	// frame-level EGLFence (ExportFence) already ensures all GPU work is
-	// complete before the DMA-BUF is handed to Vulkan. Per-texture read
-	// fences are redundant here and DMA-BUF implicit sync protects client
-	// buffer reuse. Removing them saves ~3% compositor-thread CPU
-	// (TextureSync::update_read overhead).
+	let context = super::gl_context::create(&display)?;
+	// Per-texture read fences are redundant here: the compositor renders with one context, the frame's own fence
+	// (ExportFence) already covers all GPU work before the DMA-BUF is handed to Vulkan, and DMA-BUF implicit
+	// sync protects client buffer reuse. But for a context that Smithay did not make (`gl_context`), and so
+	// takes for a shared one, it waits for the GPU after each texture that it draws, unless it has these fences.
 	//
 	// SAFETY: the context is current on no other thread; only the compositor
 	// thread, which creates it here, ever uses it.
 	let capabilities = unsafe { GlesRenderer::supported_capabilities(&context) }
 		.map_err(|e| format!("Failed to query renderer capabilities: {e}"))?;
-	let capabilities = capabilities.into_iter().filter(|c| *c != Capability::Fencing);
+	let needs_fences = context.is_shared();
+	let capabilities = capabilities
+		.into_iter()
+		.filter(|capability| needs_fences || *capability != Capability::Fencing);
 	// SAFETY: as above; the renderer takes ownership of the context.
 	unsafe { GlesRenderer::with_capabilities(context, capabilities) }
 		.map_err(|e| format!("Failed to create GLES renderer: {e}"))
