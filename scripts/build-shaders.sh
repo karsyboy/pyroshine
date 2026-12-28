@@ -17,3 +17,4 @@ done
 for name in convert convert_image_10 convert_image_normalized_10; do
   compile -DHDR_LUMINANCE=1 "${shaders}/${name}.comp" -o "${shaders}/${name}_luminance.spv"
 done
+compile -DPACKED_CHROMA=1 "${shaders}/convert.comp" -o "${shaders}/convert_packed_chroma.spv"

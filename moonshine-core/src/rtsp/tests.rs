@@ -198,6 +198,71 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
+	async fn packed_chroma_offers_and_refusals_match_nightjar() {
+		use crate::extensions::SessionOffers;
+		use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10};
+		use crate::session::stream::video::packed_chroma::{CodedLimits, ProbedModes, REQUEST_ATTRIBUTE};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10;
+		let limit = |max| {
+			Some(CodedLimits {
+				min: (128, 128),
+				max: (max, max),
+			})
+		};
+		server.packed_chroma = ProbedModes([limit(4096), limit(4096), None, limit(8192)]);
+		let game = SessionOffers {
+			game_mode: true,
+			..Default::default()
+		};
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		assert!(describe.contains("a=x-rl-video.packed444Version:1\r\n"));
+		assert!(describe.contains("a=x-rl-video.packed444Modes:11\r\n"));
+		assert!(
+			!server
+				.description_for_codecs(peer, server.supported_codecs, None, SessionOffers::default())
+				.contains("packed444Version")
+		);
+		assert!(
+			server
+				.description_for_codecs(peer, CODEC_HEVC, None, game)
+				.contains("packed444Modes:1")
+		);
+
+		let valid = [
+			("x-nv-video[0].clientViewportWd", "1920"),
+			("x-nv-video[0].clientViewportHt", "1080"),
+			(REQUEST_ATTRIBUTE, "1"),
+		];
+		let mut wrong_version = valid;
+		wrong_version[2].1 = "2";
+		let mut too_tall = valid;
+		too_tall[1].1 = "2160"; // Coded height 4320 exceeds the HEVC limit.
+		for body in [
+			sdp(&wrong_version),
+			sdp(&too_tall),
+			sdp(&valid) + "a=x-ss-video[0].chromaSamplingType:1\r\n",
+			sdp(&valid) + "a=x-rl-video[0].chromaPacking:1\r\n",
+		] {
+			let request =
+				rtsp_types::Request::builder(Method::Announce, rtsp_types::Version::V1_0).build(body.into_bytes());
+			let response = server.handle_announce_request(&request, 6, &grant).await.response;
+			assert_eq!(response.status(), rtsp_types::StatusCode::BadRequest);
+			assert!(response.reason_phrase().to_ascii_lowercase().contains("packed"));
+		}
+		// With the bare RTSP test authorization, a valid request reaches the
+		// session manager, which has no running app to apply that request to.
+		assert_eq!(announce(&server, &grant, sdp(&valid)).await.0, 500);
+		assert_eq!(announce(&server, &grant, sdp(&valid[..2])).await.0, 500);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
 	async fn client_observation_deduplicates_retries_and_ignores_stale_grants() {
 		use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
 

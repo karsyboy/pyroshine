@@ -33,7 +33,7 @@
 //! * conversion GPU time is measured with timestamps when supported.
 //!
 //! Every converter verifies its own output on the GPU against [`reference`]
-//! when it is created (see [`InputConverter::new`]), so a driver that
+//! when it is created (see [`InputConverter::new_with_packing`]), so a driver that
 //! miscompiles the shader fails the stream setup with a precise error instead
 //! of streaming corrupted colors.
 
@@ -71,6 +71,21 @@ use super::dmabuf::DmaBufImport;
 use crate::session::auto_hdr::AutoHdrParameters;
 use crate::session::capture::frame::{FrameColorSpace, MAX_OVERLAYS, OverlayImage, fit_viewport};
 use true_hdr::TrueHdr;
+
+/// Probe both SDR sample ranges and, at 10 bits, the PQ sample ranges.
+pub(crate) fn check_packed_chroma(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+) -> Result<(), SelfCheckFailure> {
+	use ColorSpace::{Bt709, Bt2020};
+	let colors: &[_] = if format.bit_depth() == 10 {
+		&[(Bt709, false), (Bt709, true), (Bt2020, false), (Bt2020, true)]
+	} else {
+		&[(Bt709, false), (Bt709, true)]
+	};
+	self_check::check(context, mode, format, colors, true)
+}
 
 /// Verify the optional runtime's launch environment without loading vendor code.
 pub(crate) fn true_hdr_environment() -> Option<Result<(), String>> {
@@ -356,20 +371,40 @@ impl InputConverter {
 	/// and its output is compared with [`reference`]; a mismatch is returned
 	/// as an error that locates the defect, since every frame would be
 	/// corrupted the same way.
+	#[cfg(test)]
 	pub(crate) fn new(context: VideoContext, config: ConverterConfig) -> Result<Self, ConverterError> {
-		let converter = Self::create(context.clone(), config, false).map_err(ConverterError::Create)?;
-		self_check(
+		Self::new_with_packing(context, config, false)
+	}
+
+	pub(super) fn new_with_packing(
+		context: VideoContext,
+		config: ConverterConfig,
+		packed: bool,
+	) -> Result<Self, ConverterError> {
+		let converter = Self::create_inner(context.clone(), config, false, packed).map_err(ConverterError::Create)?;
+		self_check::check(
 			&context,
 			config.queue,
 			config.format,
 			&[(config.color_space, config.full_range)],
+			packed,
 		)?;
 		Ok(converter)
 	}
 
 	/// With `readback`, the output is converted into host-visible memory instead
 	/// of an encoder's input.
+	#[cfg(test)]
 	fn create(context: VideoContext, config: ConverterConfig, readback: bool) -> Result<Self, String> {
+		Self::create_inner(context, config, readback, false)
+	}
+
+	fn create_inner(
+		context: VideoContext,
+		config: ConverterConfig,
+		readback: bool,
+		packed: bool,
+	) -> Result<Self, String> {
 		let ((width, height), extent) = (config.frame, config.extent);
 		if width == 0 || height == 0 || extent.0 < width || extent.1 < height {
 			return Err(format!(
@@ -378,6 +413,16 @@ impl InputConverter {
 			));
 		}
 		let layout = Layout::aligned(config.format, extent, config.row_alignment)?;
+		let blocks = if packed {
+			if !config.format.subsampled()
+				|| crate::session::stream::video::packed_chroma::coded_extent(width, height) != Some(extent)
+			{
+				return Err("packed full chroma requires its exact NV12 or P010 coded extent".into());
+			}
+			(extent.0 / 8, extent.1 / 2)
+		} else {
+			layout.blocks
+		};
 		let limits = context.device_properties().limits;
 		if layout.size > u64::from(limits.max_storage_buffer_range) {
 			return Err(format!(
@@ -385,8 +430,8 @@ impl InputConverter {
 				config.format, extent.0, extent.1, layout.size, limits.max_storage_buffer_range
 			));
 		}
-		if !dispatchable(&limits, layout.blocks) {
-			let groups = workgroups(layout.blocks);
+		if !dispatchable(&limits, blocks) {
+			let groups = workgroups(blocks);
 			return Err(format!(
 				"{}x{} needs {}x{} workgroups; this GPU dispatches at most {}x{}",
 				extent.0,
@@ -411,7 +456,11 @@ impl InputConverter {
 			sdr_white_nits: 203.0,
 			chroma_siting: ChromaSiting::Center,
 			sampler: vk::Sampler::null(),
-			pipeline: ConvertPipeline::to_buffer(&context, layout.blocks, false)?,
+			pipeline: if packed {
+				ConvertPipeline::to_packed_chroma(&context, blocks)?
+			} else {
+				ConvertPipeline::to_buffer(&context, blocks, false)?
+			},
 			direct: None,
 			external: None,
 			output_buffer: vk::Buffer::null(),
@@ -440,7 +489,7 @@ impl InputConverter {
 		converter.create_resources(queue.timestamps)?;
 		if readback {
 			converter.ensure_output_buffer(true)?;
-		} else if layout.plane_count() == 2 {
+		} else if !packed && layout.plane_count() == 2 {
 			let blocks = (
 				extent.0.div_ceil(DIRECT_BLOCK_SIZE),
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
@@ -972,7 +1021,7 @@ impl InputConverter {
 				layout.luma_pitch,
 				layout.chroma_offset,
 				layout.chroma_pitch,
-				layout.blocks,
+				self.pipeline.blocks,
 			),
 		};
 		let mut viewport: [u32; 4] = fit_viewport(source.extent, (self.width, self.height)).into();

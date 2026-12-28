@@ -1699,6 +1699,26 @@ fn valid_context() -> VideoStreamContext {
 }
 
 #[test]
+fn packed_chroma_changes_the_encoder_epoch_without_changing_the_capture_size() {
+	let base = VideoStreamContext {
+		width: 1920,
+		height: 1080,
+		..valid_context()
+	};
+	let mut packed = VideoStreamContext {
+		packed_chroma: true,
+		..base.clone()
+	};
+	assert_eq!(packed.changed_fields(&base), ["packed full chroma"]);
+	assert!(packed.changed_fields(&packed.clone()).is_empty());
+	assert_eq!(packed.encoder_extent(), Some((1920, 2160)));
+	assert_eq!((packed.width, packed.height), (1920, 1080));
+	assert!(packed.validate().is_ok());
+	packed.format.chroma = ChromaFormat::Yuv444;
+	assert!(packed.validate().is_err());
+}
+
+#[test]
 fn high_end_contexts_validate() {
 	for (width, height, fps, bitrate) in [
 		(3840, 2160, 120, 650_000_000),

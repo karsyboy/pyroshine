@@ -475,6 +475,68 @@ fn conversion_formats(report: &HealthReport) -> Vec<(convert::ConvertFormat, u32
 	formats
 }
 
+/// Probe packed chroma separately from the ordinary 4:2:0 carrier, whose
+/// availability must survive a failure of the larger coded picture or shader.
+pub(super) fn check_packed_chroma(
+	report: &mut HealthReport,
+	context: Option<&VideoContext>,
+	queue: ConversionQueueMode,
+) {
+	use crate::session::stream::video::{nvenc, packed_chroma};
+
+	let (Some(context), Some((_, preference))) = (context, report.gpu.probe_identity) else {
+		return;
+	};
+	if !preference.candidates().contains(&EncoderBackend::Nvenc) {
+		return;
+	}
+	let start = Instant::now();
+	let mut conversion = [None, None];
+	for (i, (codec, depth, bit)) in packed_chroma::PROFILES.into_iter().enumerate() {
+		if report.supported_codecs & bit == 0 {
+			continue;
+		}
+		let result = (|| {
+			let layout = EncoderBackend::Nvenc.convert_format(ChromaFormat::Yuv420, depth)?;
+			conversion[usize::from(depth == BitDepth::Ten)]
+				.get_or_insert_with(|| convert::check_packed_chroma(context, queue, layout))
+				.as_ref()
+				.map_err(|error| error.detail.clone())?;
+			// Probe the larger carrier for both SDR ranges and (for Main10)
+			// both PQ ranges. A single wire bit covers all four requests.
+			let limits = nvenc::probe_packed(
+				context,
+				NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, depth, ColorRange::Limited),
+			)?;
+			nvenc::probe_packed(
+				context,
+				NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, depth, ColorRange::Full),
+			)?;
+			if depth == BitDepth::Ten {
+				for range in [ColorRange::Limited, ColorRange::Full] {
+					nvenc::probe_packed(
+						context,
+						NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range),
+					)?;
+				}
+			}
+			Ok::<_, String>(limits)
+		})();
+		match result {
+			Ok(limits) => report.gpu.packed_chroma.0[i] = Some(limits),
+			Err(error) => tracing::debug!(%codec, ?depth, %error, "Packed full-chroma mode unavailable"),
+		}
+	}
+	let modes = report.gpu.packed_chroma.mask(report.supported_codecs);
+	if modes != 0 {
+		report.add_passed(
+			"Packed full chroma",
+			format!("Verified NVENC modes 0x{modes:x}"),
+			start.elapsed().as_millis() as u64,
+		);
+	}
+}
+
 /// Run the stream converter's known-answer self-check for every output format
 /// a verified profile needs, on the configured conversion queue.
 ///

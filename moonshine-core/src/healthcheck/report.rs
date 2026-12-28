@@ -43,6 +43,8 @@ pub struct GpuDetails {
 	pub vulkan_video_encode: String,
 	/// Every profile in [`CODEC_PROFILES`](super::codecs::CODEC_PROFILES) order that was probed.
 	pub profiles: Vec<ProfileProbe>,
+	#[serde(default)]
+	pub(super) packed_chroma: crate::session::stream::video::packed_chroma::ProbedModes,
 }
 
 /// The probe result of one codec profile (a [`CODEC_PROFILES`](super::codecs::CODEC_PROFILES) bit).
@@ -67,6 +69,7 @@ impl GpuDetails {
 				table.insert(probe.bit, backend);
 			}
 		}
+		table.set_packed_chroma(self.packed_chroma);
 		table
 	}
 }

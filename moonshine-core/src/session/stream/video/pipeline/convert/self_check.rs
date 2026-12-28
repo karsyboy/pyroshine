@@ -68,7 +68,17 @@ pub(crate) fn self_check(
 	format: ConvertFormat,
 	colors: &[(ColorSpace, bool)],
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format, false, colors).map_err(|detail| SelfCheckFailure { format, detail })
+	check(context, mode, format, colors, false)
+}
+
+pub(in crate::session::stream::video) fn check(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+	colors: &[(ColorSpace, bool)],
+	packed: bool,
+) -> Result<(), SelfCheckFailure> {
+	self_check_inner(context, mode, format, false, colors, packed).map_err(|detail| SelfCheckFailure { format, detail })
 }
 
 /// [`self_check`] of the shader that writes the planes of a VA-API surface, into
@@ -78,7 +88,8 @@ pub(super) fn self_check_external_planes(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), String> {
-	self_check_inner(context, mode, format, true, &[(ColorSpace::Bt709, false)]).map_err(|detail| format!("{format:?} planes: {detail}"))
+	self_check_inner(context, mode, format, true, &[(ColorSpace::Bt709, false)], false)
+		.map_err(|detail| format!("{format:?} planes: {detail}"))
 }
 
 fn self_check_inner(
@@ -87,15 +98,18 @@ fn self_check_inner(
 	format: ConvertFormat,
 	external_planes: bool,
 	colors: &[(ColorSpace, bool)],
+	packed: bool,
 ) -> Result<(), String> {
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
-	let extent = if subsampled {
+	let extent = if packed {
+		crate::session::stream::video::packed_chroma::coded_extent(frame.0, frame.1).unwrap()
+	} else if subsampled {
 		(frame.0.next_multiple_of(2), frame.1.next_multiple_of(2))
 	} else {
 		frame
 	};
-	let mut converter = InputConverter::create(
+	let mut converter = InputConverter::create_inner(
 		context.clone(),
 		ConverterConfig {
 			queue: mode,
@@ -107,6 +121,7 @@ fn self_check_inner(
 			full_range: false,
 		},
 		true,
+		packed,
 	)?;
 	let pixels: Vec<u8> = (0..frame.1)
 		.flat_map(|y| (0..frame.0).flat_map(move |x| self_check_pixel(x, y)))
@@ -118,7 +133,7 @@ fn self_check_inner(
 	} else {
 		None
 	};
-	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent, colors);
+	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent, colors, packed);
 	if converter.stalled {
 		// The GPU may still use them (see `InputConverter::stalled`).
 		crate::kept::keep((source, planes));
@@ -135,6 +150,7 @@ fn check_conversion(
 	frame: (u32, u32),
 	extent: (u32, u32),
 	colors: &[(ColorSpace, bool)],
+	packed: bool,
 ) -> Result<(), String> {
 	source
 		.upload(converter, frame)
@@ -146,7 +162,7 @@ fn check_conversion(
 	};
 	// The encoder selects the chroma position by codec after creation;
 	// verify every position this format can use.
-	let sitings: &[ChromaSiting] = if format.subsampled() {
+	let sitings: &[ChromaSiting] = if format.subsampled() && !packed {
 		&[ChromaSiting::Center, ChromaSiting::Left]
 	} else {
 		&[ChromaSiting::Center]
@@ -170,23 +186,48 @@ fn check_conversion(
 		}
 		.map_err(|e| format!("conversion failed: {e}"))?;
 		let actual = converter.layout().read_planes(converter.readback())?;
-		let expected = reference::convert(
-			format,
-			reference::Color {
-				space,
-				full_range,
-				sdr_white_nits: 203.0,
-				siting,
-			},
-			frame,
-			extent,
-			&rgb,
-			&|_| true,
-		);
+		let color = reference::Color {
+			space,
+			full_range,
+			sdr_white_nits: 203.0,
+			siting,
+		};
+		let expected = if packed {
+			let logical = (extent.0, extent.1 / 2);
+			let full_chroma = if format == ConvertFormat::Nv12 {
+				ConvertFormat::Yuv444
+			} else {
+				ConvertFormat::Yuv444P10
+			};
+			pack_reference(reference::convert(full_chroma, color, frame, logical, &rgb, &|_| true))
+		} else {
+			reference::convert(format, color, frame, extent, &rgb, &|_| true)
+		};
 		reference::compare(&expected, &actual, 1, &|_| true)
 			.map_err(|detail| format!("{space:?}, full range={full_range}, {siting:?} chroma: {detail}"))?;
 	}
 	Ok(())
+}
+
+/// Map individual source samples to their v1 coded positions. This walks
+/// source pixels rather than shader blocks, including the replicated edges.
+pub(super) fn pack_reference(source: reference::Planes) -> reference::Planes {
+	let (width, height) = source.extent;
+	let mut output = reference::Planes::new((width, 2 * height), (width / 2, height));
+	let width = width as usize;
+	let half = source.luma.len();
+	output.luma[..half].copy_from_slice(&source.luma);
+	for (i, chroma) in source.chroma.into_iter().enumerate() {
+		let col = i % width;
+		if col.is_multiple_of(2) {
+			output.chroma[i / 2] = chroma;
+		} else {
+			let cb = half + i - col + col / 2;
+			output.luma[cb] = chroma[0];
+			output.luma[cb + width / 2] = chroma[1];
+		}
+	}
+	output
 }
 
 /// The self-check's source image (RGBA8, GENERAL layout) and view, freed on

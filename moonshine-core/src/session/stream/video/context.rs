@@ -38,6 +38,8 @@ impl DolbyVisionProfile {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoStreamContext {
+	/// Nightjar packs full chroma into an ordinary 4:2:0 coded picture.
+	pub packed_chroma: bool,
 	/// A record-framed client that presents by the control stream's HDR mode
 	/// (see [`super::pyrowave_protocol::record_client_follows_hdr_mode`]): SDR frames
 	/// of an HDR10 PyroWave stream are encoded as SDR with HDR mode off.
@@ -115,6 +117,14 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
+	pub(super) fn encoder_extent(&self) -> Option<(u32, u32)> {
+		if self.packed_chroma {
+			super::packed_chroma::coded_extent(self.width, self.height)
+		} else {
+			Some((self.width, self.height))
+		}
+	}
+
 	pub(crate) fn hdr10_plus_base(format: NegotiatedVideoFormat) -> bool {
 		(format.codec == VideoCodec::Hevc || (format.codec == VideoCodec::Av1 && format.chroma == ChromaFormat::Yuv420))
 			&& format.bit_depth == BitDepth::Ten
@@ -211,6 +221,16 @@ impl VideoStreamContext {
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		crate::session::negotiation::validate_display_mode(self.width, self.height, self.fps)?;
 		self.format.validate().map_err(str::to_string)?;
+		if self.packed_chroma
+			&& (super::packed_chroma::mode_index(self.format.codec, self.format.bit_depth).is_none()
+				|| self.format.chroma != ChromaFormat::Yuv420
+				|| self.format.transfer == TransferFunction::Hlg
+				|| self.hdr10_plus
+				|| self.dolby_vision.is_some()
+				|| self.encoder_extent().is_none())
+		{
+			return Err("Unsupported packed full-chroma video format or dimensions".into());
+		}
 		if self.hdr10_plus && !Self::hdr10_plus_base(self.format) {
 			return Err("HDR10+ requires 10-bit HEVC PQ or AV1 Main10 PQ".into());
 		}
@@ -259,6 +279,7 @@ impl VideoStreamContext {
 		// AV1 signals the exact frame size and 4:4:4 crops per pixel.
 		if matches!(self.format.codec, VideoCodec::H264 | VideoCodec::Hevc)
 			&& self.format.chroma == ChromaFormat::Yuv420
+			&& !self.packed_chroma
 			&& (!self.width.is_multiple_of(2) || !self.height.is_multiple_of(2))
 		{
 			return Err(format!(
@@ -293,6 +314,7 @@ impl VideoStreamContext {
 	pub(crate) fn changed_fields(&self, requested: &Self) -> Vec<&'static str> {
 		// Every field, so that a new one does not compile until it is compared.
 		let Self {
+			packed_chroma,
 			output_luminance,
 			auto_hdr_permission,
 			pyrowave_sdr_as_sdr,
@@ -326,6 +348,7 @@ impl VideoStreamContext {
 			};
 		}
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
+		changed!(packed_chroma, "packed full chroma");
 		changed!(width, "width");
 		changed!(hdr10_plus, "HDR10+");
 		changed!(dolby_vision, "Dolby Vision profile");

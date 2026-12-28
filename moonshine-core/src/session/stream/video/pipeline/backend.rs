@@ -13,13 +13,16 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, RateControl, Source, StreamColor};
 
 use super::convert::{ConversionQueueMode, ConvertFormat, InputConverter, Target};
 use super::encode_caps::RateMode;
-use crate::session::stream::video::{BitDepth, ChromaFormat, NegotiatedVideoFormat, VideoCodec};
+use crate::session::stream::video::{
+	BitDepth, ChromaFormat, NegotiatedVideoFormat, VideoCodec, packed_chroma::ProbedModes,
+};
 
 /// Which encoder implementations may encode conventional profiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -95,6 +98,7 @@ impl EncoderBackend {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncoderTable {
 	profiles: Vec<(u32, EncoderBackend)>,
+	packed_chroma: Option<Arc<ProbedModes>>,
 	identity: Option<([u8; 16], EncoderPreference)>,
 }
 
@@ -109,6 +113,14 @@ impl EncoderTable {
 			.iter()
 			.find(|(b, _)| *b == bit)
 			.map(|(_, backend)| *backend)
+	}
+
+	pub(crate) fn set_packed_chroma(&mut self, modes: ProbedModes) {
+		self.packed_chroma = modes.0.iter().any(Option::is_some).then(|| Arc::new(modes));
+	}
+
+	pub(crate) fn packed_chroma(&self) -> ProbedModes {
+		self.packed_chroma.as_deref().copied().unwrap_or_default()
 	}
 
 	pub fn is_empty(&self) -> bool {

@@ -127,6 +127,17 @@ impl ConvertPipeline {
 		Self::new(context, &shader, blocks).map_err(|error| format!("converter {error}"))
 	}
 
+	pub(super) fn to_packed_chroma(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: include_bytes!("../shaders/convert_packed_chroma.spv"),
+			luminance: false,
+			subsampled: None,
+			output: vk::DescriptorType::STORAGE_BUFFER,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, blocks).map_err(|error| format!("packed full-chroma converter {error}"))
+	}
+
 	/// Writes two planes through `STORAGE` views of their images.
 	pub(super) fn to_image(
 		context: &VideoContext,

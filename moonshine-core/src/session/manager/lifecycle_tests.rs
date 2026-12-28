@@ -1391,6 +1391,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 
 fn video() -> VideoStreamContext {
 	VideoStreamContext {
+		packed_chroma: false,
 		hdr10_plus: false,
 		dolby_vision: None,
 		acknowledged_references: false,
@@ -2593,6 +2594,7 @@ impl Matrix {
 		};
 		let (width, height) = self.resolution();
 		VideoStreamContext {
+			packed_chroma: false,
 			pyrowave_sdr_as_sdr: false,
 			width,
 			height,

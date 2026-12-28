@@ -17,7 +17,6 @@ use crate::session::stream::cipher::{self, SessionCiphers};
 use crate::session::stream::encryption::{EncryptionMode, on_local_network};
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
-use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::pyrowave_protocol::{
 	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, RECEIVE_BUFFER_ATTRIBUTE,
 	check_record_client, record_client_follows_hdr_mode,
@@ -28,6 +27,7 @@ use crate::session::stream::video::{
 	BitDepth, ColorRange, DolbyVisionProfile, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec,
 	video_bitrate_within,
 };
+use crate::session::stream::video::{VideoStreamContext, packed_chroma};
 use rtsp_types::StatusCode;
 use sdp_types::Session;
 use sha2::{Digest, Sha256};
@@ -44,7 +44,8 @@ use super::sdp::{get_optional_sdp_attribute, get_sdp_attribute, parse_sdp, uniqu
 #[derive(Debug)]
 struct Refusal {
 	status: StatusCode,
-	/// Response body for clients that log it.
+	send_reason_phrase: bool,
+	/// Details for the client's response body or RTSP status line.
 	body: Option<String>,
 	problem: Option<Problem>,
 }
@@ -53,6 +54,7 @@ impl Refusal {
 	fn status(status: StatusCode) -> Self {
 		Self {
 			status,
+			send_reason_phrase: false,
 			body: None,
 			problem: None,
 		}
@@ -82,6 +84,16 @@ impl Refusal {
 				format!("The client's PyroWave stream request was rejected: {reason}."),
 				"Use a client that sends record-framed PyroWave, such as Nightjar, and update it and Pyroshine.",
 			)
+	}
+
+	fn packed_chroma(reason: &'static str) -> Self {
+		tracing::debug!(reason, "Packed full-chroma ANNOUNCE refused");
+		// Nightjar retries without packing only on a 400 with this reason
+		// phrase. The prose body alone does not trigger its fallback.
+		Self {
+			send_reason_phrase: true,
+			..Self::malformed().with_body(reason)
+		}
 	}
 
 	fn audio(reason: &str, hint: &str) -> Self {
@@ -264,13 +276,22 @@ impl RtspServer {
 			.await;
 		match result {
 			Ok((_, selection)) => announce_response(cseq, request.version(), selection),
-			Err(Refusal { status, body, problem }) => {
+			Err(Refusal {
+				status,
+				send_reason_phrase,
+				body,
+				problem,
+			}) => {
 				if let Some(problem) = problem {
 					self.session_manager.report_problem(problem);
 				}
-				match body {
-					Some(body) => text_response(cseq, request.version(), status, &body),
-					None => rtsp_response(cseq, request.version(), status),
+				match (send_reason_phrase, body) {
+					(true, Some(reason)) => rtsp_types::Response::builder(request.version(), status)
+						.header(rtsp_types::headers::CSEQ, cseq.to_string())
+						.reason_phrase(reason)
+						.build(Vec::new()),
+					(false, Some(body)) => text_response(cseq, request.version(), status, &body),
+					(_, None) => rtsp_response(cseq, request.version(), status),
 				}
 				.into()
 			},
@@ -286,9 +307,11 @@ impl RtspServer {
 		body: &[u8],
 		grant: &StreamAuthorization,
 	) -> Result<(NegotiatedVideoFormat, Option<Selection>), Refusal> {
-		let dynamic = if (observed.dynamic_hdr_caps != Field::Absent
-			|| observed.dynamic_hdr_preference != Field::Absent
-			|| observed.direct_surface != Field::Absent)
+		let packed_chroma = requested_packing(sdp)?;
+		let dynamic = if !packed_chroma
+			&& (observed.dynamic_hdr_caps != Field::Absent
+				|| observed.dynamic_hdr_preference != Field::Absent
+				|| observed.direct_surface != Field::Absent)
 			&& self.session_manager.allows_dynamic_hdr(grant).await
 		{
 			dynamic_hdr_offer(observed)?.map(|offer| (offer, Sha256::digest(body).into()))
@@ -302,7 +325,9 @@ impl RtspServer {
 		}
 		let output = OutputRequest::parse(sdp)?;
 		let encryption = self.negotiate_encryption(sdp, grant)?;
-		let mut video = self.negotiate_video(sdp, &output, &encryption, grant).await?;
+		let mut video = self
+			.negotiate_video(sdp, &output, &encryption, grant, packed_chroma)
+			.await?;
 		let audio = self.negotiate_audio(sdp, &encryption, grant.options()).await?;
 		self.fit_conventional_bitrate(&mut video, &audio);
 
@@ -350,7 +375,8 @@ impl RtspServer {
 		let sdp = parse_sdp(body.as_bytes()).unwrap();
 		let output = OutputRequest::parse(&sdp).ok().unwrap();
 		let encryption = self.negotiate_encryption(&sdp, grant).ok().unwrap();
-		self.negotiate_video(&sdp, &output, &encryption, grant)
+		let packed_chroma = requested_packing(&sdp).ok().unwrap();
+		self.negotiate_video(&sdp, &output, &encryption, grant, packed_chroma)
 			.await
 			.ok()
 			.unwrap()
@@ -412,6 +438,7 @@ impl RtspServer {
 		output: &OutputRequest,
 		encryption: &Encryption,
 		grant: &StreamAuthorization,
+		packed_chroma: bool,
 	) -> Result<VideoStreamContext, Refusal> {
 		let packet_size = packet_size::admit(output.packet_size, encryption.video, grant.client_ip());
 		let packet_size = self.video_config.clamp_packet_size(packet_size, encryption.video);
@@ -478,14 +505,33 @@ impl RtspServer {
 			.codec_mask_for(grant, self.supported_codecs)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		if axes.0 == VideoDynamicRange::Hlg && !hdr_request.game_mode {
-			return Err(hlg_unavailable());
-		}
-		let format = Self::supported_format(supported_codecs, codec, axes, requested_color(sdp)?)?;
+		let color = requested_color(sdp)?;
+		let format = if packed_chroma {
+			let result = Self::supported_format(supported_codecs, codec, axes, color);
+			let Ok(format) = result else {
+				return Err(Refusal::packed_chroma("Packed full-chroma carrier is unavailable"));
+			};
+			if !hdr_request.game_mode
+				|| axes.0 == VideoDynamicRange::Hlg
+				|| axes.1 != VideoChromaSampling::Yuv420
+				|| !self.packed_chroma.permits(codec, axes.2, output.width, output.height)
+			{
+				return Err(Refusal::packed_chroma(
+					"Packed full chroma is unavailable for this mode or size",
+				));
+			}
+			format
+		} else {
+			if axes.0 == VideoDynamicRange::Hlg && !hdr_request.game_mode {
+				return Err(hlg_unavailable());
+			}
+			Self::supported_format(supported_codecs, codec, axes, color)?
+		};
 
 		tracing::info!(
 			codec = %format.codec,
 			chroma = %format.chroma,
+			packed_chroma,
 			bit_depth = format.bit_depth.bits(),
 			primaries = ?format.primaries,
 			transfer = ?format.transfer,
@@ -504,6 +550,7 @@ impl RtspServer {
 		);
 		let route = (self.route_to)(grant.client_ip());
 		let mut video = VideoStreamContext {
+			packed_chroma,
 			hdr10_plus: false,
 			dolby_vision: None,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
@@ -929,6 +976,14 @@ pub(super) fn negotiated_audio_layout(
 			);
 			Ok(requested.unwrap_or((AudioChannels::Stereo, 0x3)))
 		},
+	}
+}
+
+fn requested_packing(sdp: &Session) -> Result<bool, Refusal> {
+	match unique_sdp_attribute(sdp, packed_chroma::REQUEST_ATTRIBUTE) {
+		Ok(None) => Ok(false),
+		Ok(Some(packed_chroma::VERSION)) => Ok(true),
+		_ => Err(Refusal::packed_chroma("Unsupported packed full-chroma version")),
 	}
 }
 

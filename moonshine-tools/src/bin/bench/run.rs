@@ -289,6 +289,7 @@ fn video_context(
 ) -> VideoStreamContext {
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	let mut context = VideoStreamContext {
+		packed_chroma: false,
 		hdr10_plus: args.hdr10_plus,
 		dolby_vision: args
 			.dolby_vision81

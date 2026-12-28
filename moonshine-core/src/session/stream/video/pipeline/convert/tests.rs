@@ -817,6 +817,13 @@ fn nvenc_bt601_stream_decodes_to_its_source_on_gpu() {
 	gpu::bt601_streams(EncoderBackend::Nvenc);
 }
 
+#[test]
+#[ignore = "needs an NVIDIA GPU with NVENC and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn packed_chroma_encode_decode_on_gpu() {
+	gpu::require();
+	gpu::packed_chroma_encode_decode();
+}
+
 /// Drop three distinct moving pictures, including the first recovery AU.
 /// A later recovery must use a decoder-retained safe parent or an IDR.
 #[test]
@@ -3990,6 +3997,113 @@ mod gpu {
 		let (w, h, frames) = decode(&stream, case).unwrap();
 		assert!(w >= frame.0 && h >= frame.1, "decoded {w}x{h}");
 		assert_eq!(frames.len(), 3 * PART);
+	}
+
+	pub(super) fn packed_chroma_encode_decode() {
+		use crate::session::stream::video::pipeline::backend::NativeFormat;
+		use crate::session::stream::video::{
+			BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, nvenc, packed_chroma,
+		};
+
+		let context = context();
+		let frame = (1920, 1080);
+		let coded = packed_chroma::coded_extent(frame.0, frame.1).unwrap();
+		let rgb = smooth(frame);
+		let bytes: Vec<u8> = (0..frame.1)
+			.flat_map(|y| (0..frame.0).map(move |x| (x, y)))
+			.flat_map(|(x, y)| rgb(x, y).map(|c| (c * 255.0).round() as u8).into_iter().chain([255]))
+			.collect();
+		let source = source_image(&context, frame, vk::Format::R8G8B8A8_UNORM, &bytes);
+		let rgb = |x, y| {
+			let offset = (y as usize * frame.0 as usize + x as usize) * 4;
+			decode_texel(vk::Format::R8G8B8A8_UNORM, &bytes[offset..offset + 4])
+		};
+		let mut failures = Vec::new();
+		for (codec, depth, _) in packed_chroma::PROFILES {
+			let base = NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, depth, ColorRange::Limited);
+			if let Err(error) = nvenc::probe_packed(&context, base) {
+				assert_eq!(codec, VideoCodec::Av1, "{codec} {depth:?}: {error}");
+				eprintln!("{codec} {depth:?}: {error}");
+				continue;
+			}
+			let output = EncoderBackend::Nvenc
+				.convert_format(ChromaFormat::Yuv420, depth)
+				.unwrap();
+			super::check_packed_chroma(&context, ConversionQueueMode::Auto, output).unwrap();
+			let case = CODEC_CASES
+				.into_iter()
+				.find(|case| {
+					video_format(case.codec) == codec
+						&& case.pixel_format == PixelFormat::Yuv420
+						&& case.output == output
+				})
+				.unwrap();
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				let sdr = NegotiatedVideoFormat { range, ..base };
+				let pq = NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range);
+				for format in [Some(sdr), (depth == BitDepth::Ten).then_some(pq)]
+					.into_iter()
+					.flatten()
+				{
+					let mut native = NativeFormat::for_probe(format).unwrap();
+					(native.width, native.height) = coded;
+					native.bitrate = 50_000_000;
+					let mut encoder = nvenc::NvencEncoder::new(&context, native).unwrap();
+					let (_, extent, row_alignment) = encoder.conversion();
+					let space = if format.hdr {
+						ColorSpace::Bt2020
+					} else {
+						ColorSpace::Bt709
+					};
+					let full_range = range == ColorRange::Full;
+					let mut converter = InputConverter::new_with_packing(
+						context.clone(),
+						ConverterConfig {
+							queue: ConversionQueueMode::Auto,
+							frame,
+							extent,
+							format: output,
+							row_alignment,
+							color_space: space,
+							full_range,
+						},
+						true,
+					)
+					.unwrap();
+					let target = encoder.input_target().unwrap();
+					converter
+						.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+						.unwrap();
+					let packet = block_on(encoder.encode(target).unwrap()).unwrap();
+					assert!(packet.is_key_frame);
+					let (width, height, decoded) = decode(&packet.data, case).unwrap();
+					assert_eq!((width, height), coded);
+					assert_eq!(decoded.len(), 1);
+					let full_chroma = if depth == BitDepth::Ten {
+						ConvertFormat::Yuv444P10
+					} else {
+						ConvertFormat::Yuv444
+					};
+					let color = Color {
+						space,
+						full_range,
+						..BT709_LIMITED
+					};
+					let expected = reference::convert(full_chroma, color, frame, (width, height / 2), &rgb, &|_| true);
+					let expected = super::super::self_check::pack_reference(expected);
+					let label = format!("{codec} {depth:?} {range:?} {:?}", format.transfer);
+					compare_decoded(
+						&label,
+						&expected,
+						&decoded,
+						coded,
+						depth == BitDepth::Ten,
+						&mut failures,
+					);
+				}
+			}
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
 	}
 
 	/// Native (VA-API or NVENC) counterpart of [`encode_decode_matrix`] with

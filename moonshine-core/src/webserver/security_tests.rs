@@ -82,6 +82,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		session_manager: SessionManager::for_test(shutdown.clone()),
 		server_certs: server_cert,
 		supported_codecs: 0,
+		packed_chroma_modes: 0,
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		network_paths: Default::default(),
 		hdr_supported: false,

@@ -307,6 +307,58 @@ uint pack_y410(vec3 p) {
 
 #include "hdr_luminance.glsl"
 
+#ifdef PACKED_CHROMA
+// Each invocation owns eight source pixels. The top half of coded luma
+// carries Y, the bottom carries odd-column Cb and Cr in its left and right
+// halves, and coded UV carries the even columns. Every write is a whole word.
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (bx >= params.blocks_x || y >= params.blocks_y) return;
+    uint x = bx * 8u;
+    int first_x = int(min(x, params.width - 1u));
+    int last_x = int(min(x + 7u, params.width - 1u));
+    int row = int(min(y, params.height - 1u));
+    bool hit0 = layer_hits_block(params.layer_rect[0], first_x, last_x, row, row);
+    bool hit1 = layer_hits_block(params.layer_rect[1], first_x, last_x, row, row);
+    vec3 p0 = pixel(x, y, hit0, hit1);
+    vec3 p1 = pixel(x + 1u, y, hit0, hit1);
+    vec3 p2 = pixel(x + 2u, y, hit0, hit1);
+    vec3 p3 = pixel(x + 3u, y, hit0, hit1);
+    vec3 p4 = pixel(x + 4u, y, hit0, hit1);
+    vec3 p5 = pixel(x + 5u, y, hit0, hit1);
+    vec3 p6 = pixel(x + 6u, y, hit0, hit1);
+    vec3 p7 = pixel(x + 7u, y, hit0, hit1);
+    uint top = y * params.luma_pitch;
+    uint bottom = (y + params.blocks_y) * params.luma_pitch;
+    uint uv = params.chroma_offset + y * params.chroma_pitch;
+    if (params.output_format == 0u) {
+        uint cb = bottom + bx;
+        uint cr = cb + params.blocks_x;
+        output_data[top + 2u * bx] = pack_y8(p0, p1, p2, p3);
+        output_data[top + 2u * bx + 1u] = pack_y8(p4, p5, p6, p7);
+        output_data[cb] = pack_c8(vec2(p1.y, p3.y), vec2(p5.y, p7.y));
+        output_data[cr] = pack_c8(vec2(p1.z, p3.z), vec2(p5.z, p7.z));
+        output_data[uv + 2u * bx] = pack_c8(p0.yz, p2.yz);
+        output_data[uv + 2u * bx + 1u] = pack_c8(p4.yz, p6.yz);
+    } else {
+        uint cb = bottom + 2u * bx;
+        uint cr = cb + 2u * params.blocks_x;
+        output_data[top + 4u * bx] = pack_y10(p0, p1);
+        output_data[top + 4u * bx + 1u] = pack_y10(p2, p3);
+        output_data[top + 4u * bx + 2u] = pack_y10(p4, p5);
+        output_data[top + 4u * bx + 3u] = pack_y10(p6, p7);
+        output_data[cb] = pack_c10(vec2(p1.y, p3.y));
+        output_data[cb + 1u] = pack_c10(vec2(p5.y, p7.y));
+        output_data[cr] = pack_c10(vec2(p1.z, p3.z));
+        output_data[cr + 1u] = pack_c10(vec2(p5.z, p7.z));
+        output_data[uv + 4u * bx] = pack_c10(p0.yz);
+        output_data[uv + 4u * bx + 1u] = pack_c10(p2.yz);
+        output_data[uv + 4u * bx + 2u] = pack_c10(p4.yz);
+        output_data[uv + 4u * bx + 3u] = pack_c10(p6.yz);
+    }
+}
+#else
 void convert_block() {
     uint bx = gl_GlobalInvocationID.x;
     uint by = gl_GlobalInvocationID.y;
@@ -438,4 +490,5 @@ void main() {
     convert_block();
     end_luminance();
 }
+#endif
 #endif

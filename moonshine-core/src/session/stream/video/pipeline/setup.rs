@@ -44,7 +44,7 @@ impl VideoPipelineInner {
 	pub(super) fn create_converter(&self, setup: &EncoderSetup) -> Result<InputConverter, EncoderError> {
 		let ctx = &self.context;
 		let (extent_width, extent_height) = setup.extent;
-		let mut converter = InputConverter::new(
+		let mut converter = InputConverter::new_with_packing(
 			self.capture_context.clone(),
 			ConverterConfig {
 				queue: self.config.conversion_queue,
@@ -68,6 +68,7 @@ impl VideoPipelineInner {
 				},
 				full_range: ctx.format.range == ColorRange::Full,
 			},
+			ctx.packed_chroma,
 		)
 		.map(|mut converter| {
 			converter.set_chroma_siting(chroma_siting_for(ctx.format));
@@ -108,10 +109,24 @@ impl VideoPipelineInner {
 		let format = self.context.format;
 		let bit = crate::healthcheck::profile_bit(format)
 			.ok_or_else(|| format!("{format:?} is not a conventional profile"))?;
-		if let Some(backend) =
+		let verified =
 			self.encoder_table
-				.resolve(crate::gpu::device_uuid(&self.capture_context), self.config.encoder, bit)?
-		{
+				.resolve(crate::gpu::device_uuid(&self.capture_context), self.config.encoder, bit)?;
+		if self.context.packed_chroma {
+			if verified.is_some()
+				&& !self.capture_sdr_only
+				&& self.config.encoder.candidates().contains(&EncoderBackend::Nvenc)
+				&& self.encoder_table.packed_chroma().permits(
+					format.codec,
+					format.bit_depth,
+					self.context.width,
+					self.context.height,
+				) {
+				return Ok(EncoderBackend::Nvenc);
+			}
+			return Err("Packed full chroma requires a verified Game Mode NVENC mode at this size".into());
+		}
+		if let Some(backend) = verified {
 			return Ok(backend);
 		}
 		let codec = pixelforge_codec(format.codec)?;
@@ -147,6 +162,9 @@ impl VideoPipelineInner {
 		ctx.format.validate().map_err(str::to_string)?;
 		let codec = pixelforge_codec(ctx.format.codec)?;
 		let backend = self.select_backend()?;
+		let (width, height) = ctx
+			.encoder_extent()
+			.ok_or("Unsupported packed full-chroma dimensions")?;
 		let color_description = color_description_for(ctx.format)?;
 		let convert = backend
 			.convert_format(ctx.format.chroma, ctx.format.bit_depth)
@@ -155,8 +173,8 @@ impl VideoPipelineInner {
 			codec: ctx.format.codec,
 			chroma: ctx.format.chroma,
 			bit_depth: ctx.format.bit_depth,
-			width: ctx.width,
-			height: ctx.height,
+			width,
+			height,
 			fps: ctx.fps,
 			bitrate: u32::try_from(ctx.bitrate).unwrap_or(u32::MAX),
 			color: color_description,
@@ -192,6 +210,9 @@ impl VideoPipelineInner {
 			backend = backend.label(),
 			codec = %ctx.format.codec,
 			chroma = %ctx.format.chroma,
+			packed_chroma = ctx.packed_chroma,
+			coded_width = width,
+			coded_height = height,
 			bit_depth = ctx.format.bit_depth.bits(),
 			"Encoding with {}",
 			backend.label()

@@ -38,6 +38,35 @@ A refusal changes nothing and does not consume the request's `rikey`.
 An unpaired one gets none: Nightjar takes the field as support for typing a
 one-time PIN, and Pyroshine has only [pairing links](#pairing).
 
+## Packed full chroma in Game Mode
+
+Nightjar can reconstruct full-resolution chroma from a 4:2:0 HEVC or AV1
+hardware decoder. Pyroshine offers version 1 for the NVENC modes that
+pass the encoder and compute-conversion probes. The table uses the same
+carrier codec and bit depth as an ordinary stream.
+
+| Mode bit | Carrier | Source colors |
+| --- | --- | --- |
+| 1 | HEVC Main (8 bit) | SDR |
+| 2 | HEVC Main10 | SDR or HDR10 |
+| 4 | AV1 Main (8 bit) | SDR |
+| 8 | AV1 Main (10 bit) | SDR or HDR10 |
+
+1. Read `Packed444Modes` from `/serverinfo` to see which modes the host can
+   offer in Game Mode. Zero means no packed carrier passed the probes.
+2. Check `a=x-rl-video.packed444Version:1` and
+   `a=x-rl-video.packed444Modes:<mask>` in DESCRIBE for the selected session.
+3. In ANNOUNCE, request an offered carrier with ordinary 4:2:0 sampling and
+   `a=x-rl-video[0].chromaPacking:1`. The viewport is the displayed size.
+   The coded picture rounds width up to 64 and height up to 8, then doubles
+   the padded height. At 1920×1080 this gives a 1920×2160 carrier.
+
+The source uses the requested sample range and the usual SDR or PQ transfer.
+HLG and dynamic HDR have separate negotiation. A packed request outside the
+probed modes or coded size limits receives RTSP 400 with a packed-chroma
+reason phrase so Nightjar can retry with a conventional carrier. A resume
+that changes packing creates a new encoder epoch and starts with an IDR.
+
 ## Confirmed frames
 
 After a loss the encoder predicts from the newest frame before it. A loss longer than

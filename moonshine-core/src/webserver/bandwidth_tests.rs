@@ -170,6 +170,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		session_manager,
 		server_certs: host.cert.pem(),
 		supported_codecs: crate::healthcheck::CODEC_PYROWAVE,
+		packed_chroma_modes: 0,
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		network_paths: Default::default(),
 		hdr_supported: false,

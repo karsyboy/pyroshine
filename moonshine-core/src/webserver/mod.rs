@@ -116,6 +116,7 @@ pub struct Webserver {
 	session_manager: SessionManager,
 	server_certs: String,
 	supported_codecs: u32,
+	packed_chroma_modes: u8,
 	hdr_supported: bool,
 	hardware_metrics: HardwareMetrics,
 	network_paths: network_path::NetworkPaths,
@@ -174,6 +175,11 @@ impl Webserver {
 			session_manager,
 			server_certs: identity.certificate,
 			supported_codecs: runtime.host.supported_codecs,
+			packed_chroma_modes: runtime
+				.host
+				.encoder_table
+				.packed_chroma()
+				.mask(runtime.host.supported_codecs),
 			hdr_supported: runtime.hdr_advertised(),
 			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
 			network_paths: Default::default(),

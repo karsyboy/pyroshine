@@ -124,6 +124,7 @@ fn run_gpu_checks(
 	check_codecs(report, vk_context.as_ref(), preference, Some(conversion_queue));
 	check_true_hdr_environment(report, vk_context.as_ref());
 	check_color_conversion(report, vk_context.as_ref(), conversion_queue);
+	encoders::check_packed_chroma(report, vk_context.as_ref(), conversion_queue);
 	report.dma_buf_supported = check_dmabuf(report, vk_context.as_ref());
 
 	if let Some(ref ctx) = vk_context {

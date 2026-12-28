@@ -909,6 +909,29 @@ impl Drop for NvencEncoder {
 /// one frame: the startup probe of an NVENC profile.
 pub(crate) fn probe(context: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
 	let mut encoder = NvencEncoder::new(context, NativeFormat::for_probe(format)?)?;
+	probe_key_frame(&mut encoder)
+}
+
+pub(crate) fn probe_packed(
+	context: &VideoContext,
+	format: NegotiatedVideoFormat,
+) -> Result<crate::session::stream::video::packed_chroma::CodedLimits, String> {
+	use crate::session::stream::video::packed_chroma::{CodedLimits, coded_extent};
+
+	let mut native = NativeFormat::for_probe(format)?;
+	(native.width, native.height) = coded_extent(1920, 1080).unwrap();
+	let mut encoder = NvencEncoder::new(context, native)?;
+	probe_key_frame(&mut encoder)?;
+	let profile = profile(native.codec, native.chroma, native.bit_depth)?;
+	let _current = encoder.shared.cuda.push().map_err(|error| error.to_string())?;
+	let cap = |key| encoder.caps(profile.codec, key).max(0) as u32;
+	Ok(CodedLimits {
+		min: (cap(NV_ENC_CAPS_WIDTH_MIN), cap(NV_ENC_CAPS_HEIGHT_MIN)),
+		max: (cap(NV_ENC_CAPS_WIDTH_MAX), cap(NV_ENC_CAPS_HEIGHT_MAX)),
+	})
+}
+
+fn probe_key_frame(encoder: &mut NvencEncoder) -> Result<(), String> {
 	let target = encoder.input_target().map_err(|e| e.to_string())?;
 	let PacketFuture::Native(receiver) = encoder.encode(target).map_err(|e| e.to_string())? else {
 		unreachable!("NVENC frames resolve through the readback thread")

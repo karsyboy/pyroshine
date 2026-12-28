@@ -53,6 +53,7 @@ impl Webserver {
 			"ServerCodecModeSupport",
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
 		);
+		info.add("Packed444Modes", self.packed_chroma_modes);
 		let foundation = caller.fingerprint.as_deref().is_some_and(|client| {
 			paired
 				&& session

@@ -149,6 +149,17 @@ interval, `same_slot_captures` at zero, and the share of captures covering
 exactly one commit unchanged; Moonlight's average FPS alone cannot show uneven
 sampling.
 
+### Packed full chroma
+
+In Game Mode, request an advertised packed HEVC or AV1 carrier and verify
+the displayed size, 4:4:4 reconstruction and selected color range. Keep
+the same stream settings on resume, then resume twice at the same viewport,
+turning packing off and back on. Check for an encoder epoch and IDR on
+each packing change. Change the viewport with packing enabled and verify
+the carrier's padded dimensions and the displayed image. Request an
+unsupported packed size and check that RTSP refuses it before the running
+stream changes and the client can retry with ordinary 4:2:0.
+
 ## Epoch and failure checks
 
 During changed-mode negotiation, verify old frames/packets do not appear after

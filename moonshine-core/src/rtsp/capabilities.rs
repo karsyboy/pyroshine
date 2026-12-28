@@ -5,7 +5,7 @@ use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR,
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714, SurroundParams};
 use crate::session::stream::encryption::EncryptionMode;
-use crate::session::stream::video::pyrowave_protocol::BITSTREAM_ID;
+use crate::session::stream::video::{packed_chroma, pyrowave_protocol::BITSTREAM_ID};
 use std::net::IpAddr;
 
 use super::RtspServer;
@@ -84,6 +84,15 @@ impl RtspServer {
 			Self::encryption_flags_requested(mode)
 		));
 		result.push_str(&describe_lines(offers));
+		let packed_modes = self.packed_chroma.mask(supported_codecs);
+		if offers.game_mode && packed_modes != 0 {
+			result.push_str(&format!(
+				"a={}:{}\r\na={}:{packed_modes}\r\n",
+				packed_chroma::VERSION_ATTRIBUTE,
+				packed_chroma::VERSION,
+				packed_chroma::MODES_ATTRIBUTE,
+			));
+		}
 		result.push_str("sprop-parameter-sets=AAAAAU\r\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
 		result.push_str("a=rtpmap:98 AV1/90000\r\n");

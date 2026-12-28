@@ -245,7 +245,11 @@ fn session_details(
 				}
 				.into(),
 				codec_label: format.codec.to_string(),
-				chroma: format.chroma.to_string(),
+				chroma: if video.packed_chroma {
+					"4:4:4 (packed)".into()
+				} else {
+					format.chroma.to_string()
+				},
 				bit_depth: format.bit_depth.bits(),
 				dynamic_range: match format.transfer {
 					TransferFunction::Srgb => "SDR",
@@ -284,6 +288,7 @@ fn session_details(
 					gpu,
 					desktop,
 					desktop_video,
+					video.packed_chroma,
 				),
 				transport: Some(transport_details(&video, video_config)),
 			}
@@ -330,6 +335,7 @@ fn session_encoder_details(
 	gpu: &str,
 	desktop: bool,
 	desktop_video: Option<&crate::session::capture::portal::DesktopVideoCapabilities>,
+	packed_chroma: bool,
 ) -> Option<EncoderDetails> {
 	let gpu = if desktop { desktop_video?.gpu_name.as_str() } else { gpu };
 	if format.codec == VideoCodec::PyroWave {
@@ -341,6 +347,8 @@ fn session_encoder_details(
 	}
 	let backend = if desktop {
 		desktop_video?.encoder_table.get(healthcheck::profile_bit(format)?)?
+	} else if packed_chroma {
+		EncoderBackend::Nvenc
 	} else {
 		conventional_backend(game.0, game.1, format)
 	};
@@ -471,13 +479,13 @@ mod encoder_backend_tests {
 			encoder: EncoderPreference::Auto,
 			encoder_table: Default::default(),
 		};
-		assert!(session_encoder_details(game, h264, "NVIDIA", true, None).is_none());
-		assert!(session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop)).is_none());
+		assert!(session_encoder_details(game, h264, "NVIDIA", true, None, false).is_none());
+		assert!(session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop), false).is_none());
 		desktop.encoder_table.insert(bit, EncoderBackend::Vaapi);
-		let result = session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop)).unwrap();
+		let result = session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop), false).unwrap();
 		assert_eq!(result.gpu, "Intel P630");
 		assert_eq!(result.backend, "vaapi");
-		let game = session_encoder_details(game, h264, "NVIDIA", false, None).unwrap();
+		let game = session_encoder_details(game, h264, "NVIDIA", false, None, false).unwrap();
 		assert_eq!(game.gpu, "NVIDIA");
 		assert_eq!(game.backend, "nvenc");
 	}
