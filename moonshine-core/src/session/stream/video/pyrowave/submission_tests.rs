@@ -157,7 +157,8 @@ unsafe extern "C" fn destroy_device(_: DeviceHandle) {
 	call("destroy device");
 }
 
-fn encoder() -> PyroWaveEncoder {
+/// An encoder on the stand-in, for tests without a GPU.
+pub(crate) fn encoder() -> PyroWaveEncoder {
 	calls();
 	let device = Rc::new(Device {
 		api: Rc::new(Api::for_test(TestCalls {
@@ -212,6 +213,13 @@ fn composited(finished_at: &'static str) -> ExportedFrame {
 		None,
 	);
 	frame.ready = Some(read.into());
+	frame
+}
+
+/// A frame that is finished.
+pub(crate) fn finished_frame() -> ExportedFrame {
+	let mut frame = composited("never");
+	frame.ready = None;
 	frame
 }
 

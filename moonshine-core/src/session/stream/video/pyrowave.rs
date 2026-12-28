@@ -29,6 +29,8 @@ use self::ffi::Api;
 #[cfg(test)]
 pub(crate) use self::mapped::FrameShape;
 pub(crate) use self::mapped::{EncodeTimes, MappedPyroWaveFrame, RawBitstreamPacket};
+#[cfg(test)]
+pub(crate) use self::submission_tests::{encoder as stand_in_encoder, finished_frame};
 
 /// Upstream of the generated `vendor/pyrowave` tree and its base revision
 /// (`vendor/pyrowave-patches/UPSTREAM`, checked by `check-vendor-pins.py`).
