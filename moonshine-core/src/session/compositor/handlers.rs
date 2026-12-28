@@ -5,6 +5,7 @@ mod app_id;
 mod focus_apply;
 mod focus_selection;
 mod geometry;
+pub(super) mod limits;
 mod seat;
 mod surface;
 mod windows;

@@ -65,6 +65,11 @@ receives sRGB. The conventional converter can also re-encode gamma 2.2 and
 BT.709-video (BT.1886) sources as sRGB; Desktop Mode uses that for PipeWire
 producers such as Mutter that declare gamma 2.2.
 
+The matrix of SDR pictures is BT.709, or BT.601 for a client that asks for it
+(see [color range and SDR matrix](CLIENT_INTEGRATION.md#color-range-and-sdr-matrix)).
+That choice changes the matrix and its code in the stream, never the transfer or
+the primaries, and never an HDR picture.
+
 Buffer precision never selects HDR. Undeclared 10-bit and FP16 buffers are SDR.
 The native encoder supports the scRGB 80-nit unit; parametric descriptions with
 a different linear scale fail as unsupported. Parametric SDR supports the

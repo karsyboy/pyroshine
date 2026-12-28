@@ -4,7 +4,7 @@
 //! One control surface over the daemon's own components, not a parallel
 //! implementation: sessions end through `SessionManager`, pairing approval
 //! goes through `ClientManager` with its request tokens, revocation uses the
-//! same path as the loopback `/unpair` route, and configuration edits go
+//! same path as a client's own `/unpair`, and configuration edits go
 //! through the configuration store (`config_store`). The operations live in
 //! `ops`; two transports expose them:
 //!

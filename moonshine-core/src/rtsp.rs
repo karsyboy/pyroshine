@@ -18,6 +18,7 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use crate::session::stream::video::VideoStreamConfig;
+use crate::session::stream::video::transport::link_budget::HostRoute;
 
 mod secure;
 
@@ -67,6 +68,8 @@ pub struct RtspServer {
 	session_manager: SessionManager,
 	supported_codecs: u32,
 	limits: RtspLimits,
+	/// Looks up the route to a client; replaced in tests.
+	route_to: fn(IpAddr) -> HostRoute,
 }
 
 impl RtspServer {
@@ -87,6 +90,7 @@ impl RtspServer {
 			session_manager,
 			supported_codecs: runtime.host.supported_codecs,
 			limits: RtspLimits::default(),
+			route_to: HostRoute::to,
 		};
 
 		tokio::spawn({
@@ -124,6 +128,7 @@ impl RtspServer {
 			session_manager,
 			supported_codecs: 0,
 			limits,
+			route_to: HostRoute::to,
 		}
 	}
 

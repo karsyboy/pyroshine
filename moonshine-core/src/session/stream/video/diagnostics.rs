@@ -62,6 +62,21 @@ impl TransportWindow {
 		}
 	}
 
+	/// A window whose summary is due with the next frame.
+	#[cfg(test)]
+	pub fn due() -> Self {
+		Self {
+			started: Instant::now() - INTERVAL,
+			..Self::new(true)
+		}
+	}
+
+	/// When the last summary was written.
+	#[cfg(test)]
+	pub fn started(&self) -> Instant {
+		self.started
+	}
+
 	pub fn record(&mut self, stats: &SendStats, queue: usize) {
 		if !self.enabled {
 			return;

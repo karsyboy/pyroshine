@@ -345,6 +345,8 @@ pub(crate) struct PipelineConfig<'a> {
     /// Transfer command buffer/fence reused to zero-initialize each input image.
     pub upload_command_buffer: vk::CommandBuffer,
     pub upload_fence: vk::Fence,
+    /// Runs first on the completion thread.
+    pub readback_thread_start: Option<fn()>,
 }
 
 /// The [`EncodeSlot`]s, plus the timeline semaphore that orders their encode
@@ -484,9 +486,13 @@ impl EncodePipeline {
         let thread_device = device.clone();
         let thread_free = free_slots.clone();
         let thread_pool = buffer_pool.clone();
+        let thread_start = config.readback_thread_start;
         let completion_thread = std::thread::Builder::new()
             .name("pixelforge-encode-readback".to_string())
             .spawn(move || {
+                if let Some(start) = thread_start {
+                    start();
+                }
                 run_completion_thread(thread_device, work_rx, thread_free, thread_pool);
             })
             .map_err(|source| PixelForgeError::Io {

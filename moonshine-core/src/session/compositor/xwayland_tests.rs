@@ -10,7 +10,7 @@ const WIDTH: u16 = 1280;
 const HEIGHT: u16 = 720;
 
 /// The compositor in Steam mode, as the service runs it.
-fn launch() -> (
+pub(super) fn launch() -> (
 	async_shutdown::ShutdownManager<SessionShutdownReason>,
 	crate::session::capture::CaptureEndpoints,
 	super::LaunchedCompositor,
@@ -123,7 +123,7 @@ fn foreground_follows_primary_focus_titles_and_window_lifetime() {
 	shut_down(stop);
 }
 
-fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
+pub(super) fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
 	let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 	tokio::runtime::Builder::new_current_thread()
 		.enable_time()
@@ -136,7 +136,7 @@ fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
 		});
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 	while std::time::Instant::now() < deadline {
 		if condition() {

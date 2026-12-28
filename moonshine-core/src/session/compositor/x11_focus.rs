@@ -12,6 +12,7 @@
 //! Uses dlsym to load X11 at runtime — no link-time dependency.
 
 use std::ffi::{CString, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libc::c_long as libc_c_long;
 
@@ -23,7 +24,7 @@ use self::properties::{CachedAtoms, RootProperties};
 use self::xlib::{
 	FOCUS_CHANGE_MASK, FOCUS_OUT, LOADED_XLIB, POINTER_ROOT, PROPERTY_CHANGE_MASK, PROPERTY_NOTIFY, Window,
 	X_EVENT_LONGS, XA_WINDOW, XDisplay, XFocusChangeEvent, XPropertyEvent, load_xlib, nonfatal_x11_error,
-	silent_x11_error, with_xlib,
+	note_lost_connection, returning_io_error, silent_x11_error, with_xlib,
 };
 
 /// Steam app ID — distinct from X11 window IDs to prevent type confusion.
@@ -61,7 +62,11 @@ pub(crate) struct FocusControl {
 
 pub(crate) struct X11Focus {
 	root_properties: RootProperties,
+	/// Not to be used once `lost` is set.
 	dpy: *mut XDisplay,
+	fd: std::os::fd::RawFd,
+	/// Set by Xlib when the connection breaks. At an address of its own, which Xlib has.
+	lost: Box<AtomicBool>,
 	/// Root window of the default screen — obtained once via XDefaultRootWindow.
 	root: Window,
 	/// Display name (`:N`) — written to GAMESCOPE_FOCUS_DISPLAY etc.
@@ -95,6 +100,24 @@ impl X11Focus {
 			unsafe { seterr(Some(nonfatal_x11_error)) };
 			Some(())
 		});
+		// Nor may a lost connection. No program runs yet that could have closed it.
+		let lost = Box::new(AtomicBool::new(false));
+		let survives_loss = with_xlib(|loaded| {
+			let set_handler = loaded.xsetioerrorhandler?;
+			let set_exit_handler = loaded.xsetioerrorexithandler?;
+			// SAFETY: the flag stays at its address until `drop`, after which nobody uses the connection.
+			unsafe {
+				set_exit_handler(dpy, note_lost_connection, std::ptr::from_ref(&*lost) as *mut c_void);
+				set_handler(Some(returning_io_error));
+			}
+			Some(())
+		});
+		if survives_loss.is_none() {
+			tracing::warn!(
+				"This libX11 is older than 1.7: Pyroshine ends if the session's X server does, or if a program closes \
+				 its connection"
+			);
+		}
 		let atoms = CachedAtoms::intern_all(dpy)?;
 
 		// Get the root window — needed for root property reads.
@@ -103,10 +126,13 @@ impl X11Focus {
 			tracing::warn!(target: "focus", "XDefaultRootWindow returned 0");
 			return None;
 		}
+		let fd = with_xlib(|loaded| loaded.xconnectionnumber.map(|f| unsafe { f(dpy) }))?;
 
 		let x11_focus = Self {
 			root_properties: Default::default(),
 			dpy,
+			fd,
+			lost,
 			root,
 			atoms,
 			display_name: format!(":{}", display_number),
@@ -119,11 +145,12 @@ impl X11Focus {
 
 	/// File descriptor of this X11 connection, for event-loop registration.
 	pub fn connection_fd(&self) -> Option<std::os::fd::RawFd> {
-		if self.dpy.is_null() {
-			return None;
-		}
-		let fd = with_xlib(|loaded| loaded.xconnectionnumber.map(|f| unsafe { f(self.dpy) }))?;
-		(fd >= 0).then_some(fd)
+		(!self.is_lost() && self.fd >= 0).then_some(self.fd)
+	}
+
+	/// Whether the connection broke. Nothing here uses it any more then; the event loop ends the session.
+	pub fn is_lost(&self) -> bool {
+		self.lost.load(Ordering::Acquire)
 	}
 
 	/// Ask the server to deliver `PropertyNotify` events for the root window.
@@ -141,7 +168,7 @@ impl X11Focus {
 	/// `SubstructureRedirectMask`), so selecting it here does not disturb the
 	/// XWM's own connection to the same server.
 	pub fn watch_focus_control(&self) -> bool {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return false;
 		}
 		with_xlib(|loaded| {
@@ -149,7 +176,9 @@ impl X11Focus {
 			let flush = loaded.xflush?;
 			unsafe {
 				select(self.dpy, self.root, PROPERTY_CHANGE_MASK);
-				flush(self.dpy);
+				if !self.is_lost() {
+					flush(self.dpy);
+				}
 			}
 			Some(())
 		})
@@ -162,7 +191,7 @@ impl X11Focus {
 	/// The queue is always drained fully, even once a match is found, so
 	/// nothing is left behind to wake the event loop again.
 	pub fn drain_events(&self) -> X11Events {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return X11Events::default();
 		}
 		with_xlib(|loaded| {
@@ -171,7 +200,7 @@ impl X11Focus {
 			let mut events = X11Events::default();
 			let mut event = [0 as libc_c_long; X_EVENT_LONGS];
 			unsafe {
-				while pending(self.dpy) > 0 {
+				while !self.is_lost() && pending(self.dpy) > 0 {
 					next(self.dpy, event.as_mut_ptr() as *mut c_void);
 					// Every XEvent variant starts with the event type.
 					match *(event.as_ptr() as *const c_int) {
@@ -215,7 +244,7 @@ impl X11Focus {
 	pub fn watch_keyboard_focus(&self, window: u32) {
 		let window = window as Window;
 		let previous = self.watched_keyboard_focus.replace(window);
-		if self.dpy.is_null() || previous == window {
+		if self.is_lost() || previous == window {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -227,7 +256,7 @@ impl X11Focus {
 				if previous != 0 {
 					select(self.dpy, previous, 0);
 				}
-				if window != 0 {
+				if window != 0 && !self.is_lost() {
 					select(self.dpy, window, FOCUS_CHANGE_MASK);
 				}
 				seterr(prev);
@@ -239,7 +268,7 @@ impl X11Focus {
 	/// The X server's current input focus: `Some(0)` for `None` and
 	/// `Some(1)` for `PointerRoot` (see [`Self::is_no_window`]).
 	pub fn get_input_focus(&self) -> Option<u32> {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return None;
 		}
 		with_xlib(|loaded| {
@@ -247,7 +276,7 @@ impl X11Focus {
 			let mut focus: Window = 0;
 			let mut revert: c_int = 0;
 			unsafe { get_focus(self.dpy, &mut focus, &mut revert) };
-			Some(focus as u32)
+			(!self.is_lost()).then_some(focus as u32)
 		})
 	}
 
@@ -279,7 +308,7 @@ impl X11Focus {
 	/// `RevertToNone` for toplevel targets so a focused subwindow reverts to
 	/// its parent rather than stranding focus.
 	pub fn set_input_focus_revert(&self, window_id: u32, revert_mode: i32) {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -292,7 +321,9 @@ impl X11Focus {
 				// a handler that terminates the process via the default handler.
 				let prev = seterr(Some(silent_x11_error));
 				set_focus(self.dpy, window_id as Window, revert_mode, 0);
-				flush(self.dpy);
+				if !self.is_lost() {
+					flush(self.dpy);
+				}
 				seterr(prev);
 			}
 			tracing::debug!(target: "focus", window_id, revert_mode, "set_input_focus: XSetInputFocus called");
@@ -333,7 +364,7 @@ impl X11Focus {
 	/// Uses a silent error handler to suppress BadWindow errors when
 	/// the X11 connection is dead (Xwayland crashed).
 	pub fn read_focus_control(&self) -> Option<FocusControl> {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return None;
 		}
 		// Verify X11 library is loaded.
@@ -353,7 +384,7 @@ impl X11Focus {
 	/// caller pick the ancestor it actually manages.
 	pub fn get_ancestor_chain(&self, window_id: u32) -> Vec<u32> {
 		let mut chain = Vec::new();
-		if self.dpy.is_null() || window_id == 0 {
+		if self.is_lost() || window_id == 0 {
 			return chain;
 		}
 		with_xlib(|loaded| {
@@ -397,7 +428,7 @@ impl X11Focus {
 	///
 	/// Returns `None` when the property is not set.
 	pub fn get_upscale_scaler(&self) -> Option<u32> {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return None;
 		}
 		let value = self.read_cardinal_prop_by_atom(self.root, self.atoms.gamescope_upscale_scaler, u32::MAX);
@@ -408,7 +439,7 @@ impl X11Focus {
 	///
 	/// Returns `None` when the property is not set.
 	pub fn get_scaling_filter(&self) -> Option<u32> {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return None;
 		}
 		let value = self.read_cardinal_prop_by_atom(self.root, self.atoms.gamescope_scaling_filter, u32::MAX);
@@ -420,7 +451,7 @@ impl X11Focus {
 	/// `STEAM_SCREEN_SCALE` and `STEAM_SCREEN_MAGNIFICATION` are full-scale at
 	/// `0xFFFFFFFF` and `0xFFFF` respectively.
 	pub fn get_global_scale(&self) -> f64 {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return 1.0;
 		}
 		const FULL_SCALE: u32 = u32::MAX;
@@ -435,7 +466,7 @@ impl X11Focus {
 	/// Send buffered property writes. Native Wayland focus never calls
 	/// `XSetInputFocus`, so without this Steam can miss focus-contract updates.
 	pub fn flush(&self) {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -518,13 +549,17 @@ impl X11Focus {
 
 impl Drop for X11Focus {
 	fn drop(&mut self) {
+		if self.is_lost() {
+			// `XCloseDisplay` would talk to the server. What Xlib allocated for the connection stays.
+			// SAFETY: nobody uses the connection any more, so its descriptor is only closed here.
+			unsafe { libc::close(self.fd) };
+			return;
+		}
 		// load_xlib() was already called in open() — OnceLock ensures it stays loaded.
 		let close_fn = with_xlib(|loaded| loaded.xclosedisplay);
 		if let Some(close_fn) = close_fn {
 			unsafe {
-				if !self.dpy.is_null() {
-					close_fn(self.dpy);
-				}
+				close_fn(self.dpy);
 			}
 		}
 	}

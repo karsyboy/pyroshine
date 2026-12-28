@@ -91,6 +91,11 @@ pub struct CompositorConfig {
 	/// slow a game nobody watches. `0` (default) keeps the stream's rate.
 	pub detached_frame_rate: u32,
 
+	/// Hold back the focused game's frame callbacks while it has time to spare,
+	/// so its frame is finished just before the capture instead of just after
+	/// the last one. Experimental.
+	pub late_frame_callbacks: bool,
+
 	/// Benchmark diagnostic: emulate client pointer use so cursor capture
 	/// paths can be measured without a Moonlight control stream.
 	#[serde(skip)]
@@ -108,6 +113,7 @@ impl Default for CompositorConfig {
 			virtual_connector_strategy: VirtualConnectorStrategy::SingleApplication,
 			keyboard: KeyboardConfig::default(),
 			detached_frame_rate: 0,
+			late_frame_callbacks: false,
 			bench_pointer: None,
 		}
 	}

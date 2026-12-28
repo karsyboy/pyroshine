@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn_udp::{Transmit, UdpSockRef, UdpSocketState};
+use quinn_udp::{UdpSockRef, UdpSocketState};
 #[cfg(test)]
 use tokio::net::UdpSocket;
 
@@ -14,6 +14,8 @@ use super::pacing_timer::PacingTimer;
 use super::packet_size::JumboPath;
 use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
 use crate::session::stream::ReadableUdpSocket;
+use crate::session::stream::addressed::{self, Source};
+use crate::session::stream::port_socket::PortSocket;
 
 /// Maximum payload of one UDP datagram (65535 minus IPv4/UDP headers).
 pub(in crate::session::stream::video) const MAX_UDP_PAYLOAD: usize = 65507;
@@ -113,6 +115,22 @@ fn segments_within_one_drop(shard_size: usize) -> usize {
 	MAX_GSO_SEGMENTS_PER_SEND.min(MAX_GSO_BYTES_PER_SEND.checked_div(shard_size).unwrap_or(0))
 }
 
+/// Send `payload` as datagrams of `segment_size` bytes with one system call.
+///
+/// Unlike `quinn_udp`'s send, this passes no traffic class of its own, which would replace the
+/// one that [`qos::apply`](crate::session::stream::qos::apply) gave the socket.
+fn send_segments(
+	socket: &impl AsRawFd,
+	payload: &[u8],
+	segment_size: usize,
+	destination: SocketAddr,
+	source: Option<Source>,
+) -> std::io::Result<()> {
+	let segment = u16::try_from(segment_size).map_err(|_| std::io::Error::from_raw_os_error(libc::EMSGSIZE))?;
+	let segment = (payload.len() > segment_size).then_some(segment);
+	addressed::send_message(socket, payload, destination, source, segment).map(|_| ())
+}
+
 fn network_header_size(addr: SocketAddr) -> usize {
 	// UDP plus the IP header. Ethernet framing varies with VLANs and offload.
 	if addr.is_ipv4() { 28 } else { 48 }
@@ -156,15 +174,18 @@ pub(crate) struct FramePacing {
 }
 
 impl FramePacing {
-	/// The pacing for a client that left the link it was made for: a PyroWave
-	/// frame spreads across its bitrate window again. The burst of a conventional
-	/// frame depends on the bitrate, and `link_bps` on this host.
+	/// The pacing for a client that left the link it was made for, or whose link
+	/// does not carry it: a PyroWave frame spreads across its bitrate window again,
+	/// and a conventional one goes at no more than its multiple of the bitrate.
+	/// `link_bps` depends on this host.
 	pub(crate) fn on_an_unknown_link(self) -> Self {
-		let link_paced = !self.frame_interval.is_zero();
-		Self {
-			burst_bps: if link_paced { 0 } else { self.burst_bps },
-			..self
-		}
+		let burst_bps = if self.frame_interval.is_zero() {
+			self.burst_bps
+				.min(link_budget::conventional_burst_bps(self.bitrate_bps, 0))
+		} else {
+			0
+		};
+		Self { burst_bps, ..self }
 	}
 }
 
@@ -429,6 +450,10 @@ impl SendStats {
 #[derive(Default)]
 pub(in crate::session::stream::video) struct SendFaults {
 	pub reject_gso: bool,
+	/// Refuse the next sends that name their source, with these errors.
+	pub refuse_source: std::sync::Mutex<Vec<i32>>,
+	/// The same for those that do not.
+	pub refuse_route: std::sync::Mutex<Vec<i32>>,
 	pub fail_after: Option<usize>,
 	pub stall_after: Option<usize>,
 	pub stall_duration: Option<Duration>,
@@ -481,8 +506,9 @@ pub(crate) struct UdpGsoSocket {
 	pub(in crate::session::stream::video) faults: SendFaults,
 	#[cfg(test)]
 	chunk_starts: Vec<Instant>,
-	socket: ReadableUdpSocket,
-	udp_state: UdpSocketState,
+	socket: PortSocket,
+	/// The datagrams that the kernel takes in one send; 1 without GSO, or once it failed.
+	gso_segments: usize,
 	disable_gso: bool,
 	/// The most datagrams of one send ([`Self::limit_segments`]).
 	max_segments: usize,
@@ -528,7 +554,7 @@ impl UdpGsoSocket {
 	pub(in crate::session::stream::video) async fn bind(
 		address: impl tokio::net::ToSocketAddrs,
 	) -> std::io::Result<Self> {
-		let socket = ReadableUdpSocket::bind(address).await?;
+		let socket = PortSocket::bind(address).await?;
 		// Keep the OS default SO_SNDBUF (`net.core.wmem_default`, ~208 KiB); do
 		// not raise it. For UDP it is the only bound on what one socket queues
 		// below it, since sent bytes stay charged until the NIC completes them.
@@ -537,13 +563,13 @@ impl UdpGsoSocket {
 		// target, which drop them after sendmsg already succeeded. At the
 		// default the socket reports WouldBlock first and the rest of the frame
 		// waits in the pacer, where nothing is dropped.
-		let udp_state = UdpSocketState::new(UdpSockRef::from(socket.as_std()))?;
+		let gso_segments = Self::prepare(&socket)?;
 		// Diagnostic-only bypass; intentionally not a user-facing tuning knob.
 		let disable_gso = std::env::var_os("MOONSHINE_VIDEO_DISABLE_GSO").is_some();
 		if disable_gso {
 			tracing::warn!("Video UDP GSO disabled by MOONSHINE_VIDEO_DISABLE_GSO; using per-shard sends");
-		} else if udp_state.max_gso_segments() > 1 {
-			tracing::debug!("GSO enabled, max segments: {}", udp_state.max_gso_segments());
+		} else if gso_segments > 1 {
+			tracing::debug!("GSO enabled, max segments: {gso_segments}");
 		} else {
 			tracing::debug!("GSO not available, using per-shard sends");
 		}
@@ -555,13 +581,19 @@ impl UdpGsoSocket {
 			jumbo: Arc::default(),
 			send_log: None,
 			socket,
-			udp_state,
+			gso_segments,
 			disable_gso,
 			max_segments: MAX_GSO_SEGMENTS_PER_SEND,
 			direct_pacing: false,
 			pacing_timer: None,
 			pacing_timer_initialized: false,
 		})
+	}
+
+	/// Set the socket's options, such as to refuse fragments, and ask how many datagrams a GSO
+	/// send may hold.
+	fn prepare(socket: &PortSocket) -> std::io::Result<usize> {
+		UdpSocketState::new(UdpSockRef::from(socket.as_std())).map(|state| state.max_gso_segments())
 	}
 
 	/// Enable direct `clock_nanosleep` pacing when this socket is driven by a
@@ -580,8 +612,8 @@ impl UdpGsoSocket {
 	pub(super) fn leave_jumbo_packets(&mut self) {
 		self.jumbo
 			.give_up("this computer's network does not carry them anymore");
-		if let Ok(state) = UdpSocketState::new(UdpSockRef::from(self.socket.as_std())) {
-			self.udp_state = state;
+		if let Ok(segments) = Self::prepare(&self.socket) {
+			self.gso_segments = segments;
 		}
 	}
 
@@ -607,7 +639,7 @@ impl UdpGsoSocket {
 	}
 
 	pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-		self.socket.local_addr()
+		self.socket.as_std().local_addr()
 	}
 
 	/// Submit at most this many datagrams together, for the frames from now on;
@@ -619,7 +651,7 @@ impl UdpGsoSocket {
 	}
 
 	fn gso_enabled(&self) -> bool {
-		!self.disable_gso && self.udp_state.max_gso_segments() > 1
+		!self.disable_gso && self.gso_segments > 1
 	}
 
 	/// Datagrams [`Self::send_batch`] paces together for a shard size, and submits
@@ -627,13 +659,24 @@ impl UdpGsoSocket {
 	pub fn segments_per_send(&self, shard_size: usize) -> usize {
 		let mut segments = self.max_segments.min(segments_within_one_drop(shard_size));
 		if self.gso_enabled() {
-			segments = segments.min(self.udp_state.max_gso_segments());
+			segments = segments.min(self.gso_segments);
 		}
 		segments.max(1)
 	}
 
-	pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+	pub async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
 		self.socket.recv_from(buf).await
+	}
+
+	/// The stream goes to `client`, whose datagram named the session (see [`PortSocket::settle`]).
+	pub(in crate::session::stream::video) fn settle(&mut self, client: SocketAddr) {
+		self.socket.settle(client);
+	}
+
+	/// Send from where the route to `client` starts, until its next datagram.
+	fn leave_lost_address(&mut self, client: SocketAddr) {
+		tracing::info!(%client, "Cannot send from the address that the client uses; sending from another one");
+		self.socket.forget_source_for(client);
 	}
 
 	/// Send a packetized video frame, pacing GSO chunks when `pacing` is set.
@@ -678,11 +721,13 @@ impl UdpGsoSocket {
 		let mut pacer = self.schedule(batch, pacing, started, &mut stats);
 		let header_size = network_header_size(addr) as u64;
 
+		let source = self.socket.source_for(addr);
 		let (bytes, outcome) = batch.transport_parts();
 		let mut send = ShardSend {
 			socket: self,
 			shard_size,
 			addr,
+			source,
 			gso,
 			stats: &mut stats,
 			outcome,
@@ -804,6 +849,8 @@ struct ShardSend<'a, S> {
 	socket: &'a mut UdpGsoSocket,
 	shard_size: usize,
 	addr: SocketAddr,
+	/// The address of this PC that the client wrote to.
+	source: Option<Source>,
 	/// Off for the rest of the frame once the kernel refused a GSO send.
 	gso: bool,
 	stats: &'a mut SendStats,
@@ -838,7 +885,25 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 		self.outcome.attempted_datagrams += segments;
 		self.outcome.attempted_payload_bytes += chunk.len();
 		if self.gso {
-			match self.super_packet(chunk).await? {
+			let mut sent = self.super_packet(chunk).await?;
+			if self.source.is_some() && sent.as_ref().is_err_and(addressed::is_worth_another_try) {
+				sent = self.super_packet(chunk).await?;
+			}
+			if let Err(error) = &sent
+				&& addressed::source_may_be_why(error)
+				&& let Some(source) = self.source.take()
+			{
+				let is_gone = addressed::source_is_gone(error);
+				// Its error counts: the one before may be about the source, and look like that of an adapter
+				// without offload.
+				sent = self.super_packet(chunk).await?;
+				if sent.is_ok() && is_gone {
+					self.socket.leave_lost_address(self.addr);
+				} else {
+					self.source = Some(source);
+				}
+			}
+			match sent {
 				Ok(()) => {
 					self.stats.gso_sends = self.stats.gso_sends.saturating_add(1);
 					self.outcome.submitted_datagrams += segments;
@@ -847,6 +912,11 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 				},
 				Err(error) => {
 					self.gso = false;
+					// How a network adapter or driver without GSO shows, only when sending.
+					if matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL)) {
+						tracing::info!(%error, "Sending video packets one by one: the network does not take them together");
+						self.socket.gso_segments = 1;
+					}
 					self.stats.fallback_chunks = self.stats.fallback_chunks.saturating_add(1);
 					self.outcome.last_error = Some(error.kind());
 				},
@@ -860,27 +930,29 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 
 	async fn super_packet(&mut self, chunk: &[u8]) -> Option<std::io::Result<()>> {
 		let socket = &*self.socket;
-		let transmit = Transmit {
-			destination: self.addr,
-			ecn: None,
-			contents: chunk,
-			segment_size: Some(self.shard_size),
-			src_ip: None,
-		};
+		let source = self.source;
 		send_with_readiness(
-			&socket.socket,
+			socket.socket.readable(),
 			socket.direct_pacing,
 			self.should_stop,
 			&mut self.stats.would_block_events,
 			&mut self.stats.writable_wait,
 			|| {
 				#[cfg(test)]
+				let errors = if source.is_some() {
+					&socket.faults.refuse_source
+				} else {
+					&socket.faults.refuse_route
+				};
+				#[cfg(test)]
+				if let Some(error) = errors.lock().unwrap().pop() {
+					return Err(std::io::Error::from_raw_os_error(error));
+				}
+				#[cfg(test)]
 				if socket.faults.reject_gso {
 					return Err(std::io::ErrorKind::InvalidInput.into());
 				}
-				socket
-					.udp_state
-					.try_send(UdpSockRef::from(socket.socket.as_std()), &transmit)
+				send_segments(&socket.socket, chunk, self.shard_size, self.addr, source)
 			},
 		)
 		.await
@@ -902,8 +974,9 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 			.faults
 			.fail_after
 			.is_some_and(|n| self.outcome.submitted_datagrams >= n);
+		let source = self.source;
 		let result = send_with_readiness(
-			&socket.socket,
+			socket.socket.readable(),
 			socket.direct_pacing,
 			self.should_stop,
 			&mut self.stats.would_block_events,
@@ -913,7 +986,7 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 				if fail {
 					return Err(std::io::ErrorKind::NetworkUnreachable.into());
 				}
-				let sent = socket2::SockRef::from(socket.socket.as_std()).send_to(shard, &self.addr.into())?;
+				let sent = addressed::send(socket.socket.as_std(), shard, self.addr, source)?;
 				if sent != shard.len() {
 					return Err(std::io::ErrorKind::WriteZero.into());
 				}
@@ -939,6 +1012,8 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 
 #[cfg(test)]
 mod tests {
+	use std::net::IpAddr;
+
 	use super::*;
 	use crate::session::stream::video::transport::shard_batch::ShardBuf;
 
@@ -946,15 +1021,16 @@ mod tests {
 		let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
 		let destination = receiver.local_addr().unwrap();
 		let raw_socket = ReadableUdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-		let udp_state = UdpSocketState::new(UdpSockRef::from(raw_socket.as_std())).unwrap();
+		let socket = PortSocket::new(raw_socket).unwrap();
+		let gso_segments = UdpGsoSocket::prepare(&socket).unwrap();
 		(
 			UdpGsoSocket {
 				jumbo: Arc::default(),
 				send_log: None,
 				faults: SendFaults::default(),
 				chunk_starts: Vec::new(),
-				socket: raw_socket,
-				udp_state,
+				socket,
+				gso_segments,
 				disable_gso,
 				max_segments: MAX_GSO_SEGMENTS_PER_SEND,
 				direct_pacing: false,
@@ -979,6 +1055,125 @@ mod tests {
 		let mut batch = ShardBuf::new(shards, shard_size, 0).into_batch();
 		batch.set_frame_metadata(1, encoded_size, shards, 0, 1);
 		batch
+	}
+
+	/// A firewall that limits the rate refuses one send. The client still hears from its address alone.
+	#[tokio::test]
+	async fn one_refused_send_does_not_change_the_address() {
+		let mut socket = UdpGsoSocket::new("::", 0).await.unwrap();
+		if !socket.gso_enabled() {
+			return; // Then each packet is tried by itself, and nothing is forgotten.
+		}
+		let port = socket.local_addr().unwrap().port();
+		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let second = std::net::Ipv4Addr::new(127, 0, 0, 2);
+		client.connect((second, port)).await.unwrap();
+		// How often the same error comes, and whether it says that the address is gone. After two refusals one send
+		// goes out from another address, but the next one does not.
+		for (error, times, is_gone) in [
+			(libc::EPERM, 1, false),
+			(libc::ENOBUFS, 1, false),
+			(libc::EPERM, 2, false),
+			(libc::EINVAL, 1, true),
+			(libc::EADDRNOTAVAIL, 1, true),
+			(libc::ENETUNREACH, 1, true),
+			(libc::ENODEV, 1, true),
+		] {
+			client.send(b"PING").await.unwrap();
+			let (_, address) = socket.recv_from(&mut [0; 16]).await.unwrap();
+			socket.settle(address);
+			let source = socket.socket.source_for(address);
+			assert_eq!(source.map(Source::ip), Some(second.into()));
+			*socket.faults.refuse_source.get_mut().unwrap() = vec![error; times];
+			let stats = socket
+				.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
+				.await;
+			assert_eq!((stats.outcome.submitted_datagrams, stats.fallback_chunks), (40, 0));
+			let expected = source.filter(|_| !is_gone);
+			assert_eq!(socket.socket.source_for(address), expected, "error {error}");
+			let heard = if is_gone || times > 1 { 0 } else { 40 };
+			for _ in 0..heard {
+				let received = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut [0; 2000])).await;
+				assert_eq!(received.expect("all of it").unwrap(), 1000);
+			}
+		}
+	}
+
+	/// Without network the PC has neither the address nor a route. That says nothing about offload.
+	#[tokio::test]
+	async fn an_outage_does_not_turn_offload_off() {
+		let mut socket = UdpGsoSocket::new("::", 0).await.unwrap();
+		if !socket.gso_enabled() {
+			return;
+		}
+		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let port = socket.local_addr().unwrap().port();
+		client.connect(("127.0.0.1", port)).await.unwrap();
+		client.send(b"PING").await.unwrap();
+		let (_, address) = socket.recv_from(&mut [0; 16]).await.unwrap();
+		socket.settle(address);
+		let source = socket.socket.source_for(address);
+		// What the kernel answers for an IPv6 address that is gone, and then for its route.
+		*socket.faults.refuse_source.get_mut().unwrap() = vec![libc::EINVAL];
+		*socket.faults.refuse_route.get_mut().unwrap() = vec![libc::ENETUNREACH];
+		let stats = socket
+			.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
+			.await;
+		assert_eq!(stats.outcome.last_error, Some(std::io::ErrorKind::NetworkUnreachable));
+		assert_eq!((stats.gso_sends, socket.gso_enabled()), (0, true));
+		assert_eq!(socket.socket.source_for(address), source);
+		let stats = socket
+			.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
+			.await;
+		assert_eq!((stats.gso_sends > 0, stats.fallback_chunks), (true, 0));
+
+		// An adapter without offload refuses each of them.
+		*socket.faults.refuse_source.get_mut().unwrap() = vec![libc::EIO; 2];
+		*socket.faults.refuse_route.get_mut().unwrap() = vec![libc::EIO];
+		socket
+			.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
+			.await;
+		assert!(!socket.gso_enabled());
+	}
+
+	/// A client that wrote to the second address of this PC, and hears from that alone.
+	#[tokio::test]
+	async fn a_frame_comes_from_the_address_that_the_client_wrote_to() {
+		let second = std::net::Ipv4Addr::new(127, 0, 0, 2);
+		for disable_gso in [false, true] {
+			let mut socket = UdpGsoSocket::new("::", 0).await.unwrap();
+			socket.disable_gso = disable_gso;
+			let port = socket.local_addr().unwrap().port();
+			let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			client.connect((second, port)).await.unwrap();
+			client.send(b"PING").await.unwrap();
+			let (_, address) = socket.recv_from(&mut [0; 16]).await.unwrap();
+			socket.settle(address);
+			let gso = socket.gso_enabled();
+			let stats = socket
+				.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
+				.await;
+			assert_eq!((stats.outcome.submitted_datagrams, stats.gso_sends > 0), (40, gso));
+			for _ in 0..40 {
+				let received = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut [0; 2000])).await;
+				assert_eq!(received.expect("a packet").unwrap(), 1000);
+			}
+
+			// The address is taken from this PC. Frames go on from another one, and with GSO.
+			let gone = Source::new("192.0.2.9".parse().unwrap(), 0);
+			socket.socket.pretend_wrote_to(address, gone);
+			assert_eq!(socket.socket.source_for(address), gone);
+			let any = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			let to_any = SocketAddr::new(address.ip(), any.local_addr().unwrap().port());
+			socket.socket.pretend_wrote_to(to_any, gone);
+			let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), to_any, None).await;
+			assert_eq!(stats.outcome.submitted_datagrams, 40);
+			assert_eq!((stats.outcome.failed_datagrams, socket.gso_enabled()), (0, gso));
+			assert_eq!((stats.gso_sends > 0, stats.fallback_chunks), (gso, 0));
+			let kept = if gso { None } else { gone };
+			assert_eq!(socket.socket.source_for(to_any), kept, "until it writes again");
+			assert_eq!(any.recv(&mut [0; 2000]).await.unwrap(), 1000);
+		}
 	}
 
 	#[cfg(target_os = "linux")]
@@ -1062,7 +1257,7 @@ mod tests {
 	#[tokio::test]
 	async fn actual_fallback_submits_each_datagram_once() {
 		let (mut socket, receiver, destination) = loopback_socket(false).await;
-		if socket.udp_state.max_gso_segments() <= 1 {
+		if socket.gso_segments <= 1 {
 			return;
 		}
 		socket.faults.reject_gso = true;
@@ -1228,7 +1423,7 @@ mod tests {
 		let mut waited = Duration::default();
 		let mut never_stop = || false;
 		let mut send = Box::pin(send_with_readiness(
-			&socket.socket,
+			socket.socket.readable(),
 			false,
 			&mut never_stop,
 			&mut would_block,
@@ -1260,7 +1455,7 @@ mod tests {
 			checks >= 2
 		};
 		let result = send_with_readiness(
-			&socket.socket,
+			socket.socket.readable(),
 			true,
 			&mut stop_on_second_check,
 			&mut would_block,
@@ -1281,7 +1476,7 @@ mod tests {
 		let mut would_block = 0;
 		let mut never_stop = || false;
 		send_with_readiness(
-			&socket.socket,
+			socket.socket.readable(),
 			false,
 			&mut never_stop,
 			&mut would_block,
@@ -1292,7 +1487,7 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		let error = send_with_readiness(
-			&socket.socket,
+			socket.socket.readable(),
 			false,
 			&mut never_stop,
 			&mut would_block,
@@ -1489,7 +1684,7 @@ mod tests {
 	}
 
 	#[test]
-	fn only_a_link_paced_frame_slows_down_on_an_unknown_link() {
+	fn a_link_paced_frame_slows_down_on_an_unknown_link() {
 		let link_paced = FramePacing {
 			bitrate_bps: 200_000_000,
 			frame_interval: Duration::from_millis(16),
@@ -1503,11 +1698,23 @@ mod tests {
 				..link_paced
 			}
 		);
-		let conventional = FramePacing {
+		let conventional = |bitrate_bps| FramePacing {
+			bitrate_bps,
 			frame_interval: Duration::ZERO,
 			..link_paced
 		};
-		assert_eq!(conventional.on_an_unknown_link(), conventional);
+		// Four times the bitrate is already as much as the link's share, or less than that.
+		assert_eq!(
+			conventional(200_000_000).on_an_unknown_link(),
+			conventional(200_000_000)
+		);
+		assert_eq!(
+			conventional(50_000_000).on_an_unknown_link(),
+			FramePacing {
+				burst_bps: 200_000_000,
+				..conventional(50_000_000)
+			}
+		);
 	}
 
 	/// A client reports arrivals by the RTP sequence number, which the sender
@@ -1532,6 +1739,88 @@ mod tests {
 			for id in frame * 100..frame * 100 + 20 {
 				let sent = source.log.sent(id);
 				assert_eq!((sent.size, sent.frame), (1200, frame), "{id}");
+			}
+		}
+	}
+
+	/// The IPv4 TOS or IPv6 traffic class of the next datagram.
+	fn received_traffic_class(receiver: &std::net::UdpSocket) -> libc::c_int {
+		let mut payload = [0_u8; 2048];
+		let mut control = [0_u64; 16];
+		let mut iov = libc::iovec {
+			iov_base: payload.as_mut_ptr().cast(),
+			iov_len: payload.len(),
+		};
+		// SAFETY: all zeros is a valid `msghdr`; the pointers set below outlive the call, and the
+		// kernel wrote every control message that the macros walk through.
+		unsafe {
+			let mut message: libc::msghdr = std::mem::zeroed();
+			message.msg_iov = &mut iov;
+			message.msg_iovlen = 1;
+			message.msg_control = control.as_mut_ptr().cast();
+			message.msg_controllen = std::mem::size_of_val(&control) as _;
+			let received = libc::recvmsg(receiver.as_raw_fd(), &mut message, 0);
+			assert!(received > 0, "{}", std::io::Error::last_os_error());
+			let mut header = libc::CMSG_FIRSTHDR(&message);
+			while !header.is_null() {
+				match ((*header).cmsg_level, (*header).cmsg_type) {
+					// The kernel writes one byte here, and a whole integer for IPv6.
+					(libc::IPPROTO_IP, libc::IP_TOS) => return (*libc::CMSG_DATA(header)).into(),
+					(libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
+						return libc::CMSG_DATA(header).cast::<libc::c_int>().read_unaligned();
+					},
+					_ => header = libc::CMSG_NXTHDR(&message, header),
+				}
+			}
+		}
+		panic!("the datagram came without its traffic class");
+	}
+
+	/// Access points and routers see the mark of the packets, not the socket's option.
+	#[tokio::test]
+	async fn every_datagram_carries_the_sockets_traffic_class() {
+		use crate::session::stream::qos;
+		for (receiver, sender) in [
+			("127.0.0.1", "127.0.0.1"),
+			("127.0.0.1", "::"),
+			("::1", "::"),
+			("::1", "::1"),
+		] {
+			let Ok(receiver) = std::net::UdpSocket::bind((receiver, 0)) else {
+				continue; // No IPv6 on this host.
+			};
+			receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+			let mut destination = receiver.local_addr().unwrap();
+			let (level, option) = if destination.is_ipv4() {
+				(libc::IPPROTO_IP, libc::IP_RECVTOS)
+			} else {
+				(libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS)
+			};
+			let on: libc::c_int = 1;
+			// SAFETY: sets an int option of an open socket.
+			let set = unsafe { libc::setsockopt(receiver.as_raw_fd(), level, option, (&raw const on).cast(), 4) };
+			assert_eq!(set, 0);
+			let mut socket = UdpGsoSocket::new(sender, 0).await.unwrap();
+			if let (IpAddr::V4(ip), true) = (destination.ip(), sender == "::") {
+				// As a client's address looks to a socket for both protocols.
+				destination.set_ip(ip.to_ipv6_mapped().into());
+			}
+			for (enabled, expected) in [(true, 160), (false, 0)] {
+				qos::apply(&socket, qos::MediaClass::Video, enabled);
+				// Two full groups and a single datagram.
+				let shards = 2 * MAX_GSO_SEGMENTS_PER_SEND + 1;
+				let stats = socket
+					.send_batch(&mut test_batch(shards, 1200, 1200), destination, None)
+					.await;
+				assert_eq!(stats.outcome.submitted_datagrams, shards);
+				assert_eq!(stats.gso_sends, if socket.gso_enabled() { 3 } else { 0 });
+				for datagram in 0..shards {
+					assert_eq!(
+						received_traffic_class(&receiver),
+						expected,
+						"datagram {datagram} from {sender} to {destination}"
+					);
+				}
 			}
 		}
 	}
@@ -1586,7 +1875,7 @@ mod tests {
 	#[tokio::test]
 	async fn available_gso_segments_a_real_loopback_batch() {
 		let (mut socket, receiver, destination) = loopback_socket(false).await;
-		let gso_available = socket.udp_state.max_gso_segments() > 1;
+		let gso_available = socket.gso_segments > 1;
 		let mut batch = test_batch(47, 1408, 47 * 1376 - 8);
 		let stats = socket.send_batch(&mut batch, destination, None).await;
 		if gso_available {
@@ -1630,7 +1919,7 @@ mod tests {
 	#[tokio::test]
 	async fn runtime_gso_rejection_enters_fallback_path() {
 		let (mut socket, _receiver, destination) = loopback_socket(false).await;
-		if socket.udp_state.max_gso_segments() <= 1 {
+		if socket.gso_segments <= 1 {
 			return;
 		}
 		// One byte beyond the maximum UDP payload deterministically produces

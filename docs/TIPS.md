@@ -20,6 +20,7 @@ before `journalctl`.
 | Steam opens on the host, or "Steam is already running on the host" | [Quit desktop Steam](#close-a-desktop-steam-before-streaming-steam), or [give the stream its own Steam](#use-another-steam-account-in-the-stream) |
 | A launch or stream fails with an error | [Read why it failed](#read-why-a-launch-or-stream-failed) |
 | Keyboard, mouse or gamepads do not work | [Check input access](#keyboard-mouse-or-gamepads-do-not-work) |
+| Moonlight on a Steam Deck has no gyro | [Give Moonlight the Deck's own controller](#use-the-gyro-of-a-steam-deck-with-moonlight) |
 | "Slow connection to PC" at high PyroWave bitrates | [Fix the host's network queue](#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host) |
 | The web interface does not load, or there is no tray | [Web interface troubleshooting](MANAGEMENT.md#troubleshooting); `pyroshine pair` still works |
 | New settings have no effect | Select **Restart now** after saving, or restart the service; this ends an active stream |
@@ -279,6 +280,31 @@ application your own controllers too, set
 virtual controllers in the stream need `/dev/cuse` (the `cuse` module); the
 health check reports it as "uinput proxy". On a kernel without CUSE they use
 `/dev/uinput`, and your desktop can see them.
+
+### Use the gyro of a Steam Deck with Moonlight
+
+In the Deck's Game Mode, Steam gives Moonlight only a virtual Xbox pad, which
+has no gyro, back buttons or trackpads. To give Moonlight the Deck's own
+controller, use Moonlight 6.2 or later and run this once on the Deck, in its
+desktop mode:
+
+```sh
+flatpak override --user \
+  --env=SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11ff \
+  --env=SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 \
+  com.moonlight_stream.Moonlight
+```
+
+Steam tells the programs it starts to ignore the Deck's own controller. The
+first variable replaces that list with Steam's virtual Xbox pad only. The
+second makes Moonlight ignore the virtual pad as well; without it the game
+sees two controllers.
+
+The stream then gets a [Steam Controller](NATIVE_CONTROLLERS.md) with gyro,
+back buttons and trackpads, and Steam's controller layout for Moonlight on the
+Deck no longer has an effect in the stream. To undo this, run
+`flatpak override --user --reset com.moonlight_stream.Moonlight`, which also
+removes your other overrides for Moonlight.
 
 ## Stream quality and performance
 
@@ -721,3 +747,15 @@ mismatched geometry or clipped panels.
 
 This starts the desktop of a user who is already signed in. A display manager
 or login screen cannot run as a streamed application.
+
+A desktop that runs this way has the limits of the application sandbox:
+
+- Tasks that need an administrator do not work, such as `sudo` or a
+  system-wide Flatpak installation. The sandbox does not let programs gain
+  rights, and there is no password prompt. Do them outside the stream, for
+  example over SSH. Flatpak installations with `--user` are not affected.
+- Flatpak applications cannot use the document portal, which hands them
+  files outside their own folders. Give the application the folder instead,
+  for example `flatpak override --user --filesystem=~/Documents <application>`.
+- KDE Plasma's settings show no mouse or touchpad, because the client sends
+  the input. Change the pointer speed on the client.

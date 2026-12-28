@@ -1655,6 +1655,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
         held_frames: config.b_frames as usize,
         upload_command_buffer: cmd.upload_command_buffer,
         upload_fence: cmd.upload_fence,
+        readback_thread_start: config.readback_thread_start,
     })?;
 
     let upload_command_buffers = allocate_command_buffers(

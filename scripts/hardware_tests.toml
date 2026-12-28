@@ -249,6 +249,26 @@ name = "session::compositor::xwayland_process::tests::child_process_helper"
 kind = "helper"
 
 [[test]]
+name = "session::compositor::hostile_tests::a_lost_x_connection_ends_the_session_alone"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::a_vast_pointer_is_not_copied"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::a_wayland_program_cannot_end_the_compositor"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::an_x_server_that_ends_takes_the_session_alone_with_it"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::foreground_follows_primary_focus_titles_and_window_lifetime"
 requires = ["render-node", "xwayland"]
 timeout = 120
@@ -331,6 +351,16 @@ timeout = 120
 name = "session::compositor::xwayland_tests::maximized_window_frame_overhang_keeps_the_stream_size"
 requires = ["render-node", "xwayland"]
 timeout = 120
+
+[[test]]
+name = "session::compositor::capture_timing_tests::a_moving_cursor_adds_no_captures_between_the_frames_of_a_slower_game"
+requires = ["render-node", "xwayland"]
+timeout = 60
+
+[[test]]
+name = "session::compositor::capture_timing_tests::late_frame_callbacks_wait_for_the_next_capture_only_when_asked"
+requires = ["render-node", "xwayland"]
+timeout = 60
 
 [[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
@@ -455,9 +485,34 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::bt601_stream_decodes_to_its_source_on_gpu"
+requires = ["render-node", "vulkan-video-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_bt601_stream_decodes_to_its_source_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::nvenc_bt601_stream_decodes_to_its_source_on_gpu"
+requires = ["render-node", "nvenc", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::dmabuf::tests::gpu_import_after_source_owner_teardown_and_fd_reuse"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pyrowave::queue_tests::an_encode_waits_for_its_fence_on_gpu"
+requires = ["render-node", "pyrowave-library"]
+env = { MOONSHINE_TEST_GPU = "1", MOONSHINE_TEST_PYROWAVE = "1" }
+
+[[test]]
+name = "session::stream::video::pyrowave::queue_tests::every_queue_encodes_the_same_picture_on_gpu"
+requires = ["render-node", "pyrowave-library"]
+env = { MOONSHINE_TEST_GPU = "1", MOONSHINE_TEST_PYROWAVE = "1" }
 
 [[test]]
 name = "session::stream::video::pyrowave::tests::ffi_loads_pinned_api"
@@ -491,10 +546,31 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_static_recovery_decodes_to_the_latest_frame_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_copies_where_the_shader_cannot_write_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::nvenc_static_recovery_decodes_to_the_latest_frame_on_gpu"
+requires = ["render-node", "nvenc", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu"
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
+
+[[test]]
+name = "session::stream::video::pipeline::stall_tests::an_unfinished_render_is_not_encoded_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu"
@@ -507,6 +583,18 @@ name = "session::stream::video::pipeline::replacement_tests::a_broken_encoder_is
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
+
+[[test]]
+name = "session::stream::video::pipeline::replacement_tests::an_encoder_that_was_given_up_gets_no_more_frames_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
+name = "session::stream::video::pipeline::recovery_tests::a_request_during_the_capture_wait_shapes_the_next_frame_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::video::pipeline::nvenc::failure_tests::nvenc_keeps_buffers_the_driver_did_not_give_back"

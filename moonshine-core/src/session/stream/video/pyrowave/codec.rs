@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::device::Device;
 use super::ffi::{
-	ColorMetadata, EncoderCreateInfo, EncoderHandle, OverlayLayer, RateControl, SUCCESS, ScaledEncodeInfo, check,
-	check_frame,
+	ColorMetadata, EncoderCreateInfo, EncoderHandle, GpuSyncOperation, OverlayLayer, RateControl, SUCCESS,
+	ScaledEncodeInfo, check, check_frame,
 };
 use super::mapped::{EncodeTimes, FrameShape, MappedPyroWaveFrame, RawBitstreamPacket};
 use super::timings::GpuTimings;
@@ -36,6 +36,8 @@ impl MappedBuffers {
 pub(super) struct Codec {
 	device: Rc<Device>,
 	handle: EncoderHandle,
+	/// The last submission may never finish: see [`Self::set_stalled`].
+	stalled: bool,
 }
 
 impl Codec {
@@ -58,7 +60,11 @@ impl Codec {
 		if handle.is_null() {
 			return Err("PyroWave returned a null encoder".to_string());
 		}
-		Ok(Self { device, handle })
+		Ok(Self {
+			device,
+			handle,
+			stalled: false,
+		})
 	}
 
 	pub fn device(&self) -> &Rc<Device> {
@@ -83,16 +89,18 @@ impl Codec {
 		)
 	}
 
-	/// Submit one encode of at most `maximum_frame_bytes`. On an error nothing
-	/// was submitted.
+	/// Submit one encode of at most `maximum_frame_bytes`, which reads the source
+	/// only after `acquire`. On an error nothing was submitted.
 	///
 	/// # Safety
 	///
-	/// The images behind the views in `scaling` and `layers` must stay alive
-	/// until [`Self::wait`] returned for this submission. The texels `layers`
-	/// point to are copied during the call and must be valid for it.
+	/// The images behind the views in `scaling` and `layers` and the semaphore of
+	/// `acquire` must stay alive until [`Self::wait`] returned for this
+	/// submission. The texels `layers` point to are copied during the call and
+	/// must be valid for it.
 	pub unsafe fn submit(
 		&mut self,
+		acquire: Option<&GpuSyncOperation>,
 		scaling: &ScaledEncodeInfo,
 		layers: &[OverlayLayer],
 		maximum_frame_bytes: usize,
@@ -100,16 +108,18 @@ impl Codec {
 		let rate = RateControl {
 			maximum_bitstream_size: maximum_frame_bytes,
 		};
+		self.device.select_queue_for(acquire.is_some());
 		let api = &self.device.api;
+		let acquire = acquire.map_or(ptr::null(), ptr::from_ref);
 		// SAFETY: the caller keeps the images alive; everything else is valid
 		// for the call. External DMA-BUF images are documented GENERAL.
 		let result = unsafe {
 			if layers.is_empty() {
-				(api.encode_scaled)(self.handle, ptr::null(), ptr::null(), scaling, &rate)
+				(api.encode_scaled)(self.handle, acquire, ptr::null(), scaling, &rate)
 			} else {
 				(api.encode_scaled_layers)(
 					self.handle,
-					ptr::null(),
+					acquire,
 					ptr::null(),
 					scaling,
 					layers.as_ptr(),
@@ -158,6 +168,13 @@ impl Codec {
 	pub fn probe(&self) -> Option<MappedBuffers> {
 		let (result, buffers) = self.mapped_buffers();
 		(result == SUCCESS && !buffers.is_empty()).then_some(buffers)
+	}
+
+	/// The last submission waits for work that did not finish in time. The GPU
+	/// may still use the encoder, and destroying it would wait without end, so
+	/// this keeps it and the device until the process ends.
+	pub fn set_stalled(&mut self) {
+		self.stalled = true;
 	}
 
 	/// Wait until the GPU finished the last submission.
@@ -222,6 +239,11 @@ impl Codec {
 
 impl Drop for Codec {
 	fn drop(&mut self) {
+		if self.stalled {
+			tracing::warn!("Keeping a stalled PyroWave encoder and its device");
+			crate::kept::keep(Rc::clone(&self.device));
+			return;
+		}
 		// SAFETY: this wrapper owns the encoder, and whoever submitted an encode
 		// waited for it before dropping this.
 		unsafe { (self.device.api.destroy_encoder)(self.handle) };
