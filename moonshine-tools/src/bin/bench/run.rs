@@ -79,6 +79,8 @@ impl Workload {
 			"fec_percentage": args.fec_percentage,
 			"minimum_fec_packets": args.minimum_fec_packets,
 			"packet_size": args.packet_size,
+			"host_link_mbps": args.host_link_mbps,
+			"client_link_mbps": args.client_link_mbps,
 			"conversion_queue": args.conversion_queue,
 			"fec_threads": args.fec_threads,
 			"detached_frame_rate": args.detached_frame_rate,
@@ -269,7 +271,7 @@ fn video_context(
 	format: NegotiatedVideoFormat,
 ) -> VideoStreamContext {
 	let pyrowave = format.codec == VideoCodec::PyroWave;
-	VideoStreamContext {
+	let mut context = VideoStreamContext {
 		// PyroWave is framed as Nightjar negotiates it: records, with SDR frames of
 		// an HDR stream sent as SDR.
 		pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::RecordFramed),
@@ -288,12 +290,13 @@ fn video_context(
 		fec_choice: Default::default(),
 		encrypt_video: args.encrypt_video,
 		capture_timing: false,
-		// The bench sends over loopback, which has no physical link to bound.
-		link_mbps: 0,
-		client_link_mbps: 0,
+		link_mbps: args.host_link_mbps,
+		client_link_mbps: args.client_link_mbps,
 		pacing_link_mbps: 0,
 		measured_pace_mbps: 0,
-	}
+	};
+	context.pace_by_link(VideoStreamConfig::default().pyrowave_pacing);
+	context
 }
 
 fn audio_context() -> AudioStreamContext {

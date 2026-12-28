@@ -490,7 +490,7 @@ the rate: its work (about 0.6 ms at 4K) takes 4–6 ms on AMD's compute queue
 beside the game, or queues behind the game on the graphics queue for 7–15 ms,
 and the synchronous encode cannot take the next capture before it finishes.
 Overlapping the transport does not change that.
-PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link). Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
+PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link), or at the [link's own pace](#pace-of-h264-hevc-and-av1-on-a-known-link) between two wired ends. Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
 
 A client behind a slow port or adapter with a small buffer can lose conventional frames to these
 bursts although the port carries the bitrate. `transport/loss_pace.rs` reads the client's FEC reports:
@@ -705,10 +705,10 @@ sends RC/HRD parameters on the following picture with reset clear; NVENC submits
 a candidate bitrate/VBV configuration with resetEncoder and forceIDR clear and
 commits it only after SDK acceptance. Changes neither rebuild the encoder nor
 request an IDR. Existing color/epoch changes retain their own IDR requirements.
-Conventional UDP transmission has no bitrate pacer to retarget; PyroWave's paced
-budget is unaffected and rejects this conventional-only control. This is exposed
-through the existing benchmark API and `--rate-change`, with no ABR, operator
-setting or new client protocol.
+The packet consumer then sends the new rate to the pacer ahead of the first frame
+encoded at it (`VideoPacketMessage::PacingBitrate`), since frames leave at a
+multiple of the bitrate unless a [known link](#pace-of-h264-hevc-and-av1-on-a-known-link)
+sets their pace. The benchmark drives the same path with `--rate-change`.
 
 VA-API H.264/HEVC retain up to four reconstructed short-term references, one
 active prediction reference and no reorder delay. Storage has an additional free
@@ -816,6 +816,36 @@ socket work; `total` ends at transport completion for every codec.
 not IP/link traffic or client delivery. The sender summary additionally estimates
 Ethernet load with IPv6/UDP and framing overhead. Pipeline enqueue summaries
 measure earlier handoff separately and do not report transmission throughput.
+
+### Pace of H.264, HEVC and AV1 on a known link
+
+The multiple of the bitrate protects a slower hop that nobody knows about, and costs 2 to 5 ms for each
+frame. It is not needed when both ends say how fast they are. ANNOUNCE then sets `pacing_link_mbps`, and
+frames leave at 80% of the slower link, whatever the bitrate is. That needs all of these:
+
+- the route to the client leaves through a physical, full-duplex Ethernet port of known speed;
+- that route has no gateway, and the client has an address of the local network: behind a router that joins
+  two sites with a VPN, a client across the internet has one too;
+- the client reports its wired speed (`x-ss-video[0].pyrowaveLinkMbps`, which
+  Nightjar sends for every codec) and no wireless route (`x-rl-video[0].clientWireless`);
+- it reports a receive buffer of at least 1 MiB (`x-rl-video[0].recvBufKiB`): a large frame can overflow a
+  smaller one while the client's thread is not running. Linux grants 416 KiB with a `net.core.rmem_max` of 212992;
+- `pyrowave_pacing` is not `bitrate`. `link`, which accepts one known end for PyroWave, does not do so here.
+
+There can still be a slower hop between the two. Three lost frames within ten minutes end the link's
+pace (`transport/loss_pace.rs`). A frame that parity repaired counts too when one of its FEC blocks
+missed three packets or more, as behind a buffer that is just too small, and so does a second in which 1%
+of the datagrams did not arrive, by the client's arrival reports (`0x5547`). Frames then go at the multiple
+of the bitrate again, exactly as on an unknown link, including the trials for
+[a slow hop with a small buffer](#encoding-caches-and-queue-selection). The link's pace is tried again
+when the multiple has done without a trial for 30 seconds, then for twice as long each time, up to ten
+minutes. A client that moves to another address has no known link anymore.
+
+Limits: the client's FEC reports leave out parity that a block completed without, and arrival reports are
+followed only while the bitrate adapts (`adaptive_bitrate`). Without them, a hop that drops nothing but parity
+is not noticed; no picture is lost, but less repair is left for other loss. A wireless bridge or a powerline
+adapter in front of a wired client is not visible either, so only the fallback protects it, and a client
+that connects or resumes starts at the link's pace again.
 
 ## Measurement and changes needing more proof
 

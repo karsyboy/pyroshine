@@ -449,7 +449,8 @@ fn connection() -> Section {
 				"stream.video.pyrowave_pacing",
 				"PyroWave pacing",
 				"How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired \
-				 link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+				 link sending it in a quick burst lowers latency. Bitrate also keeps H.264, HEVC and AV1 frames \
+				 from being sent at the speed of a wired link. Takes effect on the next stream.",
 				choices(
 					&[PyroWavePacing::Auto, PyroWavePacing::Bitrate, PyroWavePacing::Link],
 					pacing_mode,

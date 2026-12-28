@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::gso_socket::{FramePacing, LATE_FRAME_SLOT_TENTHS, SendStats, UdpGsoSocket, duration_micros_u64};
 use super::link_budget;
-use super::loss_pace::{LossPace, SlowPace};
+use super::loss_pace::{LossPace, Pace, SlowPace};
 use super::packet_size::{LossWatch, Traffic};
 use super::shard_batch::{CompletionDisposition, ShardBatch};
 use crate::session::AuthorizationReceiver;
@@ -343,7 +343,7 @@ impl Delivery {
 	}
 
 	async fn send(&mut self, mut batch: ShardBatch) -> ControlFlow<()> {
-		let mut sent_to = None;
+		let mut sent = None;
 		if let Some(address) = self.deliverable() {
 			if batch.shard_count() == 0 {
 				return ControlFlow::Continue(());
@@ -357,8 +357,12 @@ impl Delivery {
 				self.release(batch, CompletionDisposition::Discarded);
 				return ControlFlow::Continue(());
 			};
-			self.record(&batch, &stats);
-			sent_to = Some(address);
+			if tracing::enabled!(tracing::Level::TRACE) {
+				trace_frame(&batch, &stats, self.sender.fps);
+			}
+			// Before the frame is released: the next one may be made into packets right after.
+			self.watch_jumbo_packets(&stats);
+			sent = Some((address, stats));
 		}
 		// A client replaced while its last shards left is not credited with them.
 		if self.deliverable().is_some() {
@@ -367,9 +371,10 @@ impl Delivery {
 		} else {
 			self.release(batch, CompletionDisposition::Discarded);
 		}
-		// Asks the kernel, and nothing needs to wait for that: the pipeline has the
-		// frame's credit and buffer back.
-		if let Some(address) = sent_to {
+		// Writes to the log and asks the kernel, and nothing needs to wait for that: the
+		// pipeline has the frame's credit and buffer back.
+		if let Some((address, stats)) = sent {
+			self.record(&stats);
 			self.count_queue_drops(address);
 		}
 		ControlFlow::Continue(())
@@ -411,10 +416,16 @@ impl Delivery {
 			// Only PyroWave's frames have a capture slot. Without a burst rate they already
 			// take as long as they may.
 			if pacing.frame_interval.is_zero() {
-				if sender.loss_pace.slows(path, frame, now) {
-					let slow = SlowPace::new(pacing.bitrate_bps, batch);
-					pacing.burst_bps = pacing.burst_bps.min(slow.burst_bps);
-					segments = Some(slow.datagrams);
+				let usual = pacing.on_an_unknown_link();
+				let link = pacing.burst_bps > usual.burst_bps;
+				match sender.loss_pace.pace(path, frame, now, link) {
+					Pace::Link => {},
+					Pace::Usual => *pacing = usual,
+					Pace::Slower => {
+						let slow = SlowPace::new(pacing.bitrate_bps, batch);
+						pacing.burst_bps = usual.burst_bps.min(slow.burst_bps);
+						segments = Some(slow.datagrams);
+					},
 				}
 			} else if pacing.burst_bps > 0 {
 				match sender.loss_pace.limit(path, frame, now) {
@@ -465,7 +476,7 @@ impl Delivery {
 			.record(&SendStats::released(completion), self.sender.packets.len());
 	}
 
-	fn record(&mut self, batch: &ShardBatch, stats: &SendStats) {
+	fn record(&mut self, stats: &SendStats) {
 		let sender = &self.sender;
 		self.window.record(stats, sender.packets.len());
 		sender
@@ -485,10 +496,6 @@ impl Delivery {
 			);
 			self.last_send_warning = Some(Instant::now());
 		}
-		if tracing::enabled!(tracing::Level::TRACE) {
-			trace_frame(batch, stats, sender.fps);
-		}
-		self.watch_jumbo_packets(stats);
 	}
 
 	/// Go on with normal packets once jumbo packets cannot arrive.
@@ -633,14 +640,15 @@ mod tests {
 		(delivery, (packets_tx, pauses_tx, authorization_tx))
 	}
 
-	/// The next frame may wait for this one's credit, and the kernel may take a
-	/// while to answer.
+	/// The next frame may wait for this one's credit, and the log and the kernel
+	/// may take a while.
 	#[tokio::test]
-	async fn a_sent_frame_is_released_before_the_queue_is_read() {
+	async fn a_sent_frame_is_released_before_the_summary_and_the_queue_reading() {
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let address = client.local_addr().unwrap();
 		let (mut delivery, _senders) = delivery(address).await;
 		let created = delivery.queue_drops.checked();
+		delivery.window = TransportWindow::due();
 
 		let mut batch = ShardBuf::new(3, 64, 0).into_batch();
 		let (sent, completed) = std::sync::mpsc::sync_channel(1);
@@ -652,6 +660,23 @@ mod tests {
 		// The first frame to a client always takes a reading.
 		assert!(delivery.queue_drops.checked() > created);
 		assert!(delivery.queue_drops.checked() >= completion.finished_at);
+		assert!(delivery.window.started() >= completion.finished_at, "summary");
+	}
+
+	/// The next frame may be made into packets as soon as this one is released.
+	#[tokio::test]
+	async fn jumbo_packets_are_given_up_before_the_frame_is_released() {
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let (mut delivery, _senders) = delivery(client.local_addr().unwrap()).await;
+		let jumbo = delivery.sender.socket.jumbo_path();
+		assert_eq!(jumbo.packet_size(8192, 1_000_000), 8192);
+		assert!(jumbo.in_use());
+		// No route takes a datagram of this size.
+		let mut batch = ShardBuf::new(1, super::super::gso_socket::MAX_UDP_PAYLOAD + 1, 0).into_batch();
+		let (released, in_use) = std::sync::mpsc::sync_channel(1);
+		batch.observe_completion(move |_| released.send(jumbo.in_use()).unwrap());
+		assert!(delivery.send(batch).await.is_continue());
+		assert!(!in_use.try_recv().unwrap());
 	}
 
 	/// A frame of 365 packets, 1474 bytes each with their headers: 6.62 ms at 650 Mb/s.
@@ -727,6 +752,40 @@ mod tests {
 			// 6.6 ms, then 14.7 ms at nine tenths of half the pace.
 			assert_eq!(windows[3] > windows[2] * 2, burst_bps > 0, "{windows:?}");
 		}
+	}
+
+	/// A key frame of a 20 Mb/s HEVC stream between two ends with 1 Gb/s.
+	#[tokio::test]
+	async fn conventional_frames_leave_at_the_link_pace_until_the_client_loses_some() {
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let address = client.local_addr().unwrap();
+		let (mut delivery, _senders) = delivery(address).await;
+		let paced = |link: bool| {
+			let mut context = VideoStreamContext {
+				bitrate: 20_000_000,
+				fps: 60,
+				link_mbps: 1_000,
+				client_link_mbps: if link { 1_000 } else { 0 },
+				..Default::default()
+			};
+			context.format.codec = crate::session::stream::video::VideoCodec::Hevc;
+			context.pace_by_link(link_budget::PyroWavePacing::Auto);
+			context.frame_pacing()
+		};
+		let mut windows = Vec::new();
+		for (number, link) in [(1, true), (2, true), (3, true), (4, true), (5, false)] {
+			delivery.sender.pacing = paced(link);
+			let mut batch = frame(Instant::now());
+			batch.set_frame_metadata(number, 416_000, 303, 62, 2);
+			let stats = delivery.transmit(&mut batch, address).await.unwrap();
+			windows.push(stats.scheduled_pacing_duration);
+			delivery.sender.loss_pace.report(&half_lost(number), Instant::now());
+		}
+		// 5.5 ms at 800 Mb/s for the first three, 44 ms at 100 Mb/s after they were lost.
+		assert!(windows[2] * 7 < windows[3], "{windows:?}");
+		let same = |a: Duration, b: Duration| a.abs_diff(b) < Duration::from_millis(1);
+		assert!(same(windows[0], windows[2]), "{windows:?}");
+		assert!(same(windows[3], windows[4]), "as on an unknown link: {windows:?}");
 	}
 
 	#[test]
