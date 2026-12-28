@@ -111,15 +111,19 @@ pub(in crate::session::compositor) fn admit_popup(popups: &mut PopupManager, pop
 		above = parent_of(&parent);
 	}
 	if popups.find_popup(popup.wl_surface()).is_some() {
-		let reason = "The surface is an open popup already";
-		tracing::warn!(reason, "Disconnecting a program");
-		if let Some(data) = popup.xdg_popup().data::<XdgShellSurfaceUserData>() {
-			data.xdg_surface()
-				.post_error(xdg_surface::Error::AlreadyConstructed, reason);
-		}
+		refuse_second_role(popup.xdg_popup(), "The surface is an open popup already");
 		return false;
 	}
 	true
+}
+
+/// Disconnect the program of `role`, a window or popup that it made of a surface that is one already.
+pub(in crate::session::compositor) fn refuse_second_role(role: &impl Resource, reason: &str) {
+	tracing::warn!(reason, "Disconnecting a program");
+	if let Some(data) = role.data::<XdgShellSurfaceUserData>() {
+		data.xdg_surface()
+			.post_error(xdg_surface::Error::AlreadyConstructed, reason);
+	}
 }
 
 /// Ignore the opaque region of a commit if it is too fragmented.

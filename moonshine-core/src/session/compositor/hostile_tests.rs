@@ -498,6 +498,18 @@ mod without_gpu {
 fn a_wayland_program_cannot_end_the_compositor() {
 	let (stop, _handles, launched) = launch();
 	attack_with(|| Program::socket(&launched));
+	let mut it = Attack::new(Program::over(Program::socket(&launched)));
+	let window = it.shell_surface();
+	// Toolkits hide a window by closing it, and show it by making the same surface one again.
+	for _ in 0..3 {
+		let shown = it.program.create(window, 1, &[]);
+		it.program.send(&message(shown, 0, &[]));
+	}
+	it.program.create(window, 1, &[]);
+	it.program.sync().unwrap();
+	it.program.create(window, 1, &[]);
+	let error = it.program.sync().unwrap_err();
+	assert!(error.ends_with("The surface is a window already"), "{error}");
 	assert!(!stop.is_shutdown_triggered(), "{:?}", stop.shutdown_reason());
 	shut_down(stop);
 }
