@@ -72,6 +72,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Fewer lost pictures behind a slow network port** (H.264, HEVC and AV1; based on upstream Moonshine's, by Hans Gaiser). When a device loses several pictures in a short time, Pyroshine tries sending each picture's packets more slowly, which a slow port or adapter with little memory can take. It keeps doing so only if that helps; otherwise it goes back to full speed, so other kinds of loss get no lasting extra delay.
 - **Faster encoding with VA-API on AMD graphics cards** (H.264, HEVC and AV1 with `encoder = "vaapi"`). A Radeon RX 9070 XT now encodes a 4K HEVC picture in 3.5 instead of 9.4 ms, with the same quality and bitrate: Pyroshine asks Mesa's driver for low latency instead of low power. The default setting, **auto**, was already that fast on AMD.
 - **Less delay with NVENC** (`encoder = "nvenc"`). Pyroshine now hands each picture to the encoder before it cleans up after the capture. On a GeForce RTX 3080 that saves about half a millisecond per picture.
+- **Less work for the graphics card before encoding with VA-API and NVENC.** Pictures are no longer copied once more on their way to the encoder. That saves about 0.4 ms per 4K picture on a Radeon RX 9070 XT, and 0.1 to 0.3 ms at 1080p on Intel UHD 730 graphics, which use VA-API by default. HEVC 4:4:4 with VA-API is unchanged.
 
 ### Fixed
 

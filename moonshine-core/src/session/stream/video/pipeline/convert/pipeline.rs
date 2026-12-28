@@ -1,5 +1,6 @@
-//! The converter's compute pipelines: one writes a buffer that is copied into
-//! the encoder's input, the other writes the input image's planes directly.
+//! The converter's compute pipelines: one writes a buffer, which is the
+//! encoder's input or is copied into it, the other writes the planes of an
+//! input image directly.
 
 use ash::vk;
 use pixelforge::VideoContext;
@@ -15,6 +16,20 @@ pub(super) const CONVERT_SPIRV: &[u8] = include_bytes!("../shaders/convert.spv")
 const CONVERT_IMAGE_8_SPIRV: &[u8] = include_bytes!("../shaders/convert_image_8.spv");
 /// Precompiled from `shaders/convert_image_10.comp` by `scripts/build-shaders.sh`.
 const CONVERT_IMAGE_10_SPIRV: &[u8] = include_bytes!("../shaders/convert_image_10.spv");
+
+/// Precompiled from `shaders/convert_image_normalized_8.comp` by `scripts/build-shaders.sh`.
+const CONVERT_IMAGE_NORMALIZED_8_SPIRV: &[u8] = include_bytes!("../shaders/convert_image_normalized_8.spv");
+/// Precompiled from `shaders/convert_image_normalized_10.comp` by `scripts/build-shaders.sh`.
+const CONVERT_IMAGE_NORMALIZED_10_SPIRV: &[u8] = include_bytes!("../shaders/convert_image_normalized_10.spv");
+
+/// How the image shaders address the output planes.
+#[derive(Clone, Copy)]
+pub(super) enum PlaneViews {
+	/// `R8_UINT`/`R8G8_UINT` or `R16_UINT`/`R16G16_UINT`.
+	Integer,
+	/// `R8_UNORM`/`R8G8_UNORM` or `R16_UNORM`/`R16G16_UNORM`.
+	Normalized,
+}
 
 /// Descriptor bindings, the same in every shader.
 const SOURCE: u32 = 0;
@@ -67,6 +82,7 @@ pub(super) struct ConvertPipeline {
 	/// not rewritten every frame.
 	bound_layers: [Option<SampledView>; MAX_OVERLAYS],
 	bound_output: Option<[vk::ImageView; 2]>,
+	bound_buffer: vk::Buffer,
 	/// Shader invocations per frame.
 	pub(super) blocks: (u32, u32),
 }
@@ -92,14 +108,19 @@ impl ConvertPipeline {
 		Self::new(context, &shader, blocks).map_err(|error| format!("converter {error}"))
 	}
 
-	/// Writes the planes of a two-plane image through integer `STORAGE` views
-	/// (`R8_UINT`/`R8G8_UINT` or `R16_UINT`/`R16G16_UINT`).
-	pub(super) fn to_image(context: &VideoContext, format: &FormatInfo, blocks: (u32, u32)) -> Result<Self, String> {
+	/// Writes two planes through `STORAGE` views of their images.
+	pub(super) fn to_image(
+		context: &VideoContext,
+		format: &FormatInfo,
+		views: PlaneViews,
+		blocks: (u32, u32),
+	) -> Result<Self, String> {
 		let shader = Shader {
-			spirv: if format.luma_bytes == 2 {
-				CONVERT_IMAGE_10_SPIRV
-			} else {
-				CONVERT_IMAGE_8_SPIRV
+			spirv: match (views, format.luma_bytes) {
+				(PlaneViews::Integer, 2) => CONVERT_IMAGE_10_SPIRV,
+				(PlaneViews::Integer, _) => CONVERT_IMAGE_8_SPIRV,
+				(PlaneViews::Normalized, 2) => CONVERT_IMAGE_NORMALIZED_10_SPIRV,
+				(PlaneViews::Normalized, _) => CONVERT_IMAGE_NORMALIZED_8_SPIRV,
 			},
 			subsampled: Some(format.subsampled),
 			output: vk::DescriptorType::STORAGE_IMAGE,
@@ -117,6 +138,7 @@ impl ConvertPipeline {
 			descriptor_set: vk::DescriptorSet::null(),
 			bound_layers: [None; MAX_OVERLAYS],
 			bound_output: None,
+			bound_buffer: vk::Buffer::null(),
 			blocks,
 		};
 		match pipeline.create(context.device(), shader) {
@@ -246,8 +268,12 @@ impl ConvertPipeline {
 	///
 	/// # Safety
 	///
-	/// No pending submission uses the pipeline's descriptor set.
-	pub(super) unsafe fn bind_output_buffer(&self, device: &ash::Device, buffer: vk::Buffer) {
+	/// No pending submission uses the pipeline's descriptor set, and every buffer
+	/// bound here lives until the pipeline's last dispatch completed.
+	pub(super) unsafe fn bind_output_buffer(&mut self, device: &ash::Device, buffer: vk::Buffer) {
+		if self.bound_buffer == buffer {
+			return;
+		}
 		let info = [vk::DescriptorBufferInfo::default()
 			.buffer(buffer)
 			.offset(0)
@@ -259,6 +285,7 @@ impl ConvertPipeline {
 			.buffer_info(&info);
 		// SAFETY: guaranteed by the caller.
 		unsafe { device.update_descriptor_sets(&[write], &[]) };
+		self.bound_buffer = buffer;
 	}
 
 	/// Write the images of the next dispatch. `output` is given for a pipeline

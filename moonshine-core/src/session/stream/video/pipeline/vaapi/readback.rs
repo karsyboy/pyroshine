@@ -2,20 +2,18 @@
 
 use super::sys::*;
 use crate::session::stream::video::pipeline::backend::{EncodeError, Packet};
-use ash::vk;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::library::Display;
+use super::surface::ImportedSurface;
 
-/// Input surface with its Vulkan views and coded buffer.
+/// Input surface with its Vulkan import and coded buffer.
 pub(super) struct Slot {
 	pub(super) surface: VASurfaceID,
 	pub(super) coded: VABufferID,
-	pub(super) images: [vk::Image; 2],
-	pub(super) memories: Vec<vk::DeviceMemory>,
-	pub(super) planes: usize,
+	pub(super) imported: ImportedSurface,
 }
 
 /// State shared with the readback thread.

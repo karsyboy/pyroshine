@@ -52,12 +52,28 @@ layout(push_constant) uniform PushConstants {
 
 layout(binding = 0) uniform sampler2D inputImage;
 
+// Vulkan Video's planes are written through integer views. The planes of a
+// VA-API surface are images of their own, which a driver may import only in
+// their normalized format; a code value then is `code / max`.
+#if CONVERT_NORMALIZED
+#if CONVERT_10BIT
+layout(binding = 1, r16) uniform writeonly image2D outLuma;
+layout(binding = 4, rg16) uniform writeonly image2D outChroma;
+#define STORE(plane, at, codes) imageStore(plane, at, vec4(codes) / 65535.0)
+#else
+layout(binding = 1, r8) uniform writeonly image2D outLuma;
+layout(binding = 4, rg8) uniform writeonly image2D outChroma;
+#define STORE(plane, at, codes) imageStore(plane, at, vec4(codes) / 255.0)
+#endif
+#else
 #if CONVERT_10BIT
 layout(binding = 1, r16ui) uniform writeonly uimage2D outLuma;
 layout(binding = 4, rg16ui) uniform writeonly uimage2D outChroma;
 #else
 layout(binding = 1, r8ui) uniform writeonly uimage2D outLuma;
 layout(binding = 4, rg8ui) uniform writeonly uimage2D outChroma;
+#endif
+#define STORE(plane, at, codes) imageStore(plane, at, codes)
 #endif
 
 // Premultiplied layers sampled 1:1 with texelFetch.
@@ -259,27 +275,27 @@ void main() {
             vec3 bl = pixel(xl, y0 + 1u, hit0, hit1);
             c0 = chroma_420_left(al, a0, a1, bl, b0, b1);
         }
-        imageStore(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
-        imageStore(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
-        imageStore(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
-        imageStore(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
-        imageStore(outChroma, ivec2(int(bx), int(by)), uvec4(q_c(c0.x), q_c(c0.y), 0u, 0u));
+        STORE(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
+        STORE(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
+        STORE(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
+        STORE(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
+        STORE(outChroma, ivec2(int(bx), int(by)), uvec4(q_c(c0.x), q_c(c0.y), 0u, 0u));
     } else {
         bool has_x1 = (x0 + 1u) < params.extent_x;
         bool has_y1 = (y0 + 1u) < params.extent_y;
-        imageStore(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
-        imageStore(outChroma, ivec2(ix, iy), uvec4(q_c(a0.y), q_c(a0.z), 0u, 0u));
+        STORE(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
+        STORE(outChroma, ivec2(ix, iy), uvec4(q_c(a0.y), q_c(a0.z), 0u, 0u));
         if (has_x1) {
-            imageStore(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
-            imageStore(outChroma, ivec2(ix + 1, iy), uvec4(q_c(a1.y), q_c(a1.z), 0u, 0u));
+            STORE(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
+            STORE(outChroma, ivec2(ix + 1, iy), uvec4(q_c(a1.y), q_c(a1.z), 0u, 0u));
         }
         if (has_y1) {
-            imageStore(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
-            imageStore(outChroma, ivec2(ix, iy + 1), uvec4(q_c(b0.y), q_c(b0.z), 0u, 0u));
+            STORE(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
+            STORE(outChroma, ivec2(ix, iy + 1), uvec4(q_c(b0.y), q_c(b0.z), 0u, 0u));
         }
         if (has_x1 && has_y1) {
-            imageStore(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
-            imageStore(outChroma, ivec2(ix + 1, iy + 1), uvec4(q_c(b1.y), q_c(b1.z), 0u, 0u));
+            STORE(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
+            STORE(outChroma, ivec2(ix + 1, iy + 1), uvec4(q_c(b1.y), q_c(b1.z), 0u, 0u));
         }
     }
 }

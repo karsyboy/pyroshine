@@ -213,9 +213,16 @@ any layered or cropped scene stay composited.
 
 Conventional conversion uses `pipeline/convert.rs`, the only RGB-to-YCbCr
 path of H.264, HEVC and AV1: one compute dispatch writes NV12, P010, 4:4:4 or
-4:4:4 10-bit planes into a buffer as whole 32-bit words (4x2 pixels per
-invocation, no atomics or buffer clear), optionally compositing the cursor and
-a notification, then one buffer-to-image copy fills the encoder input slot.
+4:4:4 10-bit planes, optionally compositing the cursor and a notification. It
+writes the encoder's input itself wherever the driver allows that:
+
+| Input | Written by |
+| --- | --- |
+| Vulkan Video slot, VA-API NV12 and P010 surface | The image shader, through `STORAGE` views of the planes (2x2 pixels per invocation), where the driver supports that for the image or the surface's modifier |
+| NVENC buffer | The buffer shader, as whole 32-bit words (4x2 pixels per invocation, no atomics or buffer clear) |
+| Any other: packed 4:4:4 VA-API surfaces, drivers without such views | The buffer shader into the converter's own buffer, then one buffer-to-image copy |
+
+The extra copy reads and writes the whole frame before the encode can start.
 
 4:2:0 chroma is generated where the encoder signals it. H.264 and HEVC use
 the 2x2 mean, centered in the block, and signal `chroma_sample_loc_type` 1.
@@ -272,8 +279,13 @@ loops. Every converter first converts a small edge-padded pattern on its queue
 `convert/reference.rs` (standard
 BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
-streaming corrupted color. Edit `pipeline/shaders/convert.comp` and regenerate
-the embedded SPIR-V with `scripts/build-shaders.sh`.
+streaming corrupted color. This check covers the buffer shader. The image shader that
+writes VA-API surfaces is checked the same way when the stream is set up, into ordinary
+images of the same formats; if it or its pipeline fails, frames are copied into the
+surfaces instead, with a warning in the log. The image shader of Vulkan Video slots has
+no check on the user's GPU, only the hardware tests. Edit `convert.comp` or
+`convert_image.glsl` in `pipeline/shaders/` and regenerate the embedded SPIR-V with
+`scripts/build-shaders.sh`.
 
 The conversion submits to the dedicated compute family by default
 (`conversion_queue`), which measured lower game-FPS impact than the graphics
@@ -343,9 +355,10 @@ never does. PyroWave does not need it: each of its frames is coded whole.
 A requested IDR on a static scene (no new capture within a frame interval) is
 replayed from the converter, not from the encoder's input image: Pixelforge
 rotates two input slots and advances on every encode, so the current slot
-holds an older frame or none. The converter's output buffer still holds the
-last completed conversion and is copied into the current slot before it is
-encoded.
+holds an older frame or none. The last completed conversion is still in the slot
+the shader wrote, or in the converter's output buffer where the slot received a
+copy, and is copied into the current slot before it is encoded. For VA-API and
+NVENC the encode of that older slot may still run; both only read it.
 The IDR stays pending across loop iterations until a recovery or a new frame is
 actually submitted, including while network credits are exhausted.
 
@@ -718,7 +731,7 @@ and the largest per-sample error per codec, chroma format and bit depth. The
 per-sample bound catches localized corruption and unencoded padding rows,
 which averages hide; the mean error applies to planes of at least one 8x8
 transform block (a 2x2 4:2:0 frame has a single chroma sample). On a host that
-only runs the packaged daemon, the converter self-check covers the same store
+only runs the packaged daemon, the self-check covers the buffer shader's store
 and layout path at startup (the **Color conversion** health check, which also
 withdraws the affected profiles) and at stream start: a failure is logged as
 `converter self-check failed on this GPU` with the differing plane and block

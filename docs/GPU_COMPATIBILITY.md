@@ -18,10 +18,10 @@ each codec and format does, see the [capability inventory](CAPABILITIES.md).
 
 The conventional encoders share the capture, color conversion and everything
 after the encoded packet (padding removal, HDR metadata, packetization, FEC,
-pacing). Frames stay on the GPU: the converter's output is copied on the GPU
-into the encoder's input, a VA surface imported into Vulkan as DMA-BUF or a
-Vulkan buffer imported into CUDA. VA-API and NVENC are loaded at runtime only
-when a profile needs them; a host without them is unaffected.
+pacing). Frames stay on the GPU: the converter writes the encoder's input, a VA
+surface imported into Vulkan as DMA-BUF or a Vulkan buffer imported into CUDA.
+VA-API and NVENC are loaded at runtime only when a profile needs them; a host
+without them is unaffected.
 
 `stream.video.encoder` chooses among them ([configuration](CONFIGURATION.md)).
 `auto` (the default) uses Vulkan Video for every profile it encodes on the

@@ -7,7 +7,7 @@
 //!
 //! Input buffers are Vulkan buffers exported as opaque file descriptors and
 //! imported into CUDA, registered with NVENC as pitched device memory in the
-//! converter's own layout: the converter copies each frame into one
+//! converter's own layout: the converter writes each frame into one
 //! ([`Target::Buffer`]) and waits for its fence before [`NvencEncoder::encode`]
 //! submits it, which orders the write before the encoder's read. A buffer is
 //! handed out again only after its frame was read back.
@@ -435,7 +435,12 @@ impl NvencEncoder {
 					.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
 				let info = vk::BufferCreateInfo::default()
 					.size(self.layout.size)
-					.usage(vk::BufferUsageFlags::TRANSFER_DST)
+					.usage(
+						// Written by the converter's shader; the others replay a still picture.
+						vk::BufferUsageFlags::STORAGE_BUFFER
+							| vk::BufferUsageFlags::TRANSFER_SRC
+							| vk::BufferUsageFlags::TRANSFER_DST,
+					)
 					.sharing_mode(vk::SharingMode::EXCLUSIVE)
 					.push(&mut external_info);
 				// SAFETY: valid create info on the capture device.
