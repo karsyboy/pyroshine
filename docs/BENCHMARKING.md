@@ -36,6 +36,7 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--cursor <mode>` | off | Emulate client pointer use so the compositor cursor is visible: `static` (one motion) or `moving` (motion every refresh tick). Also applies to `--cycles` and `--reconnect-cycles` |
 | `--conversion-queue <mode>` | `auto` | H.264/HEVC/AV1 conversion queue: `auto`/`compute` (dedicated compute family when present) or `graphics` |
 | `--detached-frame-rate <N>` | `0` | Frame callbacks per second while no client receives the stream, as [`compositor.detached_frame_rate`](CONFIGURATION.md#compositor); measure with `--detach-seconds` |
+| `--late-frame-callbacks` | off | Hold back the game's frame callbacks while it has time to spare, as [`compositor.late_frame_callbacks`](CONFIGURATION.md#compositor); compare `latch_to_capture` and `missed_frame_slots` |
 | `--fec-threads <N>` | `0` | FEC parity threads per stream, as [`stream.video.fec_threads`](CONFIGURATION.md#streamvideo): `0` scales with the host's CPU threads |
 | `--pyrowave-queue <mode>` | `auto` | Compare PyroWave `auto` (graphics; on AMD async compute for directly exported frames), `graphics`, or explicit `compute` (at high priority when the process may ask for it) |
 | `--pyrowave-matrix` | off | Run the PyroWave 1080p/1440p/4K matrix across 60/120/144 FPS |
@@ -229,6 +230,7 @@ Every 5 seconds, a summary is printed with:
 At the end of the run, a final summary covers the entire session (excluding the warmup period). It adds:
 
 - **Capture** — frames per capture path (`direct`, `direct_late` with late-composited cursor/notification, `composited`), VRR captures, the content (source) interval distribution and failed/discarded packets
+- **Latch to capture** — p50/p95/p99/max time the application's finished frame waited for the capture that took it, and the frames sent without a new application frame
 - **Pacing** — expected frames at the target rate, delivered frames, and the distribution of first-packet arrival intervals at the loopback receiver, with intervals later than 1.5 target intervals and the frame slots they skipped
 
 ### Machine-readable results
@@ -246,7 +248,7 @@ comparable. It contains:
 | `capabilities` | probed GPU name, codec profiles, HDR and DMA-BUF support (with `--capabilities` or `--skip-unsupported`) |
 | `runs[].workload` | codec, resolution, FPS, bitrate, negotiated chroma/bit depth/range, HDR, encoder implementation (`pixelforge-vulkan-video` or `pyrowave`), capture mode, VRR, cursor, encryption, FEC, packet size, queue preferences, duration, warmup, application |
 | `runs[].status` | `ok`, `no_frames`, `interrupted`, `failed` (with `error`) or `unsupported` (with `reason`); a `no_frames` run counts as a failure in the exit status |
-| `runs[].summary` | frames, FPS, encoded and submitted UDP Mbps, effective FEC (`fec.effective_percentage`, `fec.reduced_frames`), latency distributions (avg/min/p50/p95/p99/max µs) for `total`, `frame_age`, `submit`, `encode_wait`, `slot_wait`, `source_interval`; the average stage breakdown; frame sizes; packets; capture paths and composition reasons |
+| `runs[].summary` | frames, FPS, encoded and submitted UDP Mbps, effective FEC (`fec.effective_percentage`, `fec.reduced_frames`), latency distributions (avg/min/p50/p95/p99/max µs) for `total`, `frame_age`, `submit`, `encode_wait`, `slot_wait`, `source_interval`, `latch_to_capture`; the average stage breakdown; frame sizes; packets; capture paths, composition reasons and `capture.without_new_game_frame` (repeats and replays) |
 | `runs[].pacing` | target interval, expected/delivered frames, delivery ratio, arrival-interval distribution, standard deviation, late intervals and missed frame slots |
 | `runs[].resources` | benchmark-process CPU (percent of one core) and per-engine GPU busy ms/s from DRM fdinfo over the measured window; RSS, peak RSS, threads, descriptors and DMA-BUF descriptors; device-wide busy percentage where the driver exposes it (amdgpu `gpu_busy_percent`) |
 | `runs[].stats_lagged` | per-frame statistics the benchmark missed; nonzero means the summary undercounts |
@@ -256,6 +258,10 @@ What the numbers cover:
 - `total` starts at direct export or composition completion and ends at the
   last UDP submission; `frame_age` starts at the content's capture deadline or
   VRR latch. Neither includes game rendering or client decode/display.
+- `latch_to_capture` is the wait before both: from the latch of the
+  application's newest finished frame to the capture that takes it. Add it to
+  `total` for the time from a finished frame to its last packet. A source
+  paced by frame callbacks waits here for the interval minus its render time.
 - Arrival intervals are measured by the benchmark's own receiver task on
   loopback; they include its scheduling delay and are not a client's display
   cadence.

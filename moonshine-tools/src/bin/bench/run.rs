@@ -82,6 +82,7 @@ impl Workload {
 			"conversion_queue": args.conversion_queue,
 			"fec_threads": args.fec_threads,
 			"detached_frame_rate": args.detached_frame_rate,
+			"late_frame_callbacks": args.late_frame_callbacks,
 			"pyrowave_queue": args.pyrowave_queue,
 			"duration_s": self.duration,
 			"warmup_s": args.warmup,
@@ -177,6 +178,7 @@ fn manager_config(args: &Args, capabilities: Option<&Capabilities>) -> Result<Se
 			},
 			bench_pointer: bench_pointer(args),
 			detached_frame_rate: args.detached_frame_rate,
+			late_frame_callbacks: args.late_frame_callbacks,
 			..Default::default()
 		},
 		// `--desktop` encodes with the same preference; Desktop Mode has its own setting.

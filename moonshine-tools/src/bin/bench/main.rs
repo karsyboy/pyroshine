@@ -32,6 +32,10 @@ struct Args {
 	/// (`compositor.detached_frame_rate`); 0 keeps the stream rate.
 	#[arg(long, default_value_t = 0)]
 	detached_frame_rate: u32,
+	/// Hold back a game's frame callbacks while it has time to spare
+	/// (`compositor.late_frame_callbacks`).
+	#[arg(long)]
+	late_frame_callbacks: bool,
 	/// FEC threads per stream (`stream.video.fec_threads`); 0 scales with the host.
 	#[arg(long, default_value_t = 0)]
 	fec_threads: usize,

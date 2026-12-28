@@ -202,6 +202,7 @@ impl CompositorHandler for MoonshineCompositor {
 				})) {
 			self.note_source_commit();
 			if new_content {
+				self.pacing.game_latched(std::time::Instant::now());
 				self.frame_tx.note_source_frame();
 			}
 		}

@@ -62,6 +62,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **HDR games know how bright your screen is** (Game Mode, Nightjar; based on upstream Moonshine's, by Hans Gaiser). Until now every HDR game was told that the screen reaches 10,000 nits. Wayland games and players now get the brightness of the screen you play on, also when you move the stream to another one. Nightjar takes it from your device, or from its **HDR display calibration** if you ran that.
 - **Encryption that suits devices without AES instructions** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). Older phones and TV boxes decrypt the stream with less effort: Nightjar asks for ChaCha20 there by itself. All other devices keep AES.
 - **Nobody can tamper with the sound or the microphone** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). With encrypted sound, Nightjar and Pyroshine now notice and drop packets that somebody changed on the way, and microphone packets that somebody recorded and sends again. Nightjar 7.4 and later use it by themselves.
+- **Try a lower input delay in games with V-Sync** (experimental, off by default). With **Late frame start** under **Settings** (`late_frame_callbacks` in the [`[compositor]`](CONFIGURATION.md#compositor) table), a game that finishes its frames early starts each one later, so the picture you get shows newer input. A game whose frames suddenly take longer can lose a frame now and then; turn it off again if you see that.
 
 ### Changed
 
@@ -129,6 +130,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Desktop Mode keeps streaming when a game uses the whole graphics card.** When the desktop's picture took longer to draw than the time until the next one, Pyroshine dropped each picture for the next, and the stream could stand still. At a high refresh rate it could also fail to start while something moved on the desktop. It now waits for the picture that it needs, and its delay is no longer counted twice in the statistics.
 - **Steadier frame rate in Desktop Mode on desktops that paint only when asked**, as newer GNOME versions can. When the desktop asked for its next picture early, Pyroshine could answer late, which lowered the frame rate and made it uneven.
 - **The picture recovers one frame sooner after lost packets** (H.264, HEVC and AV1). When a device reported a lost picture, Pyroshine often sent one more picture that the device could not show before the one that repairs the stream. The very next picture now repairs it, also when nothing moves on the screen.
+- **Smoother VRR streams of games below the stream's frame rate** (Game Mode, clients that use VRR). While the mouse pointer moved, Pyroshine sent an extra picture just before nearly every frame of a game running at, for example, 100 FPS on a 120 FPS stream. The game's own frame then had to wait, and the stream carried twice as many pictures. The pointer now moves with the game's frames.
 
 ### Security
 
