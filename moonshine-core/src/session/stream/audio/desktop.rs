@@ -65,6 +65,7 @@ impl DesktopAudio {
 		std::thread::Builder::new()
 			.name("desktop-audio".into())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				let _worker = worker;
 				match DesktopAudioThread::open(self) {
 					Ok(thread) => thread.run(&stop),

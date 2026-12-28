@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc};
 
-use super::gamepad::{GamepadConfig, GamepadInfo, VirtualGamepad, VirtualIdentity};
+use super::gamepad::{GamepadConfig, GamepadInfo, GamepadUpdate, VirtualGamepad, VirtualIdentity};
 use super::ownership::FeedbackRoute;
 use super::remap::{BACK_FLAG, HoldToHome, HoldTransition};
 use crate::session::stream::control::FeedbackCommand;
@@ -122,17 +122,21 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 		self.route.revoke();
 	}
 
-	/// Apply button flags through the remap layer. Returns any transition.
-	pub fn apply_buttons(&mut self, flags: u32, recover_share: bool, now: Instant) -> HoldTransition {
+	/// Apply a report of the client: its buttons through the remap layer, sticks and triggers as
+	/// they are. The device gets them as one change, so that the game never reads the new buttons
+	/// with the old sticks. Returns any transition.
+	pub fn apply_update(&mut self, update: &GamepadUpdate, now: Instant) -> HoldTransition {
+		let flags = update.button_flags();
 		let had_deadline = self.next_deadline().is_some();
 		// Recover only a native tap, never a new Home or touchpad shortcut.
-		if recover_share {
+		if update.recover_share {
 			self.share_release = Some(now + Duration::from_millis(60));
 		} else if flags != 0 {
 			self.share_release = None;
 		}
 		let (remapped, transition) = self.remap.apply(flags, now);
-		self.set_buttons(remapped, now);
+		let buttons = self.with_share(remapped, now);
+		self.device.apply_update(update, buttons);
 		self.check_rumble(now);
 		let transition = self.maybe_fire_rumble(transition, now);
 		// Only wake the timer task when a deadline was armed, updated, or cleared.
@@ -155,19 +159,21 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 		}
 		self.check_rumble(now);
 		let (remapped, transition) = self.remap.advance(now);
-		self.set_buttons(remapped, now);
+		let buttons = self.with_share(remapped, now);
+		self.device.set_pressed(buttons);
 		self.maybe_fire_rumble(transition, now)
 	}
 
-	fn set_buttons(&mut self, flags: u32, now: Instant) {
+	/// `flags` with Share while a recovered tap of it is held.
+	fn with_share(&mut self, flags: u32, now: Instant) -> u32 {
 		if self.share_release.is_some_and(|at| now >= at) {
 			self.share_release = None;
 		}
-		self.device.set_pressed(if self.share_release.is_some() {
+		if self.share_release.is_some() {
 			flags | BACK_FLAG
 		} else {
 			flags
-		});
+		}
 	}
 
 	/// The next time at which `advance()` should be called, or `None`.

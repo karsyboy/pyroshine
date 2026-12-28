@@ -227,6 +227,8 @@ fn record_metadata_survives_encryption_and_fec_loss() {
 	}
 }
 
+/// The batches with parity differ from the recorded ones in one place: their parity packets
+/// now carry the frame's timestamp (bytes 4..8), where they held parity of it.
 #[test]
 fn packets_match_pre_remediation_full_batch_fingerprints() {
 	use sha2::{Digest, Sha256};
@@ -247,25 +249,25 @@ fn packets_match_pre_remediation_full_batch_fingerprints() {
 			128000,
 			20,
 			false,
-			"d7720a61045e59aab7f95622ab6e00f9a046962d1b18d493e8966d946703a18b",
+			"7fa67adcbd4394d6a39c17f5ec1c98ada8504425b43165cafc8dba3eb8be1303",
 		),
 		(
 			128000,
 			20,
 			true,
-			"a1b5e9efc41a2b2021aa45966487c761b7fdd6270cce6ad30b4deac741a17d71",
+			"0ba0f37a70b0ae717f39f0c9b7be8d96f4aa0b4c92150dccefa61de9de8fc5ad",
 		),
 		(
 			512000,
 			20,
 			false,
-			"cb8794f145bc0d74d42037abb7bdf35600bdbc1d9e1cd8b6de05a3e0b68f6a79",
+			"d0f1962a1f879d159242e234761672dedc830a641fcbc7890cd014a3765eb54c",
 		),
 		(
 			512000,
 			20,
 			true,
-			"3f3beafce8394363690b2137490156224495c15fe177bbf6180163aded0279c5",
+			"3c491bc039e6b13b5b977025f77ebae30ad57b11d2f9e365e808b8b48a0c8f85",
 		),
 		(
 			2000000,
@@ -809,6 +811,42 @@ fn packet_sequence_wraps_on_both_data_and_parity() {
 			assert_eq!(
 				u16::from_be_bytes([shard[2], shard[3]]),
 				start.wrapping_add(i as u32) as u16
+			);
+		}
+	}
+}
+
+#[test]
+fn every_packet_carries_the_frame_timestamp() {
+	// Above 2^24 ticks, about three minutes, every byte of the timestamp is in use.
+	let timestamp = 0x036f_6415;
+	for encrypt in [false, true] {
+		let batch = packetizer_with(encrypt)
+			.pack(
+				&frame(0x55, 60_000),
+				FrameType::Key,
+				116,
+				2,
+				20,
+				1,
+				&mut 0,
+				timestamp,
+				0,
+			)
+			.unwrap();
+		assert!(batch.parity_shards() > 0 && batch.fec_blocks() > 1);
+		let packets: Vec<Vec<u8>> = if encrypt {
+			let decrypted = decrypt_shards(&batch, &[0; 16]).unwrap();
+			decrypted.into_iter().map(|(_, packet)| packet).collect()
+		} else {
+			let packets = batch.as_bytes().chunks_exact(batch.shard_size());
+			packets.map(<[u8]>::to_vec).collect()
+		};
+		for (index, packet) in packets.iter().enumerate() {
+			assert_eq!(
+				packet[4..8],
+				timestamp.to_be_bytes(),
+				"packet {index}, encrypted: {encrypt}"
 			);
 		}
 	}

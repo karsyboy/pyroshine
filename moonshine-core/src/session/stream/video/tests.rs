@@ -1498,6 +1498,40 @@ fn dialect_changes_require_a_new_stream_epoch() {
 	assert_eq!(records.changed_fields(&nightjar), vec!["PyroWave SDR presentation"]);
 }
 
+/// A reconnect that asks for the other SDR matrix gets a new encoder and
+/// converter, in an SDR stream and in an HDR stream whose own matrix stays.
+#[test]
+fn a_changed_sdr_matrix_requires_a_new_stream_epoch() {
+	let with = |format: NegotiatedVideoFormat| VideoStreamContext {
+		format,
+		..Default::default()
+	};
+	let sdr = NegotiatedVideoFormat::sdr(
+		VideoCodec::Hevc,
+		ChromaFormat::Yuv420,
+		BitDepth::Eight,
+		ColorRange::Limited,
+	);
+	assert_eq!(
+		with(sdr).changed_fields(&with(sdr.with_bt601_sdr())),
+		vec!["matrix coefficients"]
+	);
+	assert_eq!(
+		with(sdr.with_bt601_sdr()).changed_fields(&with(sdr)),
+		vec!["matrix coefficients"]
+	);
+	assert!(
+		with(sdr.with_bt601_sdr())
+			.changed_fields(&with(sdr.with_bt601_sdr()))
+			.is_empty()
+	);
+	let hdr = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+	assert_eq!(
+		with(hdr).changed_fields(&with(hdr.with_bt601_sdr())),
+		vec!["SDR matrix coefficients"]
+	);
+}
+
 #[test]
 fn only_display_properties_change_the_compositor_output_mode() {
 	use pyrowave_protocol::PyroWaveDialect;
@@ -1777,6 +1811,39 @@ fn conventional_frame_pacing_bounds_burst_rate_without_slot_compression() {
 	let pacing_1g = high_1g.frame_pacing().unwrap();
 	assert_eq!(pacing_1g.burst_bps, 800_000_000);
 	assert_eq!(pacing_1g.link_bps, link_budget::usable_link_bps(1_000));
+
+	// Between two wired ends of known speed, frames leave at the burst share of the slower link,
+	// also after the bitrate changed.
+	let mut wired = hevc.clone();
+	wired.client_link_mbps = 1_000;
+	wired.pace_by_link(PyroWavePacing::Auto);
+	let paced = wired.frame_pacing().unwrap();
+	assert_eq!(paced.burst_bps, 800_000_000);
+	assert_eq!(paced.link_bps, link_budget::usable_link_bps(1_000));
+	assert_eq!(paced.frame_interval, std::time::Duration::ZERO);
+	assert_eq!(wired.conventional_burst_bps(20_000_000), 800_000_000);
+	assert_eq!(hevc.conventional_burst_bps(30_000_000), 120_000_000);
+
+	// Any other way to the client keeps the multiple of the bitrate.
+	use PyroWavePacing::{Auto, Bitrate, Link};
+	for (mode, host, client) in [
+		(Auto, 2_500, 0),
+		(Link, 2_500, 0),
+		(Auto, 0, 1_000),
+		(Link, 0, 1_000),
+		(Bitrate, 2_500, 1_000),
+	] {
+		let mut other = hevc.clone();
+		(other.link_mbps, other.client_link_mbps) = (host, client);
+		let expected = VideoStreamContext {
+			client_link_mbps: 0,
+			..other.clone()
+		}
+		.frame_pacing();
+		other.pace_by_link(mode);
+		assert_eq!(other.frame_pacing(), expected, "{mode:?} {host} {client}");
+		assert_eq!(other.frame_pacing().unwrap().burst_bps, 111_904_000 * 4);
+	}
 
 	// PyroWave keeps its frame-interval and link/bitrate pacing contract.
 	let mut pw = hevc;

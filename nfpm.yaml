@@ -138,9 +138,11 @@ overrides:
       - xdg-utils
       - libva2
       - libva-drm2
-    # pyroshine-gamescope runs a game in gamescope at the client's resolution.
+    # pyroshine-gamescope runs a game in gamescope at the client's resolution;
+    # MangoHud is the optional frame limiter (`[frame_limit] method = "mangohud"`).
     suggests:
       - gamescope
+      - mangohud
   rpm:
     depends:
       - glibc
@@ -163,6 +165,7 @@ overrides:
       - libva
     suggests:
       - gamescope
+      - mangohud
   archlinux:
     depends:
       - glibc

@@ -2,8 +2,8 @@
 //! a new one carries on for the same client, or the stream ends soon.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::backend::{EncodeError, PacketFuture};
@@ -20,6 +20,8 @@ struct Breaker {
 	broken_below: AtomicU32,
 	/// Frames are accepted, but come back damaged.
 	on_readback: AtomicBool,
+	/// When a broken encoder was given a frame.
+	refused: Mutex<Vec<Instant>>,
 }
 
 impl Breaker {
@@ -48,6 +50,7 @@ pub(super) fn broken_encode() -> Option<Result<PacketFuture, EncodeError>> {
 		if breaker.created.load(Ordering::SeqCst) > breaker.broken_below.load(Ordering::SeqCst) {
 			return None;
 		}
+		breaker.refused.lock().unwrap().push(Instant::now());
 		let error = EncodeError::native("the test broke this encoder");
 		if !breaker.on_readback.load(Ordering::SeqCst) {
 			return Some(Err(error));
@@ -170,4 +173,37 @@ fn a_broken_encoder_is_replaced_for_the_same_client_on_gpu() {
 		assert!(breaker.created.load(Ordering::SeqCst) > 4, "{encoder:?}");
 	}
 	assert!(streamed > 0, "no HEVC encoder on this GPU");
+}
+
+/// On a still screen each lost frame asks for a key frame, and so for a repeat.
+/// The one that gives the encoder up must not: it would be encoded by the same
+/// encoder and delay the next one.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core given_up -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
+fn an_encoder_that_was_given_up_gets_no_more_frames_on_gpu() {
+	const SOON: Duration = Duration::from_secs(5);
+	let runtime = tokio::runtime::Runtime::new().unwrap();
+	let _runtime = runtime.enter();
+	let (mut stream, breaker) = start(&context(), EncoderPreference::Vulkan);
+	breaker.on_readback.store(true, Ordering::SeqCst);
+	for next in [2, 3] {
+		stream.send();
+		let key_frame = until(SOON, || stream.stats.try_recv().ok().filter(|stats| stats.is_key_frame));
+		assert!(key_frame.is_some(), "the encoder works");
+		breaker.refused.lock().unwrap().clear();
+		breaker.break_current();
+		stream.key_frames.send(()).unwrap();
+		until(SOON, || (breaker.created.load(Ordering::SeqCst) == next).then_some(())).expect("a new encoder");
+		let refused = breaker.refused.lock().unwrap();
+		// The first failure after two seconds gives the encoder up
+		// (`FailurePolicy`), counted from when the consumer saw the first one.
+		let given_up = refused[0] + Duration::from_millis(2005);
+		let late = refused.iter().filter(|at| **at >= given_up).count();
+		eprintln!("{} frames refused, {late} of them after two seconds", refused.len());
+		assert!(refused.len() > 10, "the screen was repeated");
+		assert!(late <= 1, "{late} frames after two seconds");
+	}
+	let _ = stream.stop.trigger_shutdown(SessionShutdownReason::VideoEncoderStopped);
+	stream.ended.recv_timeout(SOON).expect("a clean end");
 }

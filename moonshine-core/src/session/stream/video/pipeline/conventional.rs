@@ -19,9 +19,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFuture};
-use super::color::{
-	BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, color_description_for, drm_fourcc_to_vk, signaled,
-};
+use super::color::{color_description_for, drm_fourcc_to_vk, frame_color};
 use super::convert::{ColorSpace, InputConverter, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
@@ -37,8 +35,7 @@ use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
 use crate::session::capture::frame::{
-	CaptureOrigin, ExportedFrame, FrameColorSpace, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS,
-	OverlayContent,
+	CaptureOrigin, ExportedFrame, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS, OverlayContent,
 };
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::NegotiatedVideoFormat;
@@ -89,7 +86,6 @@ struct EncodeInput {
 	layers: LayerImports,
 	/// The encoder's image the conversion writes.
 	target: Target,
-	imported_at: Instant,
 	/// Time the encoder's pipeline depth held the frame back.
 	slot_wait: Duration,
 }
@@ -385,8 +381,7 @@ impl<'a> ConventionalEpoch<'a> {
 			}
 			self.install_requested_rate()?;
 			self.fit_parity_into_rate();
-			self.collect_key_frame_requests();
-			self.collect_losses();
+			self.collect_requests();
 			// Release the encoder of a long-detached client once nothing is in
 			// flight, through the same drain as a reconfiguration.
 			if self.demand.release_due() && self.credits.outstanding() == 0 {
@@ -494,6 +489,15 @@ impl<'a> ConventionalEpoch<'a> {
 		self.recovery.key_frame = true;
 	}
 
+	/// Take what the client asked for since the last call into the next submitted
+	/// frame. A capture can take a whole interval to arrive, so this runs before
+	/// that wait and again after it: a request read only before it would be
+	/// answered a frame late.
+	fn collect_requests(&mut self) {
+		self.collect_key_frame_requests();
+		self.collect_losses();
+	}
+
 	fn collect_key_frame_requests(&mut self) {
 		loop {
 			match self.commands.idr.try_recv() {
@@ -567,6 +571,13 @@ impl<'a> ConventionalEpoch<'a> {
 
 	/// No capture arrived: the scene is static, or nobody watches it.
 	fn without_capture(&mut self) -> Result<(), LoopError> {
+		self.collect_requests();
+		// The consumer gives an encoder up before it asks for a key frame, which
+		// the next encoder then begins with. This one may take a second to refuse
+		// another frame.
+		if self.encoder_done.get().is_some() {
+			return Ok(());
+		}
 		let sharpen = self.still.due(Instant::now());
 		if (self.recovery.awaits_frame() || self.rate.pending.is_some() || sharpen)
 			&& self.has_encoded
@@ -695,18 +706,22 @@ impl<'a> ConventionalEpoch<'a> {
 		}
 
 		let received_at = Instant::now();
-		// A composited capture is handed over before its render finished.
+		// A composited capture is handed over before its render finished. Importing
+		// it reads nothing, so that is done while the render still runs. Only this
+		// thread submits to the encoders' device, and nothing until the conversion,
+		// so no other work is made to wait for the render.
+		let Some(input) = self.acquire_input(&frame)? else {
+			return Ok(NEXT);
+		};
 		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
 			let failure = EncodeFailure::new(EncodeStage::Import, Recovery::Terminal, SourceAccess::Unknown, error);
 			self.drop_capture(&frame, &failure)?;
 			return Ok(NEXT);
 		}
-		let Some(input) = self.acquire_input(&frame)? else {
-			return Ok(NEXT);
-		};
-		let imported_at = input.imported_at;
-		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, imported_at);
+		let ready_at = Instant::now();
+		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, ready_at);
 
+		self.collect_requests();
 		let display_order = self.encoder.next_display_order();
 		let conversion = self.convert(
 			&input.source,
@@ -729,6 +744,19 @@ impl<'a> ConventionalEpoch<'a> {
 		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
 		let (target, slot_wait) = (input.target, input.slot_wait);
+
+		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
+		// conversion has completed. Their drivers submit without this Vulkan
+		// device, so the imports below, still alive, do not delay them.
+		let (encoded, submit, submitted_at) = match conversion.encode {
+			Some(encoded) => (encoded, conversion.submit, conversion.finished_at),
+			None => {
+				let started = Instant::now();
+				let encoded = self.encoder.encode(target);
+				let finished = Instant::now();
+				(encoded, finished.duration_since(started), finished)
+			},
+		};
 		// Keep no client buffer imported between frames. Implicit
 		// synchronization makes this device's later submissions, the
 		// video encode among them, wait for whatever the game is
@@ -740,17 +768,6 @@ impl<'a> ConventionalEpoch<'a> {
 		// The converter destroyed its views of them after its fence.
 		drop(input);
 
-		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
-		// conversion has completed.
-		let (encoded, submit, submitted_at) = match conversion.encode {
-			Some(encoded) => (encoded, conversion.submit, conversion.finished_at),
-			None => {
-				let started = Instant::now();
-				let encoded = self.encoder.encode(target);
-				let finished = Instant::now();
-				(encoded, finished.duration_since(started), finished)
-			},
-		};
 		match encoded {
 			Ok(future) => {
 				self.failures.record_success();
@@ -767,7 +784,7 @@ impl<'a> ConventionalEpoch<'a> {
 					vrr_capture: frame.vrr_capture,
 					capture_origin: frame.origin,
 					channel_wait: received_at.duration_since(frame.created_at),
-					import: imported_at.duration_since(received_at),
+					import: ready_at.duration_since(received_at).saturating_sub(slot_wait),
 					convert: conversion.convert,
 					slot_wait,
 					outstanding: 0,
@@ -832,7 +849,6 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
-		let imported_at = Instant::now();
 		let (color_space, white_nits) = self.follow_color(frame)?;
 		self.converter
 			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
@@ -871,7 +887,6 @@ impl<'a> ConventionalEpoch<'a> {
 			format,
 			layers,
 			target,
-			imported_at,
 			slot_wait: slot_started.elapsed(),
 		}))
 	}
@@ -940,48 +955,15 @@ impl<'a> ConventionalEpoch<'a> {
 	}
 
 	/// Select the frame's conversion: its color space and the SDR reference
-	/// white in nits.
+	/// white in nits ([`frame_color`]).
 	///
-	/// In HDR mode the encoder's signalling also follows the frame: SDR frames
-	/// are encoded as sRGB and HDR frames as BT.2020+PQ. Gamma 2.2 frames are
-	/// re-encoded as the sRGB the stream signals, in SDR and HDR sessions alike.
+	/// In HDR mode the encoder's signalling also follows the frame.
 	fn follow_color(&mut self, frame: &ExportedFrame) -> Result<(ColorSpace, f32), LoopError> {
+		let (space, description, white_nits) = frame_color(self.ctx.format, frame.color_space);
 		if !self.ctx.format.hdr {
-			// SDR sessions keep the sRGB VUI; the compositor composes HDR-declared
-			// surfaces before they reach an SDR stream.
-			let space = match frame.color_space {
-				FrameColorSpace::Gamma22 => ColorSpace::Gamma22ToSrgb,
-				FrameColorSpace::Bt1886 => ColorSpace::Bt1886ToSrgb,
-				_ => ColorSpace::Bt709,
-			};
-			return Ok((space, BT2408_SDR_REFERENCE_NITS));
+			// One description for the whole SDR session, signaled at creation.
+			return Ok((space, white_nits));
 		}
-		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
-		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
-		let (space, description, white_nits) = match frame.color_space {
-			FrameColorSpace::Srgb => (ColorSpace::Bt709, ColorDescription::srgb(), BT2408_SDR_REFERENCE_NITS),
-			FrameColorSpace::Gamma22 => (
-				ColorSpace::Gamma22ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt1886 => (
-				ColorSpace::Bt1886ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt2020Pq => (
-				ColorSpace::Bt2020,
-				ColorDescription::bt2020_pq(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::ScrgbLinear => (
-				ColorSpace::Bt709LinearToBt2020Pq,
-				ColorDescription::bt2020_pq(),
-				SCRGB_REFERENCE_WHITE_NITS,
-			),
-		};
-		let description = signaled(description, self.ctx.format);
 		// Switch the encoder's signalling first: the converter follows only once
 		// the encoder accepted it, so the two stay in sync.
 		if self.signaled != Some(description) {
@@ -1036,7 +1018,10 @@ impl<'a> ConventionalEpoch<'a> {
 					"Content switched to HDR (BT.2020/PQ)"
 				),
 				(true, None) => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
-				(false, _) => tracing::info!("Content switched to SDR (sRGB)"),
+				(false, _) => tracing::info!(
+					"Content switched to SDR (sRGB, {} matrix)",
+					self.ctx.format.sdr_matrix.label()
+				),
 			}
 			self.hdr_state = state.clone();
 			let _ = self.hdr_metadata.send(state);
@@ -1050,7 +1035,8 @@ impl<'a> ConventionalEpoch<'a> {
 	/// Chaining Vulkan Video encode onto the converter's timeline semaphore
 	/// starts VCN as soon as compute finishes on the GPU. The conversion's fence
 	/// is then awaited immediately, to release the source DMA-BUF and drop its
-	/// import without extra buffer hold time or implicit-sync stalls.
+	/// import. On RADV the encode's fence stays on the buffer nevertheless (see
+	/// PIPELINE_OPTIMIZATION.md).
 	fn convert(
 		&mut self,
 		source: &DmaBufImport,

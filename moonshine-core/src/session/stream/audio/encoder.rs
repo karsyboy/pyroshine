@@ -220,6 +220,7 @@ impl AudioEncoder {
 		std::thread::Builder::new()
 			.name("audio-encode".to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				let _worker = worker;
 				thread.run();
 				tracing::debug!("Audio encoder stopped.");
@@ -1299,7 +1300,9 @@ mod tests {
 		let client_addr = client.local_addr().unwrap();
 		let auth = StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (auth_tx, auth_rx) = tokio::sync::watch::channel(auth);
-		let target = DirectAudioTarget::from_tokio(&server, auth_rx).unwrap();
+		let server = crate::session::stream::ReadableUdpSocket::from_tokio(server).unwrap();
+		let server = crate::session::stream::port_socket::PortSocket::new(server).unwrap();
+		let target = DirectAudioTarget::new(&server, auth_rx).unwrap();
 
 		// Before publish, datagrams are dropped without waking the channel.
 		assert_eq!(
@@ -1313,6 +1316,7 @@ mod tests {
 			false,
 			AuthorizationGeneration::new(1),
 			Some((AuthorizationGeneration::new(1), client_addr)),
+			None,
 		);
 		assert_eq!(
 			target.try_send(AuthorizationGeneration::new(1), b"direct-audio"),
@@ -1345,7 +1349,7 @@ mod tests {
 		}
 
 		// Pause clears the target immediately.
-		target.publish(true, true, AuthorizationGeneration::new(1), None);
+		target.publish(true, true, AuthorizationGeneration::new(1), None, None);
 		assert_eq!(
 			target.try_send(AuthorizationGeneration::new(1), b"paused"),
 			DirectSendOutcome::Drop
@@ -1357,6 +1361,7 @@ mod tests {
 			false,
 			AuthorizationGeneration::new(1),
 			Some((AuthorizationGeneration::new(1), client_addr)),
+			None,
 		);
 		let auth2 = StreamAuthorization::new(AuthorizationGeneration::new(2), "127.0.0.1".parse().unwrap()).unwrap();
 		auth_tx.send_replace(auth2);

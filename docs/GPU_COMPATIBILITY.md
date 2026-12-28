@@ -18,10 +18,10 @@ each codec and format does, see the [capability inventory](CAPABILITIES.md).
 
 The conventional encoders share the capture, color conversion and everything
 after the encoded packet (padding removal, HDR metadata, packetization, FEC,
-pacing). Frames stay on the GPU: the converter's output is copied on the GPU
-into the encoder's input, a VA surface imported into Vulkan as DMA-BUF or a
-Vulkan buffer imported into CUDA. VA-API and NVENC are loaded at runtime only
-when a profile needs them; a host without them is unaffected.
+pacing). Frames stay on the GPU: the converter writes the encoder's input, a VA
+surface imported into Vulkan as DMA-BUF or a Vulkan buffer imported into CUDA.
+VA-API and NVENC are loaded at runtime only when a profile needs them; a host
+without them is unaffected.
 
 `stream.video.encoder` chooses among them ([configuration](CONFIGURATION.md)).
 `auto` (the default) uses Vulkan Video for every profile it encodes on the
@@ -137,7 +137,10 @@ advertised resolution.
   H.264 4:4:4 is NVIDIA-only. Compositor capture and late composition handle
   NVIDIA's EGL-only modifiers (see [compositor](COMPOSITOR.md)).
 - **AMD:** no conventional 4:4:4 profile; AV1 frames must be at least
-  320x128; rate-control filler is removed from the bitstream.
+  320x128; rate-control filler is removed from the bitstream. For VA-API, Pyroshine
+  turns on Mesa's low-latency encoding (Mesa 24.2 or newer), without which a frame
+  takes almost three times as long to encode; the video engine then draws somewhat
+  more power while it encodes, as with Vulkan Video.
 - **AMD integrated graphics:** AV1 can hang the video engine of some
   (`ring vcn_unified_0 timeout` in the kernel log), so Pyroshine avoids what
   causes it. This is based on other projects' reports, not tested here on that
@@ -221,7 +224,9 @@ An encoder becomes **encode tested** on a GPU and driver after:
    (decoded with `ffmpeg` and compared with the CPU reference, including an IDR
    request, reference invalidation and live bitrate changes mid-stream),
    `vaapi_loss_recovery_decodes_on_gpu` and `nvenc_loss_recovery_decodes_on_gpu`
-   (moving-picture loss, including loss of a recovery picture), and
+   (moving-picture loss, including loss of a recovery picture),
+   `bt601_stream_decodes_to_its_source_on_gpu` with its `vaapi_` and `nvenc_`
+   siblings (the colors of a client that asks for Rec.601), and
    `pyrowave_imports_compositor_dmabufs_on_gpu` for PyroWave (see
    [testing](TESTING.md)).
 

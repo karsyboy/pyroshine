@@ -150,6 +150,15 @@ fn video() -> Section {
 				)
 				.advanced(),
 				setting(
+					"compositor.late_frame_callbacks",
+					"Late frame start (experimental)",
+					"Let a game that finishes its frames early start each one later, so the stream shows newer input. \
+					 Helps games that wait for the display (V-Sync) and have time to spare.",
+					FieldKind::Bool,
+				)
+				.advanced()
+				.caution("A game whose frames suddenly take longer can miss a frame."),
+				setting(
 					"stream.video.conversion_queue",
 					"Color conversion queue",
 					"GPU queue for H.264/HEVC/AV1 color conversion.",
@@ -441,7 +450,8 @@ fn connection() -> Section {
 				"stream.video.pyrowave_pacing",
 				"PyroWave pacing",
 				"How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired \
-				 link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+				 link sending it in a quick burst lowers latency. Bitrate also keeps H.264, HEVC and AV1 frames \
+				 from being sent at the speed of a wired link. Takes effect on the next stream.",
 				choices(
 					&[PyroWavePacing::Auto, PyroWavePacing::Bitrate, PyroWavePacing::Link],
 					pacing_mode,

@@ -7,7 +7,7 @@
 //!
 //! Input buffers are Vulkan buffers exported as opaque file descriptors and
 //! imported into CUDA, registered with NVENC as pitched device memory in the
-//! converter's own layout: the converter copies each frame into one
+//! converter's own layout: the converter writes each frame into one
 //! ([`Target::Buffer`]) and waits for its fence before [`NvencEncoder::encode`]
 //! submits it, which orders the write before the encoder's read. A buffer is
 //! handed out again only after its frame was read back.
@@ -190,7 +190,10 @@ impl NvencEncoder {
 		encoder.readback = Some(
 			std::thread::Builder::new()
 				.name("nvenc-readback".into())
-				.spawn(move || readback(shared, receiver))
+				.spawn(move || {
+					crate::session::scheduling::wake_early();
+					readback(shared, receiver)
+				})
 				.map_err(|e| format!("cannot start the NVENC readback thread: {e}"))?,
 		);
 		encoder.jobs = Some(jobs);
@@ -308,14 +311,27 @@ impl NvencEncoder {
 		self.apply_codec_config(format.chroma, format.bit_depth, format.color);
 
 		// SAFETY: apply_codec_config initialized the union member for this codec.
-		let retained = unsafe {
+		let (retained, searched) = unsafe {
+			let codec = &self.config.encodeCodecConfig;
 			match self.codec {
-				VideoCodec::H264 => self.config.encodeCodecConfig.h264Config.maxNumRefFrames,
-				VideoCodec::Hevc => self.config.encodeCodecConfig.hevcConfig.maxNumRefFramesInDPB,
-				VideoCodec::Av1 => self.config.encodeCodecConfig.av1Config.maxNumRefFramesInDPB,
-				VideoCodec::PyroWave => 0,
+				VideoCodec::H264 => (codec.h264Config.maxNumRefFrames, codec.h264Config.numRefL0),
+				VideoCodec::Hevc => (codec.hevcConfig.maxNumRefFramesInDPB, codec.hevcConfig.numRefL0),
+				VideoCodec::Av1 => (codec.av1Config.maxNumRefFramesInDPB, codec.av1Config.numFwdRefs),
+				VideoCodec::PyroWave => (0, 0),
 			}
 		};
+		// What the driver's preset left on costs encode time: 0 is off or the
+		// driver's own choice.
+		let rc = &self.config.rcParams;
+		tracing::debug!(
+			multi_pass = rc.multiPass,
+			spatial_aq = rc.enableAQ(),
+			temporal_aq = rc.enableTemporalAQ(),
+			key_frame_scale = rc.lowDelayKeyFrameScale,
+			retained_references = retained,
+			searched_references = searched,
+			"NVENC preset"
+		);
 		self.recovery = recovery::Recovery::new(retained);
 		let init = &mut *self.init;
 		init.version = INITIALIZE_PARAMS_VER;
@@ -435,7 +451,12 @@ impl NvencEncoder {
 					.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
 				let info = vk::BufferCreateInfo::default()
 					.size(self.layout.size)
-					.usage(vk::BufferUsageFlags::TRANSFER_DST)
+					.usage(
+						// Written by the converter's shader; the others replay a still picture.
+						vk::BufferUsageFlags::STORAGE_BUFFER
+							| vk::BufferUsageFlags::TRANSFER_SRC
+							| vk::BufferUsageFlags::TRANSFER_DST,
+					)
 					.sharing_mode(vk::SharingMode::EXCLUSIVE)
 					.push(&mut external_info);
 				// SAFETY: valid create info on the capture device.

@@ -1,0 +1,93 @@
+From 6803447b7bd95edea392fbda02661c3ea4a80d3f Mon Sep 17 00:00:00 2001
+From: Pyroshine <pyroshine@local>
+Date: Sun, 27 Dec 2026 21:42:56 -0500
+Subject: [PATCH] encoder: run a hook on the readback thread
+
+Every finished frame waits for the readback thread to wake up. Let the
+application prepare that thread, for example set its scheduler slice, without
+Pixelforge taking a policy of its own.
+---
+ src/encoder/codec.rs    |  1 +
+ src/encoder/mod.rs      | 12 ++++++++++++
+ src/encoder/pipeline.rs |  6 ++++++
+ 3 files changed, 19 insertions(+)
+
+diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
+index 964c0f5..9ea383a 100644
+--- a/src/encoder/codec.rs
++++ b/src/encoder/codec.rs
+@@ -1655,6 +1655,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+         held_frames: config.b_frames as usize,
+         upload_command_buffer: cmd.upload_command_buffer,
+         upload_fence: cmd.upload_fence,
++        readback_thread_start: config.readback_thread_start,
+     })?;
+ 
+     let upload_command_buffers = allocate_command_buffers(
+diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
+index 6c11e4b..6d221a1 100644
+--- a/src/encoder/mod.rs
++++ b/src/encoder/mod.rs
+@@ -563,6 +563,9 @@ pub struct EncodeConfig {
+     /// the newest one acknowledged for recovery; see
+     /// [`Self::with_acknowledged_references`].
+     pub acknowledged_references: bool,
++    /// Runs first on the thread that reads finished bitstreams back. See
++    /// [`Self::with_readback_thread_start`].
++    pub readback_thread_start: Option<fn()>,
+     /// How many B-frames go between two reference frames; see
+     /// [`Self::with_b_frames`].
+     pub b_frames: u32,
+@@ -633,6 +636,7 @@ impl EncodeConfig {
+             max_reference_frames: DEFAULT_MAX_REFERENCE_FRAMES,
+             active_reference_frames: None,
+             acknowledged_references: false,
++            readback_thread_start: None,
+             b_frames: 0,
+             b_frame_references: BFrameReferences::Flat,
+             virtual_buffer_size_ms: 1000,
+@@ -728,6 +732,14 @@ impl EncodeConfig {
+         self
+     }
+ 
++    /// Run `start` first on the thread that reads finished bitstreams back,
++    /// for example to set its scheduling. Every finished frame waits for that
++    /// thread to wake up.
++    pub fn with_readback_thread_start(mut self, start: fn()) -> Self {
++        self.readback_thread_start = Some(start);
++        self
++    }
++
+     /// Set the most references a frame predicts from (see
+     /// [`active_reference_frames`](Self::active_reference_frames)).
+     pub fn with_active_reference_frames(mut self, count: u32) -> Self {
+diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
+index 4f743dd..cf834a3 100644
+--- a/src/encoder/pipeline.rs
++++ b/src/encoder/pipeline.rs
+@@ -345,6 +345,8 @@ pub(crate) struct PipelineConfig<'a> {
+     /// Transfer command buffer/fence reused to zero-initialize each input image.
+     pub upload_command_buffer: vk::CommandBuffer,
+     pub upload_fence: vk::Fence,
++    /// Runs first on the completion thread.
++    pub readback_thread_start: Option<fn()>,
+ }
+ 
+ /// The [`EncodeSlot`]s, plus the timeline semaphore that orders their encode
+@@ -484,9 +486,13 @@ impl EncodePipeline {
+         let thread_device = device.clone();
+         let thread_free = free_slots.clone();
+         let thread_pool = buffer_pool.clone();
++        let thread_start = config.readback_thread_start;
+         let completion_thread = std::thread::Builder::new()
+             .name("pixelforge-encode-readback".to_string())
+             .spawn(move || {
++                if let Some(start) = thread_start {
++                    start();
++                }
+                 run_completion_thread(thread_device, work_rx, thread_free, thread_pool);
+             })
+             .map_err(|source| PixelForgeError::Io {
+-- 
+2.98.0
+

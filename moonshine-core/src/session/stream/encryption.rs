@@ -43,12 +43,14 @@ impl EncryptionPolicy {
 	/// Called on launch/resume and RTSP handshakes, never per frame: an IPv6
 	/// peer outside Sunshine's ranges costs one interface enumeration.
 	pub fn mode_for(self, peer: IpAddr) -> EncryptionMode {
-		if is_lan(peer, host_on_link_v6) {
-			self.lan
-		} else {
-			self.wan
-		}
+		if on_local_network(peer) { self.lan } else { self.wan }
 	}
+}
+
+/// Whether `peer` is in this network rather than across the internet. Not for each frame,
+/// as [`EncryptionPolicy::mode_for`].
+pub(crate) fn on_local_network(peer: IpAddr) -> bool {
+	is_lan(peer, host_on_link_v6)
 }
 
 /// Shortest host interface prefix that classifies global IPv6 peers as LAN.
