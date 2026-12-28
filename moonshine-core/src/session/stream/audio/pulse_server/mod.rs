@@ -142,6 +142,7 @@ impl PulseServer {
 		std::thread::Builder::new()
 			.name("pulse-server".to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				let _worker = worker;
 				if let Err(e) = server.run(stop) {
 					tracing::error!("PulseServer error: {e}");

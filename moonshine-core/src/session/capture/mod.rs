@@ -378,6 +378,7 @@ pub(crate) fn start_capture_thread<R: Send + 'static>(
 	let producer = std::thread::Builder::new()
 		.name(name.to_string())
 		.spawn(move || {
+			crate::session::scheduling::wake_early_to_work();
 			let _stopped = stopped;
 			if let Err(error) = body(ready_tx) {
 				let _ = failure_tx.try_send(error);

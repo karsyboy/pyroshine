@@ -332,7 +332,10 @@ impl VaapiEncoder {
 		let shared = self.shared.clone();
 		let thread = std::thread::Builder::new()
 			.name("vaapi-readback".into())
-			.spawn(move || readback(shared, receiver))
+			.spawn(move || {
+				crate::session::scheduling::wake_early();
+				readback(shared, receiver)
+			})
 			.map_err(|e| format!("cannot start the VA-API readback thread: {e}"))?;
 		self.readback = Some(thread);
 		self.jobs = Some(jobs);

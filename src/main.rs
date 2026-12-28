@@ -82,6 +82,7 @@ fn bootstrap(args: Args) -> Result<(), Failure> {
 	let worker_threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 2));
 	tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(worker_threads)
+		.on_thread_start(moonshine_core::session::scheduling::wake_early_on_the_runtime)
 		.enable_all()
 		.build()
 		.map_err(|e| format!("Failed to start the async runtime: {e}"))?

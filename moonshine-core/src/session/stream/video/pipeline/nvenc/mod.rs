@@ -190,7 +190,10 @@ impl NvencEncoder {
 		encoder.readback = Some(
 			std::thread::Builder::new()
 				.name("nvenc-readback".into())
-				.spawn(move || readback(shared, receiver))
+				.spawn(move || {
+					crate::session::scheduling::wake_early();
+					readback(shared, receiver)
+				})
 				.map_err(|e| format!("cannot start the NVENC readback thread: {e}"))?,
 		);
 		encoder.jobs = Some(jobs);

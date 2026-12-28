@@ -107,9 +107,10 @@ impl PacketSender {
 		// pacing never churns Tokio's reactor or occupies a worker. Its worker
 		// guard tracks its lifetime; if the thread cannot start, dropping the
 		// guard stops the session.
-		let spawned = std::thread::Builder::new()
-			.name("video-tx".to_string())
-			.spawn(move || runtime.block_on(run));
+		let spawned = std::thread::Builder::new().name("video-tx".to_string()).spawn(move || {
+			crate::session::scheduling::wake_on_time();
+			runtime.block_on(run)
+		});
 		if let Err(e) = spawned {
 			tracing::error!("Failed to start the video-tx thread: {e}");
 		}
