@@ -22,11 +22,13 @@ pub mod manager;
 pub(crate) mod negotiation;
 pub(crate) mod network_test;
 pub(crate) mod pause;
+pub(crate) mod runtime_folder;
 pub mod scheduling;
 pub(crate) mod status;
 pub(crate) mod steam_game;
 pub(crate) mod steam_instance;
 pub mod stream;
+pub(crate) mod x11_display;
 
 /// Timeout in seconds for the HTTP launch endpoint to wait for the session to launch.
 ///

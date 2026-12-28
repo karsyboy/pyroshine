@@ -111,6 +111,8 @@ impl Turns {
 /// application outside of consoles sees.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaunchFolders {
+	/// See [`ConsoleRecord::is_console`].
+	pub console: bool,
 	pub view: View,
 	pub folders: Vec<OwnFolder>,
 	pub layers: Vec<LayerMount>,
@@ -244,17 +246,21 @@ impl ConsoleUpkeep {
 	pub(crate) async fn prepare(&self, id: &str) -> Result<LaunchFolders, SessionFailure> {
 		*self.running() = None;
 		self.0.consoles.turns.stop_copy(id).await;
-		let console = self.0.consoles.record(id).map_err(|error| {
-			tracing::error!(console = id, %error, "Cannot read the console's settings");
-			SessionFailure::see_log("console_unavailable", "The console's settings could not be read.")
+		let console = self.0.consoles.record_for_launch(id).map_err(|error| {
+			tracing::error!(console = id, %error, "Cannot read or save the console's settings");
+			SessionFailure::see_log(
+				"console_unavailable",
+				"The console's settings could not be read or saved.",
+			)
 		})?;
+		let is_console = console.is_console();
 		let settings = console.settings;
 		let empties_itself = settings.empties_itself;
 		// Also if that was turned off a moment ago, while its files were being taken away.
 		if empties_itself || self.emptying().now.as_deref() == Some(id) {
 			self.empty_before_launch(id, &settings.name).await?;
 		}
-		let folders = self.launch_folders(id, settings).await?;
+		let folders = self.launch_folders(id, is_console, settings).await?;
 		if empties_itself {
 			let (consoles, id) = (self.0.consoles.clone(), id.to_string());
 			let noted = tokio::task::spawn_blocking(move || consoles.note_use(&id)).await;
@@ -272,7 +278,12 @@ impl ConsoleUpkeep {
 		Ok(folders)
 	}
 
-	async fn launch_folders(&self, id: &str, settings: ConsoleSettings) -> Result<LaunchFolders, SessionFailure> {
+	async fn launch_folders(
+		&self,
+		id: &str,
+		is_console: bool,
+		settings: ConsoleSettings,
+	) -> Result<LaunchFolders, SessionFailure> {
 		let view = match settings.view {
 			ConsoleView::Whole => View::Whole,
 			ConsoleView::Short => View::Short {
@@ -282,6 +293,7 @@ impl ConsoleUpkeep {
 		let covered = self.hidden_from(&view);
 		if !self.has_games(id, &settings.shared_games) {
 			return Ok(LaunchFolders {
+				console: is_console,
 				view,
 				covered,
 				..Default::default()
@@ -331,6 +343,7 @@ impl ConsoleUpkeep {
 			.into_iter()
 			.map(|library| library_folder(library, &view));
 		let mut folders = LaunchFolders {
+			console: is_console,
 			folders: libraries.chain(synced.folders).collect(),
 			view,
 			layers: synced.layers,
@@ -884,14 +897,13 @@ mod tests {
 		}
 	}
 
-	/// A profile from before there were consoles, one with a record that says the same, and one
-	/// that a client names for the first time.
+	/// A profile from before there were consoles, and one with a record that says the same.
 	#[tokio::test]
 	async fn an_old_profile_starts_as_it_always_did() {
 		let (upkeep, _folder, root) = pc("[consoles.sam]\nname = 'Sam'\nview = 'whole'\nshared_games = 'none'\n");
 		std::fs::create_dir_all(root.join("profiles/alex")).unwrap();
 		let before = everything(&root);
-		for id in ["alex", "sam", "new"] {
+		for id in ["alex", "sam"] {
 			let folders = upkeep.prepare(id).await.unwrap();
 			assert_eq!(folders, LaunchFolders::default(), "{id}");
 			assert_eq!((folders.view, folders.layers), (View::Whole, Vec::new()));
@@ -903,6 +915,36 @@ mod tests {
 			.await;
 		assert!(!watching, "nothing to look after");
 		assert_eq!(everything(&root), before);
+	}
+
+	/// An id that the configuration or a client names for the first time.
+	#[tokio::test]
+	async fn a_new_id_is_a_console_from_its_first_launch_on() {
+		let (upkeep, _folder, root) = pc("");
+		for launch in ["first", "second"] {
+			let folders = upkeep.prepare("kids").await.unwrap();
+			assert!(folders.console, "{launch}");
+			assert_eq!((folders.view, folders.layers), (View::Whole, Vec::new()));
+			std::fs::create_dir_all(root.join("profiles/kids")).unwrap();
+		}
+		let created_at = upkeep.0.consoles.record("kids").unwrap().created_at;
+		assert!(created_at.is_some());
+	}
+
+	/// The disk with the profiles is away: the folder of all homes is a link that leads nowhere.
+	/// A profile of an earlier version may be behind it, so nothing is recorded.
+	#[tokio::test]
+	async fn an_id_is_not_new_while_the_homes_cannot_be_seen() {
+		let (upkeep, _folder, root) = pc("");
+		std::fs::remove_dir_all(root.join("profiles")).ok();
+		std::os::unix::fs::symlink(root.join("away"), root.join("profiles")).unwrap();
+		let _ = upkeep.prepare("kids").await;
+		assert!(upkeep.0.consoles.record("kids").unwrap().created_at.is_none());
+
+		std::fs::create_dir_all(root.join("away/kids")).unwrap();
+		let folders = upkeep.prepare("kids").await.unwrap();
+		assert!(!folders.console, "the profile is one of an earlier version");
+		assert!(upkeep.0.consoles.record("kids").unwrap().created_at.is_none());
 	}
 
 	#[tokio::test]

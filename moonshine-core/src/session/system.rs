@@ -30,6 +30,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::context::SessionContext;
+use super::runtime_folder::RuntimeFolder;
 use super::unit::{application_unit_name, pulse_runtime_subdir};
 use super::{application, application_environment, capture, failure, frame_limit, keys, status, stream};
 
@@ -182,10 +183,31 @@ impl SessionBackend for SystemSession {
 	}
 }
 
-/// A stream socket could not be created. The common cause is another process
-/// (often another streaming host such as Sunshine) holding its port.
+/// The session's own folder for the sockets of its application.
+async fn create_runtime_folder() -> Result<RuntimeFolder, StreamSetupError> {
+	let runtime = dirs::runtime_dir().ok_or(StreamSetupError::NoRuntimeDirectory)?;
+	tokio::task::spawn_blocking(move || RuntimeFolder::create(&runtime))
+		.await
+		.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+		.map_err(StreamSetupError::RuntimeFolder)
+}
+
+/// A stream could not be created. The common cause is another process (often
+/// another streaming host such as Sunshine) holding its port.
 fn stream_setup_failure(stream: &str, port: u16, error: &StreamSetupError) -> SessionFailure {
 	tracing::error!(stream, port, %error, "Cannot set up a stream");
+	let port_in_use = match error {
+		StreamSetupError::Socket(e) | StreamSetupError::Control(tokio_enet::Error::Io(e)) => {
+			e.kind() == std::io::ErrorKind::AddrInUse
+		},
+		_ => false,
+	};
+	if !port_in_use {
+		return SessionFailure::see_log(
+			"stream_setup_failed",
+			format!("Pyroshine could not open the {stream} stream: {error}."),
+		);
+	}
 	SessionFailure::new(
 		"stream_setup_failed",
 		format!("Pyroshine could not open the {stream} stream on UDP port {port}."),
@@ -209,6 +231,7 @@ pub(crate) struct InitializedSession {
 	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	/// Names the session's input devices.
 	device_name: String,
+	runtime_folder: Option<RuntimeFolder>,
 	context: SessionContext,
 	capture: CaptureSource,
 	audio_stream: AudioStream,
@@ -258,10 +281,21 @@ impl InitializedSession {
 				capture: config.desktop.audio,
 			},
 		};
-		let audio = AudioStream::new(config.audio.clone(), config.address.clone(), audio_source, stop.clone())
-			.await
-			.map_err(|error| stream_setup_failure("audio", config.audio.port, &error))?
-			.with_counters(backend.counters.clone());
+		let sound_failure = |error| stream_setup_failure("audio", config.audio.port, &error);
+		let runtime_folder = match capture_backend {
+			CaptureBackend::Isolated => Some(create_runtime_folder().await.map_err(sound_failure)?),
+			CaptureBackend::Desktop => None,
+		};
+		let audio = AudioStream::new(
+			config.audio.clone(),
+			config.address.clone(),
+			audio_source,
+			runtime_folder.as_ref().map(RuntimeFolder::path),
+			stop.clone(),
+		)
+		.await
+		.map_err(sound_failure)?
+		.with_counters(backend.counters.clone());
 		let video_stream = VideoStream::new(
 			config.video.clone(),
 			config.encoder_table.clone(),
@@ -313,6 +347,7 @@ impl InitializedSession {
 			clipboard: endpoints.clipboard,
 			seat_input,
 			device_name,
+			runtime_folder,
 			context,
 			capture,
 			audio_stream: audio,
@@ -337,6 +372,7 @@ impl InitializedSession {
 			clipboard,
 			seat_input,
 			device_name,
+			runtime_folder,
 			context,
 			capture,
 			audio_stream: mut audio,
@@ -376,6 +412,7 @@ impl InitializedSession {
 			return Ok(LaunchedSession {
 				clipboard,
 				context,
+				runtime_folder,
 				application: None,
 				video_stream,
 				capture,
@@ -400,6 +437,7 @@ impl InitializedSession {
 					device_name,
 					sandbox: config.sandbox.clone(),
 					pulse_socket_path,
+					runtime_folder: runtime_folder.as_ref().map(|folder| folder.path().to_path_buf()),
 					xdisplay: display.xdisplay,
 					wayland_display: display.wayland_display.clone(),
 					// Keep HDR-capable application paths enabled so a later reconnect can
@@ -433,6 +471,7 @@ impl InitializedSession {
 		Ok(LaunchedSession {
 			clipboard,
 			context,
+			runtime_folder,
 			application: Some(application),
 			video_stream,
 			capture,
@@ -447,6 +486,8 @@ impl InitializedSession {
 pub(crate) struct LaunchedSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	context: SessionContext,
+	/// `None` in Desktop Mode.
+	runtime_folder: Option<RuntimeFolder>,
 	/// The launched application; `None` in Desktop Mode.
 	application: Option<Application>,
 	video_stream: VideoStream,
@@ -494,6 +535,7 @@ impl LaunchedSession {
 		let Self {
 			clipboard,
 			context,
+			runtime_folder,
 			capture,
 			application,
 			audio,
@@ -571,6 +613,7 @@ impl LaunchedSession {
 			ActiveSession {
 				clipboard,
 				_application: application,
+				_runtime_folder: runtime_folder,
 				capture,
 				video_handle: video_handle_for_resume,
 				audio_handle: audio_handle_for_resume,
@@ -591,6 +634,8 @@ impl LaunchedSession {
 pub(crate) struct ActiveSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	_application: Option<Application>,
+	/// Removed with the session.
+	_runtime_folder: Option<RuntimeFolder>,
 	capture: LiveCapture,
 	video_handle: VideoStreamHandle,
 	audio_handle: stream::audio::AudioStartHandle,
@@ -723,5 +768,36 @@ mod hdr_fallback_tests {
 		assert!(ok(true, false, false), "Desktop Mode streams SDR for an HDR client");
 		assert!(!ok(true, false, true), "an HDR-capable compositor must apply HDR");
 		assert!(!ok(false, true, true));
+	}
+}
+
+#[cfg(test)]
+mod stream_setup_tests {
+	use super::{StreamSetupError, stream_setup_failure};
+	use std::io::{Error, ErrorKind};
+
+	#[test]
+	fn only_a_used_port_is_reported_as_one() {
+		let used = || Error::from(ErrorKind::AddrInUse);
+		for error in [
+			StreamSetupError::Socket(used()),
+			StreamSetupError::Control(tokio_enet::Error::Io(used())),
+		] {
+			let failure = stream_setup_failure("audio", 48000, &error);
+			assert!(failure.message.contains("UDP port 48000"), "{}", failure.message);
+			assert!(failure.hint.unwrap().contains("no other program"));
+		}
+		for error in [
+			StreamSetupError::PulseSocket(used()),
+			StreamSetupError::NoRuntimeDirectory,
+			StreamSetupError::Socket(ErrorKind::AddrNotAvailable.into()),
+		] {
+			let failure = stream_setup_failure("audio", 48000, &error);
+			assert_eq!(
+				failure.message,
+				format!("Pyroshine could not open the audio stream: {error}.")
+			);
+			assert!(!failure.hint.unwrap().contains("48000"));
+		}
 	}
 }

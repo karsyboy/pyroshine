@@ -65,11 +65,11 @@ created_at = 1766772000
 | --- | --- | --- |
 | `name` | 1 to 40 characters | Shown to people. No two consoles are given the same name, whatever the capital letters. A restored backup can still bring one, so nothing identifies a console by its name |
 | `color` | `#rrggbb`, optional | Shown with the name |
-| `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder |
+| `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder and the [services in `/run`](ARCHITECTURE.md#what-keeps-sessions-apart) |
 | `shared_games` | `"all"`, `"none"`, list of Steam app IDs | Which games of `[consoles] shared_libraries` the console has |
 | `empties_itself` | `true`, or absent | The console is [emptied after each use](#emptied-after-each-use). Only with the short view |
 | `to_empty` | `true`, or absent | Not a setting: it was used and not emptied since |
-| `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles |
+| `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles, also after its settings change |
 
 Names in a record that this version does not know stay in the file. A value that it cannot read
 counts as missing.
@@ -77,7 +77,25 @@ counts as missing.
 A missing record, and a missing `view` or `shared_games`, means what sandbox profiles always did:
 the id as the name, `view = "whole"`, `shared_games = "none"`. A console made through the
 management interface starts with `"short"` and `"all"`. So a profile folder from an earlier
-version is a console that behaves as before, and it gets a record with its first change.
+version is a console that behaves as before, and it gets a record with its first change. It also
+keeps the PC's system bus and services, which a console that was made as one (`created_at`), or has
+the short view, does not get (`ConsoleRecord::is_console`). If you give such a profile the short view, it
+does without them for as long as it has that view; back on the whole view it is a profile again, with
+the system bus.
+
+An id that only the configuration or a device names, with neither a record nor a home folder, is a new
+console: its first launch or change records it with `created_at`. A home folder that cannot be looked
+at does not count as missing, and neither does one behind a link that leads nowhere. But a disk with
+the profiles that is not mounted, with an empty folder in its place, cannot be told from a PC without
+profiles: a profile of an earlier version launched then is recorded as a console and stays one. To
+undo that, remove its `created_at` from `state.toml` while Pyroshine is stopped.
+
+What a console does without:
+
+- Steam asks NetworkManager for the network devices, so in a console it shows its "no network" icon
+  although it is online.
+- Applications that need UPower, BlueZ, NetworkManager or logind do not get them. Run those, and whole
+  desktops, in the host or in a profile.
 
 ## Which console an application runs in
 
@@ -603,7 +621,8 @@ A support bundle shows ids and names as
   ignored tests do on real layers what Steam and games do: change, delete, replace, rename and
   link shared files, and remove a game and install it again. After each step, the shared library must be
   as before.
-- `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it.
+- `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it; a
+  new id is recorded as a console.
 - `consoles/copy_tests.rs`: that a copy is the same and never leaves its folder, with and without
   shared space; stopped at every moment and interrupted between the four steps; its folders replaced by links at
   every moment; the free space; who comes first. The ignored

@@ -23,6 +23,36 @@ use tokio::sync::watch;
 
 const KEY: [u8; 16] = [3; 16];
 
+/// The control port belongs to the session alone, and to the next one as soon as it stopped.
+#[tokio::test]
+async fn sessions_in_turn_have_the_control_port_to_themselves() {
+	use crate::session::stream::test_support::{
+		construct_on_fixed_port, fixed_udp_port, udp_port_can_be_taken, udp_port_open_here,
+	};
+	let port = fixed_udp_port();
+	for cycle in 0..100 {
+		let control = construct_on_fixed_port(port, async || {
+			ControlStream::new(
+				ControlStreamConfig {
+					port,
+					..Default::default()
+				},
+				"127.0.0.1".into(),
+				calloop::channel::channel().0,
+				ClientControls::default(),
+				None,
+				Vec::new(),
+				ShutdownManager::new(),
+			)
+		})
+		.await
+		.unwrap_or_else(|e| panic!("cycle {cycle}: {e}"));
+		assert!(!udp_port_can_be_taken(port), "cycle {cycle}");
+		drop(control);
+		assert!(!udp_port_open_here(port), "cycle {cycle}");
+	}
+}
+
 /// Deterministic xorshift generator for bounded fuzz corpora.
 struct Rng(u64);
 

@@ -5,7 +5,11 @@ use super::mounts::{Hidden, Sight, start_directory};
 use super::tests::hook_spec;
 use super::*;
 use crate::sandbox::TestGamepad;
+use crate::sandbox::user_manager::SandboxCgroup;
 use crate::sandbox::view::ExtraFolder;
+use crate::session::x11_display::HeldName;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 
 /// A profile's home, and a shared folder with one game, in a temporary folder.
 struct Console {
@@ -52,6 +56,7 @@ impl Console {
 		spec.command = vec!["bash".into(), "-c".into(), script.into()];
 		spec.envs.push(format!("HOME={}", self.home.display()));
 		spec.profile_home = Some(self.path("home"));
+		spec.console = true;
 		if short {
 			spec.view = View::Short { extra: Vec::new() };
 		}
@@ -656,5 +661,367 @@ async fn every_view_gets_the_pads_of_its_session() {
 		tokio::task::spawn_blocking(move || drop(pad)).await.unwrap();
 		assert!(shows(nodes.clone(), false).await, "{nodes:?} stays ({kind})");
 		stop_named(&name).await.unwrap();
+	}
+}
+
+/// The sockets of a session, or of the desktop, where the real ones are. Removed when this drops.
+struct Sockets {
+	tag: String,
+	display: u32,
+	name: Option<HeldName>,
+	listeners: Vec<UnixListener>,
+	paths: Vec<PathBuf>,
+}
+
+impl Sockets {
+	/// `held`: hold the X display's abstract name, as a session does, and do not listen there.
+	fn new(display: u32, held: bool) -> Self {
+		let tag = format!("socket-test-{display}");
+		let runtime = dirs::runtime_dir().unwrap();
+		std::fs::create_dir_all(runtime.join(&tag).join("pulse")).unwrap();
+		let paths = vec![
+			format!("/tmp/.X11-unix/X{display}").into(),
+			runtime.join(format!("wayland-{tag}")),
+			runtime.join(&tag).join("pulse/native"),
+			runtime.join(format!("bus-{tag}")),
+		];
+		let mut listeners: Vec<_> = paths.iter().map(|path| UnixListener::bind(path).unwrap()).collect();
+		let name = held.then(|| HeldName::take(display).unwrap());
+		if !held {
+			let address = format!("/tmp/.X11-unix/X{display}");
+			listeners.push(UnixListener::bind_addr(&SocketAddr::from_abstract_name(address).unwrap()).unwrap());
+		}
+		Self {
+			tag,
+			display,
+			name,
+			listeners,
+			paths,
+		}
+	}
+}
+
+impl Drop for Sockets {
+	fn drop(&mut self) {
+		self.name.take();
+		self.listeners.clear();
+		for path in &self.paths {
+			let _ = std::fs::remove_file(path);
+		}
+		let _ = std::fs::remove_dir_all(dirs::runtime_dir().unwrap().join(&self.tag));
+	}
+}
+
+/// Prints every socket of the displays in its arguments that it can connect to, wherever that is.
+const CONNECT: &str = r#"
+import os, socket, sys
+found = [f"\0/tmp/.X11-unix/X{display}" for display in sys.argv[1:]]
+for root in ("/tmp", "/run", "/var/run", "/dev", "/var/tmp"):
+    for folder, _, names in os.walk(root):
+        paths = [os.path.join(folder, name) for name in names]
+        found += [path for path in paths if any(display in path for display in sys.argv[1:])]
+for address in found:
+    try:
+        socket.socket(socket.AF_UNIX).connect(address)
+    except OSError:
+        continue
+    print(address.replace("\0", "@"))
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap, python3 and MOONSHINE_TEST_SANDBOX=1"]
+async fn an_application_reaches_the_sockets_of_its_own_session_only() {
+	require_sandbox();
+	let first = 1_000_000 + std::process::id() * 10;
+	let (own, other, desktop) = (
+		Sockets::new(first, true),
+		Sockets::new(first + 1, true),
+		Sockets::new(first + 2, false),
+	);
+	for (profile, short) in [(false, false), (true, false), (true, true)] {
+		let console = Console::new();
+		let mut spec = console.spec(short, false, "");
+		if !profile {
+			spec.profile_home = None;
+			spec.console = false;
+		}
+		spec.runtime_folder = Some(dirs::runtime_dir().unwrap().join(&own.tag));
+		spec.x11_display = Some(own.display);
+		spec.envs.push(format!("WAYLAND_DISPLAY=wayland-{}", own.tag));
+		spec.command = vec!["python3".into(), "-c".into(), CONNECT.into()];
+		spec.command
+			.extend([&own, &other, &desktop].map(|sockets| sockets.display.to_string()));
+		let output = console.finish(spec).await;
+		let reached: std::collections::BTreeSet<_> = output.lines().map(PathBuf::from).collect();
+
+		let mut expected: std::collections::BTreeSet<_> = own.paths[..3].iter().cloned().collect();
+		// The desktop's X server listens at its abstract name itself: only it can change that.
+		expected.insert(format!("@/tmp/.X11-unix/X{}", desktop.display).into());
+		// The runtime folder is also shown at the usual path, when it is another one.
+		let runtime = dirs::runtime_dir().unwrap();
+		let conventional = crate::runtime::logind_runtime_dir();
+		let reached: std::collections::BTreeSet<_> = reached
+			.into_iter()
+			.map(|path| {
+				path.strip_prefix("/var")
+					.map_or(path.clone(), |path| Path::new("/").join(path))
+			})
+			.map(|path| {
+				path.strip_prefix(&conventional)
+					.map_or(path.clone(), |path| runtime.join(path))
+			})
+			.collect();
+		assert_eq!(reached, expected, "profile {profile}, short {short}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap and MOONSHINE_TEST_SANDBOX=1"]
+async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
+	use crate::session::runtime_folder::RuntimeFolder;
+	use crate::session::stream::audio::{AudioSource, AudioStream, AudioStreamConfig};
+	require_sandbox();
+	let runtime = dirs::runtime_dir().unwrap();
+	let target = tempfile::tempdir().unwrap();
+	std::fs::write(target.path().join("native"), "the desktop's").unwrap();
+	// As a session does: its folder, and the sound server's socket in it.
+	let session = async || {
+		let folder = RuntimeFolder::create(&runtime).unwrap();
+		let config = AudioStreamConfig {
+			port: 0,
+			microphone: false,
+			..Default::default()
+		};
+		let (address, stop) = ("127.0.0.1".into(), async_shutdown::ShutdownManager::new());
+		let sound = AudioStream::new(config, address, AudioSource::Pulse, Some(folder.path()), stop)
+			.await
+			.expect("the session has sound");
+		(folder, sound)
+	};
+	let show = format!(
+		"cd {}; find moonshine-* -mindepth 1; [ -S \"$0/pulse/native\" ] && echo sound",
+		runtime.display()
+	);
+	for (profile, short) in [(false, false), (true, false), (true, true)] {
+		for spoil in [
+			"echo left > left".to_string(),
+			"rm pulse/native; mkdir -p pulse/native/full; chmod 000 pulse/native".into(),
+			format!("rm -r pulse; ln -s {} pulse", target.path().display()),
+			"chmod 000 .".into(),
+		] {
+			let console = Console::new();
+			let spec = |script: &str, folder: &Path| {
+				let mut spec = console.spec(short, false, "");
+				if !profile {
+					spec.profile_home = None;
+					spec.console = false;
+				}
+				spec.command = vec![
+					"bash".into(),
+					"-c".into(),
+					script.into(),
+					folder.to_str().unwrap().into(),
+				];
+				spec.runtime_folder = Some(folder.to_path_buf());
+				spec
+			};
+			let (folder, sound) = session().await;
+			let script = format!("cd \"$0\" && {spoil} && echo spoilt");
+			assert_eq!(
+				console.finish(spec(&script, folder.path())).await,
+				"spoilt\n",
+				"{spoil}"
+			);
+			let (next_folder, next_sound) = session().await;
+			let last = folder.path().to_path_buf();
+			drop((sound, folder));
+			let name = next_folder.path().file_name().unwrap().to_str().unwrap();
+			assert_eq!(
+				console.finish(spec(&show, next_folder.path())).await,
+				format!("{name}/pulse\n{name}/pulse/native\nsound\n"),
+				"{spoil}"
+			);
+			drop(next_sound);
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while last.symlink_metadata().is_ok() {
+				assert!(
+					std::time::Instant::now() < deadline,
+					"{} is left: {spoil}",
+					last.display()
+				);
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			assert_eq!(
+				std::fs::read_to_string(target.path().join("native")).unwrap(),
+				"the desktop's"
+			);
+		}
+	}
+}
+
+/// The other one can be another Pyroshine's. The kernel would allow it: all of their processes and
+/// control groups are the same user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs bubblewrap and a delegated cgroup: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_cannot_freeze_or_kill_another_session() {
+	require_sandbox();
+	let other = SandboxCgroup::create("other-session").expect("a delegated cgroup");
+	let mut process = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+	std::fs::write(other.path().join("cgroup.procs"), process.id().to_string()).unwrap();
+	for short in [false, true] {
+		let console = Console::new();
+		let script = format!(
+			"own=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)
+			mkdir $own/below && rmdir $own/below && echo own
+			for group in {0} {0}/..; do
+				for file in cgroup.freeze cgroup.kill cgroup.procs; do
+					[ -w $group/$file ] && echo $group/$file
+				done
+				mkdir $group/new && echo $group/new
+			done
+			unshare --user --map-root-user --mount --cgroup sh -c '
+				mount -o remount,bind,rw /sys/fs/cgroup || umount /sys/fs/cgroup
+				echo 1 > {0}/cgroup.kill && echo killed'
+			echo 1 > {0}/cgroup.freeze && echo frozen
+			echo done",
+			other.path().display()
+		);
+		assert_eq!(
+			console.run(short, false, &script).await,
+			"own\ndone\n",
+			"short: {short}"
+		);
+		assert!(process.try_wait().unwrap().is_none(), "short: {short}");
+	}
+	process.kill().unwrap();
+	process.wait().unwrap();
+	assert!(other.remove());
+}
+
+/// Looks for the sockets only: a test must not talk to the real system bus.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_has_no_system_bus_and_a_profile_keeps_it() {
+	require_sandbox();
+	let script = "for path in /run/pyroshine-*; do [ -e $path ] && echo $path; done
+		cd /run; command ls -A | sort > ~/run; cd systemd; command ls -A > ~/systemd
+		[ -e /run/dbus ] && echo bus
+		group=$(sed -n s/^0:://p /proc/self/cgroup); [ -w /sys/fs/cgroup${group%%/sandbox-*}/cgroup.procs ] && echo groups
+		echo address=$DBUS_SYSTEM_BUS_ADDRESS";
+	let run = |folder: &Path| -> Vec<String> {
+		let names = std::fs::read_dir(folder).unwrap().flatten();
+		names.map(|entry| entry.file_name().into_string().unwrap()).collect()
+	};
+	for (kind, console, short) in [("profile", false, false), ("whole", true, false), ("short", true, true)] {
+		let files = Console::new();
+		let mut spec = files.spec(short, false, script);
+		spec.console = console;
+		spec.envs.push("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/srv/bus".into());
+		let output = files.finish(spec).await;
+		let shown = std::fs::read_to_string(files.path("home/run")).unwrap();
+		let shown: Vec<&str> = shown.lines().collect();
+		let systemd = std::fs::read_to_string(files.path("home/systemd")).unwrap();
+		if console {
+			assert_eq!(output, "address=\n", "{kind}");
+			assert!(
+				!systemd.contains("userdb") && !systemd.contains("io.systemd.") && systemd.contains("system\n"),
+				"{kind}: {systemd}"
+			);
+			let other = ["dbus", "docker.sock", "varlink", "tailscale", "screen"];
+			assert!(other.iter().all(|name| !shown.contains(name)), "{kind}: {shown:?}");
+			assert_eq!(shown.contains(&"media"), !short && Path::new("/run/media").exists());
+		} else {
+			assert_eq!(output, "bus\ngroups\naddress=unix:path=/srv/bus\n", "{kind}");
+			let kept = |name: &String| {
+				name == "udev"
+					|| name.starts_with("pyroshine-")
+					|| name.starts_with('.')
+					|| shown.contains(&name.as_str())
+			};
+			assert!(run(Path::new("/run")).iter().all(kept), "{shown:?}");
+			assert_eq!(systemd.lines().count(), run(Path::new("/run/systemd")).len());
+		}
+	}
+}
+
+/// Also on a PC whose user is not in `/etc/passwd`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_knows_the_name_of_its_user() {
+	require_sandbox();
+	let console = Console::new();
+	let name = crate::runtime::account(|user| {
+		// SAFETY: the record has a C string.
+		let name = unsafe { std::ffi::CStr::from_ptr(user.pw_name) };
+		name.to_str().unwrap().to_owned()
+	});
+	let name = name.unwrap();
+	let script = "id -un; getent passwd $(id -u) | cut -d: -f1,2; getent passwd $(id -un) | cut -d: -f3";
+	for short in [false, true] {
+		assert_eq!(
+			console.run(short, false, script).await,
+			format!("{name}\n{name}:x\n{}\n", crate::runtime::uid()),
+			"short: {short}"
+		);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_has_its_own_folder_for_locks() {
+	require_sandbox();
+	let console = Console::new();
+	let script = "ls -A /run/lock; echo > /var/lock/own && ls /run/lock; stat -c %a /run/lock";
+	for short in [false, true] {
+		assert_eq!(console.run(short, false, script).await, "own\n1777\n", "short: {short}");
+	}
+	assert!(!Path::new("/run/lock/own").exists());
+}
+
+/// X servers can end while an application starts, and must keep their displays while it runs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap and MOONSHINE_TEST_SANDBOX=1"]
+async fn lock_files_of_x_servers_may_go_away_during_a_launch() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	require_sandbox();
+	let first = 1_000_000 + std::process::id() * 100;
+	let lock = move |number: u32| PathBuf::from(format!("/tmp/.X{}-lock", first + number));
+	let stop = Arc::new(AtomicBool::new(false));
+	let coming_and_going = std::thread::spawn({
+		let stop = stop.clone();
+		move || {
+			while !stop.load(Ordering::Relaxed) {
+				// Another Pyroshine on this PC can be in the way of a single file.
+				(1..50).for_each(|number| drop(std::fs::write(lock(number), "  12345678\n")));
+				(1..50).for_each(|number| drop(std::fs::remove_file(lock(number))));
+			}
+		}
+	});
+	std::fs::write(lock(0), "  12345678\n").unwrap();
+	let mut results = Vec::new();
+	for _ in 0..30 {
+		let console = Console::new();
+		let mut spec = console.spec(false, false, "");
+		spec.profile_home = None;
+		let kept = lock(0).display().to_string();
+		let script = format!("rm -f {kept}; echo > {kept}; cat {kept}");
+		spec.command = vec!["bash".into(), "-c".into(), script];
+		let name = spec.registry_name.clone();
+		spec.stdout = Some(format!("truncate:{}", console.path("output").display()));
+		let result = SandboxedApplication::spawn(spec).await;
+		if let Ok(application) = &result {
+			let _ = application.exited().wait_for(Option::is_some).await;
+		}
+		stop_named(&name).await.unwrap();
+		let output = std::fs::read_to_string(console.path("output")).unwrap_or_default();
+		results.push((result.err().map(|e| format!("{e:?}")), output));
+	}
+	stop.store(true, Ordering::Relaxed);
+	coming_and_going.join().unwrap();
+	let there = lock(0).exists();
+	let _ = std::fs::remove_file(lock(0));
+	assert!(there, "an application removed the lock file of a running X server");
+	for result in results {
+		assert_eq!(result, (None, "  12345678\n".into()));
 	}
 }

@@ -31,7 +31,7 @@ pub(crate) struct ApplicationContext {
 	/// The sandbox's registry name (see [`super::application_unit_name`]): one application
 	/// runs under it at a time, and the session's teardown stops it by this name.
 	pub unit_name: String,
-	/// Names the session's folder in `$XDG_RUNTIME_DIR`.
+	/// Names the sandbox's cgroup.
 	pub session_name: String,
 	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
 	pub device_name: String,
@@ -42,6 +42,8 @@ pub(crate) struct ApplicationContext {
 	pub seat_input: Option<calloop::channel::Sender<crate::session::capture::input::CaptureInputEvent>>,
 	/// Path to the PulseAudio socket created by the audio stream.
 	pub pulse_socket_path: PathBuf,
+	/// The session's own folder in the runtime folder, with that socket.
+	pub runtime_folder: Option<PathBuf>,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
 	pub xdisplay: u32,
 	/// Wayland socket name reported by the compositor.
@@ -146,6 +148,7 @@ impl Application {
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
 		let LaunchFolders {
+			console,
 			view,
 			folders,
 			layers,
@@ -158,9 +161,11 @@ impl Application {
 			registry_name: context.unit_name.clone(),
 			name: config.title.clone(),
 			session_name: context.session_name,
+			runtime_folder: context.runtime_folder,
 			device_name: context.device_name,
 			command: config.command.clone(),
 			envs,
+			x11_display: Some(context.xdisplay),
 			working_directory,
 			pre_commands: config.pre_command.clone(),
 			post_commands: config.post_command.clone(),
@@ -171,6 +176,7 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
+			console,
 			view,
 			covered,
 			folders,
@@ -367,6 +373,7 @@ mod tests {
 			sandbox: Default::default(),
 			seat_input: None,
 			pulse_socket_path: "/tmp/audio/socket".into(),
+			runtime_folder: None,
 			xdisplay: 5,
 			wayland_display: "wayland-pyroshine-test".into(),
 			hdr: true,
@@ -506,6 +513,7 @@ mod tests {
 				sandbox: Default::default(),
 				seat_input: None,
 				pulse_socket_path: "/tmp/pyroshine-test-audio/native".into(),
+				runtime_folder: None,
 				xdisplay: 99,
 				wayland_display: "wayland-pyroshine-test".into(),
 				hdr: false,
@@ -886,16 +894,19 @@ mod tests {
 		let folder = tempfile::tempdir().unwrap();
 		let state = crate::state::PersistentState::isolated(folder.path().join("state.toml"));
 		let consoles = crate::consoles::ConsoleUpkeep::open(&state, &Default::default());
+		// A profile of an earlier version.
+		std::fs::create_dir_all(folder.path().join("profiles/bob")).unwrap();
 		let mut config = ApplicationConfig::default();
 		for profile in [None, Some("bob".to_string())] {
 			config.profile = profile;
 			for consoles in [None, Some(&consoles)] {
 				let folders = super::launch_folders(&config, consoles).await.unwrap();
 				assert_eq!(folders.view, crate::sandbox::view::View::Whole);
+				assert!(!folders.console);
 				assert_eq!((folders.folders, folders.layers), (Vec::new(), Vec::new()));
 			}
 		}
-		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
 	}
 
 	#[test]

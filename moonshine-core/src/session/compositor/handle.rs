@@ -18,6 +18,21 @@ use crate::session::manager::SessionShutdownReason;
 use super::config::CompositorConfig;
 use super::event_loop::run_compositor;
 
+/// Why the compositor could not start.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum StartError {
+	#[error("no X display number is free")]
+	NoDisplay,
+	#[error("{0}")]
+	Other(String),
+}
+
+impl From<String> for StartError {
+	fn from(message: String) -> Self {
+		Self::Other(message)
+	}
+}
+
 /// Runtime context derived from the client's session request.
 pub(crate) struct CompositorContext {
 	pub width: u32,
@@ -163,7 +178,7 @@ impl Compositor {
 
 	/// Start the compositor thread and wait for its readiness. The error
 	/// describes why it could not start, for the operator.
-	pub fn launch(self) -> Result<LaunchedCompositor, String> {
+	pub fn launch(self) -> Result<LaunchedCompositor, StartError> {
 		let Self {
 			config,
 			context,
@@ -192,6 +207,8 @@ impl Compositor {
 		let scaling_fit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let thread_scaling_fit = scaling_fit.clone();
 		let thread_stop = stop.clone();
+		let no_display = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let thread_no_display = no_display.clone();
 		let ready = crate::session::capture::start_capture_thread(
 			"compositor",
 			&stop,
@@ -206,10 +223,17 @@ impl Compositor {
 					copied_tx,
 					foreground_tx,
 				};
-				run_compositor(config, context, outputs, requests, thread_scaling_fit, thread_stop)
-					.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
+				run_compositor(config, context, outputs, requests, thread_scaling_fit, thread_stop).map_err(|error| {
+					tracing::error!("Compositor failed: {error}");
+					thread_no_display.store(error == StartError::NoDisplay, std::sync::atomic::Ordering::Release);
+					error.to_string()
+				})
 			},
-		)?;
+		)
+		.map_err(|message| match no_display.load(std::sync::atomic::Ordering::Acquire) {
+			true => StartError::NoDisplay,
+			false => StartError::Other(message),
+		})?;
 
 		// Mirrors the launch-time format selection: HDR only when capable.
 		let mode = OutputMode {

@@ -3,8 +3,8 @@
 //! A console is a home folder that takes the place of the host's in the application sandbox (a
 //! sandbox profile), with a record in the state file: its name, how much of this PC it sees and
 //! which shared games it has. A home folder without a record is a console too, with the
-//! behavior that profiles always had; so is an id that a client or the configuration names,
-//! whose folder its first launch makes. Without any of these nothing here has an effect.
+//! behavior that profiles always had. An id that only a client or the configuration names is a new
+//! console: its first launch records it and makes the folder. Without any of these nothing here has an effect.
 //!
 //! `Consoles` reads and changes the records and the files. It does not know the running
 //! session: whoever resets or removes a console checks that none runs in it, and keeps new ones
@@ -141,6 +141,20 @@ pub(crate) struct ConsoleRecord {
 	pub created_at: Option<u64>,
 }
 
+/// In seconds since 1970.
+fn now() -> Option<u64> {
+	let now = SystemTime::now().duration_since(UNIX_EPOCH);
+	now.map(|time| time.as_secs()).ok()
+}
+
+impl ConsoleRecord {
+	/// Whether it was made as a console, not as a sandbox profile of an earlier version, which keeps
+	/// what it always had. There was no short view then.
+	pub(crate) fn is_console(&self) -> bool {
+		self.created_at.is_some() || self.settings.view == ConsoleView::Short
+	}
+}
+
 /// An application or a scanner that always runs in one console.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pinned {
@@ -229,9 +243,38 @@ impl Consoles {
 	}
 
 	/// The console `id` with its settings, or if nothing is recorded of it the ones of a
-	/// profile. This is what a launch in it goes by, whether it exists or not.
+	/// profile, whether it exists or not.
 	pub(crate) fn record(&self, id: &str) -> Result<ConsoleRecord, StateError> {
 		Ok(read(id, self.state.console(id)?.as_ref()))
+	}
+
+	/// [`Self::record`] for a launch in the console, whose home folder is made after this. A new id
+	/// is recorded first: with the folder alone, the next launch would take it for a profile.
+	pub(crate) fn record_for_launch(&self, id: &str) -> Result<ConsoleRecord, ConsoleError> {
+		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		let mut console = self.record(id)?;
+		if self.is_new(id)? {
+			console.created_at = now();
+			self.write(id, &console.settings, console.created_at)?;
+		}
+		Ok(console)
+	}
+
+	/// Whether this PC has nothing of `id` yet, though the configuration or a client may name it. It
+	/// is no profile of an earlier version then: that has a home folder.
+	///
+	/// Only a folder that is plainly not there counts. One that cannot be looked at, or whose
+	/// place is a link that leads nowhere (the disk with the profiles is away), may be a profile
+	/// of an earlier version, and recording that as a console would take its rights for good.
+	fn is_new(&self, id: &str) -> Result<bool, StateError> {
+		if self.state.console(id)?.is_some() {
+			return Ok(false);
+		}
+		let missing = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+		let no_home = self.home(id).symlink_metadata().map_or_else(missing, |_| false);
+		// A link in place of the folder of all homes, and nothing behind it.
+		let homes_away = self.homes.symlink_metadata().is_ok() && self.homes.metadata().is_err();
+		Ok(no_home && !homes_away)
 	}
 
 	/// The console `id`, if this PC has it.
@@ -312,8 +355,13 @@ impl Consoles {
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		let console = self.existing(id)?;
 		self.refuse_taken_name(&settings.name, Some(id))?;
-		self.write(id, &settings, console.created_at)?;
-		Ok(ConsoleRecord { settings, ..console })
+		let created_at = if self.is_new(id)? { now() } else { console.created_at };
+		self.write(id, &settings, created_at)?;
+		Ok(ConsoleRecord {
+			settings,
+			created_at,
+			..console
+		})
 	}
 
 	/// Record the console `id` as a backup has it, whether this PC knows it or not. Its name
@@ -598,12 +646,6 @@ impl Consoles {
 			.find(free)
 			.expect("there is always another number"))
 	}
-}
-
-/// In seconds since 1970.
-fn now() -> Option<u64> {
-	let time = SystemTime::now().duration_since(UNIX_EPOCH);
-	time.map(|time| time.as_secs()).ok()
 }
 
 fn exists(path: &Path) -> bool {
