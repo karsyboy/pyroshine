@@ -5,6 +5,7 @@
 //! when one goes. Without limits a program could overflow the stack or keep the thread busy for good, and either ends the
 //! whole service, not only the session.
 
+use smithay::desktop::PopupManager;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{
@@ -75,10 +76,16 @@ impl Surfaces {
 	}
 }
 
-/// Whether the parents of `popup` end, within [`MAX_NESTED`]. A program can make a popup its own ancestor; Smithay would
-/// follow that circle for good. Otherwise the popup loses its parent, so that nothing follows it later, and its program is
-/// disconnected.
-pub(in crate::session::compositor) fn admit_popup(popup: &PopupSurface) -> bool {
+/// Whether the new `popup` may be tracked in `popups`: its parents end, within [`MAX_NESTED`]. A program can make a popup
+/// its own ancestor; Smithay would follow that circle for good. Otherwise the popup loses its parent, so that nothing
+/// follows it later, and its program is disconnected.
+///
+/// Only the parents count, so a program that makes the lowest surface a popup last can have a longer chain. That does no
+/// harm: Smithay follows it in a loop, and keeps each of these popups in a tree of its own.
+pub(in crate::session::compositor) fn admit_popup(popups: &mut PopupManager, popup: &PopupSurface) -> bool {
+	// Smithay finds the place in its tree by the parent's surface. A popup that is gone would still be there, and its surface
+	// may be a popup elsewhere by now: the tree would grow deeper than the parents say.
+	popups.cleanup();
 	let parent_of = |surface: &WlSurface| {
 		with_states(surface, |states| {
 			let popup = states.data_map.get::<XdgPopupSurfaceData>()?;

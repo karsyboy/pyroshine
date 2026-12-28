@@ -537,7 +537,10 @@ end of the session's teardown. So what an application can ask for is bounded:
 | 2,048 pixels on a side of a pointer that the client draws, before and after scaling | The client shows its own arrow | `client_cursor.rs` |
 | 16 clipboard transfers at once | The next paste gets nothing | `clipboard.rs` |
 
-Order does not matter for the nesting limits: a program may build a tree from the innermost surface out.
+For subsurfaces it does not matter in which order a program builds the tree: the depth is counted upwards and downwards.
+For popups only the parents count. A program that makes the lowest surface a popup last can have a longer chain, which
+Smithay follows in a loop. Its tree of popups, which it walks by recursion, does not get deeper than the limit, because
+closed popups are removed from it before a new one is added.
 The compositor's thread has a stack of 16 MiB as a second guard.
 
 Xlib and Smithay each have a connection to the session's X server, and any X11 application can close

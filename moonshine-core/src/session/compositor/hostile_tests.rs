@@ -212,9 +212,9 @@ impl Attack {
 		self.program.create(self.subcompositor, 1, &[Uint(child), Uint(parent)]);
 	}
 
-	fn popup(&mut self, shell_surface: u32, parent: u32) {
+	fn popup(&mut self, shell_surface: u32, parent: u32) -> u32 {
 		let positioner = self.positioner;
-		self.program.create(shell_surface, 2, &[Uint(parent), Uint(positioner)]);
+		self.program.create(shell_surface, 2, &[Uint(parent), Uint(positioner)])
 	}
 
 	fn commit(&mut self, surface: u32) {
@@ -266,6 +266,45 @@ impl Attack {
 		}
 	}
 
+	/// Each is a popup before the surface that it is on becomes one.
+	fn popups_inside_out(&mut self, count: usize) {
+		let mut last = self.shell_surface();
+		for _ in 0..count {
+			let next = self.shell_surface();
+			self.popup(last, next);
+			last = next;
+		}
+	}
+
+	/// Each popup is opened on the one before, which then moves to the window: none is ever nested deep.
+	fn popups_that_move(&mut self, count: usize) {
+		let window = self.shell_surface();
+		self.program.create(window, 1, &[]);
+		let mut last = window;
+		let mut popup = None;
+		for at in 0..count {
+			if let Some(popup) = popup.filter(|_| at >= MAX_NESTED) {
+				self.program.send(&message(popup, 0, &[]));
+				self.popup(last, window);
+			}
+			let next = self.shell_surface();
+			popup = Some(self.popup(next, last));
+			last = next;
+		}
+	}
+
+	/// The lower one goes first, which the protocol does not allow, but no other popup is opened in between.
+	fn popups_closed_from_below(&mut self) {
+		let window = self.shell_surface();
+		self.program.create(window, 1, &[]);
+		for _ in 0..3 {
+			let (one, other) = (self.shell_surface(), self.shell_surface());
+			let (lower, upper) = (self.popup(one, window), self.popup(other, one));
+			self.program.send(&message(lower, 0, &[]));
+			self.program.send(&message(upper, 0, &[]));
+		}
+	}
+
 	fn popup_on_itself(&mut self) {
 		let popup = self.shell_surface();
 		self.popup(popup, popup);
@@ -285,7 +324,7 @@ type Case = (&'static str, Option<&'static str>, fn(&mut Attack));
 const NESTED: Option<&str> = Some("More than 64 surfaces in each other");
 const ON_EACH_OTHER: Option<&str> = Some("More than 64 popups on each other, or one on itself");
 
-const CASES: [Case; 12] = [
+const CASES: [Case; 15] = [
 	("surfaces in each other", None, |it| {
 		it.nested_surfaces(MAX_NESTED, true)
 	}),
@@ -304,6 +343,11 @@ const CASES: [Case; 12] = [
 	}),
 	("a popup on itself", ON_EACH_OTHER, Attack::popup_on_itself),
 	("popups in a circle", ON_EACH_OTHER, Attack::popups_on_each_other),
+	("many popups on each other, inside out", None, |it| {
+		it.popups_inside_out(1000)
+	}),
+	("popups that move", None, |it| it.popups_that_move(3000)),
+	("popups closed from below", None, Attack::popups_closed_from_below),
 	("an outline in pieces", None, |it| it.outline(2 * MAX_OPAQUE_RECTANGLES)),
 	("many surfaces", None, |it| it.surfaces(MAX_SURFACES * 3 / 4)),
 	("many surfaces, after the others are gone", None, |it| {
@@ -402,7 +446,7 @@ mod without_gpu {
 		}
 		fn new_toplevel(&mut self, _: ToplevelSurface) {}
 		fn new_popup(&mut self, surface: PopupSurface, _: PositionerState) {
-			if limits::admit_popup(&surface) {
+			if limits::admit_popup(&mut self.popups, &surface) {
 				let _ = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface));
 			}
 		}

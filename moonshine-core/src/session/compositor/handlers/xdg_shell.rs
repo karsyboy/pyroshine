@@ -160,7 +160,7 @@ impl XdgShellHandler for MoonshineCompositor {
 	}
 
 	fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-		if !limits::admit_popup(&surface) {
+		if !limits::admit_popup(&mut self.popups, &surface) {
 			return;
 		}
 		surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
