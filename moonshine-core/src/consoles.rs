@@ -224,8 +224,19 @@ impl Consoles {
 
 	/// Whether this PC has nothing of `id` yet, though the configuration or a client may name it. It
 	/// is no profile of an earlier version then: that has a home folder.
+	///
+	/// Only a folder that is plainly not there counts. One that cannot be looked at, or whose
+	/// place is a link that leads nowhere (the disk with the profiles is away), may be a profile
+	/// of an earlier version, and recording that as a console would take its rights for good.
 	fn is_new(&self, id: &str) -> Result<bool, StateError> {
-		Ok(self.state.console(id)?.is_none() && self.home(id).symlink_metadata().is_err())
+		if self.state.console(id)?.is_some() {
+			return Ok(false);
+		}
+		let missing = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+		let no_home = self.home(id).symlink_metadata().map_or_else(missing, |_| false);
+		// A link in place of the folder of all homes, and nothing behind it.
+		let homes_away = self.homes.symlink_metadata().is_ok() && self.homes.metadata().is_err();
+		Ok(no_home && !homes_away)
 	}
 
 	/// The console `id`, if this PC has it.

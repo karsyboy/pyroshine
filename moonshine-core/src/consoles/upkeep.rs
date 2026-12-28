@@ -685,6 +685,22 @@ mod tests {
 		assert!(created_at.is_some());
 	}
 
+	/// The disk with the profiles is away: the folder of all homes is a link that leads nowhere.
+	/// A profile of an earlier version may be behind it, so nothing is recorded.
+	#[tokio::test]
+	async fn an_id_is_not_new_while_the_homes_cannot_be_seen() {
+		let (upkeep, _folder, root) = pc("");
+		std::fs::remove_dir_all(root.join("profiles")).ok();
+		std::os::unix::fs::symlink(root.join("away"), root.join("profiles")).unwrap();
+		let _ = upkeep.prepare("kids").await;
+		assert!(upkeep.0.consoles.record("kids").unwrap().created_at.is_none());
+
+		std::fs::create_dir_all(root.join("away/kids")).unwrap();
+		let folders = upkeep.prepare("kids").await.unwrap();
+		assert!(!folders.console, "the profile is one of an earlier version");
+		assert!(upkeep.0.consoles.record("kids").unwrap().created_at.is_none());
+	}
+
 	#[tokio::test]
 	async fn a_console_starts_with_its_view_and_games() {
 		let (upkeep, _folder, root) = pc(

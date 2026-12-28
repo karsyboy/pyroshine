@@ -82,7 +82,13 @@ does without them for as long as it has that view; back on the whole view it is 
 the system bus.
 
 An id that only the configuration or a device names, with neither a record nor a home folder, is a new
-console: its first launch or change records it with `created_at`. What a console does without:
+console: its first launch or change records it with `created_at`. A home folder that cannot be looked
+at does not count as missing, and neither does one behind a link that leads nowhere. But a disk with
+the profiles that is not mounted, with an empty folder in its place, cannot be told from a PC without
+profiles: a profile of an earlier version launched then is recorded as a console and stays one. To
+undo that, remove its `created_at` from `state.toml` while Pyroshine is stopped.
+
+What a console does without:
 
 - Steam asks NetworkManager for the network devices, so in a console it shows its "no network" icon
   although it is online.
