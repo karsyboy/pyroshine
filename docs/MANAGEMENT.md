@@ -285,7 +285,29 @@ on every Linux file system. A console that you create has all of them unless you
 
 `[consoles]` in the [configuration](CONFIGURATION.md#consoles) changes which libraries are shared.
 
-### Change, reset or delete a console
+### A console for visitors
+
+Tick **Empties itself after each use** when you create or change a console. When a session in it has ended,
+Pyroshine then does what **Reset** does when you also tick the games:
+
+| Deleted | Kept |
+| --- | --- |
+| The Steam sign-in, all settings, all saves and the games it installed itself. Saves in Steam Cloud are there again wherever the person signs in | The console's name, devices and settings. This PC's own games never change, and the shared ones are there for the next visitor |
+
+- A break does not end a session: disconnecting, a lost connection or a paused game deletes nothing. Quitting
+  the game in Nightjar or Moonlight and **End session** do, and so does **End the game after a disconnect**
+  if you set it.
+- The next visitor signs in to Steam again, and waits some minutes: Steam first downloads about 1 GB of its own
+  files again.
+- If the PC was turned off during a session, the console is emptied when Pyroshine starts again.
+- If you turn this on for a console that somebody used, what is in it now goes after its next session. The page
+  says how much that is and asks first.
+- It works only for a console that sees **Only its own files**, because what a visitor leaves elsewhere on the PC
+  would stay. That includes folders that you add under **Settings → Consoles** with write access.
+
+The bell at the top of the page says when a console was emptied.
+
+### Change, copy, reset or delete a console
 
 Each card shows the devices that use the console, its shared games and the space it
 takes. The space is measured while nothing streams.
@@ -293,13 +315,40 @@ takes. The space is measured while nothing streams.
 | Button | What it does |
 | --- | --- |
 | **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
-| **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and the games it installed stay, unless you also tick the games. Saves that a few old games keep among their own files stay in games that the console installed or updated itself. The person signs in again |
+| **Copy** | Makes a new console with the same settings, games, sign-in and saves. See [copy a console](#copy-a-console) |
+| **Reset** | Deletes its Steam sign-in, settings and saves. The console and its devices stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the console goes to somebody else. The person signs in again |
 | **Delete** | Deletes the console with everything in it. Devices that used it go back to this PC's own Steam; one limited to **Only this console** is offered nothing until you choose another |
 
 Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's
 own games and saves are never touched. Both wait until the session in the console has
 ended. A console that an application or launcher in the settings always uses can be
 deleted only after you change that entry under **Applications** and restart Pyroshine.
+
+### Copy a console
+
+1. End the session in the console, if there is one.
+2. Select **Copy** on its card and choose a name.
+3. Read how much space the copy takes. On btrfs and XFS it is usually none at first: both consoles use the
+   same files on the disk until one of them changes them. On ext4 every file is stored again. A copy
+   leaves at least 1 GiB free: if the disk runs short, it stops, and nothing is left of it.
+4. Select **Copy**. The card shows how far it is, and the new console appears when it is complete.
+5. Choose the devices that use it under **Clients**. It has none yet.
+
+The copy is signed in with the same Steam account, and Steam may ask to sign in again. For another person,
+tick **Copy without the Steam sign-in, settings and saves**: the copy then has what a
+[reset](#change-copy-reset-or-delete-a-console) keeps, such as the games that the console installed.
+
+The games come with everything in their folders. A program that the first person's games or Steam put there
+can run when the next person starts such a game, and Steam's file for each game names the
+account that installed it. So use this for people who trust each other; for somebody you do not know, create a new
+console instead.
+
+A copy of a [console for visitors](#a-console-for-visitors) empties itself, too. While such a console still has the
+files of its last visitor, it is not copied; try again once it was emptied.
+
+You can go on using the PC meanwhile. While something streams, the copy waits. Starting the console
+that is copied stops the copy, and so does **Stop copying**; nothing is left of it then. Until it is
+done, that console cannot be reset or deleted.
 
 | Problem | What to do |
 | --- | --- |

@@ -70,15 +70,18 @@ impl ManagementService {
 			web_url.clone(),
 			shutdown.clone(),
 		));
-		consoles::delete_leftovers(&management.consoles.registry);
 		let tray_requests = management.tray_requests.clone();
 		let mut tasks = vec![tokio::spawn({
+			let management = management.clone();
+			async move { consoles::delete_leftovers(&management).await }
+		})];
+		tasks.push(tokio::spawn({
 			let management = management.clone();
 			let shutdown = shutdown.clone();
 			async move {
 				let _ = shutdown.wrap_cancel(follow(&management)).await;
 			}
-		})];
+		}));
 		if std::env::var_os("MOONSHINE_MANAGEMENT_BUS").is_some() {
 			// An explicit test bus must not claim the live desktop's name.
 			tasks.push(tokio::spawn({

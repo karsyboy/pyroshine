@@ -574,7 +574,8 @@ pub enum SharedGames {
 	Only(Vec<u32>),
 }
 
-/// What the operator sets for a console. A change names every field but `color`.
+/// What the operator sets for a console. A change names every field but `color` and
+/// `empties_itself`, which it clears if it does not name them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleSettings {
 	/// Shown to people: 1 to 40 characters, different from the other consoles'.
@@ -584,6 +585,10 @@ pub struct ConsoleSettings {
 	pub color: Option<String>,
 	pub view: ConsoleView,
 	pub shared_games: SharedGames,
+	/// After each session in it that ended, it is reset as `ResetConsole` does without the games.
+	/// Absent when it is not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub empties_itself: bool,
 }
 
 /// A console to create. Pyroshine makes its id from the name.
@@ -596,6 +601,8 @@ pub struct NewConsole {
 	pub view: ConsoleView,
 	#[serde(default = "NewConsole::shared_games")]
 	pub shared_games: SharedGames,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub empties_itself: bool,
 }
 
 impl NewConsole {
@@ -615,8 +622,22 @@ impl From<NewConsole> for ConsoleSettings {
 			color: new.color,
 			view: new.view,
 			shared_games: new.shared_games,
+			empties_itself: new.empties_itself,
 		}
 	}
+}
+
+/// What a copy of a console is to be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewConsoleCopy {
+	/// Its name, by the rules of [`ConsoleSettings::name`].
+	pub name: String,
+	/// `#rrggbb`. Absent: the original's.
+	#[serde(default)]
+	pub color: Option<String>,
+	/// Only what a reset of the original would keep: the games that it installed.
+	#[serde(default)]
+	pub reset: bool,
 }
 
 /// The consoles of this PC, sent by `GetConsoles` and `ConsolesChanged`.
@@ -627,6 +648,45 @@ pub struct ConsolesSnapshot {
 	/// Why this PC cannot give consoles the shared games, and what to do, in sentences for the
 	/// administrator. `None`: it can, or that has not been checked.
 	pub shared_games_unavailable: Option<String>,
+	/// The copy of a console that runs, or how the last one ended until `CancelConsoleCopy`
+	/// or the next one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub copy: Option<ConsoleCopy>,
+}
+
+/// How far a copy of a console is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsoleCopyState {
+	Copying,
+	/// Until a session ends, so that it does not disturb the game.
+	Waiting,
+	/// The new console is in the list.
+	Finished,
+	/// There is no new console, and nothing is left of it.
+	Failed,
+}
+
+/// A copy of a console.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleCopy {
+	/// The id of the console that is copied.
+	pub source: String,
+	/// What the new console is called.
+	pub name: String,
+	pub state: ConsoleCopyState,
+	pub done_bytes: u64,
+	/// 0 until it is known.
+	pub total_bytes: u64,
+	/// The id of the new console, once it is finished.
+	pub id: Option<String>,
+	/// How many entries were left out: pipes, sockets, devices and files that nobody may read.
+	pub left_out: u64,
+	/// A copy of only the games may lack some, because a folder could not be read.
+	#[serde(default)]
+	pub games_left_out: bool,
+	/// Why it failed, in sentences for the administrator.
+	pub error: Option<String>,
 }
 
 /// One console.
@@ -659,6 +719,10 @@ pub struct ConsoleSizes {
 	pub home_bytes: u64,
 	/// Games that it installed, and its changes to shared ones: what a reset keeps.
 	pub games_bytes: u64,
+	/// What a copy of the console takes at most. 0 where the file system lets both share the space: usually
+	/// a copy takes none then, but single files may not be shared.
+	#[serde(default)]
+	pub copy_bytes: u64,
 	pub measured_at_ms: u64,
 }
 

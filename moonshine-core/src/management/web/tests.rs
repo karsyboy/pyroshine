@@ -33,7 +33,6 @@ async fn start() -> Server {
 	let config_path = directory.path().join("config.toml");
 	std::fs::write(&config_path, CONFIG).unwrap();
 	let shutdown = async_shutdown::ShutdownManager::new();
-	let sessions = SessionManager::for_test(shutdown.clone());
 	let certificate = rcgen::generate_simple_self_signed(vec!["host".into()])
 		.unwrap()
 		.cert
@@ -46,6 +45,8 @@ async fn start() -> Server {
 		crate::consoles::SharedLibraries::Folders(vec![directory.path().join("library")]);
 	config.consoles.layers_dir = directory.path().join("changed").display().to_string();
 	config.webserver.enable_pairing = true;
+	let consoles = crate::consoles::ConsoleUpkeep::open(clients.persistent_state(), &config);
+	let sessions = SessionManager::with_consoles_for_test(shutdown.clone(), Some(consoles));
 	let facts = ServerFacts {
 		version: "test".into(),
 		config_path,
@@ -267,6 +268,8 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		("/api/v1/clients/revoke", json!({ "fingerprint": "00".repeat(32) })),
 		("/api/v1/consoles", json!({ "name": "Alex" })),
 		("/api/v1/consoles/delete", json!({ "id": "alex" })),
+		("/api/v1/consoles/copy", json!({ "id": "alex", "name": "Sam" })),
+		("/api/v1/consoles/copy/cancel", json!({})),
 		(
 			"/api/v1/pairing/approve",
 			json!({ "client_id": "a", "request": "b", "pin": "1234" }),
@@ -701,6 +704,107 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	assert_eq!(browser.post("/api/v1/consoles/delete", delete(true)).await.status, 404);
 }
 
+/// The setting comes and goes with a change, and whoever follows the consoles hears of an emptied one.
+#[tokio::test]
+async fn a_console_that_empties_itself_is_set_shown_and_told() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let body = json!({ "name": "Visitors", "shared_games": "none", "empties_itself": true });
+	let created = browser.post("/api/v1/consoles", body).await.json();
+	assert_eq!(created["empties_itself"], json!(true));
+	let settings = json!({ "name": "Visitors", "view": "short", "shared_games": "none" });
+	let change = |settings: &Value| json!({ "id": "visitors", "settings": settings });
+	let path = "/api/v1/consoles/change";
+	let changed = browser.post(path, change(&settings)).await.json();
+	assert!(changed.get("empties_itself").is_none(), "{changed}");
+	let mut on = settings.clone();
+	on["empties_itself"] = json!("yes");
+	assert_eq!(browser.post(path, change(&on)).await.status, 400);
+	on["empties_itself"] = json!(true);
+	on["view"] = json!("whole");
+	let refused = browser.post(path, change(&on)).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (422, "invalid"));
+	on["view"] = json!("short");
+	assert_eq!(browser.post(path, change(&on)).await.status, 200);
+
+	let consoles = server.management.sessions.consoles().unwrap();
+	consoles.prepare("visitors").await.unwrap();
+	let save = std::path::PathBuf::from(created["home"].as_str().unwrap()).join("save");
+	std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+	std::fs::write(&save, "x").unwrap();
+	consoles.prepare("visitors").await.unwrap();
+	assert!(!save.exists());
+	let events = tokio::time::timeout(Duration::from_secs(5), async {
+		loop {
+			let events = browser.get("/api/v1/events/recent").await.json();
+			if events.as_array().is_some_and(|events| !events.is_empty()) {
+				break events;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	});
+	let events = events.await.unwrap();
+	assert_eq!(
+		(&events[0]["level"], &events[0]["code"]),
+		(&json!("info"), &json!("console_emptied"))
+	);
+	assert!(events[0]["message"].as_str().unwrap().contains("\"Visitors\""));
+}
+
+/// What an interrupted reset left is looked at in the background, when nobody else changes files of
+/// consoles, and whoever resets the console again hears of it.
+#[tokio::test]
+async fn files_that_a_reset_left_are_told() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let homes = server._directory.path().join("profiles");
+	let id = "0123456789abcdef0123456789abcdef";
+	let (emptied, gone) = (
+		homes.join(format!(".pyroshine-emptied-alex-{id}")),
+		homes.join(format!(".pyroshine-removed-sam-{id}")),
+	);
+	std::fs::create_dir_all(emptied.join(".local/share/Steam/steamapps/common/Own")).unwrap();
+	std::fs::create_dir_all(&gone).unwrap();
+
+	let turn = server.management.turn_of_consoles().await;
+	let look = tokio::spawn({
+		let management = server.management.clone();
+		async move { crate::management::consoles::delete_leftovers(&management).await }
+	});
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(!look.is_finished() && gone.exists(), "it waits for its turn");
+	drop(turn);
+	look.await.unwrap();
+	let told = async |browser: &mut Browser| {
+		let events = browser.get("/api/v1/events/recent").await.json();
+		let events = events.as_array().unwrap().iter();
+		let path = emptied.to_str().unwrap();
+		events
+			.filter(|event| event["code"] == "console_files_left" && event["level"] == "warning")
+			.filter(|event| event["message"].as_str().unwrap().contains(path))
+			.count()
+	};
+	assert_eq!(told(&mut browser).await, 1);
+
+	let reset = json!({ "id": "alex" });
+	let answer = browser.post("/api/v1/consoles/reset", reset).await;
+	assert_eq!(answer.status, 500, "{}", answer.body);
+	assert!(answer.body.contains("This is done, but") && answer.body.contains("together with the games"));
+	assert_eq!(told(&mut browser).await, 2);
+	let with_games = json!({ "id": "alex", "remove_games": true });
+	assert_eq!(browser.post("/api/v1/consoles/reset", with_games).await.status, 204);
+	tokio::time::timeout(Duration::from_secs(5), async {
+		while emptied.exists() || gone.exists() {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.unwrap();
+}
+
 #[tokio::test]
 async fn a_running_sessions_console_is_left_alone() {
 	let server = start().await;
@@ -738,16 +842,106 @@ async fn a_running_sessions_console_is_left_alone() {
 	let in_session = |index: usize| consoles["consoles"][index]["in_session"].clone();
 	assert_eq!((in_session(0), in_session(1)), (json!(true), json!(false)));
 
-	for path in ["/api/v1/consoles/reset", "/api/v1/consoles/delete"] {
-		let refused = browser.post(path, json!({ "id": "alex" })).await;
+	for path in [
+		"/api/v1/consoles/reset",
+		"/api/v1/consoles/delete",
+		"/api/v1/consoles/copy",
+	] {
+		let refused = browser.post(path, json!({ "id": "alex", "name": "Alex copy" })).await;
 		assert_eq!((refused.status, refused.kind().as_str()), (409, "conflict"), "{path}");
 	}
+
+	// One that is copied stays as it is, too.
+	let copy = json!({ "id": "sam", "name": "Sam copy" });
+	let registry = &server.management.consoles.registry;
+	let copying = registry
+		.begin_copy("sam", serde_json::from_value(copy.clone()).unwrap())
+		.unwrap();
+	for path in [
+		"/api/v1/consoles/reset",
+		"/api/v1/consoles/delete",
+		"/api/v1/consoles/copy",
+	] {
+		let refused = browser.post(path, copy.clone()).await;
+		assert_eq!((refused.status, refused.kind().as_str()), (409, "conflict"), "{path}");
+	}
+	drop(copying);
+
 	// Another console is not in its way.
 	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "sam" })).await;
 	assert_eq!(deleted.status, 204, "{}", deleted.body);
 	sessions.stop_session().await.unwrap();
 	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "alex" })).await;
 	assert_eq!(deleted.status, 204, "{}", deleted.body);
+}
+
+/// What the consoles say of a copy, as soon as it `is` so.
+async fn copy_when(browser: &mut Browser, is: impl Fn(&Value) -> bool) -> Value {
+	for _ in 0..500 {
+		let copy = browser.get("/api/v1/consoles").await.json()["copy"].clone();
+		if is(&copy) {
+			return copy;
+		}
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	panic!("the copy does not get there");
+}
+
+#[tokio::test]
+async fn a_console_is_copied() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let new = json!({ "name": "Alex", "color": "#3f7fd0", "shared_games": [10] });
+	let alex = browser.post("/api/v1/consoles", new).await.json();
+	assert_eq!(browser.get("/api/v1/consoles").await.json().get("copy"), None);
+	let home = std::path::PathBuf::from(alex["home"].as_str().unwrap());
+	std::fs::create_dir_all(&home).unwrap();
+	std::fs::write(home.join("save"), "x").unwrap();
+	let _socket = std::os::unix::net::UnixListener::bind(home.join("socket")).unwrap();
+
+	let copy = |id: &str, name: &str| json!({ "id": id, "name": name });
+	let path = "/api/v1/consoles/copy";
+	assert_eq!(browser.post(path, copy("sam", "Sam")).await.status, 404);
+	assert_eq!(browser.post(path, copy("alex", "alex")).await.status, 409);
+	assert_eq!(browser.post(path, copy("alex", "")).await.status, 422);
+	assert_eq!(browser.post(path, json!({ "id": "alex" })).await.status, 400);
+	let begun = browser.post(path, copy("alex", "Alex copy")).await;
+	assert_eq!(begun.status, 204, "{}", begun.body);
+	let finished = copy_when(&mut browser, |copy| copy["state"] == "finished").await;
+	assert_eq!(
+		(&finished["id"], &finished["left_out"], &finished["error"]),
+		(&json!("alex-copy"), &json!(1), &Value::Null)
+	);
+	let copied = browser.get("/api/v1/consoles").await.json()["consoles"][1].clone();
+	assert_eq!(
+		(
+			&copied["name"],
+			&copied["color"],
+			&copied["shared_games"],
+			&copied["clients"]
+		),
+		(&json!("Alex copy"), &alex["color"], &alex["shared_games"], &json!([]))
+	);
+	let copied = std::path::PathBuf::from(copied["home"].as_str().unwrap());
+	assert_eq!(std::fs::read(copied.join("save")).unwrap(), b"x");
+
+	// Dismissed, it is as if nothing had been copied.
+	assert_eq!(
+		browser.post("/api/v1/consoles/copy/cancel", json!({})).await.status,
+		204
+	);
+	assert_eq!(browser.get("/api/v1/consoles").await.json().get("copy"), None);
+	// The size of a copy comes with the others.
+	for _ in 0..500 {
+		let sizes = browser.get("/api/v1/consoles").await.json()["consoles"][0]["sizes"].clone();
+		if !sizes.is_null() {
+			assert!(sizes["copy_bytes"].is_u64(), "{sizes}");
+			return;
+		}
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	panic!("not measured");
 }
 
 #[tokio::test]

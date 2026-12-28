@@ -278,6 +278,7 @@ pub async fn run_test_sandbox(
 		launch_timeout: std::time::Duration::from_millis(200),
 		profile_home: test.home,
 		view: test.view,
+		covered: Vec::new(),
 		folders: test.folders,
 		layers: test.layers,
 		seat_input: None,

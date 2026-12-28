@@ -19,9 +19,15 @@ pub(crate) const LONGEST_SHORTCUTS: u64 = 16 << 20;
 /// The most apps that are read of one library.
 pub(crate) const MOST_APPS: usize = 20_000;
 
-/// The app whose manifest is called `name`.
+/// The most bytes of manifests that are read of one library. Real ones have some 10 MiB together.
+pub(crate) const MOST_MANIFEST_BYTES: u64 = 256 << 20;
+
+/// The app whose manifest is called `name`. Only as Steam writes the number, so that an app has one
+/// manifest.
 pub(crate) fn app_of(name: &str) -> Option<u32> {
-	name.strip_prefix("appmanifest_")?.strip_suffix(".acf")?.parse().ok()
+	let text = name.strip_prefix("appmanifest_")?.strip_suffix(".acf")?;
+	let app: u32 = text.parse().ok()?;
+	(app.to_string() == text).then_some(app)
 }
 
 /// A name in a block, by its place in the text.
@@ -403,6 +409,15 @@ mod tests {
 		numbers
 			.map(|number| (number.to_string(), paths[number].to_string()))
 			.collect()
+	}
+
+	#[test]
+	fn an_app_has_one_manifest() {
+		assert_eq!(app_of("appmanifest_7.acf"), Some(7));
+		assert_eq!(app_of("appmanifest_0.acf"), Some(0));
+		for name in ["007", "+7", "-7", " 7", "", "4294967296", "7.acf"] {
+			assert_eq!(app_of(&format!("appmanifest_{name}.acf")), None, "{name}");
+		}
 	}
 
 	#[test]

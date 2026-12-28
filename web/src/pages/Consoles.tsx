@@ -8,18 +8,22 @@ import CardContent from "@mui/material/CardContent";
 import Checkbox from "@mui/material/Checkbox";
 import Chip from "@mui/material/Chip";
 import FormControlLabel from "@mui/material/FormControlLabel";
+import LinearProgress from "@mui/material/LinearProgress";
 import Stack from "@mui/material/Stack";
+import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import Add from "@mui/icons-material/Add";
+import CleaningServicesOutlined from "@mui/icons-material/CleaningServicesOutlined";
+import ContentCopy from "@mui/icons-material/ContentCopy";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
 import RestartAlt from "@mui/icons-material/RestartAlt";
 import { api, errorMessage } from "../api/client";
-import type { Console, PairedClient } from "../api/types";
+import type { Console, ConsoleCopy, PairedClient } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
 import { ConsoleDialog } from "../components/ConsoleDialog";
-import { consoleLabel, deviceName, list, sizeText, strandedBy } from "../state/consoles";
+import { consoleLabel, copyName, deviceName, freeColor, list, MAX_NAME, nameProblem, sizeText, strandedBy } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
 
@@ -33,9 +37,14 @@ function sharedText(console: Console): string {
   return games.length === 1 ? "1 chosen game" : `${games.length} chosen games`;
 }
 
+/// Whether the copy still runs.
+function isRunning(copy: ConsoleCopy | null | undefined): copy is ConsoleCopy {
+  return copy?.state === "copying" || copy?.state === "waiting";
+}
+
 /// What the session or the settings keep the operator from doing, or null.
 function obstacle(console: Console): string | null {
-  if (console.in_session) return "It is being played now. End the session on Home to reset or delete it.";
+  if (console.in_session) return "It is being played now. End the session on Home to copy, reset or delete it.";
   if (console.applications.length > 0) {
     const several = console.applications.length > 1;
     return `The settings always run ${list(console.applications)} in it. To delete it, first change ${several ? "those entries" : "that entry"} under Applications and restart Pyroshine.`;
@@ -68,25 +77,61 @@ function Devices({ console, navigate }: { console: Console; navigate: (to: strin
   );
 }
 
+/// How far a copy is, with a way to stop it.
+export function CopyProgress({ copy, onStop }: { copy: ConsoleCopy; onStop: () => void }) {
+  const { done_bytes: done, total_bytes: total } = copy;
+  const known = total > 0;
+  return (
+    <Stack sx={{ gap: 1, alignItems: "flex-start" }}>
+      <LinearProgress
+        sx={{ alignSelf: "stretch" }}
+        aria-label={`Copying to ${copy.name}`}
+        variant={known ? "determinate" : "indeterminate"}
+        value={known ? Math.floor((100 * done) / total) : undefined}
+      />
+      <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
+        Copying to “{copy.name}”{known && `: ${bytes(done)} of ${bytes(total)}`}
+      </Typography>
+      <Typography variant="body2" color="text.secondary">
+        {copy.state === "waiting"
+          ? "It goes on when nothing streams."
+          : "Starting this console stops the copy. Until it is done, it cannot be reset or deleted."}
+      </Typography>
+      <Button size="small" variant="outlined" onClick={onStop}>
+        Stop copying
+      </Button>
+    </Stack>
+  );
+}
+
 export function ConsoleCard({
   console,
   consoles,
+  copy,
   streaming,
   navigate,
   onEdit,
+  onCopy,
+  onStopCopy,
   onReset,
   onDelete,
 }: {
   console: Console;
   consoles: Console[];
+  /// The copy of any console that runs, or how the last one ended.
+  copy?: ConsoleCopy | null;
   /// Something streams, so no sizes are measured.
   streaming: boolean;
   navigate: (to: string) => void;
   onEdit: () => void;
+  onCopy: () => void;
+  onStopCopy: () => void;
   onReset: () => void;
   onDelete: () => void;
 }) {
   const blocked = obstacle(console);
+  const copying = isRunning(copy);
+  const copied = copying && copy.source === console.id;
   const label = consoleLabel(console, consoles);
   const sizes = console.sizes ? sizeText(console.sizes) : streaming ? "Measured when nothing streams" : "Measuring…";
   return (
@@ -106,8 +151,12 @@ export function ConsoleCard({
             ["Shared games", sharedText(console)],
             ["Files", console.view === "short" ? "Sees only its own" : "Sees this PC's too, except your home folder"],
             ["Space", sizes],
+            ...(console.empties_itself
+              ? [["After each use", <Chip key="empties" size="small" variant="outlined" icon={<CleaningServicesOutlined />} label="Empties itself" />] as [string, ReactNode]]
+              : []),
           ]}
         />
+        {copied && <CopyProgress copy={copy} onStop={onStopCopy} />}
         {blocked && (
           <Typography variant="body2" color="text.secondary">
             {blocked}
@@ -117,10 +166,13 @@ export function ConsoleCard({
           <Button size="small" variant="outlined" startIcon={<EditOutlined />} onClick={onEdit}>
             Change
           </Button>
-          <Button size="small" startIcon={<RestartAlt />} disabled={console.in_session} onClick={onReset}>
+          <Button size="small" startIcon={<ContentCopy />} disabled={console.in_session || copying} onClick={onCopy}>
+            Copy
+          </Button>
+          <Button size="small" startIcon={<RestartAlt />} disabled={console.in_session || copied} onClick={onReset}>
             Reset
           </Button>
-          <Button size="small" color="error" startIcon={<DeleteOutline />} disabled={blocked !== null} onClick={onDelete}>
+          <Button size="small" color="error" startIcon={<DeleteOutline />} disabled={blocked !== null || copied} onClick={onDelete}>
             Delete
           </Button>
         </Stack>
@@ -144,13 +196,86 @@ export function ResetText({ console, games, onGames, busy }: { console: Console;
       </span>
       <span>
         <b>Kept:</b> the console, its devices{games ? "" : ", the games it installed"} and this PC's own games. The person signs in to Steam again.
-        {games ? "" : " A few old games keep saves among their own files: in games that the console installed or updated itself, those stay, too."}
+        {games
+          ? ""
+          : " Games, Proton versions and runtimes that the console installed or updated itself stay with everything in their folders, a few old games' saves included, and run when the next person starts them. Is the console for somebody else now? Then delete them, too."}
       </span>
       <FormControlLabel
         control={<Checkbox checked={games} disabled={busy} onChange={(event) => onGames(event.target.checked)} />}
         label={`Also delete the games and updates it downloaded${size(console.sizes?.games_bytes)}`}
       />
     </Stack>
+  );
+}
+
+/// What a copy has and the space it takes. `reset` leaves out what a reset deletes.
+export function CopyText({
+  console,
+  streaming,
+  reset,
+  onReset,
+  busy,
+}: {
+  console: Console;
+  streaming: boolean;
+  reset: boolean;
+  onReset: (reset: boolean) => void;
+  busy?: boolean;
+}) {
+  const { sizes } = console;
+  let space = streaming ? "It is measured when nothing streams." : "Measuring…";
+  if (sizes?.copy_bytes === 0) {
+    space = "Usually none. Both consoles use the same files on the disk until one of them changes them. The copy stops if the disk runs short of space.";
+  } else if (sizes) {
+    space = `Up to ${bytes(reset ? Math.min(sizes.games_bytes, sizes.copy_bytes) : sizes.copy_bytes)}.`;
+  }
+  return (
+    <Stack sx={{ gap: 1.5 }}>
+      <span>
+        {reset
+          ? "The copy is a new console with the same settings and the games that this one installed, with everything in their folders, whoever put it there. For somebody you do not know, make a new console instead. No device uses it yet."
+          : "The copy is a new console with the same settings, games and saves. No device uses it yet."}
+      </span>
+      {console.empties_itself && <span>It empties itself after each use, too.</span>}
+      <span>
+        <b>Space:</b> {space}
+      </span>
+      <span>
+        <b>Steam:</b>{" "}
+        {reset
+          ? "The person signs in to Steam in the copy."
+          : "The copy is signed in with the same Steam account, and Steam may ask to sign in again."}
+      </span>
+      <FormControlLabel
+        control={<Checkbox checked={reset} disabled={busy} onChange={(event) => onReset(event.target.checked)} />}
+        label="Copy without the Steam sign-in, settings and saves"
+      />
+    </Stack>
+  );
+}
+
+/// How the last copy ended.
+export function CopyResult({ copy, navigate, onClose }: { copy: ConsoleCopy; navigate: (to: string) => void; onClose: () => void }) {
+  if (copy.state === "failed") {
+    return (
+      <Alert severity="error" sx={{ mb: 3, overflowWrap: "anywhere" }} onClose={onClose}>
+        <AlertTitle>There is no console “{copy.name}”</AlertTitle>
+        {copy.error}
+      </Alert>
+    );
+  }
+  return (
+    <Alert severity="success" sx={{ mb: 3, overflowWrap: "anywhere" }} onClose={onClose}>
+      <AlertTitle>“{copy.name}” is ready</AlertTitle>
+      Choose the devices that use it under Clients.
+      {copy.left_out > 0 &&
+        ` ${copy.left_out === 1 ? "1 file" : `${copy.left_out} files`} could not be copied. ${copy.games_left_out ? "A folder could not be read, so games may be missing." : "That is normal for files that programs use only while they run."}`}
+      <Box sx={{ mt: 1 }}>
+        <Button size="small" color="inherit" variant="outlined" onClick={() => navigate("clients")}>
+          Choose a device
+        </Button>
+      </Box>
+    </Alert>
   );
 }
 
@@ -208,6 +333,39 @@ function ResetDialog({ console, label, onClose }: { console: Console; label: str
   );
 }
 
+function CopyDialog({ console, label, consoles, streaming, onClose }: { console: Console; label: string; consoles: Console[]; streaming: boolean; onClose: () => void }) {
+  const [name, setName] = useState(() => copyName(console.name, consoles));
+  const [reset, setReset] = useState(false);
+  const { busy, error, run } = useAction(onClose);
+  const wrong = nameProblem(name, consoles);
+  return (
+    <ConfirmDialog
+      open
+      title={`Copy ${label}?`}
+      confirm="Copy"
+      // Nobody should fill the disk without knowing.
+      busy={busy}
+      disabled={wrong !== null || !console.sizes}
+      onConfirm={() => void run(() => api.copyConsole(console.id, { name: name.trim(), color: freeColor(consoles, console.color ?? undefined), reset }))}
+      onClose={onClose}
+    >
+      <TextField
+        label="Name of the copy"
+        value={name}
+        fullWidth
+        error={wrong !== null}
+        helperText={wrong ?? " "}
+        disabled={busy}
+        onChange={(event) => setName(event.target.value)}
+        sx={{ mt: 1, mb: 1 }}
+        slotProps={{ inputLabel: { shrink: true }, htmlInput: { maxLength: MAX_NAME, autoComplete: "off" } }}
+      />
+      <CopyText console={console} streaming={streaming} reset={reset} onReset={setReset} busy={busy} />
+      {error}
+    </ConfirmDialog>
+  );
+}
+
 function DeleteDialog({ console, label, clients, onClose }: { console: Console; label: string; clients: PairedClient[]; onClose: () => void }) {
   const daemon = useDaemon();
   const { busy, error, run } = useAction(onClose);
@@ -253,12 +411,14 @@ function useAction(onDone: () => void): { busy: boolean; error: ReactNode; run: 
 
 export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
-  const [dialog, setDialog] = useState<{ kind: "new" | "change" | "reset" | "delete"; id?: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "new" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
   const consoles = daemon.consoles?.consoles ?? [];
+  const copy = daemon.consoles?.copy ?? null;
   const unavailable = daemon.consoles?.shared_games_unavailable ?? null;
   const clients = daemon.clients?.clients ?? [];
   const streaming = (daemon.session?.phase ?? "idle") !== "idle";
   const close = () => setDialog(null);
+  const endCopy = () => void api.cancelConsoleCopy().catch((e) => daemon.notify("error", errorMessage(e)));
   // A console deleted elsewhere takes its dialog with it.
   const chosen = consoles.find((console) => console.id === dialog?.id);
 
@@ -289,6 +449,7 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
           </Typography>
         </Alert>
       )}
+      {copy && !isRunning(copy) && <CopyResult copy={copy} navigate={navigate} onClose={endCopy} />}
       {consoles.length === 0 ? (
         <Card>
           <CardContent sx={{ p: 3 }}>
@@ -306,9 +467,12 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
               key={console.id}
               console={console}
               consoles={consoles}
+              copy={copy}
               streaming={streaming}
               navigate={navigate}
               onEdit={() => setDialog({ kind: "change", id: console.id })}
+              onCopy={() => setDialog({ kind: "copy", id: console.id })}
+              onStopCopy={endCopy}
               onReset={() => setDialog({ kind: "reset", id: console.id })}
               onDelete={() => setDialog({ kind: "delete", id: console.id })}
             />
@@ -326,6 +490,9 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
           }}
           onClose={close}
         />
+      )}
+      {dialog?.kind === "copy" && chosen && (
+        <CopyDialog console={chosen} label={consoleLabel(chosen, consoles)} consoles={consoles} streaming={streaming} onClose={close} />
       )}
       {dialog?.kind === "reset" && chosen && <ResetDialog console={chosen} label={consoleLabel(chosen, consoles)} onClose={close} />}
       {dialog?.kind === "delete" && chosen && <DeleteDialog console={chosen} label={consoleLabel(chosen, consoles)} clients={clients} onClose={close} />}

@@ -145,7 +145,12 @@ impl Application {
 		.await
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
-		let LaunchFolders { view, folders, layers } = launch_folders(&config, context.consoles.as_ref()).await?;
+		let LaunchFolders {
+			view,
+			folders,
+			layers,
+			covered,
+		} = launch_folders(&config, context.consoles.as_ref()).await?;
 
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
@@ -167,6 +172,7 @@ impl Application {
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
 			view,
+			covered,
 			folders,
 			layers,
 			seat_input: context.seat_input,
