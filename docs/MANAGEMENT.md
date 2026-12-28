@@ -234,7 +234,9 @@ installing a client: video, audio, keyboard, mouse, touch, gamepads, an
 on-screen controller and the microphone.
 
 **Browser requirements.** A recent Chrome, Edge or Firefox with WebTransport
-and WebCodecs. Safari on iOS 26.4 or later has them too, but is not tested.
+and WebCodecs. Use Firefox 155 or later: older versions, such as Firefox 153
+ESR, lose packets when a large frame arrives, and the stream can then stop at
+0 fps. Safari on iOS 26.4 or later has them too, but is not tested.
 The page must be open as `localhost`/`127.0.0.1` on the host itself, or over
 HTTPS. The codec is one that both the browser decodes and this GPU encodes:
 HEVC or H.264. AV1 is not offered yet, because Chromium refuses its key frames.
