@@ -1,4 +1,5 @@
-//! Moves a converted frame out of the output buffer, and replays the last one.
+//! Hands a converted frame to its encoder, through the output buffer where the
+//! shader cannot write the encoder's input, and replays the last one.
 
 use ash::vk::{self, AccessFlags as Access, ImageLayout, PipelineStageFlags as Stage};
 
@@ -14,25 +15,53 @@ pub(super) enum BufferWriter {
 	Completed,
 }
 
-/// The barriers around a copy into `buffer`, which a reader of the same
-/// driver outside Vulkan (CUDA, for NVENC) consumes in place: ownership is
-/// acquired from `QUEUE_FAMILY_EXTERNAL` before the copy (discarding the
-/// content, which the copy replaces) and released back to it afterwards, which
-/// makes the write available to the external reader.
-pub(super) fn external_buffer_handoff(buffer: vk::Buffer, queue_family: u32) -> [vk::BufferMemoryBarrier<'static>; 2] {
+/// The barriers around the use of `buffer`, which a reader of the same driver
+/// outside Vulkan (CUDA, for NVENC) consumes in place: ownership is acquired
+/// from `QUEUE_FAMILY_EXTERNAL` for `access` and released back to it afterwards,
+/// which makes a write available to the external reader.
+pub(super) fn external_buffer_handoff(
+	buffer: vk::Buffer,
+	queue_family: u32,
+	access: Access,
+) -> [vk::BufferMemoryBarrier<'static>; 2] {
 	let barrier = vk::BufferMemoryBarrier::default().buffer(buffer).size(vk::WHOLE_SIZE);
 	[
 		barrier
-			.src_access_mask(vk::AccessFlags::empty())
-			.dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+			.src_access_mask(Access::empty())
+			.dst_access_mask(access)
 			.src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
 			.dst_queue_family_index(queue_family),
 		barrier
-			.src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-			.dst_access_mask(vk::AccessFlags::empty())
+			.src_access_mask(access)
+			.dst_access_mask(Access::empty())
 			.src_queue_family_index(queue_family)
 			.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL),
 	]
+}
+
+/// Take an image of a [`Target::ExternalPlanes`] over from its other driver, for
+/// `access`. From `UNDEFINED` its content is discarded.
+pub(super) fn acquire_foreign(
+	image: vk::Image,
+	queue_family: u32,
+	layouts: (ImageLayout, ImageLayout),
+	access: Access,
+) -> vk::ImageMemoryBarrier<'static> {
+	transition(image, layouts, (Access::empty(), access))
+		.src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+		.dst_queue_family_index(queue_family)
+}
+
+/// Give it back in `GENERAL`, after `access` in `layout`.
+pub(super) fn release_foreign(
+	image: vk::Image,
+	queue_family: u32,
+	layout: ImageLayout,
+	access: Access,
+) -> vk::ImageMemoryBarrier<'static> {
+	transition(image, (layout, ImageLayout::GENERAL), (access, Access::empty()))
+		.src_queue_family_index(queue_family)
+		.dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
 }
 
 impl InputConverter {
@@ -78,20 +107,15 @@ impl InputConverter {
 					let release = transition(image, (transfer, layout), (Access::TRANSFER_WRITE, Access::empty()));
 					barrier(device, cmd, end, &[], &[release]);
 				},
-				Target::ExternalPlanes { images, count } => {
+				Target::ExternalPlanes { images, count, .. } => {
 					let images = &images[..count.min(self.layout.plane_count())];
 					// Acquire without preserving: the copy replaces every texel
 					// the encoder reads (the surface measures the conversion extent).
 					let acquire: Vec<_> = images
 						.iter()
 						.map(|&image| {
-							transition(
-								image,
-								(ImageLayout::UNDEFINED, transfer),
-								(Access::empty(), Access::TRANSFER_WRITE),
-							)
-							.src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-							.dst_queue_family_index(self.queue_family)
+							let layouts = (ImageLayout::UNDEFINED, transfer);
+							acquire_foreign(image, self.queue_family, layouts, Access::TRANSFER_WRITE)
 						})
 						.collect();
 					let stages = (written | Stage::TOP_OF_PIPE, Stage::TRANSFER);
@@ -101,27 +125,11 @@ impl InputConverter {
 					}
 					let release: Vec<_> = images
 						.iter()
-						.map(|&image| {
-							transition(
-								image,
-								(transfer, ImageLayout::GENERAL),
-								(Access::TRANSFER_WRITE, Access::empty()),
-							)
-							.src_queue_family_index(self.queue_family)
-							.dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-						})
+						.map(|&image| release_foreign(image, self.queue_family, transfer, Access::TRANSFER_WRITE))
 						.collect();
 					barrier(device, cmd, end, &[], &release);
 				},
-				Target::Buffer { buffer } => {
-					let [acquire, release] = external_buffer_handoff(buffer, self.queue_family);
-					let stages = (written | Stage::TOP_OF_PIPE, Stage::TRANSFER);
-					barrier(device, cmd, stages, &[source, acquire], &[]);
-					let region = vk::BufferCopy::default().size(self.layout.size);
-					device.cmd_copy_buffer(cmd, self.output_buffer, buffer, &[region]);
-					// Release the copy to the external reader before completion.
-					barrier(device, cmd, end, &[release], &[]);
-				},
+				Target::Buffer { .. } => unreachable!("the shader writes these buffers itself"),
 			}
 		}
 	}
@@ -179,9 +187,85 @@ impl InputConverter {
 					self.copy_image((source, layout), (image, target_layout))?;
 				}
 			},
-			(LastOutput::DirectImage { .. }, _) => return Ok(false),
+			(LastOutput::ExternalPlanes { images: sources, count }, Target::ExternalPlanes { images, .. }) => {
+				if sources != images {
+					self.copy_external_planes(&sources[..count], &images[..count])?;
+				}
+			},
+			(LastOutput::ExternalBuffer(source), Target::Buffer { buffer }) => {
+				if source != buffer {
+					self.copy_external_buffer(source, buffer)?;
+				}
+			},
+			(LastOutput::DirectImage { .. } | LastOutput::ExternalPlanes { .. } | LastOutput::ExternalBuffer(_), _) => {
+				return Ok(false);
+			},
 		}
 		Ok(true)
+	}
+
+	/// Copy the planes of one VA surface into another's.
+	///
+	/// The encode of the frame in `sources` may still run. Both only read the
+	/// surface: it is taken over in the layout it was given back in, and nothing
+	/// is written to it.
+	fn copy_external_planes(&mut self, sources: &[vk::Image], targets: &[vk::Image]) -> Result<(), vk::Result> {
+		use ImageLayout as Layout;
+		let family = self.queue_family;
+		let (general, transfer) = (Layout::GENERAL, Layout::TRANSFER_DST_OPTIMAL);
+		let sources_in = sources
+			.iter()
+			.map(|&image| acquire_foreign(image, family, (general, general), Access::TRANSFER_READ));
+		let targets_in = targets
+			.iter()
+			.map(|&image| acquire_foreign(image, family, (Layout::UNDEFINED, transfer), Access::TRANSFER_WRITE));
+		let acquire: Vec<_> = sources_in.chain(targets_in).collect();
+		let sources_out = sources
+			.iter()
+			.map(|&image| release_foreign(image, family, general, Access::TRANSFER_READ));
+		let targets_out = targets
+			.iter()
+			.map(|&image| release_foreign(image, family, transfer, Access::TRANSFER_WRITE));
+		let release: Vec<_> = sources_out.chain(targets_out).collect();
+		let extents = [self.layout.extent, self.layout.chroma_extent()];
+		// SAFETY: the images are input surfaces of an encoder on this device with
+		// transfer usage; the sources hold the last completed conversion and the
+		// targets are idle.
+		unsafe {
+			self.run(|_, device, cmd| {
+				barrier(device, cmd, (Stage::ALL_COMMANDS, Stage::TRANSFER), &[], &acquire);
+				for ((&source, &target), extent) in sources.iter().zip(targets).zip(extents) {
+					let region = vk::ImageCopy {
+						src_subresource: subresource(vk::ImageAspectFlags::COLOR),
+						dst_subresource: subresource(vk::ImageAspectFlags::COLOR),
+						extent: extent_2d(extent),
+						..Default::default()
+					};
+					device.cmd_copy_image(cmd, source, general, target, transfer, &[region]);
+				}
+				barrier(device, cmd, (Stage::TRANSFER, Stage::BOTTOM_OF_PIPE), &[], &release);
+			})
+		}
+	}
+
+	/// Copy one NVENC input buffer into another. As in
+	/// [`Self::copy_external_planes`], an encode may still read `source`.
+	fn copy_external_buffer(&mut self, source: vk::Buffer, target: vk::Buffer) -> Result<(), vk::Result> {
+		let [take_source, return_source] = external_buffer_handoff(source, self.queue_family, Access::TRANSFER_READ);
+		let [take_target, return_target] = external_buffer_handoff(target, self.queue_family, Access::TRANSFER_WRITE);
+		let region = vk::BufferCopy::default().size(self.layout.size);
+		// SAFETY: both are input buffers of an encoder on this device with this
+		// converter's layout; `source` holds the last completed conversion and
+		// `target` is idle.
+		unsafe {
+			self.run(|_, device, cmd| {
+				let begin = (Stage::ALL_COMMANDS, Stage::TRANSFER);
+				barrier(device, cmd, begin, &[take_source, take_target], &[]);
+				device.cmd_copy_buffer(cmd, source, target, &[region]);
+				let end = (Stage::TRANSFER, Stage::BOTTOM_OF_PIPE);
+				barrier(device, cmd, end, &[return_source, return_target], &[]);
+			})
+		}
 	}
 
 	/// Copy one encoder input slot into another, leaving both in their layouts.

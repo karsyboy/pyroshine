@@ -24,7 +24,7 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
 | --- | --- |
 | End session | `SessionManager::stop_session`, the same teardown as `/cancel` (behind the authorization gate) |
 | Approve / reject pairing | `ClientManager` pending requests; the approval token (`request`) must match the shown request, and the PIN is decimal, at most 16 digits |
-| Revoke client | `ClientManager::revoke_and_stop_session`, shared with loopback `/unpair` |
+| Revoke client | `ClientManager::revoke_and_stop_session`, shared with a client's own HTTPS `/unpair`. Nothing on the plain HTTP port revokes: applications in a session reach it |
 | Client permissions | `ClientManager::set_permissions`: saves, then applies to the running session under the manager lock |
 | Client stream settings | `ClientManager::set_settings`: saved per certificate; `Webserver::grant_options` adds them to the client's next launch or resume, and negotiation reads them from its authorization |
 | Name a client | Optional, display-only metadata in `state.toml`, written through the state transaction |

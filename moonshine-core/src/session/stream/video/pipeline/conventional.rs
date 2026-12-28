@@ -747,6 +747,19 @@ impl<'a> ConventionalEpoch<'a> {
 		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
 		let (target, slot_wait) = (input.target, input.slot_wait);
+
+		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
+		// conversion has completed. Their drivers submit without this Vulkan
+		// device, so the imports below, still alive, do not delay them.
+		let (encoded, submit, submitted_at) = match conversion.encode {
+			Some(encoded) => (encoded, conversion.submit, conversion.finished_at),
+			None => {
+				let started = Instant::now();
+				let encoded = self.encoder.encode(target);
+				let finished = Instant::now();
+				(encoded, finished.duration_since(started), finished)
+			},
+		};
 		// Keep no client buffer imported between frames. Implicit
 		// synchronization makes this device's later submissions, the
 		// video encode among them, wait for whatever the game is
@@ -758,17 +771,6 @@ impl<'a> ConventionalEpoch<'a> {
 		// The converter destroyed its views of them after its fence.
 		drop(input);
 
-		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
-		// conversion has completed.
-		let (encoded, submit, submitted_at) = match conversion.encode {
-			Some(encoded) => (encoded, conversion.submit, conversion.finished_at),
-			None => {
-				let started = Instant::now();
-				let encoded = self.encoder.encode(target);
-				let finished = Instant::now();
-				(encoded, finished.duration_since(started), finished)
-			},
-		};
 		match encoded {
 			Ok(future) => {
 				self.failures.record_success();

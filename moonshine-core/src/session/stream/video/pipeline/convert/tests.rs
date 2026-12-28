@@ -120,18 +120,19 @@ fn captured_dmabufs_are_acquired_from_a_foreign_producer_when_supported() {
 fn external_buffers_are_handed_over_through_queue_family_ownership() {
 	use ash::vk::Handle as _;
 	let buffer = vk::Buffer::from_raw(0x1234);
-	let [acquire, release] = external_buffer_handoff(buffer, 2);
-	// Acquired from the external reader for the copy, released back after it.
+	let write = vk::AccessFlags::SHADER_WRITE;
+	let [acquire, release] = external_buffer_handoff(buffer, 2, write);
+	// Acquired from the external reader for the write, released back after it.
 	assert_eq!(
 		(acquire.src_queue_family_index, acquire.dst_queue_family_index),
 		(vk::QUEUE_FAMILY_EXTERNAL, 2)
 	);
-	assert_eq!(acquire.dst_access_mask, vk::AccessFlags::TRANSFER_WRITE);
+	assert_eq!(acquire.dst_access_mask, write);
 	assert_eq!(
 		(release.src_queue_family_index, release.dst_queue_family_index),
 		(2, vk::QUEUE_FAMILY_EXTERNAL)
 	);
-	assert_eq!(release.src_access_mask, vk::AccessFlags::TRANSFER_WRITE);
+	assert_eq!(release.src_access_mask, write);
 	for barrier in [acquire, release] {
 		assert_eq!(
 			(barrier.buffer, barrier.offset, barrier.size),
@@ -580,6 +581,36 @@ fn vaapi_loss_recovery_decodes_on_gpu() {
 fn nvenc_loss_recovery_decodes_on_gpu() {
 	gpu::require();
 	gpu::native_encode_decode_matrix(EncoderBackend::Nvenc, true);
+}
+
+/// A still picture through a native encoder: the recovery frame has to show the
+/// latest scene, which only the previous input surface or buffer still holds.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core vaapi_static_recovery -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a VA-API encoder and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn vaapi_static_recovery_decodes_to_the_latest_frame_on_gpu() {
+	gpu::require();
+	gpu::native_static_recovery_decode(EncoderBackend::Vaapi);
+}
+
+/// The same when the surfaces cannot be imported for the shader: frames are
+/// copied into them, and replayed from the converter's buffer.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core vaapi_copies -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a VA-API encoder and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn vaapi_copies_where_the_shader_cannot_write_on_gpu() {
+	use crate::session::stream::video::pipeline::vaapi::REFUSE_SHADER;
+	gpu::require();
+	REFUSE_SHADER.set(true);
+	gpu::native_static_recovery_decode(EncoderBackend::Vaapi);
+	REFUSE_SHADER.set(false);
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU with NVENC and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn nvenc_static_recovery_decodes_to_the_latest_frame_on_gpu() {
+	gpu::require();
+	gpu::native_static_recovery_decode(EncoderBackend::Nvenc);
 }
 
 /// Pins the Pixelforge input-slot contract modelled by `FakeSlots` in the
@@ -1623,6 +1654,7 @@ mod gpu {
 
 		layers_at_frame_edges(&context, &mut rng, &mut failures);
 		copy_into_planar_images(&context, &mut rng, &mut failures);
+		write_external_planes(&context, &mut rng, &mut failures);
 		scaled_sources(&context, &mut rng, &mut failures);
 		assert!(failures.is_empty(), "converter mismatches: {failures:#?}");
 	}
@@ -2172,6 +2204,170 @@ mod gpu {
 					failures.push(format!(
 						"{label}: {mismatches} wrong samples, {sentinel_overwritten} padding samples overwritten"
 					));
+				}
+			}
+		}
+	}
+
+	/// The shader writes the planes of a VA-API surface as the reference has
+	/// them, and a replay copies them into the next surface unchanged. Ordinary
+	/// images stand in for the surfaces.
+	fn write_external_planes(context: &VideoContext, rng: &mut Rng, failures: &mut Vec<String>) {
+		if !context.has_queue_family_foreign() {
+			eprintln!("external planes: skipped, no foreign queue family");
+			return;
+		}
+		let device = context.device();
+		let frame = (1366, 767);
+		let extent = (1376, 768);
+		for (format, planes) in [
+			(ConvertFormat::Nv12, [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM]),
+			(ConvertFormat::P010, [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM]),
+		] {
+			let layout = Layout::new(format, extent).unwrap();
+			let usage =
+				vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+			// SAFETY: plain physical-device query.
+			let supported = planes.iter().all(|&plane| unsafe {
+				context
+					.instance()
+					.get_physical_device_image_format_properties(
+						context.physical_device(),
+						plane,
+						vk::ImageType::TYPE_2D,
+						vk::ImageTiling::OPTIMAL,
+						usage,
+						vk::ImageCreateFlags::empty(),
+					)
+					.is_ok()
+			});
+			if !supported {
+				eprintln!("{format:?} external planes: skipped, no storage images");
+				continue;
+			}
+			let plane = |format: vk::Format, (width, height): (u32, u32)| {
+				let info = vk::ImageCreateInfo::default()
+					.image_type(vk::ImageType::TYPE_2D)
+					.format(format)
+					.extent(vk::Extent3D {
+						width,
+						height,
+						depth: 1,
+					})
+					.mip_levels(1)
+					.array_layers(1)
+					.samples(vk::SampleCountFlags::TYPE_1)
+					.usage(usage);
+				// SAFETY: test-owned objects, destroyed below.
+				unsafe {
+					let image = device.create_image(&info, None).unwrap();
+					let requirements = device.get_image_memory_requirements(image);
+					let memory_type = find_memory_type(
+						context,
+						requirements.memory_type_bits,
+						vk::MemoryPropertyFlags::DEVICE_LOCAL,
+					)
+					.unwrap();
+					let allocate = vk::MemoryAllocateInfo::default()
+						.allocation_size(requirements.size)
+						.memory_type_index(memory_type);
+					let memory = device.allocate_memory(&allocate, None).unwrap();
+					device.bind_image_memory(image, memory, 0).unwrap();
+					let view = vk::ImageViewCreateInfo::default()
+						.image(image)
+						.view_type(vk::ImageViewType::TYPE_2D)
+						.format(format)
+						.subresource_range(color_range());
+					(image, memory, device.create_image_view(&view, None).unwrap())
+				}
+			};
+			let surfaces = [(); 2].map(|()| [plane(planes[0], extent), plane(planes[1], layout.chroma_extent())]);
+			let target = |surface: &[(vk::Image, vk::DeviceMemory, vk::ImageView); 2]| Target::ExternalPlanes {
+				images: [surface[0].0, surface[1].0],
+				count: 2,
+				storage_views: Some([surface[0].2, surface[1].2]),
+			};
+			let bytes = pattern(rng, vk::Format::R8G8B8A8_UNORM, frame);
+			let source = source_image(context, frame, vk::Format::R8G8B8A8_UNORM, &bytes);
+			let mut converter = InputConverter::new(
+				context.clone(),
+				ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame,
+					extent,
+					format,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt709,
+					full_range: false,
+				},
+			)
+			.unwrap();
+			converter.write_external_planes(ConversionQueueMode::Auto);
+			assert!(
+				converter.external.is_some(),
+				"{format:?}: the shader passes its self-check"
+			);
+			converter
+				.convert(
+					&source,
+					vk::Format::R8G8B8A8_UNORM,
+					false,
+					false,
+					&[None, None],
+					target(&surfaces[0]),
+				)
+				.unwrap();
+			assert!(converter.copy_last_output(target(&surfaces[1])).unwrap());
+			assert_eq!(
+				converter.output_buffer,
+				vk::Buffer::null(),
+				"nothing was copied from a buffer"
+			);
+			let rgb = |x: u32, y: u32| {
+				let offset = (y as usize * frame.0 as usize + x as usize) * 4;
+				decode_texel(vk::Format::R8G8B8A8_UNORM, &bytes[offset..offset + 4])
+			};
+			let expected = reference::convert(format, BT709_LIMITED, frame, extent, &rgb, &|_| true);
+			// Taking an image over repeats the layouts it was given back with.
+			let general = vk::ImageLayout::GENERAL;
+			let given_back = [
+				("written", general),
+				("replayed", vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+			];
+			for ((name, layout_before), surface) in given_back.into_iter().zip(&surfaces) {
+				let readback = host_buffer(context, layout.size, vk::BufferUsageFlags::TRANSFER_DST);
+				submit(context, |cmd| unsafe {
+					let acquire = [surface[0].0, surface[1].0].map(|image| {
+						super::super::output::acquire_foreign(
+							image,
+							context.compute_queue_family(),
+							(layout_before, general),
+							vk::AccessFlags::TRANSFER_READ,
+						)
+					});
+					barrier(context, cmd, &acquire);
+					for (plane, region) in surface.iter().zip(layout.plane_image_regions()) {
+						device.cmd_copy_image_to_buffer(cmd, plane.0, general, readback.0, &[region]);
+					}
+				});
+				// SAFETY: the copy completed; the mapping holds `size` bytes.
+				let bytes = unsafe { std::slice::from_raw_parts(readback.2, layout.size as usize) }.to_vec();
+				free_buffer(context, readback);
+				let compared = layout
+					.read_planes(&bytes)
+					.and_then(|actual| reference::compare(&expected, &actual, 1, &|_| true));
+				eprintln!("{format:?} external planes, {name}: {compared:?}");
+				if let Err(error) = compared {
+					failures.push(format!("{format:?} external planes, {name}: {error}"));
+				}
+			}
+			drop(converter);
+			for (image, memory, view) in surfaces.into_iter().flatten() {
+				// SAFETY: every submission that used them completed.
+				unsafe {
+					device.destroy_image_view(view, None);
+					device.destroy_image(image, None);
+					device.free_memory(memory, None);
 				}
 			}
 		}
@@ -2897,6 +3093,7 @@ mod gpu {
 					},
 				)
 				.unwrap();
+				encoder.prepare_converter(&mut converter, ConversionQueueMode::Auto);
 				let mut stream = Vec::new();
 				let mut keys = Vec::new();
 				let mut error = None;
@@ -3282,6 +3479,117 @@ mod gpu {
 			failures.is_empty(),
 			"review 2026-10-05 BUG-002: static recovery did not decode to the latest scene: {failures:#?}"
 		);
+	}
+
+	/// [`static_recovery_decode`] through a native encoder. The recovery follows
+	/// the last frame at once, so its encode may still read the input that is
+	/// replayed.
+	pub(super) fn native_static_recovery_decode(backend: EncoderBackend) {
+		use crate::session::stream::video::pipeline::{backend::NativeFormat, conventional, nvenc, vaapi};
+		use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+		const LEVELS: [u8; 5] = [200, 40, 120, 160, 80];
+		let context = context();
+		let (w, h) = (1280u32, 720u32);
+		let mut failures = Vec::new();
+		let mut checked = 0;
+		// NV12, P010 and packed 4:4:4 take different ways into the input.
+		for (case, chroma, depth) in [
+			(CODEC_CASES[0], ChromaFormat::Yuv420, BitDepth::Eight),
+			(CODEC_CASES[2], ChromaFormat::Yuv420, BitDepth::Eight),
+			(CODEC_CASES[3], ChromaFormat::Yuv420, BitDepth::Ten),
+			(CODEC_CASES[4], ChromaFormat::Yuv444, BitDepth::Eight),
+		] {
+			let format = NativeFormat {
+				codec: if case.codec == Codec::H264 {
+					VideoCodec::H264
+				} else {
+					VideoCodec::Hevc
+				},
+				chroma,
+				bit_depth: depth,
+				width: w,
+				height: h,
+				fps: 60,
+				bitrate: 20_000_000,
+				color: pixelforge::ColorDescription::bt709().with_full_range(true),
+			};
+			for preceding in [1usize, 2, 5] {
+				let label = format!("{} {chroma:?} {depth:?} {:?}", backend.label(), case.codec);
+				let created = match backend {
+					EncoderBackend::Vaapi => vaapi::VaapiEncoder::new(&context, format).map(|encoder| {
+						let (output, extent) = encoder.conversion();
+						(ConventionalEncoder::Vaapi(encoder), output, extent, 4)
+					}),
+					_ => nvenc::NvencEncoder::new(&context, format).map(|encoder| {
+						let (output, extent, alignment) = encoder.conversion();
+						(ConventionalEncoder::Nvenc(encoder), output, extent, alignment)
+					}),
+				};
+				let (mut encoder, output, extent, row_alignment) = match created {
+					Ok(created) => created,
+					Err(error) => {
+						eprintln!("{label}: skipped ({error})");
+						continue;
+					},
+				};
+				checked += 1;
+				let mut converter = InputConverter::new(
+					context.clone(),
+					ConverterConfig {
+						queue: ConversionQueueMode::Auto,
+						frame: (w, h),
+						extent,
+						format: output,
+						row_alignment,
+						color_space: ColorSpace::Bt709,
+						full_range: true,
+					},
+				)
+				.unwrap();
+				encoder.prepare_converter(&mut converter, ConversionQueueMode::Auto);
+				if backend == EncoderBackend::Vaapi {
+					let refused = crate::session::stream::video::pipeline::vaapi::REFUSE_SHADER.get();
+					let written = converter.external.is_some();
+					assert!(!(refused && written), "{label}: a refused import");
+					eprintln!("{label}: surfaces written by the shader: {written}");
+				}
+				let mut packets = Vec::new();
+				for &level in &LEVELS[..preceding] {
+					let pixels: Vec<u8> = (0..w * h).flat_map(|_| [level, level, level, 255]).collect();
+					let source = source_image(&context, (w, h), vk::Format::R8G8B8A8_UNORM, &pixels);
+					let target = encoder.input_target().unwrap();
+					converter
+						.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+						.unwrap();
+					packets.push(encoder.encode(target).unwrap());
+				}
+				for _ in 0..3 {
+					encoder.request_idr();
+					let restore = |_: &mut _, target| {
+						assert!(converter.copy_last_output(target).unwrap(), "a conversion completed");
+						Ok(())
+					};
+					packets.push(conventional::encode_static_recovery(&mut encoder, restore).unwrap());
+				}
+				let mut stream = Vec::new();
+				for packet in packets {
+					stream.extend(block_on(packet).unwrap().data);
+				}
+				let (_, _, frames) = decode(&stream, case).unwrap();
+				assert_eq!(frames.len(), preceding + 3, "{label}: decoded frame count");
+				let levels: Vec<f64> = frames.iter().map(|frame| mean(&frame[0])).collect();
+				let scale = if depth == BitDepth::Ten { 4.0 } else { 1.0 };
+				eprintln!("{label}: luma {levels:.1?} after {preceding} scene(s)");
+				if levels[preceding..]
+					.iter()
+					.any(|level| (level - levels[preceding - 1]).abs() > 4.0 * scale)
+				{
+					failures.push(format!("{label}: {levels:.1?} after {preceding} scene(s)"));
+				}
+			}
+		}
+		assert!(checked > 0, "{} encoded no profile on this GPU", backend.label());
+		assert!(failures.is_empty(), "an older scene was replayed: {failures:#?}");
 	}
 
 	/// Production-shaped timing: conversion into a real encoder input slot.

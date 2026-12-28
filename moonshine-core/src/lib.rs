@@ -25,6 +25,8 @@ pub(crate) mod test_fuzz;
 pub mod tls;
 pub mod webserver;
 
+pub use gpu::{request_low_latency_encoding, restore_driver_options};
+
 /// Reasons for initiating a global shutdown.
 ///
 /// Used as the type parameter for `ShutdownManager<ShutdownReason>`.

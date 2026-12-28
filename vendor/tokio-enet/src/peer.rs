@@ -53,6 +53,57 @@ pub const UNSEQUENCED_WINDOWS: usize = 64;
 pub const UNSEQUENCED_WINDOW_SIZE: usize = 1024;
 const FREE_UNSEQUENCED_WINDOWS: usize = 32;
 
+/// When a command that nobody acknowledged is sent again, by C ENet's rule (1.3.18): after the
+/// mean round trip plus four times its variance. The first measurement replaces the mean's
+/// starting value, and halves round up, so that the mean reaches the real value.
+///
+/// The peer's own mean stays apart from this one. It decides which unreliable packets the
+/// throttle drops, and a sharper one drops more of them on a link with jitter.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ResendTimer {
+    /// The mean round trip and its variance, once measured.
+    round_trip: Option<(u32, u32)>,
+}
+
+impl ResendTimer {
+    /// The wait doubles with each resend up to this, or to four round trips on a slower link.
+    /// The peer is given up only after `timeout_maximum`; without a limit, a message sent
+    /// while the link was away would wait about as long again once it is back. Nightjar's
+    /// ENet has the same limit.
+    const LONGEST: u32 = 2000;
+
+    fn measured(&mut self, round_trip_time: u32) {
+        self.round_trip = Some(match self.round_trip {
+            None => (round_trip_time, round_trip_time.div_ceil(2)),
+            Some((mean, variance)) => {
+                let difference = round_trip_time.abs_diff(mean);
+                let step = difference.div_ceil(8);
+                let mean = if round_trip_time >= mean {
+                    mean + step
+                } else {
+                    mean - step
+                };
+                let variance = variance - variance.div_ceil(4) + difference.div_ceil(4);
+                (mean, variance)
+            }
+        });
+    }
+
+    /// The wait before the first resend.
+    pub(crate) fn first(&self) -> u32 {
+        let (mean, variance) = self.round_trip.unwrap_or((DEFAULT_ROUND_TRIP_TIME, 0));
+        mean + 4 * variance.max(1)
+    }
+
+    /// The wait after another resend, which followed `previous`.
+    pub(crate) fn next(&self, previous: u32) -> u32 {
+        let mean = self
+            .round_trip
+            .map_or(DEFAULT_ROUND_TRIP_TIME, |(mean, _)| mean);
+        (previous * 2).min(Self::LONGEST.max(4 * mean))
+    }
+}
+
 /// A queued acknowledgement to be sent.
 #[derive(Debug, Clone)]
 pub struct Acknowledgement {
@@ -102,6 +153,7 @@ pub struct Peer {
     pub(crate) highest_round_trip_time_variance: u32,
     /// The newest acknowledgement's round trip, until it is taken.
     pub(crate) measured_round_trip: Option<u32>,
+    pub(crate) resend_timer: ResendTimer,
 
     // Throttling.
     pub(crate) packet_throttle: u32,
@@ -199,6 +251,7 @@ impl Peer {
             lowest_round_trip_time: DEFAULT_ROUND_TRIP_TIME,
             highest_round_trip_time_variance: 0,
             measured_round_trip: None,
+            resend_timer: ResendTimer::default(),
             packet_throttle: DEFAULT_PACKET_THROTTLE,
             packet_throttle_limit: PACKET_THROTTLE_SCALE,
             packet_throttle_counter: 0,
@@ -644,6 +697,7 @@ impl Peer {
         self.lowest_round_trip_time = DEFAULT_ROUND_TRIP_TIME;
         self.highest_round_trip_time_variance = 0;
         self.measured_round_trip = None;
+        self.resend_timer = ResendTimer::default();
         self.packet_throttle = DEFAULT_PACKET_THROTTLE;
         self.packet_throttle_limit = PACKET_THROTTLE_SCALE;
         self.packet_throttle_counter = 0;
@@ -789,6 +843,7 @@ impl Peer {
 
         let round_trip_time = round_trip_time.max(1);
         self.measured_round_trip = Some(round_trip_time);
+        self.resend_timer.measured(round_trip_time);
 
         // Exponential moving average, matching C ENet signed arithmetic.
         let diff = round_trip_time.abs_diff(self.round_trip_time);
@@ -842,6 +897,36 @@ mod tests {
 
     fn peer() -> Peer {
         Peer::new(PeerId(0), "127.0.0.1:1".parse().unwrap())
+    }
+
+    #[test]
+    fn the_resend_timer_follows_the_round_trip_and_backs_off() {
+        let mut timer = ResendTimer::default();
+        assert_eq!(timer.first(), DEFAULT_ROUND_TRIP_TIME + 4);
+        timer.measured(20);
+        assert_eq!(timer.first(), 20 + 4 * 10);
+        for _ in 0..20 {
+            timer.measured(20);
+        }
+        assert_eq!(timer.first(), 20 + 4);
+        // Jitter makes it wait longer than the slowest answer.
+        for round in 0..20 {
+            timer.measured(if round % 2 == 0 { 10 } else { 30 });
+        }
+        assert!((31..=70).contains(&timer.first()), "{timer:?}");
+
+        let mut wait = 24;
+        let waits: Vec<_> = std::iter::repeat_with(|| {
+            wait = timer.next(wait);
+            wait
+        })
+        .take(8)
+        .collect();
+        assert_eq!(waits, [48, 96, 192, 384, 768, 1536, 2000, 2000]);
+        for _ in 0..100 {
+            timer.measured(900);
+        }
+        assert_eq!(timer.next(2000), 3600);
     }
 
     #[test]
