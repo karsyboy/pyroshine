@@ -472,7 +472,7 @@ gained more:
 | Slice | Threads |
 | --- | --- |
 | 100 µs | NVENC and VA-API readback, `video-packetize`, `video-tx`, sound capture and encoding, `gamepad-input`, `virtual-pad`, `uinput-proxy` |
-| 1 ms | compositor or desktop capture, `video-pipeline` |
+| 1 ms | compositor or desktop capture, `video-pipeline`, the Tokio threads: the workers, which receive the input, and the blocking pool |
 
 The `video-fec-*` threads keep the default slice: with 100 µs or 1 ms,
 packetizing a 4K60 HEVC frame beside a busy game took twice as long.
@@ -497,7 +497,8 @@ Limits:
   the normal one.
 - For that reason a thread that already has a raised priority does not set the
   flag. Where the service has one from its start (NixOS), Xwayland keeps the
-  short slice.
+  short slice, and the Tokio threads, which start the application, do not ask
+  for one.
 - Timer slack has no such flag, so only `video-tx`, which starts nothing,
   changes it.
 

@@ -29,13 +29,20 @@ const WORK: Duration = Duration::from_millis(1);
 /// Xwayland and the application do not compete with the stream on its terms.
 /// They do not inherit a priority that somebody raises later either.
 pub(crate) fn wake_early() {
-	ask(HAND_OVER);
+	ask(|attributes| with_slice(attributes, HAND_OVER));
 }
 
 /// [`wake_early`] for a thread that works longer per wakeup, such as the one
 /// that captures and the one that encodes.
 pub(crate) fn wake_early_to_work() {
-	ask(WORK);
+	ask(|attributes| with_slice(attributes, WORK));
+}
+
+/// Run the async runtime's threads, its blocking ones included, soon after they
+/// wake up. They take in the client's packets: keyboard, mouse and controller
+/// input comes through them.
+pub fn wake_early_on_the_runtime() {
+	ask(for_the_runtime);
 }
 
 /// [`wake_early`], and end the calling thread's sleeps on time: Linux
@@ -70,10 +77,19 @@ fn with_slice(mut attributes: libc::sched_attr, slice: Duration) -> Option<libc:
 	Some(attributes)
 }
 
-/// Give the calling thread `slice`.
-fn ask(slice: Duration) {
+/// [`with_slice`] for a thread that also starts the application. With a raised
+/// priority the application would inherit the short slice.
+fn for_the_runtime(attributes: libc::sched_attr) -> Option<libc::sched_attr> {
+	if attributes.sched_nice < 0 {
+		return None;
+	}
+	with_slice(attributes, WORK)
+}
+
+/// Apply what `decide` makes of the calling thread's attributes.
+fn ask(decide: impl FnOnce(libc::sched_attr) -> Option<libc::sched_attr>) {
 	static REFUSED: Once = Once::new();
-	let result = attributes_of(0).and_then(|attributes| match with_slice(attributes, slice) {
+	let result = attributes_of(0).and_then(|attributes| match decide(attributes) {
 		// SAFETY: a valid `sched_attr` with its size, for the calling thread.
 		Some(attributes) => outcome(unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const attributes, 0) }),
 		None => Ok(()),
@@ -100,10 +116,13 @@ fn outcome(result: libc::c_long) -> io::Result<()> {
 	}
 }
 
-/// A refusal costs only the improvement, and every thread would be refused for
-/// the same reason, so log it once per request.
+/// A refusal costs only the improvement. Every thread would be refused for the
+/// same reason, so log it once per request. The runtime's first threads start
+/// before anything is logged: they leave it to the next thread that asks.
 fn report(refused: &Once, what: &str, result: io::Result<()>) {
-	if let Err(error) = result {
+	if let Err(error) = result
+		&& tracing::enabled!(tracing::Level::INFO)
+	{
 		refused.call_once(|| {
 			tracing::info!(%error, "The kernel refused the stream's threads {what}; beside a game that uses the whole processor the stream may be less steady");
 		});
@@ -173,6 +192,42 @@ mod tests {
 		for policy in [libc::SCHED_FIFO, libc::SCHED_RR, libc::SCHED_BATCH, libc::SCHED_IDLE] {
 			assert!(with_slice(thread(policy, 0, DEFAULT), HAND_OVER).is_none());
 		}
+	}
+
+	#[test]
+	fn the_runtime_asks_only_where_the_application_cannot_inherit_it() {
+		let asked = for_the_runtime(thread(libc::SCHED_OTHER, 0, DEFAULT)).unwrap();
+		assert_eq!(asked.sched_runtime, 1_000_000);
+		assert!(resets_on_fork(&asked));
+		assert!(for_the_runtime(thread(libc::SCHED_OTHER, -10, DEFAULT)).is_none());
+		assert!(for_the_runtime(thread(libc::SCHED_OTHER, 0, 0)).is_none());
+	}
+
+	#[test]
+	fn a_refusal_waits_for_somebody_to_read_it() {
+		let refused = Once::new();
+		let refuse = || report(&refused, "a test", Err(io::Error::from_raw_os_error(libc::EPERM)));
+		tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), refuse);
+		assert!(!refused.is_completed());
+		tracing::subscriber::with_default(Everything, refuse);
+		assert!(refused.is_completed());
+	}
+
+	/// A subscriber that wants every event.
+	struct Everything;
+
+	impl tracing::Subscriber for Everything {
+		fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+			true
+		}
+		fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+			tracing::span::Id::from_u64(1)
+		}
+		fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+		fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+		fn event(&self, _: &tracing::Event<'_>) {}
+		fn enter(&self, _: &tracing::span::Id) {}
+		fn exit(&self, _: &tracing::span::Id) {}
 	}
 
 	#[test]
