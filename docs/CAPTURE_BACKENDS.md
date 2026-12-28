@@ -158,15 +158,23 @@ The capture loop owns a generation ledger for every announced buffer. A removed
 announcement cannot be requeued by an old GPU completion, even when PipeWire
 reuses its address. Removed published frames retain their DMA-BUF lease and
 consumption hold until GPU reads finish. Pool census counts actual announcements,
-separately from the requested minimum of three buffers (producer, pending and GPU
-ownership).
+separately from the requested buffers. The stream first offers a minimum of four: a
+producer's own default wins inside the offered range, and four leave it two while a
+pending frame and the newest one behind it (below) are held. It accepts three
+(producer, pending and GPU ownership). Then the producer has one free buffer in that
+state, and can find none and skip a paint when the capture loop is held up for a
+frame interval.
 
 `process` drains to the newest buffer and retains one pending frame, including
 while media delivery is paused. A damage-driven producer may send no further
 picture until the desktop changes, so renewed demand must be able to publish the
 retained picture. Only publication requires admission; reconnect resets replace
-an obsolete credit without discarding those pixels. Replacing pending pixels
-transfers a current credit. Producer completion is registered with a shared epoll source; the capture
+an obsolete credit without discarding those pixels. A pending frame that the
+pipeline already asked for is not replaced while its producer still draws it: the
+newest frame waits behind it, else a GPU that needs longer for a frame than the
+desktop until the next would have each one replaced before it is complete. The
+newer frame takes over, with the credit, when it completes first or when the
+pending one exceeds its time limit. Producer completion is registered with a shared epoll source; the capture
 loop publishes only after nonblocking readiness succeeds. Error/hangup or an
 unsignaled fence beyond 50 ms fails capture; elapsed time never implies readiness.
 Startup validates completed pixels before reporting capture readiness, then
@@ -193,7 +201,9 @@ Request-driven producers are discovered by binding the exact PipeWire node and
 reading `node.supports-request`, with a bounded, cancellation-aware probe. Unknown
 or ordinary producers keep producer-driven scheduling. A capable producer uses a
 lazy consumer driver: requests coalesce, only completed graph cycles permit a new
-cycle, and delivered paints set the negotiated cadence. Empty cursor/frame-callback
+cycle, and delivered paints set the negotiated cadence. Before each wait the loop
+computes when the next paint is due, so a request that arrives early is served on
+time without another event. Empty cursor/frame-callback
 cycles do not consume a paint interval. Admission suppresses triggers without
 credit; a bounded heartbeat retries a lost cycle. State and timers belong to one
 stream generation and stop with it. Probe reports include the scheduling mode and

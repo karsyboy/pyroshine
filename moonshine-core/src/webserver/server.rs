@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::tokio::{TokioIo, TokioTimer};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use tokio::net::TcpListener;
 
 use super::Webserver;
@@ -182,16 +182,6 @@ pub(super) fn resolve_listen_address(address: &str, port: u16) -> Result<SocketA
 		.ok()
 		.and_then(|mut addresses| addresses.next())
 		.ok_or_else(|| WebserverError::Address(format!("{address}:{port}")))
-}
-
-/// Address of the loopback listener for operator revocation, needed only when
-/// the configured HTTP listener cannot accept loopback connections.
-pub(super) fn operator_listen_address(http_address: SocketAddr) -> Option<SocketAddr> {
-	let ip = http_address.ip();
-	if ip.is_unspecified() || ip.to_canonical().is_loopback() {
-		return None;
-	}
-	Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), http_address.port()))
 }
 
 /// Bind a TCP listener for the webserver. When the address is IPv6 we disable
