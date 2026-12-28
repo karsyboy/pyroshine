@@ -179,8 +179,9 @@ such as a video player's NV12 surface, is composited (`direct_reject_format`).
 Composition submits GLES and hands the frame to the encoder at once with the
 render's completion fence as a `sync_file` (`ExportedFrame::ready`); the
 encoder waits for it, at most 5 s, before it reads the buffer, and the slot
-stays owned until then. The compositor thread, which also dispatches input and
-frame callbacks, no longer waits: behind a GPU-bound 4K game that wait averaged
+stays owned until then. The conventional pipeline imports the buffer and takes
+its input slot during that wait; it submits nothing before the fence signals.
+The compositor thread, which also dispatches input and frame callbacks, no longer waits: behind a GPU-bound 4K game that wait averaged
 10.7 ms (up to 14.6 ms) per composited capture on an RX 9070 XT. The frame
 callbacks and presentation feedback of that capture are sent when the fence
 signals (a calloop source), or at the next capture if that comes first, so a
@@ -299,7 +300,17 @@ so VCN starts as soon as compute finishes on the GPU without a CPU fence
 round-trip in between; `InputConverter::finish_convert` then waits directly on
 that timeline semaphore value (bounded at 5 s), samples GPU conversion timestamps 1-in-16, and releases the source
 DMA-BUF and
-transient imports immediately, keeping source buffer hold time unchanged. A GPU
+transient imports immediately. The encode is submitted while they are still
+imported, so RADV attaches its fence to the source buffer as a writer, although
+the encode never reads that buffer: an implicitly synchronized client that
+draws into it again waits for the encode too (3.5 ms for 4K HEVC on an
+RX 9070 XT). The compositor gives a client's buffer back at a later refresh
+tick, when the encode has usually ended, and clients held the 120 FPS of a 4K120
+stream; whether one that could draw faster loses frames was not measured.
+Submitting the encode only after the conversion leaves the buffer free at once.
+At 4K120 its delay was within the noise in three of four workloads, about 30 µs
+longer in the fourth, and it took about 3 % of a core less in three. Compare
+both orders again before releasing buffers sooner. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work
 because its submission is still pending. Everything that submission uses is then
@@ -351,6 +362,11 @@ enough (`pipeline/still.rs`). Each repeat spends another frame's share of the bi
 what the moving picture left out. Captures that the compositor sends without a change
 (`ExportedFrame::unchanged`) do not start this again, and a game above ten frames a second
 never does. PyroWave does not need it: each of its frames is coded whole.
+
+The encoding thread reads the client's key frame requests and loss reports
+before it waits for a capture and again when that wait ends. The wait takes most
+of each interval, so most requests arrive during it; read only before it, they
+would be answered one frame later, also on a static scene.
 
 A requested IDR on a static scene (no new capture within a frame interval) is
 replayed from the converter, not from the encoder's input image: Pixelforge
