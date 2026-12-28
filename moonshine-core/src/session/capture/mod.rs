@@ -254,8 +254,9 @@ fn compositor_failure(error: &StartError) -> SessionFailure {
 	);
 	match error {
 		StartError::NoDisplay => failure.with_hint(
-			"Every number from 0 to 32 is in use, usually by a lock file. Delete those of /tmp/.X0-lock to \
-			 /tmp/.X32-lock that no running X server uses, or restart the PC.",
+			"Every number from 0 to 32 is in use. Usually lock files are left: delete those of /tmp/.X0-lock \
+			 to /tmp/.X32-lock that no running X server uses. If that does not help, a running program holds \
+			 the numbers (`ss -xap` lists them as @/tmp/.X11-unix/X<number>): end it, or restart the PC.",
 		),
 		StartError::Other(_) => failure.with_hint(
 			"Check the GPU selection (gpu in the configuration) and the startup checks on the \
