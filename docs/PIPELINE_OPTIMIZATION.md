@@ -297,8 +297,9 @@ them their Vulkan device, since destroying a device waits for its queues. The
 next session opens a device of its own. Once something was kept, Pyroshine ends without
 the drivers' exit handlers (`kept::exit_process`): NVENC's wait without end for a session
 that is still open. VA-API and NVENC continue to wait for
-conversion completion before submitting. Pixelforge's readback thread recycles
-caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
+conversion completion before submitting, and submit before the source's import is
+freed (0.4 to 0.7 ms on an RTX 3080): their drivers submit through contexts of their
+own, which never contain it. Pixelforge's readback thread recycles caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
 on large compressed frames.
 
