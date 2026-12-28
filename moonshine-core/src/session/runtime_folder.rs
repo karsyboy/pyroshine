@@ -102,14 +102,21 @@ fn remove_left(runtime: &Path) {
 			if !is_ours(&name) {
 				continue;
 			}
-			// An application can have made its folder unreadable.
-			if let Some(old) = folder.folder(&name)? {
-				old.make_writable()?;
-			}
-			let path = runtime.join(&name);
-			if let Some(lock) = lock(&path)? {
-				remove(&path);
-				drop(lock);
+			// One entry that is no folder, or cannot be opened, must not keep the others.
+			let one = || -> io::Result<()> {
+				// An application can have made its folder unreadable.
+				if let Some(old) = folder.folder(&name)? {
+					old.make_writable()?;
+				}
+				let path = runtime.join(&name);
+				if let Some(lock) = lock(&path)? {
+					remove(&path);
+					drop(lock);
+				}
+				Ok(())
+			};
+			if let Err(e) = one() {
+				tracing::debug!("Left {name:?} in the runtime folder: {e}");
 			}
 		}
 		Ok(())
@@ -182,6 +189,10 @@ mod tests {
 		for other in ["moonshine-bench", "moonshine-0123ABCD", "moonshine-0123abcd0", "pulse"] {
 			std::fs::create_dir(runtime.join(other)).unwrap();
 		}
+
+		// Entries with such a name that are no folders are passed over, and do not keep the rest.
+		std::fs::write(runtime.join("moonshine-00000000"), "no folder").unwrap();
+		symlink(&target, runtime.join("moonshine-00000001")).unwrap();
 
 		let used = RuntimeFolder::create(&runtime).unwrap();
 		assert!(left.symlink_metadata().is_err());
