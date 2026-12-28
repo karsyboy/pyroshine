@@ -79,6 +79,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **H.264, HEVC and AV1 pictures reach wired devices sooner.** Each picture is now sent at 80% of the slower connection's speed instead of at a few times the bitrate; in tests that saved about 3 ms for each picture of a 4K stream, and 1.6 ms at 1080p. It needs wired Ethernet at this PC and at the device in the same home network, and a current Nightjar whose receive buffer is at least 1 MiB. Linux devices often allow only 208 KiB (`net.core.rmem_max`) and then keep the old pace, as do Wi-Fi, VPN and other clients. If the device loses pictures at that speed, Pyroshine goes back to the old one; `pyrowave_pacing = "bitrate"` turns it off.
 - **Pictures leave the PC a little earlier.** Pyroshine sends a picture in small groups of packets, and Linux ended each short wait between two groups about 0.05 ms late. These waits now end on time more often.
 - **Steadier streams beside a game that uses the whole processor** (Linux 6.12 or later). The parts of Pyroshine that capture, encode and send the picture now wait less for a busy game, and so does your input. The game keeps its share of the processor, and there is nothing to set.
+- **The deb and rpm packages suggest MangoHud**, which the optional [`mangohud` frame limiter](CONFIGURATION.md#frame_limit) needs. Nothing is installed by itself.
 
 ### Fixed
 
