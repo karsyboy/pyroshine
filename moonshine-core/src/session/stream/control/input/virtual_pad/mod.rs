@@ -481,7 +481,7 @@ impl VirtualPad {
 	}
 
 	/// [`Self::new`] on an open uhid file (or, in tests, one end of a socket pair).
-	fn with_fd(
+	pub(super) fn with_fd(
 		fd: OwnedFd,
 		kind: ProfileKind,
 		name: &str,

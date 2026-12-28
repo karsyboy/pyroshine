@@ -109,6 +109,7 @@ impl NetworkAdaptation {
 		if let Some(bitrate) = rate.follow(report, &source.log, now) {
 			self.bitrate.adapt(generation, bitrate);
 		}
+		source.report_loss(rate.last_loss(), now);
 	}
 
 	/// The notice that is due.

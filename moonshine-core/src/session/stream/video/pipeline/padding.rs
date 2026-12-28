@@ -45,9 +45,21 @@ pub(super) fn strip(data: &mut Vec<u8>, format: VideoFormat) -> usize {
 /// followed by 0x03), so they are always `trailing_zero_8bits`. Data without
 /// a nonzero byte is left untouched.
 fn trim_trailing_zeros(data: &mut Vec<u8>) {
-	if let Some(last) = data.iter().rposition(|&byte| byte != 0) {
-		data.truncate(last + 1);
+	if let Some(length) = length_without_trailing_zeros(data) {
+		data.truncate(length);
 	}
+}
+
+/// The length of `data` up to its last nonzero byte, if it has one. A frame can
+/// end in hundreds of kilobytes of padding, so whole chunks, which compile to
+/// vector instructions, are skipped before single bytes are compared.
+fn length_without_trailing_zeros(mut data: &[u8]) -> Option<usize> {
+	while let Some((rest, chunk)) = data.split_last_chunk::<64>()
+		&& chunk.iter().fold(0, |bits, &byte| bits | byte) == 0
+	{
+		data = rest;
+	}
+	data.iter().rposition(|&byte| byte != 0).map(|last| last + 1)
 }
 
 /// Split an Annex B stream at its start codes and keep the NAL units whose
@@ -135,10 +147,7 @@ fn strip_av1(data: &mut Vec<u8>) {
 		match (header >> 3) & 0x0F {
 			AV1_OBU_PADDING => {},
 			AV1_OBU_TILE_GROUP | AV1_OBU_FRAME => {
-				let kept = data[payload..end]
-					.iter()
-					.rposition(|&byte| byte != 0)
-					.map_or(end - payload, |last| last + 1);
+				let kept = length_without_trailing_zeros(&data[payload..end]).unwrap_or(end - payload);
 				data.copy_within(read..size_at, write);
 				let size_field = write + (size_at - read);
 				write_leb128(&mut data[size_field..size_field + length], kept as u64);
@@ -233,6 +242,19 @@ mod tests {
 		assert_eq!(stripped(obu.clone(), VideoFormat::Av1), (obu, 0));
 		// Only zeros: not a stream.
 		assert_eq!(stripped(vec![0; 16], VideoFormat::H264).1, 0);
+	}
+
+	#[test]
+	fn finds_the_last_nonzero_byte_at_every_chunk_boundary() {
+		assert_eq!(length_without_trailing_zeros(&[]), None);
+		assert_eq!(length_without_trailing_zeros(&[0; 200]), None);
+		for length in 1..200 {
+			for zeros in [0, 1, 63, 64, 65, 128, 1000] {
+				let mut data = vec![0; length + zeros];
+				data[length - 1] = 1;
+				assert_eq!(length_without_trailing_zeros(&data), Some(length), "{zeros} zeros");
+			}
+		}
 	}
 
 	#[test]

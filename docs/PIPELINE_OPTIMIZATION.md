@@ -76,7 +76,11 @@ maximum refresh is the stream rate:
   rates beyond the stream rate.
 - The refresh timer becomes an idle heartbeat: it flips only after a full
   interval without one (cursor movement, keepalive, idle callbacks) and never
-  consumes limiter credit.
+  consumes limiter credit. When the application's next frame is due within
+  three quarters of an interval, judged by the time between its last two, the
+  heartbeat sends its callbacks but leaves the capture to that frame: a moving
+  drawn cursor otherwise made it capture just before every frame of a game a
+  little slower than the stream.
 
 Every exported frame carries its content time (`ExportedFrame::source_time`):
 the sampled refresh deadline under fixed pacing; under VRR pacing the latch
@@ -105,9 +109,56 @@ one commit per capture and commits shortly after each tick.
 `same_slot_captures` must stay zero. Under VRR pacing `capture_pacing="vrr"`,
 captures are counted as `presentation_captures`, `heartbeat_captures` and
 `pending_captures`; lateness is measured from the flip request,
-`content_age_*` from the content's latch time to its capture, `limited_flips`
+`content_age_*` from the content's latch time to its capture (from the flip when
+the limiter held it), `limited_flips`
 counts flips the rate limiter postponed and `pending_flips` flips that waited
 for a consumer credit.
+
+`latch_to_capture_*` is the time the application's newest frame lay finished
+before the capture that took it. `content_age_*` does not show that wait: fixed
+pacing stamps content with the refresh deadline, and a held VRR flip with the
+flip. A game paced by frame callbacks waits for the interval minus its render
+time.
+
+### Late frame callbacks
+
+A game paced by frame callbacks normally gets them right after a capture. A game
+with time to spare then has its frame ready long before the next capture, with
+input read that much too early. With
+[`[compositor] late_frame_callbacks`](CONFIGURATION.md#compositor) (off by
+default) the focused game's callbacks go out later in the slot, so that its
+frame latches shortly before the next capture. The capture clock does not
+change, a capture still precedes its slot's callbacks, and other windows, cursor
+callbacks and presentation feedback keep their timing.
+
+`state/callback_delay.rs` decides:
+
+- The callbacks wait until the next capture opportunity minus the longest
+  callback-to-latch time, an eighth of the interval and 1 ms, and at most three
+  quarters of an interval. The longest time is that of the whole proving run
+  below and at least as long again, so a long frame that returns within a run is
+  always allowed for.
+- They wait only after a run of 120 frames in time. The first capture the game
+  misses returns to immediate callbacks. If its frame then arrives late, the run
+  needed for the next try doubles, up to 1920 frames; if the game drew nothing
+  for a while (over 250 ms: a pause, a loading screen), it does not.
+- Under VRR pacing a frame counts as in time when the rate limiter or the
+  phase-locked grid held its flip, so a game slower than the stream always gets
+  immediate callbacks, and another window's flip counts for nothing. The next
+  opportunity is then the limiter's or the grid's, so a phase-locked game stays
+  on the grid.
+- Another focused window or pacing starts from nothing, and nothing waits while
+  no client receives the stream.
+
+A game that renders ahead (FIFO presentation with a queued frame) still has a
+whole interval for each frame. One that starts to render at the callback has only
+the reserved time, so a long frame it did not show during its run can miss its
+capture. With `MOONSHINE_LOG=debug` the compositor logs when it starts to hold
+callbacks back and when a late frame ends it. Judge a game by
+`latch_to_capture_*` together with the benchmark's `missed_frame_slots`: a slot
+without a new frame is usually not captured at all, so
+`captures_without_new_game_commit` counts a miss only when something else, such
+as a moving cursor, changed the picture.
 
 ### Display phase lock
 
@@ -160,6 +211,11 @@ Completed scanout holds must be released and resulting Wayland events flushed
 before static-screen skipping. A clean screen can mean the game is waiting for
 its swapchain buffers, not that client lifecycle work is unnecessary.
 
+Work no capture depends on runs after the capture and its callbacks, on every
+tick: freeing destroyed buffers from the GLES cache, releasing idle capture
+slots, reading timer queries and writing the `log_stats` summaries. The buffer
+counts in those summaries therefore include the capture just taken.
+
 ## Direct export and composition
 
 Direct export requires complete-scene eligibility from
@@ -179,7 +235,16 @@ such as a video player's NV12 surface, is composited (`direct_reject_format`).
 Composition submits GLES and hands the frame to the encoder at once with the
 render's completion fence as a `sync_file` (`ExportedFrame::ready`); the
 encoder waits for it, at most 5 s, before it reads the buffer, and the slot
-stays owned until then. The compositor thread, which also dispatches input and
+stays owned until then. The conventional pipeline imports the buffer and takes
+its input slot during that wait; it submits nothing before the fence signals.
+PyroWave imports the fence as a binary semaphore and
+submits its encode at once, so the GPU does the waiting and the encode stands
+right behind the render in the queue instead of joining it, after a CPU wake,
+behind whatever the game submitted meanwhile. It checks the 5 s bound after the
+submission: a render that never finishes ends the stream, and everything
+submitted with that encode is kept until the process ends (`crate::kept`). A
+driver that refuses the fence falls back to the CPU wait, and `encode_wait`
+starts when the render finished in both cases. The compositor thread, which also dispatches input and
 frame callbacks, no longer waits: behind a GPU-bound 4K game that wait averaged
 10.7 ms (up to 14.6 ms) per composited capture on an RX 9070 XT. The frame
 callbacks and presentation feedback of that capture are sent when the fence
@@ -213,9 +278,16 @@ any layered or cropped scene stay composited.
 
 Conventional conversion uses `pipeline/convert.rs`, the only RGB-to-YCbCr
 path of H.264, HEVC and AV1: one compute dispatch writes NV12, P010, 4:4:4 or
-4:4:4 10-bit planes into a buffer as whole 32-bit words (4x2 pixels per
-invocation, no atomics or buffer clear), optionally compositing the cursor and
-a notification, then one buffer-to-image copy fills the encoder input slot.
+4:4:4 10-bit planes, optionally compositing the cursor and a notification. It
+writes the encoder's input itself wherever the driver allows that:
+
+| Input | Written by |
+| --- | --- |
+| Vulkan Video slot, VA-API NV12 and P010 surface | The image shader, through `STORAGE` views of the planes (2x2 pixels per invocation), where the driver supports that for the image or the surface's modifier |
+| NVENC buffer | The buffer shader, as whole 32-bit words (4x2 pixels per invocation, no atomics or buffer clear) |
+| Any other: packed 4:4:4 VA-API surfaces, drivers without such views | The buffer shader into the converter's own buffer, then one buffer-to-image copy |
+
+The extra copy reads and writes the whole frame before the encode can start.
 
 4:2:0 chroma is generated where the encoder signals it. H.264 and HEVC use
 the 2x2 mean, centered in the block, and signal `chroma_sample_loc_type` 1.
@@ -272,8 +344,13 @@ loops. Every converter first converts a small edge-padded pattern on its queue
 `convert/reference.rs` (standard
 BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
-streaming corrupted color. Edit `pipeline/shaders/convert.comp` and regenerate
-the embedded SPIR-V with `scripts/build-shaders.sh`.
+streaming corrupted color. This check covers the buffer shader. The image shader that
+writes VA-API surfaces is checked the same way when the stream is set up, into ordinary
+images of the same formats; if it or its pipeline fails, frames are copied into the
+surfaces instead, with a warning in the log. The image shader of Vulkan Video slots has
+no check on the user's GPU, only the hardware tests. Edit `convert.comp` or
+`convert_image.glsl` in `pipeline/shaders/` and regenerate the embedded SPIR-V with
+`scripts/build-shaders.sh`.
 
 The conversion submits to the dedicated compute family by default
 (`conversion_queue`), which measured lower game-FPS impact than the graphics
@@ -287,7 +364,17 @@ so VCN starts as soon as compute finishes on the GPU without a CPU fence
 round-trip in between; `InputConverter::finish_convert` then waits directly on
 that timeline semaphore value (bounded at 5 s), samples GPU conversion timestamps 1-in-16, and releases the source
 DMA-BUF and
-transient imports immediately, keeping source buffer hold time unchanged. A GPU
+transient imports immediately. The encode is submitted while they are still
+imported, so RADV attaches its fence to the source buffer as a writer, although
+the encode never reads that buffer: an implicitly synchronized client that
+draws into it again waits for the encode too (3.5 ms for 4K HEVC on an
+RX 9070 XT). The compositor gives a client's buffer back at a later refresh
+tick, when the encode has usually ended, and clients held the 120 FPS of a 4K120
+stream; whether one that could draw faster loses frames was not measured.
+Submitting the encode only after the conversion leaves the buffer free at once.
+At 4K120 its delay was within the noise in three of four workloads, about 30 µs
+longer in the fourth, and it took about 3 % of a core less in three. Compare
+both orders again before releasing buffers sooner. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work
 because its submission is still pending. Everything that submission uses is then
@@ -297,8 +384,9 @@ them their Vulkan device, since destroying a device waits for its queues. The
 next session opens a device of its own. Once something was kept, Pyroshine ends without
 the drivers' exit handlers (`kept::exit_process`): NVENC's wait without end for a session
 that is still open. VA-API and NVENC continue to wait for
-conversion completion before submitting. Pixelforge's readback thread recycles
-caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
+conversion completion before submitting, and submit before the source's import is
+freed (0.4 to 0.7 ms on an RTX 3080): their drivers submit through contexts of their
+own, which never contain it. Pixelforge's readback thread recycles caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
 on large compressed frames.
 
@@ -339,12 +427,18 @@ what the moving picture left out. Captures that the compositor sends without a c
 (`ExportedFrame::unchanged`) do not start this again, and a game above ten frames a second
 never does. PyroWave does not need it: each of its frames is coded whole.
 
+The encoding thread reads the client's key frame requests and loss reports
+before it waits for a capture and again when that wait ends. The wait takes most
+of each interval, so most requests arrive during it; read only before it, they
+would be answered one frame later, also on a static scene.
+
 A requested IDR on a static scene (no new capture within a frame interval) is
 replayed from the converter, not from the encoder's input image: Pixelforge
 rotates two input slots and advances on every encode, so the current slot
-holds an older frame or none. The converter's output buffer still holds the
-last completed conversion and is copied into the current slot before it is
-encoded.
+holds an older frame or none. The last completed conversion is still in the slot
+the shader wrote, or in the converter's output buffer where the slot received a
+copy, and is copied into the current slot before it is encoded. For VA-API and
+NVENC the encode of that older slot may still run; both only read it.
 The IDR stays pending across loop iterations until a recovery or a new frame is
 actually submitted, including while network credits are exhausted.
 
@@ -392,10 +486,11 @@ measurement; `1` restores the serialized pipeline. It is a diagnostic, not a
 setting.
 
 Under a GPU-bound game the PyroWave encode itself, not the transport, limits
-the rate: its work (about 0.6 ms at 4K) queues behind the game on the graphics
-queue for 7–15 ms, and the synchronous encode cannot take the next capture
-before it finishes. Overlapping the transport does not change that.
-PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link). Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
+the rate: its work (about 0.6 ms at 4K) takes 4–6 ms on AMD's compute queue
+beside the game, or queues behind the game on the graphics queue for 7–15 ms,
+and the synchronous encode cannot take the next capture before it finishes.
+Overlapping the transport does not change that.
+PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link), or at the [link's own pace](#pace-of-h264-hevc-and-av1-on-a-known-link) between two wired ends. Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
 
 A client behind a slow port or adapter with a small buffer can lose conventional frames to these
 bursts although the port carries the bitrate. `transport/loss_pace.rs` reads the client's FEC reports:
@@ -424,8 +519,53 @@ the rendering GPU's `sdma1` PRIME blit for the next frame while PyroWave itself
 took under 3 ms. The price of per-frame import is small (~15–100 µs CPU plus
 mapping at submission).
 
-`[stream.video] pyrowave_queue = "auto"` requests `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` (which Granite activates on async compute when the process holds `CAP_SYS_NICE` or root) and drops back to the normal-priority graphics queue if `HIGH` priority is not granted. Explicit `graphics`/`compute` modes support A/B measurement. Optional selection failure retains a graphics fallback. The logged value records both the requested and achieved priority.
-Measure real-game contention before drawing conclusions from cube benchmarks.
+`[stream.video] pyrowave_queue = "auto"` encodes on the graphics queue, except on
+AMD GPUs with a compute queue family of their own: there a finished frame (direct
+export, Desktop Mode, or a composited one the CPU waited for) is encoded on the
+async compute queue, and a composited frame whose render is still running behind
+that render on the graphics queue. Both use normal (`MEDIUM`) priority. The queue may change between two frames, because each
+submission has finished before the next one is made
+(`every_queue_encodes_the_same_picture_on_gpu`). `graphics` and `compute` fix the
+queue for A/B measurement. Only `compute` requests
+`VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR`, which Granite applies to async compute alone
+and AMD's driver grants only with `CAP_SYS_NICE`; without it the encode stays on
+compute at normal priority. A queue that cannot be selected falls back to
+graphics, and the `PyroWave queue selection` log line records the queue and the
+requested and achieved priority.
+
+On the graphics queue an encode waits for the frames a GPU-bound game has queued
+there, usually two. Measured on an RX 9070 XT beside `gpuload`
+(`scripts/gpu_interference/`), a synthetic load that renders 140 FPS alone and
+stands in for the game:
+
+| Streamed application | Graphics queue | Compute queue |
+| --- | --- | --- |
+| vkcube, 4K120 4:2:0 | 62 FPS, 14.3 ms median age | 120 FPS, 7.5 ms |
+| vkcube, 2880x1920 at 120 FPS, 4:4:4 | 62 FPS, 13.4 ms | 120 FPS, 6.7 ms |
+| noise shader, 4K120 4:2:0, 1 Gb/s | 63 FPS, 20.2 ms | 80 FPS, 8.2 ms |
+| noise shader, 4K120 4:4:4, 1 Gb/s | 61 FPS, 21.4 ms | 79 FPS, 8.8 ms |
+
+The load kept its frame rate (141 against 139 FPS). `auto` applies this to every
+AMD GPU with a separate compute family, although only the RX 9070 XT was
+measured: not integrated GPUs, older generations or AMD's other drivers.
+
+Without a load the compute queue is the slower one: an encode takes 0.1 ms
+(1440p 4:2:0) to 0.6 ms (4K 4:4:4) longer, and at 4K 4:2:0 the frames arrive less
+evenly (standard deviation 192 instead of 63 µs). Under bitrate pacing the frame
+still leaves within its window. Under link pacing, which a wired Nightjar client
+gets, it leaves that much later: 6.3 instead of 5.9 ms after the capture at 4K120
+4:2:0 and 6.9 instead of 6.3 ms at 4:4:4 (1 Gb/s, 2.5 GbE).
+
+An older measurement of direct frames had graphics ahead (54 against 36 FPS), when
+the encoder still ran 84 to 96 dispatches per frame instead of a few large ones, so
+measure both queues again after a change to the encoder's passes, with a GPU-bound
+load: vkcube alone shows no contention. NVIDIA measured the same on either queue,
+and Intel was not measured.
+
+Composited frames are the opposite case: their render has already waited behind
+the load. 4K60 ran at 60 FPS with the encode right behind the render, at 40 FPS
+with it on the compute queue, and at 30 FPS when it joined the graphics queue
+after the render.
 
 Capture follows client demand. A pause (client detached or reconnecting)
 clears the stream's media demand until the next epoch is activated: the encoder
@@ -551,6 +691,22 @@ with reference invalidation. A stream's encoder is the one its profile was
 probed with; it never changes during a stream, and a failure is reported like
 any other encoder failure.
 
+Mesa's VA-API driver for AMD GPUs gives the video engine a latency target only with its
+option `AMD_DEBUG=lowlatencyenc`: an RX 9070 XT encodes a 4K HEVC frame in 3.5 ms with
+it and in 9.4 ms without, to the same bitstream. Vulkan Video sets the target through its tuning
+mode, but VA-API has no parameter for it. The server and `moonshine-bench` therefore set
+the option when they start (`gpu.rs`, `request_low_latency_encoding`), before any thread
+runs and before the driver reads it. Applications, commands of clients, the tray and a
+restarted server get the variable as it was (`restore_driver_options`). Mesa knows the
+option since 24.2; older versions ignore names they do not know, so VA-API stays at its
+old speed there. Ubuntu 24.04 was released with Mesa 24.0 and has 25.2 in its updates.
+
+NVENC runs the P1 preset with ultra-low-latency tuning and keeps the first pass at a
+quarter of the resolution which that preset turns on; the debug log names what the
+driver chose. Without it an RTX 3080 encodes 4K HEVC in 5.2 instead of 6.7 ms, but at
+20 Mb/s single frames then exceed the one-frame budget by up to 30 % instead of 5 %,
+and quality drops by up to 0.3 dB.
+
 The native encoders share their input with other drivers, so ownership is
 explicit. The NVENC input buffer is released by the converter queue to
 `VK_QUEUE_FAMILY_EXTERNAL` (CUDA belongs to the same driver) before the
@@ -596,10 +752,10 @@ sends RC/HRD parameters on the following picture with reset clear; NVENC submits
 a candidate bitrate/VBV configuration with resetEncoder and forceIDR clear and
 commits it only after SDK acceptance. Changes neither rebuild the encoder nor
 request an IDR. Existing color/epoch changes retain their own IDR requirements.
-Conventional UDP transmission has no bitrate pacer to retarget; PyroWave's paced
-budget is unaffected and rejects this conventional-only control. This is exposed
-through the existing benchmark API and `--rate-change`, with no ABR, operator
-setting or new client protocol.
+The packet consumer then sends the new rate to the pacer ahead of the first frame
+encoded at it (`VideoPacketMessage::PacingBitrate`), since frames leave at a
+multiple of the bitrate unless a [known link](#pace-of-h264-hevc-and-av1-on-a-known-link)
+sets their pace. The benchmark drives the same path with `--rate-change`.
 
 VA-API H.264/HEVC retain up to four reconstructed short-term references, one
 active prediction reference and no reorder delay. Storage has an additional free
@@ -708,14 +864,44 @@ not IP/link traffic or client delivery. The sender summary additionally estimate
 Ethernet load with IPv6/UDP and framing overhead. Pipeline enqueue summaries
 measure earlier handoff separately and do not report transmission throughput.
 
+### Pace of H.264, HEVC and AV1 on a known link
+
+The multiple of the bitrate protects a slower hop that nobody knows about, and costs 2 to 5 ms for each
+frame. It is not needed when both ends say how fast they are. ANNOUNCE then sets `pacing_link_mbps`, and
+frames leave at 80% of the slower link, whatever the bitrate is. That needs all of these:
+
+- the route to the client leaves through a physical, full-duplex Ethernet port of known speed;
+- that route has no gateway, and the client has an address of the local network: behind a router that joins
+  two sites with a VPN, a client across the internet has one too;
+- the client reports its wired speed (`x-ss-video[0].pyrowaveLinkMbps`, which
+  Nightjar sends for every codec) and no wireless route (`x-rl-video[0].clientWireless`);
+- it reports a receive buffer of at least 1 MiB (`x-rl-video[0].recvBufKiB`): a large frame can overflow a
+  smaller one while the client's thread is not running. Linux grants 416 KiB with a `net.core.rmem_max` of 212992;
+- `pyrowave_pacing` is not `bitrate`. `link`, which accepts one known end for PyroWave, does not do so here.
+
+There can still be a slower hop between the two. Three lost frames within ten minutes end the link's
+pace (`transport/loss_pace.rs`). A frame that parity repaired counts too when one of its FEC blocks
+missed three packets or more, as behind a buffer that is just too small, and so does a second in which 1%
+of the datagrams did not arrive, by the client's arrival reports (`0x5547`). Frames then go at the multiple
+of the bitrate again, exactly as on an unknown link, including the trials for
+[a slow hop with a small buffer](#encoding-caches-and-queue-selection). The link's pace is tried again
+when the multiple has done without a trial for 30 seconds, then for twice as long each time, up to ten
+minutes. A client that moves to another address has no known link anymore.
+
+Limits: the client's FEC reports leave out parity that a block completed without, and arrival reports are
+followed only while the bitrate adapts (`adaptive_bitrate`). Without them, a hop that drops nothing but parity
+is not noticed; no picture is lost, but less repair is left for other loss. A wireless bridge or a powerline
+adapter in front of a wired client is not visible either, so only the fallback protects it, and a client
+that connects or resumes starts at the link's pace again.
+
 ## Measurement and changes needing more proof
 
 Composited captures hand their render fence to the encoder (see
 [direct export and composition](#direct-export-and-composition));
 `render_fence_handoffs` in the capture summary counts them and
 `render_fence_wait_*` measures only the fallback wait on the compositor thread.
-Under a GPU-bound game composited frames still age about 15 ms (HEVC) and
-24 ms (PyroWave 4:4:4) at 4K60: the render itself waits behind the game on the
+Beside a GPU-bound load composited frames still age about 15 ms at 4K60 (HEVC,
+and PyroWave in 4:2:0 and 4:4:4): the render itself waits behind the load on the
 graphics queue.
 
 [Benchmarking](BENCHMARKING.md) defines latency/GPU/throughput denominators;
@@ -727,10 +913,10 @@ Deferred work needs specific evidence before implementation:
 
 | Candidate | Required evidence/contract |
 | --- | --- |
-| Explicit EGL-to-Vulkan fence transport | Driver support, fd ownership on import failure, semaphore/buffer lifetime, reconfiguration and both encoder paths |
+| Explicit EGL-to-Vulkan fence transport for H.264, HEVC and AV1 (PyroWave has it) | Driver support, fd ownership on import failure, semaphore/buffer lifetime, reconfiguration and every encoder backend |
 | Direct scaling | Matching crop, origin, borders, sampling and color output |
 | RGB conversion/DWT fusion | Equivalent rounding/dithering/HDR output and lower GPU cost across representative devices; a previously measured candidate failed quality/performance checks |
-| Overlapping PyroWave encodes | Double-buffered PyroWave encoder resources (a codec patch) and a measured gain under GPU contention, where the synchronous encode limits the rate |
+| Overlapping PyroWave encodes | The C API already has two sets of output buffers and fences (`pyrowave_encoder_set_frame_context`), but Granite recycles its own ring of only two frame contexts, and every destroyed import advances it: with a second encode in flight that step would wait for it. Needs a longer ring, or a destroy that does not advance it (a codec patch), submission and readback as separate steps, replay state per context, and a measured gain under GPU contention, where the synchronous encode limits the rate |
 
 Converter changes need the GPU fixtures on every available vendor (select a
 device with `VK_DRIVER_FILES`), plus a decoded stream from a real client:
@@ -754,7 +940,7 @@ and the largest per-sample error per codec, chroma format and bit depth. The
 per-sample bound catches localized corruption and unencoded padding rows,
 which averages hide; the mean error applies to planes of at least one 8x8
 transform block (a 2x2 4:2:0 frame has a single chroma sample). On a host that
-only runs the packaged daemon, the converter self-check covers the same store
+only runs the packaged daemon, the self-check covers the buffer shader's store
 and layout path at startup (the **Color conversion** health check, which also
 withdraws the affected profiles) and at stream start: a failure is logged as
 `converter self-check failed on this GPU` with the differing plane and block

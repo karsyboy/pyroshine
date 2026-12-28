@@ -1,5 +1,5 @@
 //! VA-API H.264, HEVC and AV1 encoding on the capture GPU. Raw frames stay
-//! on the GPU: the converter's output is copied into the encoder's surfaces.
+//! on the GPU: the converter writes the encoder's surfaces.
 //!
 //! libva is loaded at runtime (`libva.so.2`, `libva-drm.so.2`), so hosts
 //! without it are unaffected. The display is opened on the capture GPU's own
@@ -8,7 +8,7 @@
 //! Input surfaces are allocated by the driver in the layout its encoder reads
 //! (tiled, possibly a packed 4:4:4 format), exported as DMA-BUF and imported
 //! into the capture Vulkan device, one single-plane image per layer: the color
-//! converter copies each frame into them ([`Target::ExternalPlanes`]), handing
+//! converter writes each frame into them ([`Target::ExternalPlanes`]), handing
 //! them over through `VK_QUEUE_FAMILY_FOREIGN_EXT` because the VA driver is not
 //! the Vulkan driver. The converter waits for its fence before
 //! [`VaapiEncoder::encode`] submits the surface, which orders the write before
@@ -37,7 +37,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ash::vk;
 use pixelforge::{ColorDescription, VideoContext};
 use sys::*;
 
@@ -61,7 +60,9 @@ use self::profile::{
 	verified_entrypoint,
 };
 use self::readback::{Job, Shared, Slot, readback};
-use self::surface::import_layers;
+#[cfg(test)]
+pub(super) use self::surface::REFUSE_SHADER;
+use self::surface::{ImportedSurface, Writer, import_all, import_layers};
 
 /// How long `input_target`/`flush` wait for the readback thread before the
 /// encoder is declared hung.
@@ -318,6 +319,7 @@ impl VaapiEncoder {
 			profile = profile.label,
 			entrypoint = entrypoint_label(entrypoint),
 			rate_control = rate_mode.label(),
+			input_written_by_shader = encoder.shader_writes_input(),
 			coded_width = encoder.setup.coded_width,
 			coded_height = encoder.setup.coded_height,
 			"Created VA-API encoder"
@@ -389,9 +391,7 @@ impl VaapiEncoder {
 			self.slots.push(Slot {
 				surface,
 				coded: VA_INVALID_ID,
-				images: [vk::Image::null(); 2],
-				memories: Vec::new(),
-				planes: 0,
+				imported: ImportedSurface::default(),
 			});
 		}
 
@@ -436,17 +436,21 @@ impl VaapiEncoder {
 				.check(status, "create coded buffer")
 				.map_err(|e| e.to_string())?;
 			self.slots[index].coded = coded;
-			let (images, memories, planes) = self.import_surface(self.slots[index].surface)?;
-			let slot = &mut self.slots[index];
-			slot.images = images;
-			slot.memories = memories;
-			slot.planes = planes;
+		}
+		let imported = import_all(
+			self.input_slots,
+			|index, writer| self.import_surface(self.slots[index].surface, writer),
+			// SAFETY: nothing was submitted with the imports yet.
+			|surface| unsafe { surface.destroy(self.vulkan.device()) },
+		)?;
+		for (slot, imported) in self.slots.iter_mut().zip(imported) {
+			slot.imported = imported;
 		}
 		Ok(())
 	}
 
 	/// Export `surface` and import its layers into the capture Vulkan device.
-	fn import_surface(&self, surface: VASurfaceID) -> Result<([vk::Image; 2], Vec<vk::DeviceMemory>, usize), String> {
+	fn import_surface(&self, surface: VASurfaceID, writer: Writer) -> Result<ImportedSurface, String> {
 		let display = &self.shared.display;
 		let mut descriptor = VADRMPRIMESurfaceDescriptor::default();
 		// SAFETY: valid display and surface; the descriptor receives the fds.
@@ -455,7 +459,8 @@ impl VaapiEncoder {
 				display.raw,
 				surface,
 				VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-				VA_EXPORT_SURFACE_WRITE_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+				// A still picture is replayed from one surface into another.
+				VA_EXPORT_SURFACE_READ_WRITE | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
 				(&mut descriptor as *mut VADRMPRIMESurfaceDescriptor).cast(),
 			)
 		};
@@ -465,6 +470,7 @@ impl VaapiEncoder {
 			&descriptor,
 			self.convert,
 			(self.setup.coded_width, self.setup.coded_height),
+			writer,
 		);
 		for object in &descriptor.objects[..descriptor.num_objects as usize] {
 			// SAFETY: the export transferred these descriptors to us; Vulkan
@@ -477,6 +483,11 @@ impl VaapiEncoder {
 	/// The converter output this encoder reads, and the extent to convert.
 	pub(crate) fn conversion(&self) -> (ConvertFormat, (u32, u32)) {
 		(self.convert, (self.setup.coded_width, self.setup.coded_height))
+	}
+
+	/// Whether the converter's shader can write the input surfaces.
+	pub(crate) fn shader_writes_input(&self) -> bool {
+		self.slots.iter().all(|slot| slot.imported.written_by_shader())
 	}
 
 	pub(crate) fn set_bitrate(&mut self, requested: u32) -> Result<u32, EncodeError> {
@@ -548,11 +559,7 @@ impl VaapiEncoder {
 	pub(crate) fn input_target(&mut self) -> Result<Target, EncodeError> {
 		let current = self.current;
 		self.wait_free(|busy| !busy[current])?;
-		let slot = &self.slots[current];
-		Ok(Target::ExternalPlanes {
-			images: slot.images,
-			count: slot.planes,
-		})
+		Ok(self.slots[current].imported.target())
 	}
 
 	pub(crate) fn flush(&mut self) -> Result<(), EncodeError> {
@@ -562,7 +569,7 @@ impl VaapiEncoder {
 	pub(crate) fn encode(&mut self, target: Target) -> Result<PacketFuture, EncodeError> {
 		let index = self.current;
 		let slot = &self.slots[index];
-		if !matches!(target, Target::ExternalPlanes { images, .. } if images == slot.images) {
+		if !matches!(target, Target::ExternalPlanes { images, count, .. } if images[..count] == slot.imported.images) {
 			return Err(EncodeError::native(
 				"encode target is not the current VA-API input surface",
 			));
@@ -772,14 +779,7 @@ impl Drop for VaapiEncoder {
 			// SAFETY: conversions into these images completed (each was
 			// fenced). The imports only reference the surfaces' DMA-BUFs, so
 			// they are released even if the VA driver may still use them.
-			unsafe {
-				for &image in &slot.images[..slot.planes] {
-					device.destroy_image(image, None);
-				}
-				for &memory in &slot.memories {
-					device.free_memory(memory, None);
-				}
-			}
+			unsafe { slot.imported.destroy(device) };
 		}
 		if self.shared.lost.load(Ordering::Acquire) {
 			// Fail closed: never destroy surfaces, buffers or the context the

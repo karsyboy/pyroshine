@@ -29,6 +29,8 @@ mod padding;
 mod pyrowave;
 mod recovery;
 #[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
 mod replacement_tests;
 mod setup;
 #[cfg(test)]

@@ -24,7 +24,6 @@ use super::config::VideoStreamConfig;
 use super::context::VideoStreamContext;
 use super::handle::VideoStreamHandle;
 use super::stats::{ClientTelemetry, FrameStats};
-use super::transport::loss_pace::LossPace;
 use super::transport::{PacketSender, VideoPacketMessage};
 use super::{diagnostics, rate};
 
@@ -143,7 +142,7 @@ impl VideoStream {
 		let (reconfigure_tx, reconfigure_rx) = std::sync::mpsc::channel();
 		let pacing = context.frame_pacing();
 		let (rate_control, rate_rx) = rate::channel(generation);
-		let loss_pace = std::sync::Arc::new(LossPace::default());
+		let loss_pace = adaptation.loss_pace.clone();
 
 		let jumbo = socket.jumbo_path();
 		let telemetry = std::sync::Arc::new(ClientTelemetry::new(frame_rx.source_frames()));

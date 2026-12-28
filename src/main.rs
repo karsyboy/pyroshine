@@ -61,6 +61,14 @@ fn main() -> ExitCode {
 }
 
 fn bootstrap(args: Args) -> Result<(), Failure> {
+	// The commands that open an encoder.
+	if matches!(
+		&args.command,
+		None | Some(Command::Healthcheck | Command::Probe { .. } | Command::Diag { .. })
+	) {
+		// SAFETY: no thread was started yet.
+		unsafe { moonshine_core::request_low_latency_encoding() };
+	}
 	let _runtime = if matches!(&args.command, None | Some(Command::Healthcheck))
 		|| matches!(&args.command, Some(Command::Diag { .. })) && std::env::var_os("XDG_RUNTIME_DIR").is_none()
 	{

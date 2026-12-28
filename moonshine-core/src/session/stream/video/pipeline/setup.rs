@@ -61,6 +61,9 @@ impl VideoPipelineInner {
 		)
 		.map(|mut converter| {
 			converter.set_chroma_siting(chroma_siting_for(ctx.format));
+			setup
+				.encoder
+				.prepare_converter(&mut converter, self.config.conversion_queue);
 			converter
 		})
 		.map_err(|error| match error {
