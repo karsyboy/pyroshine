@@ -143,6 +143,11 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
 - **A game or program on this PC can no longer unpair your devices.** Any program could send `POST /unpair` to Pyroshine's HTTP port, which removed every Moonlight device at once and ended the stream. That request is gone. To remove a device, use **Clients → Revoke** in the web interface, or [the command for a terminal](SECURITY_ADMINISTRATION.md#revoke-a-client).
 - **A device that is not paired can no longer end your session.** One connection request that Pyroshine could not answer, sent by any device on the network, ended the running session and the game with it. Such requests are now ignored.
+- **Closing Pyroshine's connection to the game's X server, or a crash of that X server, no longer ends Pyroshine.** Any X11 program could close that connection. The whole service then ended, with the web interface and the game. Now only that session ends.
+- **Windows nested without end no longer crash or freeze Pyroshine.** A Wayland program could put thousands of surfaces or menus into each other, or a menu on itself. The service then crashed, or never answered again and restarted when you ended the session. Such a program is now disconnected.
+- **A program with a huge number of surfaces no longer freezes Pyroshine.** One that opens more than 8,192 at once is disconnected, and a surface's outline is ignored if it has more than 1,024 pieces.
+- **A pointer image of absurd size no longer takes gigabytes of memory, or hours.** Pyroshine copied and scaled it, whatever size a program gave it. Images above 4 million pixels are now drawn by the GPU. When Nightjar draws the pointer, it shows its usual arrow for an image with a side above 2,048 pixels.
+- **What a program can make Pyroshine hold for its sound is limited.** Nothing limited its connections and streams, and what Pyroshine kept for them added up to many gigabytes. There may now be 128 connections and 256 streams at once. PulseAudio itself takes 64 connections.
 
 ## [v0.26.0] - 2026-12-22
 

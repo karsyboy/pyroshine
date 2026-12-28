@@ -11,10 +11,12 @@ use super::record::RecordStream;
 use super::server_state::ServerState;
 use super::{Error, commands};
 
-/// Cap on per-client pending outgoing data. A buffer exceeding this means the
-/// client has stopped reading; the stuck client is dropped rather than letting
-/// the buffer grow unboundedly, and the session survives.
+/// Cap on the pending outgoing data of all clients. Exceeding it means that
+/// some have stopped reading; a stuck client is dropped rather than letting
+/// the buffers grow unboundedly, and the session survives.
 pub(super) const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
+/// What each client may leave unread, whatever the others do.
+const FAIR_OUTGOING_BUFFER: usize = 1024 * 1024;
 /// Bytes read from one client per dispatch before other clients, capture ticks
 /// and lifecycle commands get a turn. The client is rescheduled explicitly
 /// because its edge-triggered readiness does not fire again for unread data.
@@ -57,6 +59,14 @@ pub(super) struct Client {
 	pub(super) record_streams: BTreeMap<u32, RecordStream>,
 }
 
+/// What the clients of the server hold of what all of them share.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Shares {
+	pub(super) streams: usize,
+	/// Bytes of outgoing data.
+	pub(super) unread: usize,
+}
+
 /// Outcome of attempting to flush a client's outgoing buffer.
 pub(super) enum FlushResult {
 	/// Buffer fully drained; socket is idle.
@@ -80,6 +90,18 @@ impl Client {
 			playback_streams: BTreeMap::new(),
 			record_streams: BTreeMap::new(),
 		}
+	}
+
+	pub(super) fn shares(&self) -> Shares {
+		Shares {
+			streams: self.playback_streams.len() + self.record_streams.len(),
+			unread: self.outgoing.len(),
+		}
+	}
+
+	/// Whether this client has to go because too much is unread.
+	pub(super) fn is_stuck(&self, others: Shares) -> bool {
+		self.outgoing.len() > FAIR_OUTGOING_BUFFER && self.outgoing.len() + others.unread > MAX_OUTGOING_BUFFER
 	}
 
 	/// Write as much of the outgoing buffer to the socket as possible.
@@ -204,9 +226,9 @@ impl Client {
 			}
 			// Replies a client does not read are bounded while it is being
 			// served, not only after its socket drains.
-			if self.outgoing.len() > MAX_OUTGOING_BUFFER {
+			if self.is_stuck(server.others) {
 				return Err(format!(
-					"client {} is not reading its replies (outgoing buffer exceeds {MAX_OUTGOING_BUFFER} B)",
+					"client {} is not reading its replies (outgoing buffers exceed {MAX_OUTGOING_BUFFER} B)",
 					self.id
 				)
 				.into());

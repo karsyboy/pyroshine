@@ -57,8 +57,12 @@ pub(crate) fn next_overlay_generation() -> u64 {
 	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The most pixels of a picture that is copied into the server's memory: a pointer, or a notification beside the
+/// frame. Its size is the application's to choose, up to gigabytes.
+const MAX_OVERLAY_PIXELS: u64 = 2048 * 2048;
+
 /// Copy a `wl_shm` cursor buffer into a tightly packed BGRA overlay.
-/// Returns `None` for formats GLES would interpret differently.
+/// Returns `None` for formats GLES would interpret differently, and above [`MAX_OVERLAY_PIXELS`].
 pub(crate) fn shm_overlay_pixels(
 	ptr: *const u8,
 	len: usize,
@@ -71,7 +75,10 @@ pub(crate) fn shm_overlay_pixels(
 		_ => return None,
 	};
 	let (width, height, stride, offset) = (data.width, data.height, data.stride, data.offset);
-	if width <= 0 || height <= 0 || stride < width * 4 || offset < 0 {
+	if width <= 0 || height <= 0 || i64::from(stride) < i64::from(width) * 4 || offset < 0 {
+		return None;
+	}
+	if u64::from(width.unsigned_abs()) * u64::from(height.unsigned_abs()) > MAX_OVERLAY_PIXELS {
 		return None;
 	}
 	let (width, height, stride, offset) = (width as usize, height as usize, stride as usize, offset as usize);
@@ -406,6 +413,46 @@ mod overlay_tests {
 		assert_eq!(overlay.pixels.len(), (overlay.width * overlay.height * 4) as usize);
 		let (_, again) = load_default_cursor();
 		assert_ne!(overlay.generation, again.generation, "generations are never reused");
+	}
+}
+
+#[cfg(test)]
+mod size_tests {
+	use super::*;
+	use smithay::reexports::wayland_server::protocol::wl_shm::Format;
+
+	#[test]
+	fn a_picture_of_any_size_is_not_copied() {
+		let picture = |width: i32, height: i32| {
+			let data = smithay::wayland::shm::BufferData {
+				offset: 0,
+				width,
+				height,
+				stride: width.wrapping_mul(4),
+				format: Format::Argb8888,
+			};
+			// Never read: a picture above the limit, or a buffer that ends before it.
+			shm_overlay_pixels(std::ptr::dangling(), usize::MAX, &data)
+		};
+		for (width, height) in [
+			(2049, 2048),
+			(16_384, 16_384),
+			(1, i32::MAX),
+			(i32::MAX, 1),
+			(i32::MAX, i32::MAX),
+		] {
+			assert!(picture(width, height).is_none(), "{width}x{height}");
+		}
+		let pixels = vec![7u8; 256 * 256 * 4];
+		let data = smithay::wayland::shm::BufferData {
+			offset: 0,
+			width: 256,
+			height: 256,
+			stride: 1024,
+			format: Format::Argb8888,
+		};
+		let (width, height, copy) = shm_overlay_pixels(pixels.as_ptr(), pixels.len(), &data).unwrap();
+		assert_eq!((width, height, &*copy), (256, 256, &*pixels));
 	}
 }
 

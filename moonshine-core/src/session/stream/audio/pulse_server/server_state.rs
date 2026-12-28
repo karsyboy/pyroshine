@@ -4,6 +4,7 @@ use std::ffi::CString;
 
 use pulseaudio::protocol::{self as pulse};
 
+use super::client::Shares;
 use super::format::linear_to_cvolume;
 use super::{CAPTURE_SAMPLE_RATE, record};
 use crate::session::stream::audio::buffer::output_positions;
@@ -26,6 +27,8 @@ pub(super) struct ServerState {
 	pub(super) source_muted: bool,
 	/// Source frames per clock tick.
 	pub(super) tick_frames: usize,
+	/// What the clients hold, but for the one that is served.
+	pub(super) others: Shares,
 }
 
 fn capture_spec(channels: u8) -> pulse::SampleSpec {
@@ -109,6 +112,7 @@ impl ServerState {
 			source_volume: 1.0,
 			source_muted: false,
 			tick_frames,
+			others: Shares::default(),
 		};
 		state.set_channels(channels);
 		state

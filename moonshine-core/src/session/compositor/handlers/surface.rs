@@ -20,6 +20,7 @@ use smithay::xwayland::XWaylandClientData;
 use std::sync::OnceLock;
 
 use super::geometry::{centered_location, output_size_nudge_due};
+use super::limits;
 
 // -- Buffer Handler --
 
@@ -161,7 +162,14 @@ impl CompositorHandler for MoonshineCompositor {
 	}
 
 	fn new_surface(&mut self, surface: &WlSurface) {
-		latch_when_ready(surface);
+		if self.surfaces.admit(surface) {
+			latch_when_ready(surface);
+			limits::bound_opaque_region::<Self>(surface);
+		}
+	}
+
+	fn new_subsurface(&mut self, surface: &WlSurface, _parent: &WlSurface) {
+		limits::admit_subsurface(surface);
 	}
 
 	fn commit(&mut self, surface: &WlSurface) {
@@ -296,6 +304,7 @@ impl CompositorHandler for MoonshineCompositor {
 
 	fn destroyed(&mut self, surface: &WlSurface) {
 		tracing::debug!(surface_id = ?surface.id(), "surface destroyed");
+		self.surfaces.destroyed();
 		self.popups.cleanup();
 		self.screen_dirty = true;
 		if self.cursor.surface_destroyed(surface) {

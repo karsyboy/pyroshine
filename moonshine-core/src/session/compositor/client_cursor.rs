@@ -227,9 +227,18 @@ fn normalize(point: Point<f64, Logical>, output: Size<i32, Logical>) -> (u16, u1
 	(axis(point.x, output.w), axis(point.y, output.h))
 }
 
+/// The longest side of a pointer image, before and after scaling. An application chooses both, and a limit for the
+/// number of pixels is not enough: scaling a column of millions to a row makes every pixel from the whole column.
+const MAX_SIDE: u32 = 2048;
+
 /// Convert the surface's `wl_shm` buffer. `None` for anything that needs a
-/// renderer: DMA-BUFs, transforms, crops and unusual formats.
+/// renderer: DMA-BUFs, transforms, crops and unusual formats, and for a side
+/// above [`MAX_SIDE`].
 fn read_image(surface: &WlSurface, source: &ImageSource) -> Option<CursorImage> {
+	// A viewport can ask for any size, whatever the buffer's.
+	if source.size.0.max(source.size.1) > MAX_SIDE {
+		return None;
+	}
 	let (width, height, pixels, logical) = compositor::with_states(surface, |states| {
 		let state = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
 		let (view, whole) = (state.view()?, state.buffer_size()?);
@@ -237,7 +246,10 @@ fn read_image(surface: &WlSurface, source: &ImageSource) -> Option<CursorImage> 
 			return None;
 		}
 		let (width, height, pixels) = smithay::wayland::shm::with_buffer_contents(state.buffer()?, |ptr, len, data| {
-			shm_overlay_pixels(ptr, len, &data)
+			let sides = data.width.max(data.height).unsigned_abs();
+			(sides <= MAX_SIDE)
+				.then(|| shm_overlay_pixels(ptr, len, &data))
+				.flatten()
 		})
 		.ok()
 		.flatten()?;

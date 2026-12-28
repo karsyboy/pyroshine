@@ -193,6 +193,7 @@ pub(crate) struct MoonshineCompositor {
 	// -- Windows and focus --
 	pub space: Space<Window>,
 	pub popups: PopupManager,
+	pub(super) surfaces: super::handlers::limits::Surfaces,
 	/// Metadata for each window, used for focus priority decisions.
 	/// Mirrors the fields from `steamcompmgr_win_t` in gamescope.
 	pub window_metadata: HashMap<Window, WindowMetadata>,
@@ -446,6 +447,7 @@ impl MoonshineCompositor {
 
 			space,
 			popups: Default::default(),
+			surfaces: Default::default(),
 			window_metadata: HashMap::new(),
 			transient_children: HashMap::new(),
 			iconic_windows: HashSet::new(),
