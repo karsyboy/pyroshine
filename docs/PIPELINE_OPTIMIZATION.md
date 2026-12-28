@@ -528,6 +528,12 @@ restarted server get the variable as it was (`restore_driver_options`). Mesa kno
 option since 24.2; older versions ignore names they do not know, so VA-API stays at its
 old speed there. Ubuntu 24.04 was released with Mesa 24.0 and has 25.2 in its updates.
 
+NVENC runs the P1 preset with ultra-low-latency tuning and keeps the first pass at a
+quarter of the resolution which that preset turns on; the debug log names what the
+driver chose. Without it an RTX 3080 encodes 4K HEVC in 5.2 instead of 6.7 ms, but at
+20 Mb/s single frames then exceed the one-frame budget by up to 30 % instead of 5 %,
+and quality drops by up to 0.3 dB.
+
 The native encoders share their input with other drivers, so ownership is
 explicit. The NVENC input buffer is released by the converter queue to
 `VK_QUEUE_FAMILY_EXTERNAL` (CUDA belongs to the same driver) before the

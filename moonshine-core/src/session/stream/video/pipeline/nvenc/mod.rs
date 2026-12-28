@@ -308,14 +308,27 @@ impl NvencEncoder {
 		self.apply_codec_config(format.chroma, format.bit_depth, format.color);
 
 		// SAFETY: apply_codec_config initialized the union member for this codec.
-		let retained = unsafe {
+		let (retained, searched) = unsafe {
+			let codec = &self.config.encodeCodecConfig;
 			match self.codec {
-				VideoCodec::H264 => self.config.encodeCodecConfig.h264Config.maxNumRefFrames,
-				VideoCodec::Hevc => self.config.encodeCodecConfig.hevcConfig.maxNumRefFramesInDPB,
-				VideoCodec::Av1 => self.config.encodeCodecConfig.av1Config.maxNumRefFramesInDPB,
-				VideoCodec::PyroWave => 0,
+				VideoCodec::H264 => (codec.h264Config.maxNumRefFrames, codec.h264Config.numRefL0),
+				VideoCodec::Hevc => (codec.hevcConfig.maxNumRefFramesInDPB, codec.hevcConfig.numRefL0),
+				VideoCodec::Av1 => (codec.av1Config.maxNumRefFramesInDPB, codec.av1Config.numFwdRefs),
+				VideoCodec::PyroWave => (0, 0),
 			}
 		};
+		// What the driver's preset left on costs encode time: 0 is off or the
+		// driver's own choice.
+		let rc = &self.config.rcParams;
+		tracing::debug!(
+			multi_pass = rc.multiPass,
+			spatial_aq = rc.enableAQ(),
+			temporal_aq = rc.enableTemporalAQ(),
+			key_frame_scale = rc.lowDelayKeyFrameScale,
+			retained_references = retained,
+			searched_references = searched,
+			"NVENC preset"
+		);
 		self.recovery = recovery::Recovery::new(retained);
 		let init = &mut *self.init;
 		init.version = INITIALIZE_PARAMS_VER;
