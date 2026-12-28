@@ -471,7 +471,7 @@ gained more:
 
 | Slice | Threads |
 | --- | --- |
-| 100 µs | NVENC and VA-API readback, `video-packetize`, `video-tx`, sound capture and encoding, `gamepad-input`, `virtual-pad`, `uinput-proxy` |
+| 100 µs | the encoders' readback threads, `video-packetize`, `video-tx`, sound capture and encoding, `gamepad-input`, `virtual-pad`, `uinput-proxy` |
 | 1 ms | compositor or desktop capture, `video-pipeline`, the Tokio threads: the workers, which receive the input, and the blocking pool |
 
 The `video-fec-*` threads keep the default slice: with 100 µs or 1 ms,

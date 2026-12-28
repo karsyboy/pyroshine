@@ -226,7 +226,8 @@ impl VideoPipelineInner {
 		.with_active_reference_frames(1)
 		// One frame of VBV, but never 0 ms for refresh rates above 1 kHz.
 		.with_virtual_buffer_size_ms((1000 / ctx.fps).max(1))
-		.with_initial_virtual_buffer_size_ms(0);
+		.with_initial_virtual_buffer_size_ms(0)
+		.with_readback_thread_start(crate::session::scheduling::wake_early);
 
 		// Pixelforge pads the coded extent up to the device minimum but keeps
 		// the frame size, which drivers do not support below that minimum.
