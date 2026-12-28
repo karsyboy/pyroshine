@@ -23,7 +23,9 @@ pub(crate) use self::pyrowave::{PyroWaveFraming, prepare_pyrowave_mapped};
 pub(in crate::session::stream::video) use self::wire::ENC_PREFIX_SIZE;
 pub(super) use self::wire::MAX_FEC_BLOCKS;
 pub(crate) use self::wire::{FrameType, MIN_TIMED_VIDEO_PACKET_SIZE, MIN_VIDEO_PACKET_SIZE, wire_shard_size};
-use self::wire::{NV_PACKET_OFFSET, NV_VIDEO_PACKET_SIZE, PAYLOAD_OFFSET, fec_info_base, multi_fec_blocks};
+use self::wire::{
+	NV_PACKET_OFFSET, NV_VIDEO_PACKET_SIZE, PAYLOAD_OFFSET, fec_info_base, multi_fec_blocks, write_rtp_header,
+};
 use self::writer::ShardPayloadWriter;
 use crate::session::SessionKeysReceiver;
 use crate::session::stream::video::transport::shard_batch::{ShardBatch, ShardBuf, ShardBufferPool};
@@ -197,9 +199,9 @@ fn write_parity_headers(shards: &mut ShardBuf, plan: &FramePlan, first_sequence:
 		for index in block.data..block.shard_count() {
 			let shard = shards.shard_mut(index);
 			let sequence = first_sequence.wrapping_add((block_start + index) as u32) as u16;
-			shard[0] = 0x90;
-			shard[1] = 0; // packet_type
-			shard[2..4].copy_from_slice(&sequence.to_be_bytes());
+			// The timestamp too: Moonlight reads the time of every packet, and takes
+			// reordering for loss once a parity packet seems to be minutes ahead.
+			write_rtp_header(shard, sequence, plan.frame.rtp_timestamp);
 			let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
 			nv[4..8].copy_from_slice(&plan.frame.frame_number.to_le_bytes());
 			nv[11] = multi_fec_blocks;

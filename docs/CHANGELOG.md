@@ -82,6 +82,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **Moonlight no longer drops frames that did arrive, on Wi-Fi and other networks that reorder packets** (from upstream Moonshine, by Hans Gaiser; found by @costrita). From about three minutes into a stream, error-correction packets carried a wrong time. After a packet arrived out of order, Moonlight then took later reordering for loss and dropped frames whose packets had all arrived. Every packet of a frame now carries the frame's time. This applies to every codec while error correction is on.
 - **The web interface works after a restart of the PC when it uses a VPN's address.** With an `address` such as Tailscale's under `[management]`, Pyroshine often started before the VPN had connected and then left the web interface off, so the tray opened a page that did not load until the service was restarted. The interface can now be reached as soon as the address is there.
 - **Streams start on a PC that runs Docker or other containers.** Pyroshine also announced itself on the internal networks of Docker, Podman and virtual machines. Nightjar or Moonlight on the same PC could pick that address, and then the game started but the stream did not ("the host refused the control stream connection"). These networks are no longer announced. A client that already saved such an address, often one that starts with `172.`, keeps it: choose the PC's own address there once.
 - **Discovery finds the PC on networks that come up after Pyroshine starts**, such as Wi-Fi that connects late.
