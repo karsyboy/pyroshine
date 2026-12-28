@@ -46,7 +46,7 @@ pub(super) async fn base_environment() -> Vec<String> {
 	}
 	environment.remove("XDG_RUNTIME_DIR");
 	let user_path = environment.remove("PATH");
-	environment.extend(std::env::vars());
+	environment.extend(crate::gpu::inherited_environment());
 	let path = application_path(
 		environment.get("PATH").map(String::as_str),
 		user_path.as_deref(),

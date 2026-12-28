@@ -14,8 +14,11 @@ use crate::session::error::{StreamError, StreamSetupError, Worker};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::MediaDemand;
+#[cfg(test)]
+use crate::session::stream::ReadableUdpSocket;
+use crate::session::stream::port_socket::PortSocket;
 use crate::session::stream::qos::{self, MediaClass};
-use crate::session::stream::{MediaDemand, ReadableUdpSocket};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 mod buffer;
@@ -208,7 +211,7 @@ pub(crate) struct AudioStream {
 	pulse_socket: Option<UnixListener>,
 	pub pulse_socket_path: PathBuf,
 	pub(crate) desktop_sink: Option<String>,
-	udp_socket: ReadableUdpSocket,
+	udp_socket: PortSocket,
 	/// The client's microphone; `None` when `[stream.audio] microphone` is off.
 	microphone: Option<microphone::MicrophoneSocket>,
 	source: AudioSource,
@@ -252,7 +255,7 @@ impl AudioStream {
 		pulse_socket_dir: Option<&Path>,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
-		let udp_socket = ReadableUdpSocket::bind((address, config.port))
+		let udp_socket = PortSocket::bind((address, config.port))
 			.await
 			.map_err(StreamSetupError::Socket)?;
 		let microphone = bind_microphone(config, address).await;
@@ -291,7 +294,7 @@ impl AudioStream {
 		let start = StartLatch::new();
 		let demand = MediaDemand::new();
 		let (packet_tx, packet_rx) = mpsc::channel::<AudioPacketMessage>(16);
-		let direct = DirectAudioTarget::from_tokio(&self.udp_socket, authorization_rx.clone())
+		let direct = DirectAudioTarget::new(&self.udp_socket, authorization_rx.clone())
 			.inspect_err(|e| tracing::warn!("Direct audio UDP clone failed, using channel fallback: {e}"))
 			.ok()
 			.map(Arc::new);
@@ -439,7 +442,7 @@ mod tests {
 	) -> PacketHandler {
 		PacketHandler {
 			packets,
-			socket: ReadableUdpSocket::from_tokio(socket).unwrap(),
+			socket: PortSocket::new(ReadableUdpSocket::from_tokio(socket).unwrap()).unwrap(),
 			authorization,
 			generation: AuthorizationGeneration::new(1),
 			demand: MediaDemand::new(),

@@ -71,7 +71,7 @@ impl PathTest {
 			expected: self.packets(),
 			..PathTestResult::default()
 		};
-		if let Some(client) = self.client(&socket, peer, &stopped).await {
+		if let Some(client) = self.client(&mut socket, peer, &stopped).await {
 			self.send(&mut socket, client, stopped, &mut result).await;
 		}
 		tracing::debug!(test = ?self, ?result, "Network test");
@@ -79,7 +79,7 @@ impl PathTest {
 	}
 
 	/// Where the client listens: the port its token comes from.
-	async fn client(&self, socket: &UdpGsoSocket, peer: IpAddr, stopped: &impl Fn() -> bool) -> Option<SocketAddr> {
+	async fn client(&self, socket: &mut UdpGsoSocket, peer: IpAddr, stopped: &impl Fn() -> bool) -> Option<SocketAddr> {
 		let deadline = Instant::now() + TOKEN_WITHIN;
 		let mut buffer = [0; TOKEN_LEN + 1];
 		while Instant::now() < deadline && !stopped() {
@@ -90,6 +90,7 @@ impl PathTest {
 				&& from.port() >= 1024
 				&& buffer[..n] == *self.token.as_bytes()
 			{
+				socket.settle(from);
 				return Some(from);
 			}
 		}

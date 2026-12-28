@@ -7,15 +7,15 @@
 
 use std::io;
 
-const NETLINK_HEADER_BYTES: usize = 16;
+pub(super) const NETLINK_HEADER_BYTES: usize = 16;
 const TCMSG_BYTES: usize = 20;
-const RTA_HEADER_BYTES: usize = 4;
+pub(super) const RTA_HEADER_BYTES: usize = 4;
 
 const RTM_NEWQDISC: u16 = 36;
 const RTM_GETQDISC: u16 = 38;
-const NLMSG_ERROR: u16 = 2;
+pub(super) const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
-const NLM_F_REQUEST: u16 = 0x1;
+pub(super) const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_DUMP: u16 = 0x300;
 
 /// `TC_H_ROOT`: the egress root of a device (excludes ingress/clsact).
@@ -42,7 +42,7 @@ pub(in crate::session::stream::video) struct RootQdisc {
 /// Dump the qdiscs of `ifindex` and return its root egress qdisc.
 pub(in crate::session::stream::video) fn root_qdisc(ifindex: u32) -> io::Result<Option<RootQdisc>> {
 	let socket = NetlinkSocket::open()?;
-	socket.send_dump_request(ifindex)?;
+	socket.send(&dump_request(ifindex))?;
 	let mut root = None;
 	let mut buf = vec![0u8; 32 * 1024];
 	loop {
@@ -128,7 +128,7 @@ fn parse_qdisc(payload: &[u8], ifindex: u32) -> Option<RootQdisc> {
 
 /// Iterate `(type, value)` of a run of route attributes. The nested flag
 /// (bit 15) and byte-order flag (bit 14) are masked off the type.
-fn attributes(mut buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+pub(super) fn attributes(mut buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
 	std::iter::from_fn(move || {
 		if buf.len() < RTA_HEADER_BYTES {
 			return None;
@@ -152,10 +152,10 @@ fn align4(len: usize) -> usize {
 	(len + 3) & !3
 }
 
-struct NetlinkSocket(std::os::fd::OwnedFd);
+pub(super) struct NetlinkSocket(std::os::fd::OwnedFd);
 
 impl NetlinkSocket {
-	fn open() -> io::Result<Self> {
+	pub(super) fn open() -> io::Result<Self> {
 		use std::os::fd::FromRawFd;
 		// SAFETY: plain socket(2) call; the returned descriptor is owned below.
 		let fd = unsafe {
@@ -196,8 +196,7 @@ impl NetlinkSocket {
 		self.0.as_raw_fd()
 	}
 
-	fn send_dump_request(&self, ifindex: u32) -> io::Result<()> {
-		let request = dump_request(ifindex);
+	pub(super) fn send(&self, request: &[u8]) -> io::Result<()> {
 		// SAFETY: sends the initialized request buffer to the kernel (pid 0).
 		let sent = unsafe { libc::send(self.raw(), request.as_ptr().cast(), request.len(), 0) };
 		if sent < 0 {
@@ -206,7 +205,7 @@ impl NetlinkSocket {
 		Ok(())
 	}
 
-	fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+	pub(super) fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
 		// SAFETY: receives into a writable buffer of the given length.
 		let len = unsafe { libc::recv(self.raw(), buf.as_mut_ptr().cast(), buf.len(), 0) };
 		if len < 0 {

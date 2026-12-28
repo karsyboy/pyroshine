@@ -103,6 +103,7 @@ fn start(PcCommand { name, command }: PcCommand) {
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
 		.process_group(0);
+	crate::gpu::restore_driver_options(process.as_std_mut());
 	match process.spawn() {
 		Ok(mut child) => {
 			tokio::spawn(async move {

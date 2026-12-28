@@ -18,12 +18,13 @@ mod sim;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use self::arrivals::{ArrivalReport, SendLog};
 use self::estimator::{Estimator, Observation, Usage};
 use super::transport::fec::FecMode;
+use super::transport::loss_pace::LossPace;
 use super::{VideoCodec, VideoStreamConfig, VideoStreamContext};
 
 /// The lowest bitrate the controller sets, in bit/s.
@@ -109,6 +110,8 @@ pub(crate) struct AdaptationSource {
 	active: AtomicBool,
 	config: VideoStreamConfig,
 	rate: Mutex<StreamRate>,
+	/// Slows the packets down when the client loses some.
+	pub(super) loss_pace: Arc<LossPace>,
 }
 
 impl AdaptationSource {
@@ -118,7 +121,13 @@ impl AdaptationSource {
 			active: AtomicBool::new(ctx.adaptive_bitrate),
 			config: config.clone(),
 			rate: Mutex::new(StreamRate::new(config, ctx)),
+			loss_pace: Arc::default(),
 		}
+	}
+
+	/// The client's last report missed `lost` of `counted` datagrams, apart from outages.
+	pub(crate) fn report_loss(&self, (lost, counted): (usize, usize), now: Instant) {
+		self.loss_pace.missing(lost, counted, now);
 	}
 
 	/// The next client negotiated `ctx`.
@@ -170,6 +179,7 @@ pub(crate) struct AdaptiveRate {
 	/// The packets lost outside outages, and all packets, of each report in the last
 	/// [`LOSS_WINDOW`].
 	losses: VecDeque<(Instant, usize, usize)>,
+	last_loss: (usize, usize),
 	link: Link,
 }
 
@@ -184,12 +194,18 @@ impl AdaptiveRate {
 			last_decrease: None,
 			last_update: None,
 			losses: VecDeque::new(),
+			last_loss: (0, 0),
 			link: Link {
 				state: LinkState::Full,
 				negotiated: stream.negotiated as u32,
 				current: stream.negotiated as u32,
 			},
 		}
+	}
+
+	/// The datagrams that the last report missed outside outages, and all that it counts.
+	pub(crate) fn last_loss(&self) -> (usize, usize) {
+		self.last_loss
 	}
 
 	pub(crate) fn link(&self) -> Link {
@@ -207,6 +223,7 @@ impl AdaptiveRate {
 	/// Follow a report; the stream's new bitrate when the encoder should change.
 	pub(crate) fn follow(&mut self, report: &ArrivalReport, log: &SendLog, now: Instant) -> Option<u32> {
 		let observation = self.estimator.observe(report, log);
+		self.last_loss = (observation.spread_lost, observation.counted);
 		self.losses
 			.push_back((now, observation.spread_lost, observation.counted));
 		while self

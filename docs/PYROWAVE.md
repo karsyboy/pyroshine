@@ -111,7 +111,7 @@ A compatible client selects the following ANNOUNCE SDP attributes:
 | `x-nv-vqos[0].bitStreamFormat` | `0` H.264, `1` HEVC, `2` AV1, `3` PyroWave |
 | `x-ss-video[0].chromaSamplingType` | `0` 4:2:0, `1` 4:4:4 |
 | `x-nv-video[0].dynamicRangeMode` | `0` SDR, `1` HDR10 (also after `hdrMode=0`: PyroWave has no 10-bit SDR) |
-| `x-nv-video[0].encoderCscMode` bit 0 | `0` limited, `1` full range |
+| `x-nv-video[0].encoderCscMode` bit 0 | `0` limited, `1` full range. The colorspace in the bits above is not used: PyroWave's SDR is always BT.709 |
 | `x-ss-video[0].pyrowaveFeatures` | bit 1: record framing |
 | `x-ss-video[0].pyrowaveLinkMbps` | The client's wired Ethernet speed in Mb/s, sent unasked by Nightjar on a wired route of known speed. A value outside `1`–`1000000`, or a repeat, is ignored (see [transport pacing](#transport-pacing-and-diagnostics)) |
 | `x-rl-video[0].clientWireless` | `1` (Nightjar): the client's route is wireless, so its link speed is not used. An empty or repeated attribute counts as wireless |

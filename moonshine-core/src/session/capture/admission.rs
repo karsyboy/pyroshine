@@ -299,6 +299,12 @@ impl CaptureReceiver {
 			.compare_exchange(requested, requested & !STATE_MASK, Ordering::AcqRel, Ordering::Acquire);
 		result
 	}
+	/// Whether the producer is capturing a frame, or has handed one over that is
+	/// not released yet. After a receive timed out this cannot begin before the
+	/// next request, because the timeout revoked the unclaimed one.
+	pub(crate) fn claimed(&self) -> bool {
+		self.state.load(Ordering::Acquire) & STATE_MASK == OCCUPIED
+	}
 	/// Grant capture demand without waiting, as a blocked `recv_timeout` would.
 	#[cfg(test)]
 	pub(crate) fn request_for_test(&self) {
@@ -391,6 +397,22 @@ mod tests {
 		assert!(tx.try_acquire().is_none());
 		drop(credit);
 		assert!(!tx.occupied());
+	}
+	/// What decides whether a replay may take the place of a capture.
+	#[test]
+	fn the_receiver_sees_a_capture_that_outlasts_its_wait() {
+		let (tx, rx) = capture_channel();
+		request(&rx);
+		assert!(!rx.claimed(), "nobody took the request");
+		assert!(tx.try_acquire().is_none(), "and it is revoked");
+		pending(&rx);
+		let credit = tx.try_acquire().unwrap();
+		request(&rx);
+		assert!(rx.claimed());
+		tx.try_send(ExportedFrame::for_test(), credit).unwrap();
+		let frame = rx.recv_timeout(Duration::ZERO).unwrap();
+		drop(frame);
+		assert!(!rx.claimed());
 	}
 	#[test]
 	fn overlay_support_is_declared_by_the_consumer_and_withdrawn_on_drop() {

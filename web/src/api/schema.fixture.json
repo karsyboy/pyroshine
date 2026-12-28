@@ -38,6 +38,7 @@
         "options": null,
         "variant": ""
       },
+      "late_frame_callbacks": false,
       "steam_mode": true,
       "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
@@ -284,6 +285,20 @@
       {
         "advanced": true,
         "applies_when": [],
+        "caution": "A game whose frames suddenly take longer can miss a frame.",
+        "heading": "Capture and encoding",
+        "help": "Let a game that finishes its frames early start each one later, so the stream shows newer input. Helps games that wait for the display (V-Sync) and have time to spare.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Late frame start (experimental)",
+        "path": "compositor.late_frame_callbacks",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
         "caution": null,
         "heading": "Capture and encoding",
         "help": "GPU queue for H.264/HEVC/AV1 color conversion.",
@@ -322,7 +337,7 @@
         "kind": {
           "options": [
             {
-              "description": "Graphics queue (recommended).",
+              "description": "The compute queue on AMD, the graphics queue on other GPUs (recommended).",
               "label": "Automatic",
               "value": "auto"
             },
@@ -1403,7 +1418,7 @@
         "applies_when": [],
         "caution": null,
         "heading": "Sending",
-        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Bitrate also keeps H.264, HEVC and AV1 frames from being sent at the speed of a wired link. Takes effect on the next stream.",
         "kind": {
           "options": [
             {

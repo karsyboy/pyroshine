@@ -33,6 +33,10 @@ use crate::session::capture::{admission, frame};
 pub(crate) use self::capture::DirectReject;
 
 #[cfg(test)]
+mod capture_timing_tests;
+#[cfg(test)]
+mod hostile_tests;
+#[cfg(test)]
 mod xwayland_tests;
 
 mod config;

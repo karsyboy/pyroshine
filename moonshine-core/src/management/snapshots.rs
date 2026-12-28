@@ -11,8 +11,7 @@ use crate::session::stream::audio::{AudioCodec, AudioQuality, AudioStreamContext
 use crate::session::stream::video::EncoderPreference;
 use crate::session::stream::video::EncoderTable;
 use crate::session::stream::video::{
-	ColorPrimaries, ColorRange, EncoderBackend, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
-	VideoCodec, VideoStreamConfig,
+	ColorPrimaries, ColorRange, EncoderBackend, NegotiatedVideoFormat, TransferFunction, VideoCodec, VideoStreamConfig,
 };
 use crate::state::StateError;
 use moonshine_management::dto::{
@@ -252,11 +251,7 @@ fn session_details(
 					ColorPrimaries::Bt2020 => "BT.2020",
 				}
 				.into(),
-				matrix: match format.matrix {
-					MatrixCoefficients::Bt709 => "BT.709",
-					MatrixCoefficients::Bt2020Ncl => "BT.2020 NCL",
-				}
-				.into(),
+				matrix: format.matrix.label().into(),
 				range: match format.range {
 					ColorRange::Limited => "limited",
 					ColorRange::Full => "full",

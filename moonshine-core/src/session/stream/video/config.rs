@@ -50,7 +50,9 @@ pub struct VideoStreamConfig {
 	/// GPU scheduling preference for cross-process PyroWave encoding; auto prefers graphics.
 	pub pyrowave_queue: pyrowave::PyroWaveQueueMode,
 	/// How fast PyroWave frames are sent: at the stream bitrate, or at a share
-	/// of a known wired link (see [`PyroWavePacing`]).
+	/// of a known wired link (see [`PyroWavePacing`]). `bitrate` also keeps the
+	/// other codecs from being sent at the link's speed
+	/// ([`VideoStreamContext::pace_by_link`]).
 	pub pyrowave_pacing: PyroWavePacing,
 	/// Queue for H.264/HEVC/AV1 RGB-to-YCbCr conversion; auto prefers a
 	/// dedicated compute family so a GPU-bound game cannot delay it.

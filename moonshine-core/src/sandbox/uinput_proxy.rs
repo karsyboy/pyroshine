@@ -126,7 +126,10 @@ impl UinputProxy {
 		};
 		let thread = std::thread::Builder::new()
 			.name("uinput-proxy".to_string())
-			.spawn(move || server.run(&stop_rx))
+			.spawn(move || {
+				crate::session::scheduling::wake_early();
+				server.run(&stop_rx)
+			})
 			.map_err(|e| format!("start the thread: {e}"))?;
 		Ok(Self {
 			node,

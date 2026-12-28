@@ -94,6 +94,12 @@ pub(super) fn run_compositor(
 			.dispatch(None, &mut state)
 			.map_err(|e| format!("Event loop dispatch error: {e}"))?;
 		state.report_cursor();
+		if state.x11.connection_lost() {
+			tracing::error!(
+				"The session's X server ended, or a program closed Pyroshine's connection to it; stopping the session"
+			);
+			let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
+		}
 		if state.capture_failed {
 			let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
 		}

@@ -18,7 +18,7 @@ use super::credits::{MAX_FRAMES_IN_FLIGHT, pyrowave_credit_limit};
 use super::demand::DemandTracker;
 use super::epoch::{EpochActivation, LoopExit};
 use super::error::{LoopError, apply_failure};
-use super::failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess};
+use super::failure::FailurePolicy;
 use super::io::{ConsumerOutputs, EncoderCommands, PipelineIo};
 use super::overlay::OverlaySupport;
 use super::worker::{ConsumerThread, send_blocking};
@@ -650,13 +650,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		self.resend_last = false;
 		let received_at = Instant::now();
 		let pacing_origin = frame.pacing_origin();
-		// A composited capture is handed over before its render finished.
-		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
-			let failure = EncodeFailure::new(EncodeStage::Import, Recovery::Terminal, SourceAccess::Unknown, error);
-			apply_failure(&mut self.failures, &failure, Some(&frame.consumed))?;
-			return Ok(None);
-		}
-		let mapped = match self.encoder.encode_mapped(&frame) {
+		let mapped = match self.encoder.encode_mapped(&mut frame, RENDER_READY_BOUND) {
 			Ok(mapped) => mapped,
 			Err(failure) => {
 				// A dropped frame needs no IDR, only the source release the failure
@@ -702,9 +696,15 @@ impl<'a> PyroWaveEpoch<'a> {
 	}
 
 	/// Send the last frame again when the client asked for one and the screen is
-	/// static; `None` when there is nothing to send.
+	/// static; `None` when there is nothing to send. A capture under way answers
+	/// the request with newer content, which a replay would hold up behind its
+	/// own paced send or, with the last credit, drop.
 	fn replay_last_frame(&mut self) -> Result<Option<PyroWaveConsumerMessage>, LoopError> {
-		if !(self.resend_last && self.credits.available() && self.demand.may_replay(2 * self.frame_interval)) {
+		if !(self.resend_last
+			&& self.credits.available()
+			&& !self.frames.claimed()
+			&& self.demand.may_replay(2 * self.frame_interval))
+		{
 			if !self.demand.wanted() {
 				// No client: captures are not requested, so none arrive.
 				self.last_frame_time = Instant::now();
@@ -812,7 +812,113 @@ fn link_fec_ceiling(config: &VideoStreamConfig, ctx: &VideoStreamContext, bitrat
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::capture::admission::capture_channel;
+	use crate::session::ids::AuthorizationGeneration;
+	use crate::session::stream::MediaDemand;
+	use crate::session::stream::video::pipeline::epoch::EpochActivation;
+	use crate::session::stream::video::pyrowave::{finished_frame, stand_in_encoder};
 	use crate::session::stream::video::rate;
+	use tokio::sync::broadcast;
+
+	/// A replay stands in for a capture only while none is under way: the
+	/// capture's own frame would wait behind the replay's paced send, or be
+	/// released unencoded when the replay took the last credit.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_replay_waits_for_a_capture_under_way() {
+		let generation = AuthorizationGeneration::new(1);
+		let ctx = VideoStreamContext {
+			packet_size: 1024,
+			fps: 60,
+			..Default::default()
+		};
+		let config = VideoStreamConfig::default();
+		let (_keys, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
+		let peer = std::net::Ipv4Addr::LOCALHOST.into();
+		let (_authorization, authorization) =
+			watch::channel(crate::session::authorization::StreamAuthorization::new(generation, peer).unwrap());
+		let (idr_tx, idr) = broadcast::channel(1);
+		let mut commands = EncoderCommands {
+			idr,
+			idr_tx,
+			references: broadcast::channel(1).1,
+			reset: std::sync::mpsc::channel::<EpochActivation>().1,
+			reconfigure: std::sync::mpsc::channel().1,
+			rate: rate::channel(generation).1,
+			fec_feedback: watch::channel(Default::default()).1,
+			loss_reports: watch::channel(Default::default()).1,
+		};
+		let demand = MediaDemand::new();
+		demand.set(true);
+		let demand = DemandTracker::new(demand);
+		let (sender, frames) = capture_channel();
+		let hdr_metadata = watch::channel(HdrModeState::new(false)).0;
+		let stop = ShutdownManager::new();
+		let telemetry = ClientTelemetry::default();
+		let policy = config.fec(&ctx);
+		let now = Instant::now();
+		let mut epoch = PyroWaveEpoch {
+			_overlays: OverlaySupport::declare(&frames, OverlayCaps::NONE),
+			consumer: ConsumerThread::spawn(&tokio::runtime::Handle::current(), "test", async { Ok(()) }).unwrap(),
+			consumer_tx: mpsc::channel(1).0,
+			completions: std::sync::mpsc::sync_channel(1).1,
+			ctx: &ctx,
+			config: &config,
+			demand: &demand,
+			frames: &frames,
+			commands: &mut commands,
+			hdr_metadata: &hdr_metadata,
+			stop: &stop,
+			telemetry: &telemetry,
+			preparer: FramePreparer {
+				ctx: &ctx,
+				authorization,
+				shard_pool: Packetizer::new(false, keys_rx).shard_pool(),
+				frame_number: 0,
+				sequence_number: 0,
+				rtp_clock: RtpClock::new(Default::default()),
+				fec_warnings: FecWarnings::default(),
+				jumbo: Default::default(),
+			},
+			credits: Arc::new(FrameCredits::new(2)),
+			waits: CreditWaits::default(),
+			fec: policy.controller(true),
+			fec_paused: false,
+			parity: EncoderBudget::new(policy.mode, 0, 10_000_000, Default::default()),
+			link_bitrate: None,
+			rate: StagedRate::default(),
+			epoch: 0,
+			failures: FailurePolicy::default(),
+			frame_interval: Duration::ZERO,
+			resend_last: true,
+			last_frame_time: now,
+			slow_sends: 0,
+			last_slow_send_warning: None,
+			gpu_window: GpuWindow {
+				started: now,
+				frames: 0,
+				encodes: 0,
+			},
+			encoder: stand_in_encoder(),
+		};
+		epoch
+			.encoder
+			.encode_mapped(&mut finished_frame(), Duration::ZERO)
+			.map(drop)
+			.unwrap();
+
+		frames.request_for_test();
+		let capture = sender.try_acquire().expect("the compositor takes the request");
+		assert!(epoch.replay_last_frame().unwrap().is_none());
+		assert!(epoch.resend_last, "the request stays");
+
+		// The capture came to nothing, so the last frame answers the request.
+		drop(capture);
+		assert!(matches!(
+			epoch.replay_last_frame().unwrap(),
+			Some(PyroWaveConsumerMessage::Frame(_, source)) if !source.new_content
+		));
+		assert!(!epoch.resend_last);
+	}
 
 	/// A rate is applied by the completion of the first frame encoded with it,
 	/// never by one of an older rate.

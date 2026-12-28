@@ -2,7 +2,7 @@
 //! self-check and the tests.
 //!
 //! The equations follow the standards rather than the shader: luma weights
-//! Kr/Kb of Rec. ITU-R BT.709 / BT.2020 (non-constant luminance), Cb and Cr as
+//! Kr/Kb of Rec. ITU-R BT.709 / BT.601 / BT.2020 (non-constant luminance), Cb and Cr as
 //! scaled B-Y and R-Y differences, SMPTE ST 2084 (PQ), the IEC 61966-2-1 sRGB
 //! decoding function, the Rec. ITU-R BT.2087 primaries conversion, and the
 //! Rec. ITU-R BT.2100 / ITU-T H.273 quantization with round-to-nearest. 4:2:0
@@ -89,15 +89,20 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 	let rgb = rgb.map(f64::from);
 	let scale = f64::from(color.sdr_white_nits) / 10_000.0;
 	let signal = match color.space {
-		ColorSpace::Bt709 | ColorSpace::Bt2020 => rgb,
+		ColorSpace::Bt709 | ColorSpace::Bt601 | ColorSpace::Bt2020 => rgb,
 		ColorSpace::SrgbToBt2020Pq => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| pq(c * scale)),
 		ColorSpace::Bt709LinearToBt2020Pq => bt709_to_bt2020(rgb).map(|c| pq(c * scale)),
-		ColorSpace::Gamma22ToSrgb => rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.2))),
-		ColorSpace::Bt1886ToSrgb => rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.4))),
+		ColorSpace::Gamma22ToSrgb | ColorSpace::Gamma22ToSrgbBt601 => {
+			rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.2)))
+		},
+		ColorSpace::Bt1886ToSrgb | ColorSpace::Bt1886ToSrgbBt601 => {
+			rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.4)))
+		},
 	};
 	let (kr, kb) = match color.space {
 		ColorSpace::Bt709 | ColorSpace::Gamma22ToSrgb | ColorSpace::Bt1886ToSrgb => (0.2126, 0.0722),
-		_ => (0.2627, 0.0593),
+		ColorSpace::Bt601 | ColorSpace::Gamma22ToSrgbBt601 | ColorSpace::Bt1886ToSrgbBt601 => (0.299, 0.114),
+		ColorSpace::Bt2020 | ColorSpace::SrgbToBt2020Pq | ColorSpace::Bt709LinearToBt2020Pq => (0.2627, 0.0593),
 	};
 	let [r, g, b] = signal;
 	let y = kr * r + (1.0 - kr - kb) * g + kb * b;
