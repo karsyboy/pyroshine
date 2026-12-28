@@ -1498,6 +1498,40 @@ fn dialect_changes_require_a_new_stream_epoch() {
 	assert_eq!(records.changed_fields(&nightjar), vec!["PyroWave SDR presentation"]);
 }
 
+/// A reconnect that asks for the other SDR matrix gets a new encoder and
+/// converter, in an SDR stream and in an HDR stream whose own matrix stays.
+#[test]
+fn a_changed_sdr_matrix_requires_a_new_stream_epoch() {
+	let with = |format: NegotiatedVideoFormat| VideoStreamContext {
+		format,
+		..Default::default()
+	};
+	let sdr = NegotiatedVideoFormat::sdr(
+		VideoCodec::Hevc,
+		ChromaFormat::Yuv420,
+		BitDepth::Eight,
+		ColorRange::Limited,
+	);
+	assert_eq!(
+		with(sdr).changed_fields(&with(sdr.with_bt601_sdr())),
+		vec!["matrix coefficients"]
+	);
+	assert_eq!(
+		with(sdr.with_bt601_sdr()).changed_fields(&with(sdr)),
+		vec!["matrix coefficients"]
+	);
+	assert!(
+		with(sdr.with_bt601_sdr())
+			.changed_fields(&with(sdr.with_bt601_sdr()))
+			.is_empty()
+	);
+	let hdr = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+	assert_eq!(
+		with(hdr).changed_fields(&with(hdr.with_bt601_sdr())),
+		vec!["SDR matrix coefficients"]
+	);
+}
+
 #[test]
 fn only_display_properties_change_the_compositor_output_mode() {
 	use pyrowave_protocol::PyroWaveDialect;

@@ -324,7 +324,7 @@ impl RtspServer {
 			.codec_mask_for(grant, self.supported_codecs)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		let format = Self::supported_format(supported_codecs, codec, axes, requested_range(sdp))?;
+		let format = Self::supported_format(supported_codecs, codec, axes, requested_color(sdp))?;
 
 		tracing::info!(
 			codec = %format.codec,
@@ -332,7 +332,8 @@ impl RtspServer {
 			bit_depth = format.bit_depth.bits(),
 			primaries = ?format.primaries,
 			transfer = ?format.transfer,
-			matrix = ?format.matrix,
+			matrix = format.matrix.label(),
+			sdr_matrix = format.sdr_matrix.label(),
 			range = ?format.range,
 			hdr = format.hdr,
 			width = output.width,
@@ -401,16 +402,23 @@ impl RtspServer {
 		supported_codecs: u32,
 		codec: VideoCodec,
 		(dynamic_range, chroma, bit_depth): (VideoDynamicRange, VideoChromaSampling, BitDepth),
-		range: ColorRange,
+		color: RequestedColor,
 	) -> Result<NegotiatedVideoFormat, Refusal> {
 		let format = if dynamic_range == VideoDynamicRange::Hdr {
-			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, range);
+			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, color.range);
 			// Preserve an explicit client bit-depth choice so validation rejects a
 			// contradictory 8-bit HDR request rather than silently promoting it.
 			format.bit_depth = bit_depth;
 			format
 		} else {
-			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, range)
+			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, color.range)
+		};
+		// PyroWave's sequence header has no code for BT.601, and its clients
+		// convert with BT.709, so it keeps that matrix whatever the mode says.
+		let format = if color.rec601 && codec != VideoCodec::PyroWave {
+			format.with_bt601_sdr()
+		} else {
+			format
 		};
 		if let Err(reason) = format.validate() {
 			tracing::warn!(?format, reason, "Rejecting contradictory video format request");
@@ -574,34 +582,40 @@ impl RtspServer {
 	}
 }
 
-/// The sample range of `encoderCscMode`: bit 0 selects full-range luma, the
-/// remaining bits an SDR colorspace (Sunshine's `colorspace_from_client_config()`).
-fn requested_range(sdp: &Session) -> ColorRange {
+/// What `x-nv-video[0].encoderCscMode` asks for: bit 0 selects full-range
+/// samples, the bits above it an SDR colorspace, as in Sunshine's
+/// `colorspace_from_client_config()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestedColor {
+	range: ColorRange,
+	/// Whether SDR is to be encoded with the Rec.601 matrix instead of Rec.709's.
+	rec601: bool,
+}
+
+/// A client that sends no mode gets Rec.709 in limited range. Colorspace 0 is
+/// Rec.601, which Moonlight on Apple TV asks for and then decodes with; an SDR
+/// colorspace other than 0 and 1 is encoded as Rec.709.
+fn requested_color(sdp: &Session) -> RequestedColor {
 	const CSC_COLORSPACE_REC601: u32 = 0;
 	const CSC_COLORSPACE_REC709: u32 = 1;
 	let mode: Option<u32> = get_optional_sdp_attribute(sdp, "x-nv-video[0].encoderCscMode");
-
-	// Only Rec.709 is encoded. Rec.601 doubles as the protocol default for
-	// clients that never chose a colorspace, so it stays quiet; higher
-	// values are explicit requests worth a warning.
-	match mode.map(|mode| mode >> 1) {
-		Some(CSC_COLORSPACE_REC601) => {
-			tracing::debug!("Client sent SDR colorspace Rec.601 (the protocol default), encoding Rec.709.");
-		},
-		Some(colorspace) if colorspace != CSC_COLORSPACE_REC709 => {
+	let rec601 = match mode.map(|mode| mode >> 1) {
+		Some(CSC_COLORSPACE_REC601) => true,
+		None | Some(CSC_COLORSPACE_REC709) => false,
+		Some(colorspace) => {
 			tracing::warn!(
 				"Client requested SDR colorspace {colorspace} via encoderCscMode, encoding Rec.709 instead."
 			);
+			false
 		},
-		_ => {},
-	}
+	};
 	let range = if mode.unwrap_or_default() & 0x1 != 0 {
 		ColorRange::Full
 	} else {
 		ColorRange::Limited
 	};
-	tracing::debug!(?range, "Client requested video range");
-	range
+	tracing::debug!(?range, rec601, "Client requested video range and SDR colorspace");
+	RequestedColor { range, rec601 }
 }
 
 /// A requested format for the operator, for example "HEVC 4:4:4 10-bit HDR".

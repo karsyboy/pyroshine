@@ -106,6 +106,15 @@ HEVC encoder) or `nvenc` (an NVIDIA render node, `libcuda.so.1` and
 `libnvidia-encode.so.1`), plus `ffmpeg`; `MOONSHINE_TEST_E2E_FILTER` and
 `MOONSHINE_TEST_E2E_FRAMES` narrow them as for the Vulkan Video round trip.
 
+`bt601_stream_decodes_to_its_source_on_gpu` and its `vaapi_` and `nvenc_`
+siblings encode what a client that asks for Rec.601 gets (see
+[color range and SDR matrix](CLIENT_INTEGRATION.md#color-range-and-sdr-matrix)),
+with H.264, HEVC and AV1 in both ranges. `ffmpeg` decodes each stream: the
+planes must match the BT.601 reference, `ffprobe` must read BT.709 primaries,
+the sRGB transfer and the SMPTE 170M matrix, and the picture converted to RGB
+with the matrix the stream names must be the source again, within one or two
+codes, while the BT.709 matrix must not give it back.
+
 Run the compositor and XWayland tests from a release build on NVIDIA. They are
 the regression tests for the compositor-thread teardown order (see
 [architecture](ARCHITECTURE.md)): with the capture device destroyed while the

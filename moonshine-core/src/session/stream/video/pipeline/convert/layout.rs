@@ -132,7 +132,32 @@ pub(crate) enum ColorSpace {
 	/// BT.709/BT.601 video-transfer input (BT.709 primaries), decoded per
 	/// BT.1886 (gamma 2.4) and re-encoded with the sRGB transfer.
 	Bt1886ToSrgb,
+	/// [`Self::Bt709`] with the BT.601 matrix (Kr 0.299, Kb 0.114), for a
+	/// client that asked for SDR in Rec.601. Only the matrix differs: the
+	/// samples keep BT.709 primaries and the sRGB transfer.
+	Bt601,
+	/// [`Self::Gamma22ToSrgb`] with the BT.601 matrix.
+	Gamma22ToSrgbBt601,
+	/// [`Self::Bt1886ToSrgb`] with the BT.601 matrix.
+	Bt1886ToSrgbBt601,
 }
+
+impl ColorSpace {
+	/// This conversion with the BT.601 matrix in place of BT.709's. The
+	/// BT.2020 conversions have no such variant and stay as they are, so an
+	/// HDR frame is never encoded with BT.601.
+	pub(crate) fn with_bt601_matrix(self) -> Self {
+		match self {
+			Self::Bt709 | Self::Bt601 => Self::Bt601,
+			Self::Gamma22ToSrgb | Self::Gamma22ToSrgbBt601 => Self::Gamma22ToSrgbBt601,
+			Self::Bt1886ToSrgb | Self::Bt1886ToSrgbBt601 => Self::Bt1886ToSrgbBt601,
+			Self::Bt2020 | Self::SrgbToBt2020Pq | Self::Bt709LinearToBt2020Pq => self,
+		}
+	}
+}
+
+/// Bit of the shader's color code that selects the BT.601 matrix.
+const BT601_MATRIX: u32 = 8;
 
 pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 	match color_space {
@@ -142,6 +167,9 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Bt709LinearToBt2020Pq => 3,
 		ColorSpace::Gamma22ToSrgb => 4,
 		ColorSpace::Bt1886ToSrgb => 5,
+		ColorSpace::Bt601 => BT601_MATRIX,
+		ColorSpace::Gamma22ToSrgbBt601 => 4 | BT601_MATRIX,
+		ColorSpace::Bt1886ToSrgbBt601 => 5 | BT601_MATRIX,
 	}
 }
 

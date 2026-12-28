@@ -359,6 +359,42 @@ launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
 HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
 unverified profile is.
 
+## Color range and SDR matrix
+
+RTSP ANNOUNCE takes `x-nv-video[0].encoderCscMode`, as Sunshine does: bit 0 is
+the sample range, the bits above it the colorspace of SDR pictures.
+
+| `encoderCscMode` | Range | SDR matrix |
+| --- | --- | --- |
+| absent | limited | BT.709 |
+| `0` | limited | BT.601 |
+| `1` | full | BT.601 |
+| `2` | limited | BT.709 |
+| `3` | full | BT.709 |
+| `4` and above | by bit 0 | BT.709, with a warning in the log (Rec.2020 for SDR is not encoded) |
+
+Moonlight on Apple TV asks for Rec.601 and shows the colors of a BT.709 stream
+wrong; Nightjar asks for Rec.709 on every current device. H.264, HEVC and AV1
+follow the request with Vulkan Video, VA-API and NVENC alike.
+
+Only the matrix follows the request (Kr 0.299, Kb 0.114 instead of Kr 0.2126,
+Kb 0.0722). The samples stay sRGB with BT.709 primaries, and the stream says
+exactly that: H.273 primaries 1, transfer 13 and matrix 6 (1 for BT.709), with
+the range flag. Sunshine and upstream Moonshine say primaries and transfer 6
+(SMPTE 170M) as well, though they do not convert them either.
+
+In an HDR stream the request applies to the SDR pictures (a desktop, or a game
+that is not in HDR): they are encoded with the requested matrix and the stream
+says so while they last. HDR pictures are always BT.2020 with PQ.
+
+PyroWave has no code for BT.601 in its sequence header, and its clients convert
+with BT.709: a PyroWave stream takes the range from bit 0 and ignores the
+colorspace. The browser stream is BT.709 too.
+
+The web interface's dashboard shows the matrix of a running stream in its
+**Color** line, and the log names it in `Selected video mode` (`matrix`, and
+`sdr_matrix` for the SDR pictures of an HDR stream).
+
 ## Audio quality
 
 The stream layout and the bitrate are negotiated separately, independent of the
@@ -893,6 +929,14 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   `control::tests::enet::a_dismissed_client_leaves_the_session_running`.
 - Controllers: `input::tests::ownership_tests::pads_made_at_the_launch_are_taken_by_their_controllers`
   and `the_clients_pad_comes_before_the_hosts`.
+- Color range and SDR matrix:
+  `rtsp::tests::negotiation_domains::the_colour_mode_picks_the_range_and_the_sdr_matrix`,
+  `format::tests::bt601_is_the_matrix_of_sdr_frames_only`, `pipeline::color::tests`
+  (what each frame is converted with and what the stream says, HDR frames included) and
+  `convert::tests::reference_matches_published_bt601_code_values`. On a GPU,
+  `bt601_stream_decodes_to_its_source_on_gpu` and its `vaapi_` and `nvenc_` siblings
+  encode such a stream with each codec, compare the decoded planes with the reference,
+  read back what the stream says, and let `ffmpeg` convert it to RGB again.
 - Session cipher: `stream::cipher::tests` (keys as Nightjar derives them),
   `rtsp::tests::negotiation_domains::only_offered_ciphers_are_negotiated`,
   `packetizer::tests::a_running_epoch_follows_the_clients_cipher`,

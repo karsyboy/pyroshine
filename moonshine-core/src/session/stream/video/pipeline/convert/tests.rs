@@ -321,6 +321,110 @@ fn reference_matches_published_code_values() {
 	assert_eq!((cb, cr), (512, 512));
 }
 
+/// Rec. BT.601 (Kr 0.299, Kb 0.114): the 100% color bars in limited range
+/// (the SMPTE 170M studio codes) and in full range (the JFIF codes).
+#[test]
+fn reference_matches_published_bt601_code_values() {
+	let code = |rgb: [f32; 3], color: Color, bits| {
+		let [y, cb, cr] = reference::ycbcr(rgb, color);
+		[
+			reference::luma_code(y, bits, color.full_range),
+			reference::chroma_code(cb, bits, color.full_range),
+			reference::chroma_code(cr, bits, color.full_range),
+		]
+	};
+	let limited = Color {
+		space: ColorSpace::Bt601,
+		..BT709_LIMITED
+	};
+	let full = Color {
+		full_range: true,
+		..limited
+	};
+	const BLACK: [f32; 3] = [0.0; 3];
+	const WHITE: [f32; 3] = [1.0; 3];
+	const RED: [f32; 3] = [1.0, 0.0, 0.0];
+	const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+	const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
+	for (rgb, limited_8, full_8) in [
+		(BLACK, [16, 128, 128], [0, 128, 128]),
+		(WHITE, [235, 128, 128], [255, 128, 128]),
+		(RED, [81, 90, 240], [76, 85, 255]),
+		(GREEN, [145, 54, 34], [150, 44, 21]),
+		(BLUE, [41, 240, 110], [29, 255, 107]),
+	] {
+		assert_eq!(code(rgb, limited, 8), limited_8, "{rgb:?} limited");
+		assert_eq!(code(rgb, full, 8), full_8, "{rgb:?} full");
+	}
+	// Yellow, cyan and magenta. (Their full-range chroma lies on a rounding
+	// boundary, half a code from the end of the range.)
+	assert_eq!(code([1.0, 1.0, 0.0], limited, 8), [210, 16, 146]);
+	assert_eq!(code([0.0, 1.0, 1.0], limited, 8), [170, 166, 16]);
+	assert_eq!(code([1.0, 0.0, 1.0], limited, 8), [106, 202, 222]);
+	assert_eq!(code(WHITE, limited, 10), [940, 512, 512]);
+	assert_eq!(code(RED, limited, 10), [326, 361, 960]);
+	assert_eq!(code(BLUE, full, 10), [117, 1023, 429]);
+	// Not the BT.709 codes: a decoder with the other matrix shows other colors.
+	assert_ne!(code(GREEN, limited, 8), code(GREEN, BT709_LIMITED, 8));
+
+	// The gamma 2.2 and BT.1886 sources are re-encoded as sRGB first, then
+	// take the same matrix: neutral stays neutral, and a color has the
+	// BT.601 codes of its re-encoded signal.
+	for (space, bt601, gamma) in [
+		(ColorSpace::Gamma22ToSrgb, ColorSpace::Gamma22ToSrgbBt601, 2.2f64),
+		(ColorSpace::Bt1886ToSrgb, ColorSpace::Bt1886ToSrgbBt601, 2.4),
+	] {
+		let color = Color {
+			space: bt601,
+			..limited
+		};
+		let [y, cb, cr] = reference::ycbcr([0.5; 3], color);
+		let [y709, ..] = reference::ycbcr([0.5; 3], Color { space, ..limited });
+		assert!((y - y709).abs() < 1e-12 && (cb - 0.5).abs() < 1e-12 && (cr - 0.5).abs() < 1e-12);
+		assert_eq!(
+			code(RED, color, 8),
+			code(RED, limited, 8),
+			"{space:?}: primaries are fixed points"
+		);
+		let signal = [0.25f32, 0.5, 0.75];
+		let reencoded = signal.map(|c| {
+			let linear = f64::from(c).powf(gamma);
+			(if linear <= 0.003_130_8 {
+				linear * 12.92
+			} else {
+				1.055 * linear.powf(1.0 / 2.4) - 0.055
+			}) as f32
+		});
+		let want = reference::ycbcr(reencoded, limited);
+		let got = reference::ycbcr(signal, color);
+		for (want, got) in want.into_iter().zip(got) {
+			assert!((want - got).abs() < 1e-6, "{space:?}: {want} vs {got}");
+		}
+	}
+}
+
+/// The shader's color code keeps the conversion in its low bits and adds the
+/// BT.601 matrix as bit 3, so a BT.2020 mode can never carry it.
+#[test]
+fn bt601_is_a_bit_of_the_sdr_color_codes() {
+	use super::layout::color_space_code;
+	for (space, bt601) in [
+		(ColorSpace::Bt709, ColorSpace::Bt601),
+		(ColorSpace::Gamma22ToSrgb, ColorSpace::Gamma22ToSrgbBt601),
+		(ColorSpace::Bt1886ToSrgb, ColorSpace::Bt1886ToSrgbBt601),
+	] {
+		assert!(color_space_code(space) < 8);
+		assert_eq!(color_space_code(bt601), color_space_code(space) | 8);
+	}
+	for space in [
+		ColorSpace::Bt2020,
+		ColorSpace::SrgbToBt2020Pq,
+		ColorSpace::Bt709LinearToBt2020Pq,
+	] {
+		assert!((1..=3).contains(&color_space_code(space)));
+	}
+}
+
 /// Over a PQ source an sRGB cursor lands where GLES composition puts it:
 /// white at the SDR reference white (about 58% PQ), not at the 10,000 cd/m2
 /// that blending its sRGB code values unchanged would mean. Translucent texels
@@ -565,6 +669,35 @@ fn vaapi_encode_decode_matches_reference_on_gpu() {
 fn nvenc_encode_decode_matches_reference_on_gpu() {
 	gpu::require();
 	gpu::native_encode_decode_matrix(EncoderBackend::Nvenc, false);
+}
+
+/// A stream for a client that asked for Rec.601 (`encoderCscMode` 0 or 1),
+/// set up as the stream setup does: H.264, HEVC and AV1 in limited and full
+/// range through Vulkan Video. The decoded planes match the BT.601 reference,
+/// the stream says BT.601 for its matrix, and `ffmpeg`, which converts with
+/// the matrix a stream names, shows the source's colors again.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core bt601_stream -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan Video GPU and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn bt601_stream_decodes_to_its_source_on_gpu() {
+	gpu::require();
+	gpu::bt601_streams(EncoderBackend::Vulkan);
+}
+
+/// [`bt601_stream_decodes_to_its_source_on_gpu`] for the VA-API backend.
+#[test]
+#[ignore = "needs a VA-API encoder and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn vaapi_bt601_stream_decodes_to_its_source_on_gpu() {
+	gpu::require();
+	gpu::bt601_streams(EncoderBackend::Vaapi);
+}
+
+/// [`bt601_stream_decodes_to_its_source_on_gpu`] for the NVENC backend.
+#[test]
+#[ignore = "needs an NVIDIA GPU with NVENC and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn nvenc_bt601_stream_decodes_to_its_source_on_gpu() {
+	gpu::require();
+	gpu::bt601_streams(EncoderBackend::Nvenc);
 }
 
 /// Drop three distinct moving pictures, including the first recovery AU.
@@ -1597,6 +1730,9 @@ mod gpu {
 					ColorSpace::Bt709LinearToBt2020Pq,
 					ColorSpace::Gamma22ToSrgb,
 					ColorSpace::Bt1886ToSrgb,
+					ColorSpace::Bt601,
+					ColorSpace::Gamma22ToSrgbBt601,
+					ColorSpace::Bt1886ToSrgbBt601,
 				] {
 					for full_range in [false, true] {
 						for siting in [ChromaSiting::Center, ChromaSiting::Left] {
@@ -1988,23 +2124,42 @@ mod gpu {
 	fn copy_into_planar_images(context: &VideoContext, rng: &mut Rng, failures: &mut Vec<String>) {
 		for with_storage in [false, true] {
 			let mode = if with_storage { "direct-storage" } else { "copied" };
-			// `true`: a cursor over a PQ source, the HDR game case.
-			for (format, frame, image_extent, pq_cursor) in [
-				(ConvertFormat::Nv12, (1366, 768), (1376, 768), false),
-				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088), false),
-				(ConvertFormat::P010, (1365, 767), (1408, 768), false),
-				(ConvertFormat::P010, (1365, 767), (1408, 768), true),
-				(ConvertFormat::P010, (3, 5), (64, 64), false),
-				(ConvertFormat::Yuv444, (1365, 767), (1376, 768), false),
-				(ConvertFormat::Yuv444P10, (5, 7), (16, 16), false),
+			// `Bt2020`: a cursor over a PQ source, the HDR game case.
+			for (format, frame, image_extent, space) in [
+				(ConvertFormat::Nv12, (1366, 768), (1376, 768), ColorSpace::Bt709),
+				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088), ColorSpace::Bt709),
+				(ConvertFormat::P010, (1365, 767), (1408, 768), ColorSpace::Bt709),
+				(ConvertFormat::P010, (1365, 767), (1408, 768), ColorSpace::Bt2020),
+				(ConvertFormat::P010, (3, 5), (64, 64), ColorSpace::Bt709),
+				(ConvertFormat::Yuv444, (1365, 767), (1376, 768), ColorSpace::Bt709),
+				(ConvertFormat::Yuv444P10, (5, 7), (16, 16), ColorSpace::Bt709),
+				// A client that asked for Rec.601.
+				(ConvertFormat::Nv12, (1366, 768), (1376, 768), ColorSpace::Bt601),
+				(
+					ConvertFormat::P010,
+					(1365, 767),
+					(1408, 768),
+					ColorSpace::Gamma22ToSrgbBt601,
+				),
+				(
+					ConvertFormat::Yuv444,
+					(1365, 767),
+					(1376, 768),
+					ColorSpace::Bt1886ToSrgbBt601,
+				),
 			] {
+				let pq_cursor = space == ColorSpace::Bt2020;
 				let label = format!(
 					"{format:?} {}x{} {mode} into {}x{}{}",
 					frame.0,
 					frame.1,
 					image_extent.0,
 					image_extent.1,
-					if pq_cursor { " with a cursor over PQ" } else { "" }
+					match space {
+						ColorSpace::Bt709 => String::new(),
+						ColorSpace::Bt2020 => " with a cursor over PQ".to_string(),
+						space => format!(" as {space:?}"),
+					}
 				);
 				let Some(target) = planar_image(context, image_extent, vulkan_format(format), with_storage) else {
 					eprintln!("{label}: skipped, {:?} images unsupported", vulkan_format(format));
@@ -2051,14 +2206,10 @@ mod gpu {
 				});
 				free_buffer(context, sentinel);
 
-				let color = if pq_cursor {
-					Color {
-						space: ColorSpace::Bt2020,
-						full_range: true,
-						..BT709_LIMITED
-					}
-				} else {
-					BT709_LIMITED
+				let color = Color {
+					space,
+					full_range: pq_cursor,
+					..BT709_LIMITED
 				};
 				let mut converter = InputConverter::new(
 					context.clone(),
@@ -3226,6 +3377,283 @@ mod gpu {
 		}
 		assert!(checked > 0, "{} encoded no profile on this GPU", backend.label());
 		assert!(failures.is_empty(), "encode/decode mismatches: {failures:#?}");
+	}
+
+	/// Run `ffmpeg` or `ffprobe` (`program`, with `arguments` before and
+	/// `output` after the input) on a raw elementary stream.
+	fn run_on_stream(
+		program: &str,
+		stream: &[u8],
+		case: CodecCase,
+		arguments: &[&str],
+		output: &[&str],
+	) -> Result<Vec<u8>, String> {
+		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+		let path = std::env::temp_dir().join(format!(
+			"pyroshine-bt601-{}-{}.{}",
+			std::process::id(),
+			NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+			case.demuxer
+		));
+		std::fs::write(&path, stream).unwrap();
+		let result = std::process::Command::new(program)
+			.args(["-v", "error", "-f", case.demuxer])
+			.args(arguments)
+			.arg(&path)
+			.args(output)
+			.output();
+		let _ = std::fs::remove_file(&path);
+		let result = result.map_err(|e| format!("{program}: {e}"))?;
+		if !result.status.success() {
+			return Err(format!("{program}: {}", String::from_utf8_lossy(&result.stderr)));
+		}
+		Ok(result.stdout)
+	}
+
+	/// What a stream says about its colors, in `ffprobe`'s names: primaries,
+	/// transfer, matrix and range.
+	fn stream_colors(stream: &[u8], case: CodecCase) -> Result<[String; 4], String> {
+		let output = run_on_stream(
+			"ffprobe",
+			stream,
+			case,
+			&["-select_streams", "v:0"],
+			&[
+				"-show_entries",
+				"stream=color_primaries,color_transfer,color_space,color_range",
+				"-of",
+				"default=noprint_wrappers=1",
+			],
+		)?;
+		let output = String::from_utf8_lossy(&output);
+		let value = |name: &str| {
+			output
+				.lines()
+				.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+				.unwrap_or("missing")
+				.to_string()
+		};
+		Ok(["color_primaries", "color_transfer", "color_space", "color_range"].map(value))
+	}
+
+	/// The first picture of a stream as full-range 8-bit RGB, converted by
+	/// `ffmpeg` with the matrix the stream names (`auto`) or a forced one.
+	fn decode_rgb(stream: &[u8], case: CodecCase, matrix: &str) -> Result<Vec<u8>, String> {
+		let filter = format!("scale=in_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int,format=rgb24");
+		run_on_stream(
+			"ffmpeg",
+			stream,
+			case,
+			&["-i"],
+			&["-frames:v", "1", "-vf", &filter, "-f", "rawvideo", "-"],
+		)
+	}
+
+	/// Mean absolute difference per sample of two RGB pictures, in 8-bit codes.
+	fn rgb_error(decoded: &[u8], (w, h): (u32, u32), rgb: &dyn Fn(u32, u32) -> [f32; 3]) -> Result<f64, String> {
+		let samples = (w * h * 3) as usize;
+		if decoded.len() != samples {
+			return Err(format!("decoded {} RGB bytes, expected {samples}", decoded.len()));
+		}
+		let mut sum = 0.0;
+		for y in 0..h {
+			for x in 0..w {
+				let offset = ((y * w + x) * 3) as usize;
+				for (channel, want) in rgb(x, y).into_iter().enumerate() {
+					sum += (f64::from(decoded[offset + channel]) - f64::from(want) * 255.0).abs();
+				}
+			}
+		}
+		Ok(sum / samples as f64)
+	}
+
+	/// Rec.601 streams of `backend`, created from the negotiated format as
+	/// the stream setup creates them.
+	pub(super) fn bt601_streams(backend: EncoderBackend) {
+		use crate::session::capture::frame::FrameColorSpace;
+		use crate::session::stream::video::pipeline::backend::NativeFormat;
+		use crate::session::stream::video::pipeline::color::{chroma_siting_for, color_description_for, frame_color};
+		use crate::session::stream::video::pipeline::{nvenc, vaapi};
+		use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
+
+		const FRAME: (u32, u32) = (1280, 720);
+		const FRAMES: usize = 3;
+		let capture_context = context();
+		eprintln!("{} on {}", backend.label(), device_name(&capture_context));
+		let rgb = smooth(FRAME);
+		let bytes: Vec<u8> = (0..FRAME.1)
+			.flat_map(|y| (0..FRAME.0).map(move |x| (x, y)))
+			.flat_map(|(x, y)| rgb(x, y).map(|c| (c * 255.0).round() as u8).into_iter().chain([255]))
+			.collect();
+		let source_rgb = |x: u32, y: u32| {
+			let offset = (y as usize * FRAME.0 as usize + x as usize) * 4;
+			decode_texel(vk::Format::R8G8B8A8_UNORM, &bytes[offset..offset + 4])
+		};
+		let source = source_image(&capture_context, FRAME, vk::Format::R8G8B8A8_UNORM, &bytes);
+		let mut failures = Vec::new();
+		let mut checked = 0;
+		for (codec, encode_codec) in [
+			(VideoCodec::H264, Codec::H264),
+			(VideoCodec::Hevc, Codec::H265),
+			(VideoCodec::Av1, Codec::AV1),
+		] {
+			let case = CODEC_CASES
+				.into_iter()
+				.find(|case| {
+					case.codec == encode_codec
+						&& case.pixel_format == PixelFormat::Yuv420
+						&& case.depth == EncodeBitDepth::Eight
+				})
+				.expect("an 8-bit 4:2:0 case for every codec");
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				let full_range = range == ColorRange::Full;
+				let label = format!("{} {codec:?} BT.601 {range:?}", backend.label());
+				let format =
+					NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, BitDepth::Eight, range).with_bt601_sdr();
+				let description = color_description_for(format).unwrap();
+				let (space, signaled, white_nits) = frame_color(format, FrameColorSpace::Srgb);
+				assert_eq!((space, signaled), (ColorSpace::Bt601, description));
+				let created = match backend {
+					EncoderBackend::Vulkan => {
+						let config = encoder_config(case, FRAME, true).with_color(StreamColor::Other(description));
+						EncoderCapabilities::query(&capture_context, &config)
+							.map_err(|e| e.to_string())
+							.and_then(|caps| check_frame(&caps, encode_codec, FRAME.0, FRAME.1))
+							.and_then(|()| Encoder::new(capture_context.clone(), config).map_err(|e| e.to_string()))
+							.map(|encoder| {
+								let extent = conversion_extent(encode_codec, FRAME.0, FRAME.1).unwrap();
+								let encoder = ConventionalEncoder::Vulkan(VulkanEncoder::new(encoder));
+								(encoder, case.output, extent, 4)
+							})
+					},
+					EncoderBackend::Vaapi | EncoderBackend::Nvenc => {
+						let native = NativeFormat {
+							codec,
+							chroma: ChromaFormat::Yuv420,
+							bit_depth: BitDepth::Eight,
+							width: FRAME.0,
+							height: FRAME.1,
+							fps: 60,
+							bitrate: 50_000_000,
+							color: description,
+						};
+						if backend == EncoderBackend::Vaapi {
+							vaapi::probe(&capture_context, codec, native.chroma, native.bit_depth)
+								.and_then(|()| vaapi::VaapiEncoder::new(&capture_context, native))
+								.map(|encoder| {
+									let (format, extent) = encoder.conversion();
+									(ConventionalEncoder::Vaapi(encoder), format, extent, 4)
+								})
+						} else {
+							nvenc::probe(&capture_context, codec, native.chroma, native.bit_depth)
+								.and_then(|()| nvenc::NvencEncoder::new(&capture_context, native))
+								.map(|encoder| {
+									let (format, extent, alignment) = encoder.conversion();
+									(ConventionalEncoder::Nvenc(encoder), format, extent, alignment)
+								})
+						}
+					},
+				};
+				let (mut encoder, output, extent, row_alignment) = match created {
+					Ok(created) => created,
+					Err(error) => {
+						eprintln!("{label}: not encoded ({error}); skipped");
+						continue;
+					},
+				};
+				checked += 1;
+				let mut converter = InputConverter::new(
+					capture_context.clone(),
+					ConverterConfig {
+						queue: ConversionQueueMode::Auto,
+						frame: FRAME,
+						extent,
+						format: output,
+						row_alignment,
+						color_space: space,
+						full_range,
+					},
+				)
+				.unwrap();
+				converter.set_chroma_siting(chroma_siting_for(format));
+				encoder.prepare_converter(&mut converter, ConversionQueueMode::Auto);
+				converter.set_color(space, full_range, white_nits);
+				let mut stream = Vec::new();
+				for _ in 0..FRAMES {
+					let target = encoder.input_target().unwrap();
+					converter
+						.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+						.unwrap();
+					let mut packet = block_on(encoder.encode(target).unwrap()).unwrap();
+					crate::session::stream::video::pipeline::padding::strip(
+						&mut packet.data,
+						video_format(encode_codec),
+					);
+					stream.extend(packet.data);
+				}
+				drop(converter);
+				drop(encoder);
+				if let Some(directory) = std::env::var_os("MOONSHINE_TEST_E2E_SAVE_DIR") {
+					std::fs::create_dir_all(&directory).unwrap();
+					let path =
+						std::path::Path::new(&directory).join(format!("{}.{}", label.replace(' ', "-"), case.demuxer));
+					std::fs::write(path, &stream).unwrap();
+				}
+
+				// The planes are the BT.601 reference's.
+				let (w, h, decoded) = match decode(&stream, case) {
+					Ok(decoded) => decoded,
+					Err(error) => {
+						failures.push(format!("{label}: {error}"));
+						continue;
+					},
+				};
+				if w < FRAME.0 || h < FRAME.1 || decoded.len() != FRAMES {
+					failures.push(format!("{label}: decoded {} frames of {w}x{h}", decoded.len()));
+					continue;
+				}
+				let color = Color {
+					space: ColorSpace::Bt601,
+					full_range,
+					sdr_white_nits: 203.0,
+					siting: chroma_siting_for(format),
+				};
+				// AV1 pictures may be coded larger than the frame; the columns
+				// and rows past it replicate its edge, as the reference does.
+				let expected = reference::convert(case.output, color, FRAME, (w, h), &source_rgb, &|_| true);
+				compare_decoded(&label, &expected, &decoded, (w, h), false, &mut failures);
+				// The stream says what it holds: sRGB samples with the BT.601 matrix.
+				let range_name = if full_range { "pc" } else { "tv" };
+				match stream_colors(&stream, case) {
+					Ok(colors) if colors == ["bt709", "iec61966-2-1", "smpte170m", range_name] => {},
+					Ok(colors) => failures.push(format!("{label}: the stream signals {colors:?}")),
+					Err(error) => failures.push(format!("{label}: {error}")),
+				}
+
+				// A decoder that follows the stream shows the source's colors;
+				// one that assumes BT.709 does not.
+				let error = |matrix: &str| {
+					decode_rgb(&stream, case, matrix).and_then(|decoded| {
+						// Compare the frame itself: `ffmpeg` crops H.264 and HEVC
+						// to it, and this AV1 extent is on the picture grid.
+						rgb_error(&decoded, FRAME, &source_rgb)
+					})
+				};
+				match (error("auto"), error("bt709")) {
+					(Ok(followed), Ok(assumed)) => {
+						eprintln!("{label}: RGB error {followed:.2} codes as signaled, {assumed:.2} decoded as BT.709");
+						if followed > 2.0 || assumed < 3.0 * followed.max(1.0) {
+							failures.push(format!(
+								"{label}: RGB error {followed:.2} codes as signaled, {assumed:.2} decoded as BT.709"
+							));
+						}
+					},
+					(Err(error), _) | (_, Err(error)) => failures.push(format!("{label}: {error}")),
+				}
+			}
+		}
+		assert!(checked > 0, "{} encoded no Rec.601 stream on this GPU", backend.label());
+		assert!(failures.is_empty(), "Rec.601 stream mismatches: {failures:#?}");
 	}
 
 	/// Compare decoded frames with the reference planes: lossy coding error

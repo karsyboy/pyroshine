@@ -342,7 +342,7 @@ The shader writes each block sample by sample without private arrays or
 loops. Every converter first converts a small edge-padded pattern on its queue
 (`convert/self_check.rs`) and compares it with the CPU reference in
 `convert/reference.rs` (standard
-BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
+BT.709/BT.601/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
 streaming corrupted color. This check covers the buffer shader. The image shader that
 writes VA-API surfaces is checked the same way when the stream is set up, into ordinary

@@ -2,12 +2,13 @@
 
 use super::backend::ConventionalEncoder;
 use super::backend::EncoderBackend;
-use super::convert::{ColorSpace, ConvertFormat, InputConverter};
+use super::convert::{ConvertFormat, InputConverter};
+use crate::session::capture::frame::FrameColorSpace;
 use crate::session::stream::video::convert::ConverterConfig;
 use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, VideoCodec};
 use pixelforge::{Codec, ColorDescription, EncodeConfig, Encoder, EncoderTuningMode, Source, StreamColor};
 
-use super::color::{chroma_siting_for, color_description_for};
+use super::color::{chroma_siting_for, color_description_for, frame_color};
 use super::error::EncoderError;
 use super::{VideoPipelineInner, backend, convert, encode_caps, nvenc, vaapi};
 
@@ -51,11 +52,16 @@ impl VideoPipelineInner {
 				extent: setup.extent,
 				format: setup.convert,
 				row_alignment: setup.row_alignment,
-				color_space: if ctx.format.hdr {
-					ColorSpace::Bt2020
-				} else {
-					ColorSpace::Bt709
-				},
+				// Until the first frame says what it holds.
+				color_space: frame_color(
+					ctx.format,
+					if ctx.format.hdr {
+						FrameColorSpace::Bt2020Pq
+					} else {
+						FrameColorSpace::Srgb
+					},
+				)
+				.0,
 				full_range: ctx.format.range == ColorRange::Full,
 			},
 		)
