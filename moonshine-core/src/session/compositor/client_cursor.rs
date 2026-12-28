@@ -19,7 +19,7 @@ use smithay::wayland::compositor::{self, RectangleKind};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 use tokio::sync::watch;
 
-use super::cursor::shm_overlay_pixels;
+use super::cursor::{MAX_OVERLAY_PIXELS, shm_overlay_pixels};
 use super::input::find_surface_under;
 use super::state::MoonshineCompositor;
 use crate::session::capture::cursor::{CursorImage, CursorShape, CursorView, resize_premultiplied, straight_alpha};
@@ -230,6 +230,10 @@ fn normalize(point: Point<f64, Logical>, output: Size<i32, Logical>) -> (u16, u1
 /// Convert the surface's `wl_shm` buffer. `None` for anything that needs a
 /// renderer: DMA-BUFs, transforms, crops and unusual formats.
 fn read_image(surface: &WlSurface, source: &ImageSource) -> Option<CursorImage> {
+	// A viewport can ask for any size, whatever the buffer's.
+	if u64::from(source.size.0) * u64::from(source.size.1) > MAX_OVERLAY_PIXELS {
+		return None;
+	}
 	let (width, height, pixels, logical) = compositor::with_states(surface, |states| {
 		let state = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
 		let (view, whole) = (state.view()?, state.buffer_size()?);

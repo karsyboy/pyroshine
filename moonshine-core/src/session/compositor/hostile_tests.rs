@@ -142,6 +142,33 @@ impl Program {
 			}
 		}
 	}
+
+	/// Send a descriptor with a request.
+	fn send_with(&mut self, bytes: &[u8], fd: std::os::fd::BorrowedFd<'_>) {
+		use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+		let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+		let mut control = SendAncillaryBuffer::new(&mut space);
+		let fds = [fd];
+		assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+		let sent = sendmsg(
+			&self.stream,
+			&[std::io::IoSlice::new(bytes)],
+			&mut control,
+			SendFlags::empty(),
+		);
+		assert_eq!(sent.unwrap(), bytes.len());
+	}
+
+	/// A transparent `wl_shm` buffer.
+	fn picture(&mut self, shm: u32, side: i32) -> u32 {
+		use std::os::fd::AsFd;
+		let file = tempfile::tempfile().unwrap();
+		let size = side * side * 4;
+		file.set_len(size as u64).unwrap();
+		let pool = self.id();
+		self.send_with(&message(shm, 0, &[Uint(pool), Int(size)]), file.as_fd());
+		self.create(pool, 0, &[Int(0), Int(side), Int(side), Int(side * 4), Uint(0)])
+	}
 }
 
 /// The globals that the attacks need, and what they do with them.
@@ -470,5 +497,66 @@ fn an_x_server_that_ends_takes_the_session_alone_with_it() {
 	unsafe { libc::kill(servers[0], libc::SIGKILL) };
 	assert!(wait_until(|| stop.is_shutdown_triggered()));
 	assert_eq!(stop.shutdown_reason(), Some(SessionShutdownReason::CompositorStopped));
+	shut_down(stop);
+}
+
+/// A pointer image has any size its program names, and the client that draws the pointer gets a copy.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn a_vast_pointer_is_not_copied() {
+	use crate::session::capture::cursor::CursorShape;
+	use crate::session::capture::input::CaptureInputEvent;
+
+	let (stop, handles, launched) = launch();
+	let cursor = handles.cursor.as_ref().unwrap();
+	cursor.separate.send(true).unwrap();
+	let mut it = Attack::new(Program::over(Program::socket(&launched)));
+	let shm = it.program.bind("wl_shm");
+	let viewporter = it.program.bind("wp_viewporter");
+	let seat = it.program.bind("wl_seat");
+	let pointer = it.program.create(seat, 0, &[]);
+
+	// A window under the pointer.
+	let window = it.surface();
+	let shell_surface = it.program.create(it.shell, 2, &[Uint(window)]);
+	it.program.create(shell_surface, 1, &[]);
+	it.commit(window);
+	it.program.sync().unwrap();
+	let serial = it.program.told[&shell_surface];
+	it.program.send(&message(shell_surface, 4, &[Uint(serial)]));
+	let picture = it.program.picture(shm, 512);
+	it.program.send(&message(window, 1, &[Uint(picture), Int(0), Int(0)]));
+	it.commit(window);
+	it.program.sync().unwrap();
+	assert!(wait_until(|| {
+		for (dx, dy) in [(1, 1), (-1, -1)] {
+			handles
+				.input
+				.send(CaptureInputEvent::MouseMoveRelative { dx, dy })
+				.unwrap();
+		}
+		it.program.sync().unwrap();
+		it.program.told.contains_key(&pointer)
+	}));
+	let entered = it.program.told[&pointer];
+
+	let image = it.surface();
+	it.program
+		.send(&message(pointer, 0, &[Uint(entered), Uint(image), Int(0), Int(0)]));
+	let small = it.program.picture(shm, 16);
+	let view = it.program.create(viewporter, 1, &[Uint(image)]);
+	let show = |it: &mut Attack, side: i32| {
+		it.program.send(&message(view, 2, &[Int(side), Int(side)]));
+		it.program.send(&message(image, 1, &[Uint(small), Int(0), Int(0)]));
+		it.program.send(&message(image, 2, &[Int(0), Int(0), Int(16), Int(16)]));
+		it.commit(image);
+		it.program.sync()
+	};
+	let shape = || cursor.view.borrow().as_ref().map(|view| view.shape.clone());
+	// 160 GB if it were copied.
+	show(&mut it, 200_000).unwrap();
+	assert!(wait_until(|| matches!(shape(), Some(CursorShape::Default))));
+	it.program.sync().unwrap();
+	assert!(!stop.is_shutdown_triggered());
 	shut_down(stop);
 }

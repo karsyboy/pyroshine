@@ -533,6 +533,7 @@ end of the session's teardown. So what an application can ask for is bounded:
 | 64 subsurfaces in each other, 64 popups on each other, no popup that is its own ancestor | The application is disconnected | `handlers/limits.rs` |
 | 8,192 surfaces of all applications | The application that makes one more is disconnected | `handlers/limits.rs` |
 | 1,024 rectangles of an opaque region | The region is ignored; it is only a hint | `handlers/limits.rs` |
+| 4 million pixels of a pointer or notification that is copied for the encoder or the client | GLES draws it into the frame; the client shows its own arrow | `cursor.rs`, `client_cursor.rs` |
 
 Order does not matter for the nesting limits: a program may build a tree from the innermost surface out.
 The compositor's thread has a stack of 16 MiB as a second guard.

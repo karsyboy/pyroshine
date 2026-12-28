@@ -116,6 +116,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::hostile_tests::a_vast_pointer_is_not_copied"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::hostile_tests::a_wayland_program_cannot_end_the_compositor"
 requires = ["render-node", "xwayland"]
 timeout = 120
