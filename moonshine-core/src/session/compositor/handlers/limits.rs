@@ -1,17 +1,27 @@
 //! What a program may ask of the compositor before it is disconnected.
 //!
 //! The compositor serves every program of the session on one thread of the server's process. Smithay walks nested
-//! surfaces and popups by recursion, and follows a popup's parents until there are none. Without limits a program could overflow the stack or keep the thread busy for good, and either ends the
+//! surfaces and popups by recursion, follows a popup's parents until there are none, and looks through all surfaces
+//! when one goes. Without limits a program could overflow the stack or keep the thread busy for good, and either ends the
 //! whole service, not only the session.
 
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::compositor::{get_children, get_parent, get_role, with_states};
+use smithay::wayland::compositor::{
+	CompositorHandler, SurfaceAttributes, add_pre_commit_hook, get_children, get_parent, get_role, with_states,
+};
 use smithay::wayland::shell::xdg::{PopupSurface, XDG_POPUP_ROLE, XdgPopupSurfaceData};
 
 /// The most subsurfaces inside each other, and popups on each other. Toolkits, browsers, Wine and video players nest
 /// a handful.
 pub(in crate::session::compositor) const MAX_NESTED: usize = 64;
+
+/// The most surfaces of a session at once. One of XWayland's is one X11 window.
+pub(in crate::session::compositor) const MAX_SURFACES: usize = 8192;
+
+/// The most rectangles of a region that a surface declares opaque. The declaration only saves drawing what is behind,
+/// and Smithay's work for it grows with the square of their number.
+pub(in crate::session::compositor) const MAX_OPAQUE_RECTANGLES: usize = 1024;
 
 /// None of `wl_surface`'s own errors, which are counted from 0, means that a limit is exceeded. The message says it.
 const LIMIT_EXCEEDED: u32 = 0xffff;
@@ -46,6 +56,25 @@ pub(in crate::session::compositor) fn admit_subsurface(surface: &WlSurface) {
 	}
 }
 
+/// How many surfaces there are.
+#[derive(Debug, Default)]
+pub(in crate::session::compositor) struct Surfaces(usize);
+
+impl Surfaces {
+	/// Count a new surface; false if that is one too many, and its program is disconnected.
+	pub(in crate::session::compositor) fn admit(&mut self, surface: &WlSurface) -> bool {
+		self.0 += 1;
+		if self.0 > MAX_SURFACES {
+			disconnect(surface, format!("More than {MAX_SURFACES} surfaces"));
+		}
+		self.0 <= MAX_SURFACES
+	}
+
+	pub(in crate::session::compositor) fn destroyed(&mut self) {
+		self.0 = self.0.saturating_sub(1);
+	}
+}
+
 /// Whether the parents of `popup` end, within [`MAX_NESTED`]. A program can make a popup its own ancestor; Smithay would
 /// follow that circle for good. Otherwise the popup loses its parent, so that nothing follows it later, and its program is
 /// disconnected.
@@ -71,4 +100,20 @@ pub(in crate::session::compositor) fn admit_popup(popup: &PopupSurface) -> bool 
 	let reason = format!("More than {MAX_NESTED} popups on each other, or one on itself");
 	disconnect(popup.wl_surface(), reason);
 	false
+}
+
+/// Ignore the opaque region of a commit if it is too fragmented.
+pub(in crate::session::compositor) fn bound_opaque_region<D: CompositorHandler + 'static>(surface: &WlSurface) {
+	add_pre_commit_hook::<D, _>(surface, |_, _, surface| {
+		with_states(surface, |states| {
+			let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+			let region = &mut attributes.pending().opaque_region;
+			if region
+				.as_ref()
+				.is_some_and(|region| region.rects.len() > MAX_OPAQUE_RECTANGLES)
+			{
+				*region = None;
+			}
+		});
+	});
 }

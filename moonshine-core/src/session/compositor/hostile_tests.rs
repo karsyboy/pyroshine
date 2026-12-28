@@ -9,7 +9,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::res::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
-use super::handlers::limits::MAX_NESTED;
+use super::handlers::limits::{MAX_NESTED, MAX_OPAQUE_RECTANGLES, MAX_SURFACES};
 use super::xwayland_tests::{launch, shut_down, wait_until};
 use crate::session::manager::SessionShutdownReason;
 
@@ -211,6 +211,24 @@ impl Attack {
 		self.commit(last);
 	}
 
+	fn surfaces(&mut self, count: usize) {
+		for _ in 0..count {
+			self.surface();
+		}
+	}
+
+	/// A surface with an opaque region of `count` rectangles.
+	fn outline(&mut self, count: usize) {
+		let surface = self.surface();
+		let region = self.program.create(self.compositor, 1, &[]);
+		for at in 0..count as i32 {
+			self.program
+				.send(&message(region, 1, &[Int(2 * at), Int(0), Int(1), Int(1)]));
+		}
+		self.program.send(&message(surface, 4, &[Uint(region)]));
+		self.commit(surface);
+	}
+
 	fn nested_popups(&mut self, count: usize) {
 		let mut last = self.shell_surface();
 		self.program.create(last, 1, &[]);
@@ -240,7 +258,7 @@ type Case = (&'static str, Option<&'static str>, fn(&mut Attack));
 const NESTED: Option<&str> = Some("More than 64 surfaces in each other");
 const ON_EACH_OTHER: Option<&str> = Some("More than 64 popups on each other, or one on itself");
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 12] = [
 	("surfaces in each other", None, |it| {
 		it.nested_surfaces(MAX_NESTED, true)
 	}),
@@ -259,6 +277,14 @@ const CASES: [Case; 8] = [
 	}),
 	("a popup on itself", ON_EACH_OTHER, Attack::popup_on_itself),
 	("popups in a circle", ON_EACH_OTHER, Attack::popups_on_each_other),
+	("an outline in pieces", None, |it| it.outline(2 * MAX_OPAQUE_RECTANGLES)),
+	("many surfaces", None, |it| it.surfaces(MAX_SURFACES * 3 / 4)),
+	("many surfaces, after the others are gone", None, |it| {
+		it.surfaces(MAX_SURFACES * 3 / 4)
+	}),
+	("too many surfaces", Some("More than 8192 surfaces"), |it| {
+		it.surfaces(MAX_SURFACES + 1)
+	}),
 ];
 
 /// Each attack with a connection of its own. Another program is served all the time.
@@ -290,7 +316,9 @@ mod without_gpu {
 	use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 	use smithay::reexports::wayland_server::{Client, Display, backend::ClientData};
 	use smithay::utils::Serial;
-	use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+	use smithay::wayland::compositor::{
+		CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, with_states,
+	};
 	use smithay::wayland::shell::xdg::{
 		PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 	};
@@ -300,6 +328,7 @@ mod without_gpu {
 		compositor: CompositorState,
 		shell: XdgShellState,
 		popups: smithay::desktop::PopupManager,
+		surfaces: limits::Surfaces,
 	}
 
 	#[derive(Default)]
@@ -313,15 +342,29 @@ mod without_gpu {
 		fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
 			&client.get_data::<Peer>().unwrap().0
 		}
+		fn new_surface(&mut self, surface: &WlSurface) {
+			self.surfaces.admit(surface);
+			limits::bound_opaque_region::<Self>(surface);
+		}
 		fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
 			limits::admit_subsurface(surface);
 		}
 		fn commit(&mut self, surface: &WlSurface) {
+			let opaque = with_states(surface, |states| {
+				let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+				attributes
+					.current()
+					.opaque_region
+					.as_ref()
+					.map(|region| region.rects.len())
+			});
+			assert!(opaque.is_none_or(|pieces| pieces <= MAX_OPAQUE_RECTANGLES));
 			// What the compositor does with every tree, by recursion.
 			smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
 			self.popups.commit(surface);
 		}
 		fn destroyed(&mut self, _: &WlSurface) {
+			self.surfaces.destroyed();
 			self.popups.cleanup();
 		}
 	}
@@ -351,6 +394,7 @@ mod without_gpu {
 			compositor: CompositorState::new_v6::<Server>(&handle),
 			shell: XdgShellState::new::<Server>(&handle),
 			popups: Default::default(),
+			surfaces: Default::default(),
 		};
 		// The default stack of a thread: the limits have to be enough.
 		let thread = std::thread::spawn(move || {

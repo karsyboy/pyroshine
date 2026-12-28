@@ -142,6 +142,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A game or program on this PC can no longer unpair your devices.** Any program could send `POST /unpair` to Pyroshine's HTTP port, which removed every Moonlight device at once and ended the stream. That request is gone. To remove a device, use **Clients → Revoke** in the web interface, or [the command for a terminal](SECURITY_ADMINISTRATION.md#revoke-a-client).
 - **A program in Game Mode, or a crash of its X server, no longer ends Pyroshine.** Any X11 program could close Pyroshine's own connection to the game's X server. The whole service then ended, with the web interface and the game, and so it did when XWayland crashed. Now only that session ends.
 - **Windows nested without end no longer crash or freeze Pyroshine.** A Wayland program could put thousands of surfaces or menus into each other, or a menu on itself. The service then crashed, or never answered again and restarted when you ended the session. Such a program is now disconnected.
+- **A program with a huge number of surfaces no longer freezes Pyroshine.** One that opens more than 8,192 at once is disconnected, and a surface's outline is ignored if it has more than 1,024 pieces.
 
 ## [v0.26.0] - 2026-12-22
 

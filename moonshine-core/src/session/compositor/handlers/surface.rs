@@ -162,7 +162,10 @@ impl CompositorHandler for MoonshineCompositor {
 	}
 
 	fn new_surface(&mut self, surface: &WlSurface) {
-		latch_when_ready(surface);
+		if self.surfaces.admit(surface) {
+			latch_when_ready(surface);
+			limits::bound_opaque_region::<Self>(surface);
+		}
 	}
 
 	fn new_subsurface(&mut self, surface: &WlSurface, _parent: &WlSurface) {
@@ -301,6 +304,7 @@ impl CompositorHandler for MoonshineCompositor {
 
 	fn destroyed(&mut self, surface: &WlSurface) {
 		tracing::debug!(surface_id = ?surface.id(), "surface destroyed");
+		self.surfaces.destroyed();
 		self.popups.cleanup();
 		self.screen_dirty = true;
 		if self.cursor.surface_destroyed(surface) {

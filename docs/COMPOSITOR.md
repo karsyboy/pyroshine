@@ -531,6 +531,8 @@ end of the session's teardown. So what an application can ask for is bounded:
 | Limit | Beyond it | Where |
 | --- | --- | --- |
 | 64 subsurfaces in each other, 64 popups on each other, no popup that is its own ancestor | The application is disconnected | `handlers/limits.rs` |
+| 8,192 surfaces of all applications | The application that makes one more is disconnected | `handlers/limits.rs` |
+| 1,024 rectangles of an opaque region | The region is ignored; it is only a hint | `handlers/limits.rs` |
 
 Order does not matter for the nesting limits: a program may build a tree from the innermost surface out.
 The compositor's thread has a stack of 16 MiB as a second guard.
