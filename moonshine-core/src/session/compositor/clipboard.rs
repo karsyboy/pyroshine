@@ -37,6 +37,7 @@ enum Owner {
 pub(super) struct SessionClipboard {
 	owner: Owner,
 	copied: watch::Sender<Copied>,
+	transfers: Transfers,
 }
 
 impl SessionClipboard {
@@ -44,6 +45,7 @@ impl SessionClipboard {
 		Self {
 			owner: Owner::Nobody,
 			copied,
+			transfers: Transfers::default(),
 		}
 	}
 
@@ -100,14 +102,14 @@ impl MoonshineCompositor {
 	pub(super) fn paste_to_wayland(&mut self, mime_type: String, to: OwnedFd, provider: &SelectionProvider) {
 		match provider {
 			SelectionProvider::X11 => self.request_x11(mime_type, to),
-			SelectionProvider::Client(item) => hand_over(item.clone(), to),
+			SelectionProvider::Client(item) => self.clipboard.transfers.hand_over(item.clone(), to),
 		}
 	}
 
 	/// An X11 application pastes what an X11 one did not copy.
 	pub(super) fn paste_to_x11(&mut self, mime_type: String, to: OwnedFd) {
 		match &self.clipboard.owner {
-			Owner::Client(item) => hand_over(item.clone(), to),
+			Owner::Client(item) => self.clipboard.transfers.hand_over(item.clone(), to),
 			Owner::Wayland(_) => self.request_wayland(mime_type, to),
 			Owner::X11(_) | Owner::Nobody => {},
 		}
@@ -157,7 +159,7 @@ impl MoonshineCompositor {
 		} else {
 			self.request_wayland(mime_type.to_string(), to);
 		}
-		transfer("clipboard-read", move || {
+		self.clipboard.transfers.start("clipboard-read", move || {
 			if let Some(item) = receive(from, kind.limit()).and_then(|data| ClipboardItem::new(kind, data)) {
 				let _ = reply.send(item);
 			}
@@ -191,15 +193,33 @@ impl MoonshineCompositor {
 	}
 }
 
-/// Applications may take their time, so no transfer runs on the compositor's thread.
-fn transfer(name: &str, work: impl FnOnce() + Send + 'static) {
-	if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(work) {
-		tracing::debug!(%error, "Cannot transfer the clipboard");
-	}
-}
+/// The most transfers at once. Each has a thread for up to [`PATIENCE`], and an application can ask for any number.
+const MAX_TRANSFERS: usize = 16;
 
-fn hand_over(item: Arc<ClipboardItem>, to: OwnedFd) {
-	transfer("clipboard-write", move || send(item.bytes(), to));
+/// The transfers under way. Applications may take their time, so none runs on the compositor's thread.
+#[derive(Default)]
+struct Transfers(Arc<()>);
+
+impl Transfers {
+	/// With too many under way `work` is dropped, and with it its end of the pipe: whoever pastes gets nothing.
+	fn start(&self, name: &str, work: impl FnOnce() + Send + 'static) {
+		if Arc::strong_count(&self.0) > MAX_TRANSFERS {
+			tracing::debug!("Too many clipboard transfers at once");
+			return;
+		}
+		let running = self.0.clone();
+		let work = move || {
+			let _running = running;
+			work();
+		};
+		if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(work) {
+			tracing::debug!(%error, "Cannot transfer the clipboard");
+		}
+	}
+
+	fn hand_over(&self, item: Arc<ClipboardItem>, to: OwnedFd) {
+		self.start("clipboard-write", move || send(item.bytes(), to));
+	}
 }
 
 /// Wait until `fd` is ready; false once `deadline` is over.
@@ -264,6 +284,37 @@ mod tests {
 		let sender = std::thread::spawn(move || send(&[1; 100_000], to));
 		assert_eq!(receive(from, 99_999), None);
 		sender.join().unwrap();
+	}
+
+	#[test]
+	fn an_application_that_pastes_without_end_gets_a_few_threads() {
+		let transfers = Transfers::default();
+		let (release, released) = std::sync::mpsc::channel::<()>();
+		let released = Arc::new(std::sync::Mutex::new(released));
+		let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let ask = || {
+			let (released, started) = (released.clone(), started.clone());
+			transfers.start("clipboard-write", move || {
+				started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				let _ = released.lock().unwrap().recv();
+			});
+		};
+		(0..1000).for_each(|_| ask());
+		assert_eq!(Arc::strong_count(&transfers.0) - 1, MAX_TRANSFERS);
+		// Those that are over make room.
+		drop(release);
+		let deadline = Instant::now() + std::time::Duration::from_secs(5);
+		while Arc::strong_count(&transfers.0) > 1 {
+			assert!(Instant::now() < deadline, "the transfers end");
+			std::thread::yield_now();
+		}
+		assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), MAX_TRANSFERS);
+		ask();
+		while Arc::strong_count(&transfers.0) > 1 {
+			assert!(Instant::now() < deadline, "another transfer runs");
+			std::thread::yield_now();
+		}
+		assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), MAX_TRANSFERS + 1);
 	}
 
 	#[test]
