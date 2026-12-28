@@ -341,6 +341,10 @@ impl LiveCapture {
 	}
 }
 
+/// Stack of a capture thread. Applications decide how deep the compositor's calls go, within limits
+/// (`compositor/handlers/limits.rs`), and a stack that overflows ends the server. Only what is used takes memory.
+const CAPTURE_STACK: usize = 16 * 1024 * 1024;
+
 /// Run a capture backend's producer on a thread of its own and wait for it to
 /// report readiness through the sender it is given.
 ///
@@ -377,6 +381,7 @@ pub(crate) fn start_capture_thread<R: Send + 'static>(
 	let stopped = stop.trigger_shutdown_token(reason);
 	let producer = std::thread::Builder::new()
 		.name(name.to_string())
+		.stack_size(CAPTURE_STACK)
 		.spawn(move || {
 			crate::session::scheduling::wake_early_to_work();
 			let _stopped = stopped;

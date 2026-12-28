@@ -15,6 +15,7 @@ use smithay::wayland::xdg_activation::{
 };
 
 use super::app_id::{get_appid_from_pid, pid_in_own_namespace};
+use super::limits;
 
 // -- XDG Shell Handler --
 
@@ -159,6 +160,9 @@ impl XdgShellHandler for MoonshineCompositor {
 	}
 
 	fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+		if !limits::admit_popup(&surface) {
+			return;
+		}
 		surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
 		if let Err(error) = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface)) {
 			tracing::debug!(?error, "Unable to track popup");

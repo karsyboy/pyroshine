@@ -1,11 +1,383 @@
 //! Programs that try to end the server through its compositor. None may do more than end its own session.
 
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
 use x11rb::connection::Connection as _;
 use x11rb::protocol::res::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
+use super::handlers::limits::MAX_NESTED;
 use super::xwayland_tests::{launch, shut_down, wait_until};
 use crate::session::manager::SessionShutdownReason;
+
+/// A Wayland client that sends whatever it is told to.
+pub(super) struct Program {
+	stream: UnixStream,
+	next: u32,
+	registry: u32,
+	globals: HashMap<String, (u32, u32)>,
+	unread: Vec<u8>,
+	/// The number in the last event 0 of each object.
+	told: HashMap<u32, u32>,
+}
+
+#[derive(Clone, Copy)]
+enum Arg<'a> {
+	Int(i32),
+	Uint(u32),
+	Text(&'a str),
+}
+use Arg::{Int, Text, Uint};
+
+const DISPLAY: u32 = 1;
+
+fn message(object: u32, opcode: u16, args: &[Arg<'_>]) -> Vec<u8> {
+	let mut body = Vec::new();
+	for arg in args {
+		match arg {
+			Int(value) => body.extend(value.to_ne_bytes()),
+			Uint(value) => body.extend(value.to_ne_bytes()),
+			Text(text) => {
+				body.extend((text.len() as u32 + 1).to_ne_bytes());
+				body.extend(text.as_bytes());
+				body.resize(body.len() + 4 - text.len() % 4, 0);
+			},
+		}
+	}
+	let size = body.len() as u32 + 8;
+	let mut message = object.to_ne_bytes().to_vec();
+	message.extend((size << 16 | u32::from(opcode)).to_ne_bytes());
+	message.extend(body);
+	message
+}
+
+impl Program {
+	fn socket(launched: &super::LaunchedCompositor) -> UnixStream {
+		let socket = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+			.join(&launched.ready().display.wayland_display);
+		UnixStream::connect(socket).unwrap()
+	}
+
+	fn over(stream: UnixStream) -> Self {
+		stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+		stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+		let mut program = Self {
+			stream,
+			next: 2,
+			registry: 2,
+			globals: HashMap::new(),
+			unread: Vec::new(),
+			told: HashMap::new(),
+		};
+		let registry = program.id();
+		program.send(&message(DISPLAY, 1, &[Uint(registry)]));
+		program.sync().unwrap();
+		program
+	}
+
+	fn id(&mut self) -> u32 {
+		self.next += 1;
+		self.next - 1
+	}
+
+	/// False once the server has closed the connection.
+	fn send(&mut self, bytes: &[u8]) -> bool {
+		self.stream.write_all(bytes).is_ok()
+	}
+
+	fn bind(&mut self, global: &str) -> u32 {
+		let (name, version) = self.globals[global];
+		let id = self.id();
+		self.send(&message(
+			self.registry,
+			0,
+			&[Uint(name), Text(global), Uint(version), Uint(id)],
+		));
+		id
+	}
+
+	/// A request whose first argument is a new object.
+	fn create(&mut self, object: u32, opcode: u16, args: &[Arg<'_>]) -> u32 {
+		let id = self.id();
+		let mut all = vec![Uint(id)];
+		all.extend(args);
+		self.send(&message(object, opcode, &all));
+		id
+	}
+
+	/// Wait until the server has done all of the above. `Err` is why it closed the connection.
+	fn sync(&mut self) -> Result<(), String> {
+		let callback = self.id();
+		self.send(&message(DISPLAY, 0, &[Uint(callback)]));
+		let mut part = [0; 65536];
+		loop {
+			while self.unread.len() >= 8 {
+				let word = |at: usize| u32::from_ne_bytes(self.unread[at..at + 4].try_into().unwrap());
+				let (object, opcode, size) = (word(0), word(4) & 0xffff, (word(4) >> 16) as usize);
+				if self.unread.len() < size {
+					break;
+				}
+				let event: Vec<u8> = self.unread.drain(..size).skip(8).collect();
+				let word = |at: usize| u32::from_ne_bytes(event[at..at + 4].try_into().unwrap());
+				let text = |at: usize| String::from_utf8_lossy(&event[at + 4..at + 3 + word(at) as usize]).into_owned();
+				match (object, opcode) {
+					(DISPLAY, 0) => return Err(format!("object {} code {}: {}", word(0), word(4), text(8))),
+					(object, 0) if object == self.registry => {
+						self.globals.insert(text(4), (word(0), word(event.len() - 4)));
+					},
+					(object, _) if object == callback => return Ok(()),
+					(object, 0) if event.len() >= 4 => {
+						self.told.insert(object, word(0));
+					},
+					_ => {},
+				}
+			}
+			match self.stream.read(&mut part) {
+				Ok(0) => return Err("closed".into()),
+				Ok(read) => self.unread.extend(&part[..read]),
+				Err(error) => return Err(error.to_string()),
+			}
+		}
+	}
+}
+
+/// The globals that the attacks need, and what they do with them.
+struct Attack {
+	program: Program,
+	compositor: u32,
+	subcompositor: u32,
+	shell: u32,
+	positioner: u32,
+}
+
+impl Attack {
+	fn new(mut program: Program) -> Self {
+		let compositor = program.bind("wl_compositor");
+		let subcompositor = program.bind("wl_subcompositor");
+		let shell = program.bind("xdg_wm_base");
+		let positioner = program.create(shell, 1, &[]);
+		program.send(&message(positioner, 1, &[Int(10), Int(10)]));
+		program.send(&message(positioner, 2, &[Int(0), Int(0), Int(10), Int(10)]));
+		program.sync().unwrap();
+		Self {
+			program,
+			compositor,
+			subcompositor,
+			shell,
+			positioner,
+		}
+	}
+
+	fn surface(&mut self) -> u32 {
+		self.program.create(self.compositor, 0, &[])
+	}
+
+	/// An `xdg_surface` without a role.
+	fn shell_surface(&mut self) -> u32 {
+		let surface = self.surface();
+		self.program.create(self.shell, 2, &[Uint(surface)])
+	}
+
+	fn nest(&mut self, child: u32, parent: u32) {
+		self.program.create(self.subcompositor, 1, &[Uint(child), Uint(parent)]);
+	}
+
+	fn popup(&mut self, shell_surface: u32, parent: u32) {
+		let positioner = self.positioner;
+		self.program.create(shell_surface, 2, &[Uint(parent), Uint(positioner)]);
+	}
+
+	fn commit(&mut self, surface: u32) {
+		self.program.send(&message(surface, 6, &[]));
+	}
+
+	/// `count` surfaces in each other, made from the outermost in or from the innermost out.
+	fn nested_surfaces(&mut self, count: usize, inwards: bool) {
+		let mut last = self.surface();
+		let first = last;
+		for _ in 1..count {
+			let next = self.surface();
+			if inwards {
+				self.nest(next, last);
+			} else {
+				self.nest(last, next);
+			}
+			last = next;
+		}
+		self.commit(first);
+		self.commit(last);
+	}
+
+	fn nested_popups(&mut self, count: usize) {
+		let mut last = self.shell_surface();
+		self.program.create(last, 1, &[]);
+		for _ in 0..count {
+			let next = self.shell_surface();
+			self.popup(next, last);
+			last = next;
+		}
+	}
+
+	fn popup_on_itself(&mut self) {
+		let popup = self.shell_surface();
+		self.popup(popup, popup);
+	}
+
+	/// The first is on the second before that is a popup.
+	fn popups_on_each_other(&mut self) {
+		let (one, other) = (self.shell_surface(), self.shell_surface());
+		self.popup(one, other);
+		self.popup(other, one);
+	}
+}
+
+/// What each attack does, and what its program is told when it is disconnected. `None`: it may stay.
+type Case = (&'static str, Option<&'static str>, fn(&mut Attack));
+
+const NESTED: Option<&str> = Some("More than 64 surfaces in each other");
+const ON_EACH_OTHER: Option<&str> = Some("More than 64 popups on each other, or one on itself");
+
+const CASES: [Case; 8] = [
+	("surfaces in each other", None, |it| {
+		it.nested_surfaces(MAX_NESTED, true)
+	}),
+	("surfaces in each other, inside out", None, |it| {
+		it.nested_surfaces(MAX_NESTED, false)
+	}),
+	("popups on each other", None, |it| it.nested_popups(MAX_NESTED)),
+	("one surface too many in each other", NESTED, |it| {
+		it.nested_surfaces(MAX_NESTED + 1, true)
+	}),
+	("one surface too many in each other, inside out", NESTED, |it| {
+		it.nested_surfaces(MAX_NESTED + 1, false)
+	}),
+	("one popup too many on each other", ON_EACH_OTHER, |it| {
+		it.nested_popups(MAX_NESTED + 1)
+	}),
+	("a popup on itself", ON_EACH_OTHER, Attack::popup_on_itself),
+	("popups in a circle", ON_EACH_OTHER, Attack::popups_on_each_other),
+];
+
+/// Each attack with a connection of its own. Another program is served all the time.
+fn attack_with(mut connect: impl FnMut() -> UnixStream) {
+	let mut bystander = Program::over(connect());
+	for (name, told, attack) in CASES {
+		let mut attacker = Attack::new(Program::over(connect()));
+		attack(&mut attacker);
+		let answer = attacker.program.sync();
+		match told {
+			None => assert_eq!(answer, Ok(()), "{name}"),
+			Some(told) => {
+				let error = answer.expect_err(name);
+				assert!(error.ends_with(told), "{name}: {error}");
+			},
+		}
+		drop(attacker);
+		bystander
+			.sync()
+			.unwrap_or_else(|error| panic!("{name}: another program is not served: {error}"));
+	}
+}
+
+/// Smithay with the compositor's limits, but without a GPU.
+mod without_gpu {
+	use super::super::handlers::limits;
+	use super::*;
+	use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+	use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+	use smithay::reexports::wayland_server::{Client, Display, backend::ClientData};
+	use smithay::utils::Serial;
+	use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+	use smithay::wayland::shell::xdg::{
+		PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+	};
+	use std::sync::Arc;
+
+	struct Server {
+		compositor: CompositorState,
+		shell: XdgShellState,
+		popups: smithay::desktop::PopupManager,
+	}
+
+	#[derive(Default)]
+	struct Peer(CompositorClientState);
+	impl ClientData for Peer {}
+
+	impl CompositorHandler for Server {
+		fn compositor_state(&mut self) -> &mut CompositorState {
+			&mut self.compositor
+		}
+		fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+			&client.get_data::<Peer>().unwrap().0
+		}
+		fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
+			limits::admit_subsurface(surface);
+		}
+		fn commit(&mut self, surface: &WlSurface) {
+			// What the compositor does with every tree, by recursion.
+			smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+			self.popups.commit(surface);
+		}
+		fn destroyed(&mut self, _: &WlSurface) {
+			self.popups.cleanup();
+		}
+	}
+
+	impl XdgShellHandler for Server {
+		fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+			&mut self.shell
+		}
+		fn new_toplevel(&mut self, _: ToplevelSurface) {}
+		fn new_popup(&mut self, surface: PopupSurface, _: PositionerState) {
+			if limits::admit_popup(&surface) {
+				let _ = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface));
+			}
+		}
+		fn grab(&mut self, _: PopupSurface, _: WlSeat, _: Serial) {}
+		fn reposition_request(&mut self, _: PopupSurface, _: PositionerState, _: u32) {}
+	}
+
+	smithay::delegate_dispatch2!(Server);
+
+	#[test]
+	fn a_program_that_goes_too_far_is_disconnected_and_the_others_are_served() {
+		let mut display = Display::<Server>::new().unwrap();
+		let mut handle = display.handle();
+		let (stop, stopped) = std::sync::mpsc::channel::<()>();
+		let mut server = Server {
+			compositor: CompositorState::new_v6::<Server>(&handle),
+			shell: XdgShellState::new::<Server>(&handle),
+			popups: Default::default(),
+		};
+		// The default stack of a thread: the limits have to be enough.
+		let thread = std::thread::spawn(move || {
+			while let Err(std::sync::mpsc::TryRecvError::Empty) = stopped.try_recv() {
+				display.dispatch_clients(&mut server).unwrap();
+				display.flush_clients().unwrap();
+				std::thread::sleep(Duration::from_micros(200));
+			}
+		});
+		attack_with(move || {
+			let (theirs, ours) = UnixStream::pair().unwrap();
+			handle.insert_client(ours, Arc::new(Peer::default())).unwrap();
+			theirs
+		});
+		drop(stop);
+		thread.join().unwrap();
+	}
+}
+
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn a_wayland_program_cannot_end_the_compositor() {
+	let (stop, _handles, launched) = launch();
+	attack_with(|| Program::socket(&launched));
+	assert!(!stop.is_shutdown_triggered(), "{:?}", stop.shutdown_reason());
+	shut_down(stop);
+}
 
 /// The server's connections to its X server, for the window manager and for Steam's focus.
 #[test]

@@ -526,7 +526,14 @@ focus/lifetime events change its contents.
 The compositor serves every application of the session on one thread of the server's process. A
 stack that overflows there, an allocation that fails, or Xlib's reaction to a lost connection ends the
 whole service, with the web interface and the game, and a thread that never comes back does so at the
-end of the session's teardown.
+end of the session's teardown. So what an application can ask for is bounded:
+
+| Limit | Beyond it | Where |
+| --- | --- | --- |
+| 64 subsurfaces in each other, 64 popups on each other, no popup that is its own ancestor | The application is disconnected | `handlers/limits.rs` |
+
+Order does not matter for the nesting limits: a program may build a tree from the innermost surface out.
+The compositor's thread has a stack of 16 MiB as a second guard.
 
 Xlib and Smithay each have a connection to the session's X server, and any X11 application can close
 them with `XKillClient`. Xlib then ends the process, unless both its I/O error handler and the connection's
@@ -568,7 +575,8 @@ cover the hide hold (reverted hides never presented, sustained hides presented
 after one frame, no exposure of an inactive or destroyed cursor). They do not
 prove Steam or game behavior on hardware.
 
-The ignored `hostile_tests` play programs and an X server that break the compositor's X connections.
+`hostile_tests` plays programs that exceed the [limits](#limits-for-applications), once against
+Smithay alone, without a GPU, and in ignored tests against the whole compositor with XWayland. Another program must be served all the time.
 
 The ignored `xwayland_tests` start the compositor and XWayland on a GPU host (no
 session or systemd units). The `game_restored_when_steam_*` tests replay the

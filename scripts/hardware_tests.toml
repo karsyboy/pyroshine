@@ -116,6 +116,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::hostile_tests::a_wayland_program_cannot_end_the_compositor"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::hostile_tests::an_x_server_that_ends_takes_the_session_alone_with_it"
 requires = ["render-node", "xwayland"]
 timeout = 120
