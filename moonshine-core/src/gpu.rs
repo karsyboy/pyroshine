@@ -3,10 +3,10 @@
 use ash::vk;
 use ash::vk::TaggedStructure;
 use pixelforge::{DeviceSelector, VideoContext, VideoContextBuilder, VideoInstance};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Stable identity of the verified Vulkan device, independent of render-node numbering.
 pub(crate) fn device_uuid(context: &VideoContext) -> [u8; 16] {
@@ -218,6 +218,78 @@ fn video_engine_version(device: &std::path::Path) -> Option<(u32, u32, u32)> {
 	Some((number("major")?, number("minor")?, number("revision")?))
 }
 
+/// The environment variable Mesa's driver for AMD GPUs reads its options from,
+/// and the one that makes the video engine encode each frame as soon as it can.
+const AMD_OPTIONS: &str = "AMD_DEBUG";
+const AMD_LOW_LATENCY_ENCODE: &str = "lowlatencyenc";
+/// The variable before [`request_low_latency_encoding`] changed it.
+static INHERITED_AMD_OPTIONS: OnceLock<Option<OsString>> = OnceLock::new();
+
+/// Have VA-API encode on AMD GPUs with low latency, as Vulkan Video does.
+///
+/// Without a latency target the video engine's firmware spreads its work to
+/// save power and takes about three times as long for a frame (9.4 instead of
+/// 3.5 ms for HEVC 4K on an RX 9070 XT). Vulkan Video sets the target through
+/// its tuning mode; VA-API has no parameter for it, only this option of Mesa's
+/// driver since 24.2, which reads it when a GPU is opened. Other drivers and
+/// older Mesa versions ignore a name they do not know. What Pyroshine starts gets
+/// the variable as it was: see [`restore_driver_options`].
+///
+/// # Safety
+///
+/// No other thread runs yet: this changes the process environment.
+pub unsafe fn request_low_latency_encoding() {
+	let inherited = INHERITED_AMD_OPTIONS.get_or_init(|| std::env::var_os(AMD_OPTIONS));
+	// SAFETY: guaranteed by the caller.
+	unsafe { std::env::set_var(AMD_OPTIONS, with_low_latency_encode(inherited.as_deref())) };
+}
+
+fn with_low_latency_encode(inherited: Option<&OsStr>) -> OsString {
+	let mut options = inherited.unwrap_or_default().to_owned();
+	// Set already by the user, or by the server for its own child process.
+	if options
+		.to_string_lossy()
+		.split(',')
+		.any(|option| option == AMD_LOW_LATENCY_ENCODE)
+	{
+		return options;
+	}
+	if !options.is_empty() {
+		options.push(",");
+	}
+	options.push(AMD_LOW_LATENCY_ENCODE);
+	options
+}
+
+/// The process environment for applications: without what
+/// [`request_low_latency_encoding`] changed.
+pub(crate) fn inherited_environment() -> impl Iterator<Item = (String, String)> {
+	restored(std::env::vars(), INHERITED_AMD_OPTIONS.get().map(Option::as_deref))
+}
+
+/// Start `command` with the driver options this process was started with. For
+/// every program that is not a part of Pyroshine that encodes, and for
+/// Pyroshine's own restart, which would take the change for the user's choice.
+pub fn restore_driver_options(command: &mut std::process::Command) {
+	if let Some(inherited) = INHERITED_AMD_OPTIONS.get() {
+		match inherited {
+			Some(options) => command.env(AMD_OPTIONS, options),
+			None => command.env_remove(AMD_OPTIONS),
+		};
+	}
+}
+
+/// `variables` with the driver options in `inherited`, if they were changed.
+fn restored(
+	variables: impl Iterator<Item = (String, String)>,
+	inherited: Option<Option<&OsStr>>,
+) -> impl Iterator<Item = (String, String)> {
+	variables.filter_map(move |(key, value)| match inherited {
+		Some(options) if key == AMD_OPTIONS => Some((key, options?.to_str()?.to_owned())),
+		_ => Some((key, value)),
+	})
+}
+
 const ENCODE_CODECS: [(pixelforge::Codec, &str); 3] = [
 	(pixelforge::Codec::H264, "H.264"),
 	(pixelforge::Codec::H265, "HEVC"),
@@ -410,6 +482,37 @@ impl ImportableModifiers {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_low_latency_option_joins_the_users_own() {
+		assert_eq!(with_low_latency_encode(None), "lowlatencyenc");
+		assert_eq!(with_low_latency_encode(Some(OsStr::new(""))), "lowlatencyenc");
+		assert_eq!(
+			with_low_latency_encode(Some(OsStr::new("nodcc"))),
+			"nodcc,lowlatencyenc"
+		);
+		assert_eq!(
+			with_low_latency_encode(Some(OsStr::new("lowlatencyenc,nodcc"))),
+			"lowlatencyenc,nodcc"
+		);
+	}
+
+	#[test]
+	fn applications_get_the_users_driver_options_only() {
+		let changed = || {
+			[("AMD_DEBUG", "nodcc,lowlatencyenc"), ("HOME", "/home/user")]
+				.map(|(key, value)| (key.to_string(), value.to_string()))
+				.into_iter()
+		};
+		let amd = |inherited| {
+			let mut variables: std::collections::BTreeMap<_, _> = restored(changed(), inherited).collect();
+			assert_eq!(variables.remove("HOME").as_deref(), Some("/home/user"));
+			variables.remove("AMD_DEBUG")
+		};
+		assert_eq!(amd(Some(None)), None, "it was not set");
+		assert_eq!(amd(Some(Some(OsStr::new("nodcc")))).as_deref(), Some("nodcc"));
+		assert_eq!(amd(None).as_deref(), Some("nodcc,lowlatencyenc"), "nothing was changed");
+	}
 
 	#[test]
 	fn the_video_engine_version_comes_from_the_kernels_block_list() {

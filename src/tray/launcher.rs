@@ -170,6 +170,8 @@ fn command(desktop: &Desktop) -> tokio::process::Command {
 		// The tray is idle almost always; it needs no thread per core.
 		.env("TOKIO_WORKER_THREADS", "2")
 		.stdin(Stdio::piped());
+	// It starts the user's browser.
+	moonshine_core::restore_driver_options(&mut command);
 	// Pass the daemon's exact endpoint before replacing its runtime with the
 	// desktop's. The socket may not yet exist when the tray is launched.
 	let management = std::env::var("MOONSHINE_MANAGEMENT_BUS").ok().or_else(|| {
