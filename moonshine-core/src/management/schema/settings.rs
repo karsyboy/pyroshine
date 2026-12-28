@@ -786,12 +786,8 @@ fn network() -> Section {
 	.part(
 		"Ports",
 		vec![
-			port(
-				"webserver.port",
-				"HTTP port",
-				"GameStream HTTP API and host-local revocation (TCP).",
-			)
-			.caution("Clients and firewalls expect the default ports unless reconfigured."),
+			port("webserver.port", "HTTP port", "GameStream HTTP API (TCP).")
+				.caution("Clients and firewalls expect the default ports unless reconfigured."),
 			port("webserver.port_https", "HTTPS port", "GameStream HTTPS API (TCP).")
 				.caution("Clients and firewalls expect the default ports unless reconfigured."),
 			port("stream.port", "RTSP port", "Stream negotiation (TCP)."),

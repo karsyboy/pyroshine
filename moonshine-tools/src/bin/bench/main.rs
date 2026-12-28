@@ -49,7 +49,7 @@ struct Args {
 	/// Limiter for `--frame-limit`.
 	#[arg(long, default_value = "proton", value_parser = ["proton", "mangohud"])]
 	frame_limit_method: String,
-	/// PyroWave queue preference at normal priority; auto prefers graphics.
+	/// PyroWave queue preference; auto prefers async compute on AMD and graphics elsewhere.
 	#[arg(long, default_value = "auto", value_parser = ["auto", "graphics", "compute"])]
 	pyrowave_queue: String,
 	/// Transport measurement controls; encoding bitrate/quality remains unchanged.
@@ -308,6 +308,8 @@ fn selected_format(args: &Args, codec: VideoCodec) -> Result<NegotiatedVideoForm
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// The sandbox's helper processes are this binary too (see `moonshine_core::sandbox`).
 	moonshine_core::sandbox::run_helper_if_requested();
+	// SAFETY: no thread was started yet.
+	unsafe { moonshine_core::request_low_latency_encoding() };
 	tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?

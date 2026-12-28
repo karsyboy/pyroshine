@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::stream::video::vaapi::readback::coded_segments;
 use crate::session::stream::video::vaapi::surface::layer_formats;
+use ash::vk;
 
 #[test]
 fn profiles_map_each_format_to_its_surface_layout() {
@@ -356,4 +357,37 @@ fn readback_frees_a_slot_only_after_its_completion_is_established() {
 	let (busy, lost, packet) = run(FAILED, FAILED, true);
 	assert!(busy && lost);
 	assert!(packet.unwrap().is_err());
+}
+
+/// Every input surface is imported the same way: a still picture is replayed
+/// from one into another.
+#[test]
+fn surfaces_receive_a_copy_when_the_shader_cannot_write_one_of_them() {
+	let run = |refused: &[(usize, Writer)]| {
+		let mut discarded = Vec::new();
+		let imported = import_all(
+			3,
+			|index, writer| {
+				if refused.contains(&(index, writer)) {
+					Err(format!("{writer:?} {index}"))
+				} else {
+					Ok((index, writer))
+				}
+			},
+			|surface| discarded.push(surface),
+		);
+		(imported, discarded)
+	};
+	let all = |writer| Ok(vec![(0, writer), (1, writer), (2, writer)]);
+	assert_eq!(run(&[]), (all(Writer::Shader), vec![]));
+	// The first two were imported for the shader already.
+	assert_eq!(
+		run(&[(2, Writer::Shader)]),
+		(all(Writer::Copy), vec![(0, Writer::Shader), (1, Writer::Shader)])
+	);
+	// Neither works: the reason is that of the copy.
+	assert_eq!(
+		run(&[(0, Writer::Shader), (1, Writer::Copy)]),
+		(Err("Copy 1".into()), vec![(0, Writer::Copy)])
+	);
 }
