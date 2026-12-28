@@ -244,7 +244,7 @@ export function CopyText({
         <b>Steam:</b>{" "}
         {reset
           ? "The person signs in to Steam in the copy."
-          : "The copy is signed in with the same Steam account. Two consoles with one account cannot play at the same time, and Steam may ask to sign in again."}
+          : "The copy is signed in with the same Steam account, and Steam may ask to sign in again."}
       </span>
       <FormControlLabel
         control={<Checkbox checked={reset} disabled={busy} onChange={(event) => onReset(event.target.checked)} />}

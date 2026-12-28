@@ -334,10 +334,9 @@ deleted only after you change that entry under **Applications** and restart Pyro
 4. Select **Copy**. The card shows how far it is, and the new console appears when it is complete.
 5. Choose the devices that use it under **Clients**. It has none yet.
 
-The copy is signed in with the same Steam account. Two consoles with one account cannot play at the same
-time, and Steam may ask to sign in again. For another person, tick **Copy without the Steam sign-in,
-settings and saves**: the copy then has what a [reset](#change-copy-reset-or-delete-a-console) keeps, such as
-the games that the console installed.
+The copy is signed in with the same Steam account, and Steam may ask to sign in again. For another person,
+tick **Copy without the Steam sign-in, settings and saves**: the copy then has what a
+[reset](#change-copy-reset-or-delete-a-console) keeps, such as the games that the console installed.
 
 The games come with everything in their folders. A program that the first person's games or Steam put there
 can run when the next person starts such a game, and Steam's file for each game names the

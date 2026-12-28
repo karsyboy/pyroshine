@@ -157,7 +157,7 @@ describe("what an action does", () => {
     const shown = (console: Console, reset = false, streaming = false) =>
       text(renderToStaticMarkup(<CopyText console={console} streaming={streaming} reset={reset} onReset={() => {}} />));
     expect(shown(alex)).toContain("Space: Up to 6.0 GiB.");
-    expect(shown(alex)).toContain("signed in with the same Steam account. Two consoles with one account cannot play at the same time");
+    expect(shown(alex)).toContain("signed in with the same Steam account, and Steam may ask to sign in again");
     expect(shown(alex, true)).toContain("Space: Up to 1.0 GiB.");
     expect(shown(alex, true)).toContain("The person signs in to Steam in the copy.");
     expect(shown(alex, true)).toContain("For somebody you do not know, make a new console instead.");
