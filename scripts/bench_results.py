@@ -54,6 +54,7 @@ METRICS = {
     "total_p99_us": (path("summary", "latency_us", "total", "p99"), -1),
     "total_max_us": (path("summary", "latency_us", "total", "max"), -1),
     "frame_age_p99_us": (path("summary", "latency_us", "frame_age", "p99"), -1),
+    "latch_to_capture_p50_us": (path("summary", "latency_us", "latch_to_capture", "p50"), -1),
     "convert_avg_us": (path("summary", "breakdown_avg_us", "convert"), -1),
     "encode_wait_p50_us": (path("summary", "latency_us", "encode_wait", "p50"), -1),
     "arrival_interval_p99_us": (path("pacing", "arrival", "interval_us", "p99"), -1),

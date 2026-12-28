@@ -32,6 +32,10 @@ struct Args {
 	/// (`compositor.detached_frame_rate`); 0 keeps the stream rate.
 	#[arg(long, default_value_t = 0)]
 	detached_frame_rate: u32,
+	/// Hold back a game's frame callbacks while it has time to spare
+	/// (`compositor.late_frame_callbacks`).
+	#[arg(long)]
+	late_frame_callbacks: bool,
 	/// FEC threads per stream (`stream.video.fec_threads`); 0 scales with the host.
 	#[arg(long, default_value_t = 0)]
 	fec_threads: usize,
@@ -45,7 +49,7 @@ struct Args {
 	/// Limiter for `--frame-limit`.
 	#[arg(long, default_value = "proton", value_parser = ["proton", "mangohud"])]
 	frame_limit_method: String,
-	/// PyroWave queue preference at normal priority; auto prefers graphics.
+	/// PyroWave queue preference; auto prefers async compute on AMD and graphics elsewhere.
 	#[arg(long, default_value = "auto", value_parser = ["auto", "graphics", "compute"])]
 	pyrowave_queue: String,
 	/// Transport measurement controls; encoding bitrate/quality remains unchanged.
@@ -59,6 +63,14 @@ struct Args {
 	minimum_fec_packets: u32,
 	#[arg(long, default_value_t = 1400)]
 	packet_size: usize,
+	/// Pace packets as if this PC had a wired link of this speed in Mb/s; 0: unknown. The packets
+	/// still go over loopback.
+	#[arg(long, default_value_t = 0)]
+	host_link_mbps: u64,
+	/// Pace packets as if the client reported a wired link of this speed in Mb/s; 0: unknown, as on
+	/// Wi-Fi.
+	#[arg(long, default_value_t = 0)]
+	client_link_mbps: u64,
 
 	/// Stream the running desktop (Desktop Mode, through the XDG Desktop
 	/// Portal) instead of launching `command` in the isolated compositor. The
@@ -304,6 +316,8 @@ fn selected_format(args: &Args, codec: VideoCodec) -> Result<NegotiatedVideoForm
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// The sandbox's helper processes are this binary too (see `moonshine_core::sandbox`).
 	moonshine_core::sandbox::run_helper_if_requested();
+	// SAFETY: no thread was started yet.
+	unsafe { moonshine_core::request_low_latency_encoding() };
 	tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?

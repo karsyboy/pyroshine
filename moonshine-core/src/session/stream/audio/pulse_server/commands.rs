@@ -323,6 +323,17 @@ fn handle_record_command(client: &mut Client, seq: u32, command: Command) -> Res
 	client.ack(seq)
 }
 
+/// The most streams of all clients. PulseAudio allows as many for each device.
+const MAX_STREAMS: usize = 256;
+
+fn has_all_streams(client: &Client, server: &ServerState) -> bool {
+	let full = client.shares().streams + server.others.streams >= MAX_STREAMS;
+	if full {
+		tracing::warn!("Refusing a stream: there are {MAX_STREAMS} already");
+	}
+	full
+}
+
 /// The sample spec a stream asks for, or the first usable one of its formats.
 /// The flag says whether it came from the formats.
 fn requested_spec(spec: pulse::SampleSpec, formats: &[pulse::FormatInfo]) -> (pulse::SampleSpec, bool) {
@@ -346,6 +357,9 @@ fn create_playback_stream(
 	seq: u32,
 	params: pulse::PlaybackStreamParams,
 ) -> Result<(), Error> {
+	if has_all_streams(client, server) {
+		return client.refuse(seq, PulseError::TooLarge);
+	}
 	let flags = params.flags;
 	let (mut spec, from_formats) = requested_spec(params.sample_spec, &params.formats);
 	if !is_supported_format(spec.format) {
@@ -432,6 +446,9 @@ fn create_record_stream(
 	seq: u32,
 	params: pulse::RecordStreamParams,
 ) -> Result<(), Error> {
+	if has_all_streams(client, server) {
+		return client.refuse(seq, PulseError::TooLarge);
+	}
 	let source = server
 		.source()
 		.filter(|_| record::selects_source(params.source_index, params.source_name.as_ref()));
@@ -581,6 +598,7 @@ mod tests {
 			u64::from(attr.max_length) <= one_second.max(100 * frame as u64),
 			"{attr:?}"
 		);
+		assert!(attr.max_length <= 4 * 1024 * 1024, "{attr:?}");
 	}
 
 	#[test]

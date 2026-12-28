@@ -919,6 +919,7 @@ mod tests {
 		let origin = |path, reason| CaptureOrigin {
 			path,
 			composition_reason: reason,
+			latch_to_capture: None,
 		};
 		let frames = [
 			origin(CapturePath::Direct, None),

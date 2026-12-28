@@ -29,6 +29,8 @@ mod padding;
 mod pyrowave;
 mod recovery;
 #[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
 mod replacement_tests;
 mod setup;
 #[cfg(test)]
@@ -158,6 +160,7 @@ impl VideoPipeline {
 		std::thread::Builder::new()
 			.name("video-pipeline".to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early_to_work();
 				// Dropped after `run` has released the encoder, imports and every
 				// received frame's source lease.
 				let _worker = worker;

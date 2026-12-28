@@ -37,7 +37,7 @@ impl X11Focus {
 	/// directly which client (by PID) owns the given window resource.
 	/// This bypasses the need for the client to set _NET_WM_PID.
 	fn get_window_pid_xres(&self, window_id: Window) -> u32 {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return 0;
 		}
 		load_xres();
@@ -160,7 +160,7 @@ impl X11Focus {
 	/// Gamescope: reads `steamGamescopeVROverlayTarget` property.
 	/// Windows with a non-zero VR overlay target are skipped from focus candidates.
 	pub fn get_vr_overlay_target(&self, window_id: u32) -> u64 {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return 0;
 		}
 		with_xlib(|loaded| {
@@ -238,7 +238,7 @@ impl X11Focus {
 	}
 
 	pub fn get_net_wm_state(&self, window: u32) -> Option<Vec<Atom>> {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return None;
 		}
 		with_xlib(|loaded| {

@@ -174,8 +174,8 @@ pub(crate) struct PairedClientView {
 /// Why the canonical revocation did not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RevokeError {
-	/// Unknown or already revoked credential, an ambiguous legacy ID, or a
-	/// trust state that cannot be committed.
+	/// Unknown or already revoked credential, or a trust state that cannot be
+	/// committed.
 	NotRevoked,
 	/// Trust was revoked, but stopping the active session failed.
 	SessionStopFailed,
@@ -466,18 +466,20 @@ impl ClientManager {
 
 	/// The canonical revocation: revoke durable trust, drain in-flight
 	/// launch/resume/cancel requests, clear pending approvals and stop the
-	/// session if a revoked client owns it.
+	/// session if a revoked client owns it. Names one certificate: many clients
+	/// pair with the same client ID.
 	///
 	/// Another client's session goes on: each resume replaces the keys and the
 	/// authorization, so an earlier owner holds nothing that still works.
 	pub(crate) async fn revoke_and_stop_session(
 		&self,
 		sessions: &SessionManager,
-		id: Option<&str>,
-		fingerprint: Option<&str>,
+		fingerprint: &str,
 	) -> Result<(), RevokeError> {
 		let _authorization = self.authorization_gate.write().await;
-		let revoked = self.revoke(id, fingerprint).map_err(|_| RevokeError::NotRevoked)?;
+		let revoked = self
+			.revoke(None, Some(fingerprint))
+			.map_err(|_| RevokeError::NotRevoked)?;
 		if revoked.is_empty() {
 			return Err(RevokeError::NotRevoked);
 		}

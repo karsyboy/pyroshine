@@ -42,6 +42,9 @@ pub const LINK_MBPS_ATTRIBUTE: &str = "x-ss-video[0].pyrowaveLinkMbps";
 pub const MEASURED_PACE_ATTRIBUTE: &str = "x-ss-video[0].pyrowavePaceMbps";
 /// Nightjar's `1` when its route to the host is wireless; absent otherwise.
 pub const CLIENT_WIRELESS_ATTRIBUTE: &str = "x-rl-video[0].clientWireless";
+/// ANNOUNCE attribute of a client that knows how large its receive buffer for video is, in KiB,
+/// sent for every codec.
+pub const RECEIVE_BUFFER_ATTRIBUTE: &str = "x-rl-video[0].recvBufKiB";
 
 /// Whether a record-framed client converts PyroWave planes by the control
 /// stream's HDR mode rather than by the sequence header, so SDR frames of an

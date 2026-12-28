@@ -16,7 +16,6 @@ use crate::session::stream::video::pipeline::io::{ConsumerOutputs, Continuation}
 use crate::session::stream::video::pipeline::{hdr_sei, padding};
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::{FecChoice, FecController, FrameFecStatus, LossReport};
-use crate::session::stream::video::transport::link_budget::conventional_burst_bps;
 use crate::session::stream::video::transport::packetizer::{FrameInfo, FrameType, Packetizer};
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{BatchObserver, FrameCredits, NetworkCredit, QueueDepth};
@@ -186,8 +185,7 @@ impl PacketConsumer {
 			let flow = match message {
 				ConsumerMessage::Frame(context, future, credit) => self.send_frame(context, future, credit).await?,
 				ConsumerMessage::PacingBitrate(bitrate_bps) => {
-					let link_mbps = self.outputs.context.path_link_mbps();
-					let burst_bps = Some(conventional_burst_bps(bitrate_bps, link_mbps));
+					let burst_bps = Some(self.outputs.context.conventional_burst_bps(bitrate_bps));
 					let pacing = VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps };
 					self.forward(pacing).await
 				},

@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const HEARTBEAT: Duration = Duration::from_millis(250);
+pub(super) const HEARTBEAT: Duration = Duration::from_millis(250);
 const LOST_CYCLE: Duration = Duration::from_millis(100);
 
 pub(super) fn supports_request(value: Option<&str>) -> bool {
@@ -127,6 +127,11 @@ impl Pacer {
 			});
 		}
 		HEARTBEAT
+	}
+	/// How long the loop may wait before it looks for a due paint. The lower bound keeps a paint
+	/// that cannot start from spinning the loop.
+	pub fn wait(&self, now: Instant) -> Duration {
+		self.due(now).clamp(Duration::from_micros(100), HEARTBEAT)
 	}
 	pub fn trigger(&mut self, now: Instant, credit: bool) -> bool {
 		if !self.live {

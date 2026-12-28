@@ -25,7 +25,8 @@ layout(push_constant) uniform PushConstants {
     // untouched so coded-extent granularity padding keeps its initial values).
     uint extent_x;
     uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
-                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB
+                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB; plus 8: the
+                         // BT.601 matrix in place of BT.709's (modes 0, 4 and 5)
     uint full_range;
     float sdr_white_nits;
     uint extent_y;
@@ -52,12 +53,28 @@ layout(push_constant) uniform PushConstants {
 
 layout(binding = 0) uniform sampler2D inputImage;
 
+// Vulkan Video's planes are written through integer views. The planes of a
+// VA-API surface are images of their own, which a driver may import only in
+// their normalized format; a code value then is `code / max`.
+#if CONVERT_NORMALIZED
+#if CONVERT_10BIT
+layout(binding = 1, r16) uniform writeonly image2D outLuma;
+layout(binding = 4, rg16) uniform writeonly image2D outChroma;
+#define STORE(plane, at, codes) imageStore(plane, at, vec4(codes) / 65535.0)
+#else
+layout(binding = 1, r8) uniform writeonly image2D outLuma;
+layout(binding = 4, rg8) uniform writeonly image2D outChroma;
+#define STORE(plane, at, codes) imageStore(plane, at, vec4(codes) / 255.0)
+#endif
+#else
 #if CONVERT_10BIT
 layout(binding = 1, r16ui) uniform writeonly uimage2D outLuma;
 layout(binding = 4, rg16ui) uniform writeonly uimage2D outChroma;
 #else
 layout(binding = 1, r8ui) uniform writeonly uimage2D outLuma;
 layout(binding = 4, rg8ui) uniform writeonly uimage2D outChroma;
+#endif
+#define STORE(plane, at, codes) imageStore(plane, at, codes)
 #endif
 
 // Premultiplied layers sampled 1:1 with texelFetch.
@@ -66,8 +83,15 @@ layout(binding = 3) uniform sampler2D layerImage1;
 
 const float BT709_KR = 0.2126;
 const float BT709_KB = 0.0722;
+const float BT601_KR = 0.299;
+const float BT601_KB = 0.114;
 const float BT2020_KR = 0.2627;
 const float BT2020_KB = 0.0593;
+
+// The conversion mode without the matrix choice in bit 3.
+uint color_mode() {
+    return params.color_space & 7u;
+}
 
 const float PQ_M1 = 0.1593017578125;
 const float PQ_M2 = 78.84375;
@@ -112,7 +136,7 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 // layer is unpremultiplied, converted to PQ at the SDR reference white, and
 // premultiplied again before the blend.
 vec4 layer_signal(vec4 o) {
-    if (params.color_space != 1u || o.a <= 0.0)
+    if (color_mode() != 1u || o.a <= 0.0)
         return o;
     vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
     return vec4(linear_to_pq(nits) * o.a, o.a);
@@ -161,25 +185,29 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
     }
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
-    if (params.color_space == 2u) {
+    uint mode = color_mode();
+    if (mode == 2u) {
         vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
     }
-    if (params.color_space == 3u) {
+    if (mode == 3u) {
         vec3 linear_2020 = bt709_to_bt2020(rgb);
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
     }
-    if (params.color_space >= 4u) {
-        float gamma = params.color_space == 4u ? 2.2 : 2.4;
+    if (mode >= 4u) {
+        float gamma = mode == 4u ? 2.2 : 2.4;
         return linear_to_srgb(pow(clamp(rgb, 0.0, 1.0), vec3(gamma)));
     }
     return rgb;
 }
 
 vec3 rgb_to_yuv(vec3 rgb) {
-    bool bt2020 = params.color_space >= 1u && params.color_space <= 3u;
-    float kr = bt2020 ? BT2020_KR : BT709_KR;
-    float kb = bt2020 ? BT2020_KB : BT709_KB;
+    uint mode = color_mode();
+    bool bt2020 = mode >= 1u && mode <= 3u;
+    // BT.601 is an SDR matrix: the BT.2020 modes never take it.
+    bool bt601 = (params.color_space & 8u) != 0u;
+    float kr = bt2020 ? BT2020_KR : (bt601 ? BT601_KR : BT709_KR);
+    float kb = bt2020 ? BT2020_KB : (bt601 ? BT601_KB : BT709_KB);
     float y = kr * rgb.r + (1.0 - kr - kb) * rgb.g + kb * rgb.b;
     float u = (rgb.b - y) * (0.5 / (1.0 - kb)) + 0.5;
     float v = (rgb.r - y) * (0.5 / (1.0 - kr)) + 0.5;
@@ -259,27 +287,27 @@ void main() {
             vec3 bl = pixel(xl, y0 + 1u, hit0, hit1);
             c0 = chroma_420_left(al, a0, a1, bl, b0, b1);
         }
-        imageStore(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
-        imageStore(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
-        imageStore(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
-        imageStore(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
-        imageStore(outChroma, ivec2(int(bx), int(by)), uvec4(q_c(c0.x), q_c(c0.y), 0u, 0u));
+        STORE(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
+        STORE(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
+        STORE(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
+        STORE(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
+        STORE(outChroma, ivec2(int(bx), int(by)), uvec4(q_c(c0.x), q_c(c0.y), 0u, 0u));
     } else {
         bool has_x1 = (x0 + 1u) < params.extent_x;
         bool has_y1 = (y0 + 1u) < params.extent_y;
-        imageStore(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
-        imageStore(outChroma, ivec2(ix, iy), uvec4(q_c(a0.y), q_c(a0.z), 0u, 0u));
+        STORE(outLuma, ivec2(ix, iy), uvec4(q_y(a0.x), 0u, 0u, 0u));
+        STORE(outChroma, ivec2(ix, iy), uvec4(q_c(a0.y), q_c(a0.z), 0u, 0u));
         if (has_x1) {
-            imageStore(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
-            imageStore(outChroma, ivec2(ix + 1, iy), uvec4(q_c(a1.y), q_c(a1.z), 0u, 0u));
+            STORE(outLuma, ivec2(ix + 1, iy), uvec4(q_y(a1.x), 0u, 0u, 0u));
+            STORE(outChroma, ivec2(ix + 1, iy), uvec4(q_c(a1.y), q_c(a1.z), 0u, 0u));
         }
         if (has_y1) {
-            imageStore(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
-            imageStore(outChroma, ivec2(ix, iy + 1), uvec4(q_c(b0.y), q_c(b0.z), 0u, 0u));
+            STORE(outLuma, ivec2(ix, iy + 1), uvec4(q_y(b0.x), 0u, 0u, 0u));
+            STORE(outChroma, ivec2(ix, iy + 1), uvec4(q_c(b0.y), q_c(b0.z), 0u, 0u));
         }
         if (has_x1 && has_y1) {
-            imageStore(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
-            imageStore(outChroma, ivec2(ix + 1, iy + 1), uvec4(q_c(b1.y), q_c(b1.z), 0u, 0u));
+            STORE(outLuma, ivec2(ix + 1, iy + 1), uvec4(q_y(b1.x), 0u, 0u, 0u));
+            STORE(outChroma, ivec2(ix + 1, iy + 1), uvec4(q_c(b1.y), q_c(b1.z), 0u, 0u));
         }
     }
 }

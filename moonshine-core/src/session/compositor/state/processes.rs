@@ -44,6 +44,12 @@ impl XWaylandSession {
 			focus_source: None,
 		}
 	}
+
+	/// Whether a connection to the X server broke. Without them there is no window management, so the
+	/// session ends.
+	pub(in crate::session::compositor) fn connection_lost(&self) -> bool {
+		self.wm_disconnected || self.focus.as_ref().is_some_and(X11Focus::is_lost)
+	}
 }
 
 impl MoonshineCompositor {

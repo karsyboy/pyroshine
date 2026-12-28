@@ -101,6 +101,10 @@ pub(super) struct StatsSummary {
 	pub key_frames: u64,
 	/// Content-time intervals of frames with new content (replays excluded).
 	pub source_interval: LatencyDistribution,
+	/// The application's newest frame latched to the capture that carries it.
+	pub latch_to_capture: LatencyDistribution,
+	/// Frames sent without a new application frame (repeats and replays).
+	pub without_new_game_frame: u64,
 	/// Frames by capture path: direct, direct with late layers, composited.
 	pub capture_paths: [u64; 3],
 	/// Composited frames by the first condition that ruled out direct export.
@@ -191,6 +195,8 @@ pub(super) struct StatsAccumulator {
 	pub fec_reduced_frames: u64,
 	pub source_interval_us: u128,
 	pub source_interval_samples_us: Vec<u64>,
+	pub latch_to_capture_us: u128,
+	pub latch_to_capture_samples_us: Vec<u64>,
 	pub capture_paths: [u64; 3],
 	pub composition_reasons: std::collections::BTreeMap<&'static str, u64>,
 	pub vrr_frames: u64,
@@ -235,6 +241,8 @@ impl StatsAccumulator {
 			fec_reduced_frames: 0,
 			source_interval_us: 0,
 			source_interval_samples_us: Vec::new(),
+			latch_to_capture_us: 0,
+			latch_to_capture_samples_us: Vec::new(),
 			capture_paths: [0; 3],
 			composition_reasons: std::collections::BTreeMap::new(),
 			vrr_frames: 0,
@@ -291,6 +299,11 @@ impl StatsAccumulator {
 			let interval = stats.source_interval.as_micros() as u64;
 			self.source_interval_us += interval as u128;
 			self.source_interval_samples_us.push(interval);
+		}
+		if let Some(age) = stats.latch_to_capture() {
+			let age = age.as_micros() as u64;
+			self.latch_to_capture_us += age as u128;
+			self.latch_to_capture_samples_us.push(age);
 		}
 		self.capture_paths[match stats.capture_path() {
 			"direct" => 0,
@@ -357,6 +370,8 @@ impl StatsAccumulator {
 			avg_enqueue_us: self.enqueue_us as f64 / self.count as f64,
 			key_frames: self.key_frames,
 			source_interval: LatencyDistribution::new(self.source_interval_us, &self.source_interval_samples_us),
+			latch_to_capture: LatencyDistribution::new(self.latch_to_capture_us, &self.latch_to_capture_samples_us),
+			without_new_game_frame: self.count - self.latch_to_capture_samples_us.len() as u64,
 			capture_paths: self.capture_paths,
 			composition_reasons: self.composition_reasons.clone(),
 			vrr_frames: self.vrr_frames,
@@ -473,6 +488,15 @@ impl StatsAccumulator {
 			summary.source_interval.max_us,
 			summary.failed_packets,
 			summary.discarded_packets,
+		);
+		tracing::info!(
+			"  latch to capture: avg={:.0}us p50={}us p95={}us p99={}us max={}us  frames without a new game frame: {}",
+			summary.latch_to_capture.avg_us,
+			summary.latch_to_capture.p50_us,
+			summary.latch_to_capture.p95_us,
+			summary.latch_to_capture.p99_us,
+			summary.latch_to_capture.max_us,
+			summary.without_new_game_frame,
 		);
 
 		Some(summary)

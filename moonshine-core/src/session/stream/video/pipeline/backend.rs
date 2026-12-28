@@ -17,7 +17,7 @@ use std::task::{Context, Poll};
 
 use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, RateControl, Source, StreamColor};
 
-use super::convert::{ConvertFormat, Target};
+use super::convert::{ConversionQueueMode, ConvertFormat, InputConverter, Target};
 use super::encode_caps::RateMode;
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
@@ -413,6 +413,16 @@ impl ConventionalEncoder {
 	/// Vulkan timeline semaphore without a CPU fence round-trip in between.
 	pub(crate) fn supports_gpu_chain(&self) -> bool {
 		matches!(self, Self::Vulkan(_))
+	}
+
+	/// Let `converter` write this encoder's input itself where the default is a
+	/// copy into it.
+	pub(crate) fn prepare_converter(&self, converter: &mut InputConverter, queue: ConversionQueueMode) {
+		if let Self::Vaapi(encoder) = self
+			&& encoder.shader_writes_input()
+		{
+			converter.write_external_planes(queue);
+		}
 	}
 
 	/// Shared readback buffer pool when backed by Pixelforge, so the packet

@@ -17,16 +17,22 @@ mod device;
 mod encode;
 mod ffi;
 mod mapped;
+#[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
+mod submission_tests;
 mod timings;
 
 use self::codec::Codec;
+use self::device::Device;
 pub use self::device::PyroWaveQueueMode;
-use self::device::{Device, ImportedImage};
-use self::encode::{BudgetWatch, LastMapped};
+use self::encode::{BudgetWatch, FrameImports, LastMapped};
 use self::ffi::Api;
 #[cfg(test)]
 pub(crate) use self::mapped::FrameShape;
 pub(crate) use self::mapped::{EncodeTimes, MappedPyroWaveFrame, RawBitstreamPacket};
+#[cfg(test)]
+pub(crate) use self::submission_tests::{encoder as stand_in_encoder, finished_frame};
 
 /// Upstream of the generated `vendor/pyrowave` tree and its base revision
 /// (`vendor/pyrowave-patches/UPSTREAM`, checked by `check-vendor-pins.py`).
@@ -74,7 +80,7 @@ pub(crate) struct PyroWaveEncoder {
 	/// Imports held only after a `SourceAccess::Unknown` failure (device loss)
 	/// so they are not destroyed while GPU work might still reference them.
 	/// Declared first: they are dropped before the encoder and its device.
-	retained_on_unknown: Vec<ImportedImage>,
+	retained_on_unknown: Vec<FrameImports>,
 	codec: Codec,
 	format: NegotiatedVideoFormat,
 	visible_width: u32,
@@ -85,6 +91,9 @@ pub(crate) struct PyroWaveEncoder {
 	budget_watch: BudgetWatch,
 	scaling_logged: bool,
 	transfer_logged: bool,
+	/// The device could not import a render fence; composited frames wait for
+	/// their render on the CPU.
+	fences_rejected: bool,
 	/// See [`PyroWaveEncoder::set_sdr_content_as_sdr`].
 	sdr_content_as_sdr: bool,
 	/// Metadata and buffer identity for replaying the last completed mapped frame.
@@ -156,6 +165,7 @@ impl PyroWaveEncoder {
 			budget_watch: BudgetWatch::default(),
 			scaling_logged: false,
 			transfer_logged: false,
+			fences_rejected: false,
 			sdr_content_as_sdr: false,
 			last_mapped: None,
 		})
@@ -187,7 +197,7 @@ impl PyroWaveEncoder {
 		let imports = std::mem::take(&mut self.imports_this_window);
 		tracing::info!(
 			imports,
-			retained_imports = self.retained_on_unknown.len(),
+			retained_imports = self.retained_imports(),
 			"PyroWave DMA-BUF import summary"
 		);
 		let s = stats.stages;
@@ -217,7 +227,7 @@ impl PyroWaveEncoder {
 	/// Images kept because an encode failed without telling whether the GPU
 	/// still reads them. All others are dropped after their encode.
 	pub(crate) fn retained_imports(&self) -> usize {
-		self.retained_on_unknown.len()
+		self.retained_on_unknown.iter().map(FrameImports::count).sum()
 	}
 
 	pub(crate) fn device_name(&self) -> &str {
