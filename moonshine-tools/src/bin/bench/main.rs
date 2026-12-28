@@ -304,6 +304,8 @@ fn selected_format(args: &Args, codec: VideoCodec) -> Result<NegotiatedVideoForm
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// The sandbox's helper processes are this binary too (see `moonshine_core::sandbox`).
 	moonshine_core::sandbox::run_helper_if_requested();
+	// SAFETY: no thread was started yet.
+	unsafe { moonshine_core::request_low_latency_encoding() };
 	tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?

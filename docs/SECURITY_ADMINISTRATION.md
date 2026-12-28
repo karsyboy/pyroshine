@@ -274,32 +274,44 @@ ignored. It can set commands that Pyroshine runs, like any configuration change.
 ## Revoke a client
 
 In the web interface, select **Revoke** on the client in **Clients**; it revokes
-that certificate. Without it, the host operator can use **POST** to the
-loopback HTTP `/unpair` route, with peer, Host and browser-origin checks. It can
-only remove trust, never grant it:
+that certificate.
 
-```sh
-curl --fail -X POST 'http://localhost:47989/unpair?uniqueid=CLIENT_ID'
-# For legacy state, or to remove one specific certificate:
-curl --fail -X POST 'http://localhost:47989/unpair?fingerprint=SHA256_HEX'
-```
+To revoke from a terminal, run these commands as the streaming user, without
+`sudo`:
 
-URL-encode client IDs. Supply one target selector; a fingerprint takes precedence
-if both are supplied. ID revocation removes all explicitly associated
-certificates. Fingerprint revocation removes that certificate and its known ID
-relationships. IDs still associated with other certificates remain paired.
-Legacy unassociated IDs remain in the compatibility set when a fingerprint is
-revoked, but cannot authorize HTTPS. ID-only revocation of an unassociated legacy
-client fails with a request to use its fingerprint. Read `paired_certs` in the
-protected state file to find legacy fingerprints; do not infer ownership from
-set ordering. To revoke a known credential even when its legacy ID is ambiguous,
-use its fingerprint. An unknown/already revoked target reports failure.
+1. List the paired clients and find the `fingerprint` of the one to remove:
+
+   ```sh
+   busctl --user call io.github.karsyboy.Pyroshine /io/github/karsyboy/Pyroshine \
+     io.github.karsyboy.Pyroshine.Management1 GetClients
+   ```
+
+2. Revoke it. The command prints nothing when it worked:
+
+   ```sh
+   busctl --user call io.github.karsyboy.Pyroshine /io/github/karsyboy/Pyroshine \
+     io.github.karsyboy.Pyroshine.Management1 RevokeClient s FINGERPRINT
+   ```
+
+If `--user` finds no bus or no Pyroshine, as on a host where nobody is signed in,
+replace it with `--address=unix:path=/run/pyroshine-$USER/management-bus`, the
+packaged service's own bus.
+
+Both ways check who asks: the administrator's sign-in, or the streaming user on
+the [management bus](#local-management-interface). The streaming ports offer the
+operator nothing, because applications in a session and other local users reach
+them too. `POST /unpair` on the HTTP port, which v0.26.0 and older accepted from
+this host, answers 404.
+
+Revocation removes that certificate and its known client IDs. An ID that another
+certificate also uses stays, as all Moonlight clients use the same one. Legacy
+IDs without a known certificate stay in the compatibility set, but cannot
+authorize HTTPS. An unknown or already revoked fingerprint reports failure.
 
 A paired client can also send **GET /unpair over HTTPS** for self-revocation.
 The TLS certificate selects the credential: caller-supplied IDs/fingerprints
-cannot revoke another client. Unauthenticated remote HTTP deletion is rejected,
-and plain-HTTP GET `/unpair` returns 404. Older clients that issue an
-unauthenticated GET during pairing cleanup must retry pairing normally.
+cannot revoke another client. Plain HTTP `/unpair` returns 404 for every caller.
+Older clients that issue an unauthenticated GET during pairing cleanup must retry pairing normally.
 
 Revocation clears pending approvals, drains in-flight launch/resume/cancel
 operations, and stops the session before returning success if the revoked

@@ -1,7 +1,8 @@
 //! Conventional-codec encoder input processing.
 //!
-//! Converts the captured RGB DMA-BUF into the encoder's YCbCr input image in a
-//! single compute dispatch plus one buffer-to-image copy. The dispatch can also
+//! Converts the captured RGB DMA-BUF into the encoder's YCbCr input in a single
+//! compute dispatch, plus one buffer-to-image copy where the shader cannot
+//! write that input itself. The dispatch can also
 //! composite the compositor cursor and a Steam notification while sampling the
 //! source, which lets a fullscreen direct export keep its zero-render path
 //! while those layers stay part of the encoded picture (see
@@ -54,8 +55,9 @@ use self::gpu::{allocate, barrier, color_range, creating, transition};
 use self::layer_texture::LayerTexture;
 use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
-use self::output::BufferWriter;
-use self::pipeline::{ConvertPipeline, PushConstants, SampledView, dispatchable, workgroups};
+use self::output::{BufferWriter, external_buffer_handoff};
+use self::pipeline::{ConvertPipeline, PlaneViews, PushConstants, SampledView, dispatchable, workgroups};
+use self::self_check::self_check_external_planes;
 #[cfg(test)]
 pub(super) use self::self_check::self_check_sources_destroyed;
 pub(crate) use self::self_check::{SelfCheckFailure, self_check};
@@ -119,7 +121,7 @@ pub(crate) struct Layer<'a> {
 /// Layers bottom to top (notification, cursor).
 pub(crate) type Layers<'a> = [Option<Layer<'a>>; MAX_OVERLAYS];
 
-/// Where the converted planes are copied, for each encoder backend.
+/// Where the converted planes go, for each encoder backend.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
 	/// A multi-planar image addressed by plane aspects, and the layout it is
@@ -137,18 +139,27 @@ pub(crate) enum Target {
 	/// One single-plane image per output plane, imported from memory another
 	/// driver owns (the DMA-BUF layers of a VA-API surface). Their content is
 	/// replaced: each is acquired from `QUEUE_FAMILY_FOREIGN_EXT` without
-	/// preserving it and released back in `GENERAL` after the copy. The VA
+	/// preserving it and released back in `GENERAL` once written. The VA
 	/// driver is not the Vulkan driver, so `QUEUE_FAMILY_EXTERNAL` (same
 	/// device and driver identity) would not cover the hand-off; the context
 	/// must have `VK_EXT_queue_family_foreign` enabled.
-	ExternalPlanes { images: [vk::Image; 2], count: usize },
+	///
+	/// With `storage_views`, views of the two planes in their own normalized
+	/// formats, the shader writes the images itself, and they can also be a
+	/// transfer source; without them they receive a copy.
+	ExternalPlanes {
+		images: [vk::Image; 2],
+		count: usize,
+		storage_views: Option<[vk::ImageView; 2]>,
+	},
 	/// A buffer with exactly this converter's [`Layout`] that another API of
 	/// the same driver reads in place (an NVENC input buffer that CUDA
-	/// imported from an opaque FD). It receives a buffer copy between an
-	/// acquire from and a release to `QUEUE_FAMILY_EXTERNAL`: the external
-	/// reader observes the copy only through that release (and the host's
-	/// fence wait). The acquire does not preserve the previous content, which
-	/// the copy replaces entirely.
+	/// imported from an opaque FD). The shader writes it between an acquire
+	/// from and a release to `QUEUE_FAMILY_EXTERNAL`: the external reader
+	/// observes the write only through that release (and the host's fence
+	/// wait). The acquire does not preserve the previous content, which the
+	/// conversion replaces entirely. Its usage includes `STORAGE_BUFFER`,
+	/// `TRANSFER_SRC` and `TRANSFER_DST`.
 	Buffer { buffer: vk::Buffer },
 }
 
@@ -192,6 +203,11 @@ enum LastOutput {
 	Buffer,
 	/// Held directly in this encoder input image (which carries `TRANSFER_SRC`).
 	DirectImage { image: vk::Image, layout: vk::ImageLayout },
+	/// Held in the images of a [`Target::ExternalPlanes`], released to their
+	/// other driver.
+	ExternalPlanes { images: [vk::Image; 2], count: usize },
+	/// Held in the buffer of a [`Target::Buffer`], released to its other API.
+	ExternalBuffer(vk::Buffer),
 }
 
 /// The sampled source of one conversion.
@@ -229,6 +245,14 @@ enum Output {
 		layout: vk::ImageLayout,
 		views: [vk::ImageView; 2],
 	},
+	/// The images of a [`Target::ExternalPlanes`], written by the shader.
+	ExternalPlanes {
+		images: [vk::Image; 2],
+		count: usize,
+		views: [vk::ImageView; 2],
+	},
+	/// The buffer of a [`Target::Buffer`], written by the shader.
+	ExternalBuffer(vk::Buffer),
 	/// The output buffer, copied into the target.
 	Copy(Target),
 	/// The output buffer, read by the host (self-check).
@@ -263,11 +287,14 @@ pub(crate) struct InputConverter {
 	sdr_white_nits: f32,
 	chroma_siting: ChromaSiting,
 	sampler: vk::Sampler,
-	/// Writes `output_buffer`.
+	/// Writes `output_buffer` or a [`Target::Buffer`].
 	pipeline: ConvertPipeline,
 	/// Writes two-plane targets that expose per-plane `STORAGE` views, bypassing
 	/// `output_buffer` and its copy.
 	direct: Option<ConvertPipeline>,
+	/// The same for the images of a [`Target::ExternalPlanes`], after
+	/// [`Self::write_external_planes`]; without it they receive a copy.
+	external: Option<ConvertPipeline>,
 	/// Created when a conversion first needs it.
 	output_buffer: vk::Buffer,
 	output_memory: vk::DeviceMemory,
@@ -364,6 +391,7 @@ impl InputConverter {
 			sampler: vk::Sampler::null(),
 			pipeline: ConvertPipeline::to_buffer(&context, layout.blocks)?,
 			direct: None,
+			external: None,
 			output_buffer: vk::Buffer::null(),
 			output_memory: vk::DeviceMemory::null(),
 			readback: std::ptr::null(),
@@ -392,7 +420,12 @@ impl InputConverter {
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
 			);
 			if dispatchable(&limits, blocks) {
-				converter.direct = Some(ConvertPipeline::to_image(&converter.context, &layout.info, blocks)?);
+				converter.direct = Some(ConvertPipeline::to_image(
+					&converter.context,
+					&layout.info,
+					PlaneViews::Integer,
+					blocks,
+				)?);
 			}
 		}
 		// 1x1 placeholders keep the layer bindings valid without layers.
@@ -460,8 +493,9 @@ impl InputConverter {
 	}
 
 	/// Lazily allocate the output buffer for buffer-based conversions
-	/// (self-check readback, VA-API/NVENC targets, or Vulkan Video drivers
-	/// without direct per-plane `STORAGE` input views).
+	/// (self-check readback, or encoder input images that the shader cannot
+	/// write: packed 4:4:4 VA surfaces and drivers without per-plane `STORAGE`
+	/// views).
 	fn ensure_output_buffer(&mut self, readback: bool) -> Result<(), String> {
 		if self.output_buffer != vk::Buffer::null() {
 			return Ok(());
@@ -476,14 +510,22 @@ impl InputConverter {
 			&[vk::MemoryPropertyFlags::DEVICE_LOCAL]
 		};
 		// SAFETY: handles are created on this converter's device and stored
-		// immediately so Drop destroys them on any later error; nothing is
-		// pending that uses the descriptor set.
+		// immediately so Drop destroys them on any later error.
 		unsafe {
 			self.output_buffer = device
 				.create_buffer(
 					&vk::BufferCreateInfo::default()
 						.size(self.layout.size)
-						.usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)
+						.usage(
+							vk::BufferUsageFlags::STORAGE_BUFFER
+								| vk::BufferUsageFlags::TRANSFER_SRC
+								| if readback {
+									// The self-check of image outputs reads them back here.
+									vk::BufferUsageFlags::TRANSFER_DST
+								} else {
+									vk::BufferUsageFlags::empty()
+								},
+						)
 						.sharing_mode(vk::SharingMode::EXCLUSIVE),
 					None,
 				)
@@ -499,9 +541,46 @@ impl InputConverter {
 					.map_err(creating("map output memory"))?
 					.cast();
 			}
-			self.pipeline.bind_output_buffer(device, self.output_buffer);
 		}
 		Ok(())
+	}
+
+	/// Write the images of [`Target::ExternalPlanes`] with the shader instead of
+	/// copying into them. Its pipeline is created and its output on this GPU
+	/// compared with [`reference`] here, before the first frame. If either
+	/// fails, the images receive the copy, whose shader was checked when the
+	/// converter was created.
+	pub(crate) fn write_external_planes(&mut self, queue: ConversionQueueMode) {
+		let prepared = self.create_external_pipeline().and_then(|pipeline| {
+			match self_check_external_planes(&self.context, queue, self.layout.format) {
+				Ok(()) => Ok(pipeline),
+				Err(error) => {
+					let mut pipeline = pipeline;
+					// SAFETY: nothing was submitted with it.
+					unsafe { pipeline.destroy(self.context.device()) };
+					Err(error)
+				},
+			}
+		});
+		match prepared {
+			Ok(pipeline) => self.external = Some(pipeline),
+			Err(error) => tracing::warn!("Copying each frame into the encoder's input: {error}"),
+		}
+	}
+
+	fn create_external_pipeline(&self) -> Result<ConvertPipeline, String> {
+		let extent = self.layout.extent;
+		let blocks = (
+			extent.0.div_ceil(DIRECT_BLOCK_SIZE),
+			extent.1.div_ceil(DIRECT_BLOCK_SIZE),
+		);
+		if self.layout.info.packed() || !dispatchable(&self.context.device_properties().limits, blocks) {
+			return Err(format!(
+				"no shader writes {:?} {}x{}",
+				self.layout.format, extent.0, extent.1
+			));
+		}
+		ConvertPipeline::to_image(&self.context, &self.layout.info, PlaneViews::Normalized, blocks)
 	}
 
 	/// The conversion buffer's plane layout.
@@ -574,6 +653,8 @@ impl InputConverter {
 			Ok(_) => {
 				self.pending_output = match self.output_for(target) {
 					Output::Image { image, layout, .. } => LastOutput::DirectImage { image, layout },
+					Output::ExternalPlanes { images, count, .. } => LastOutput::ExternalPlanes { images, count },
+					Output::ExternalBuffer(buffer) => LastOutput::ExternalBuffer(buffer),
 					Output::Copy(_) | Output::Host => LastOutput::Buffer,
 				};
 			},
@@ -590,6 +671,12 @@ impl InputConverter {
 				layout,
 				storage_views: Some(views),
 			} if self.direct.is_some() => Output::Image { image, layout, views },
+			Target::ExternalPlanes {
+				images,
+				count,
+				storage_views: Some(views),
+			} if self.external.is_some() => Output::ExternalPlanes { images, count, views },
+			Target::Buffer { buffer } => Output::ExternalBuffer(buffer),
 			target => Output::Copy(target),
 		}
 	}
@@ -611,7 +698,16 @@ impl InputConverter {
 
 	/// Convert into the host-visible output buffer and wait (self-check).
 	fn convert_to_host(&mut self, source: &SourceBinding, layers: &Layers<'_>) -> Result<(), vk::Result> {
-		let submitted = self.record_and_submit(source, layers, Output::Host);
+		self.convert_and_wait(source, layers, Output::Host)
+	}
+
+	fn convert_and_wait(
+		&mut self,
+		source: &SourceBinding,
+		layers: &Layers<'_>,
+		output: Output,
+	) -> Result<(), vk::Result> {
+		let submitted = self.record_and_submit(source, layers, output);
 		let waited = submitted.and_then(|_| self.wait());
 		self.pending_timestamp = false;
 		self.release_transient_views();
@@ -654,8 +750,8 @@ impl InputConverter {
 
 	fn forget_view(&mut self, view: vk::ImageView) {
 		self.pipeline.forget_view(view);
-		if let Some(direct) = &mut self.direct {
-			direct.forget_view(view);
+		for pipeline in self.direct.iter_mut().chain(&mut self.external) {
+			pipeline.forget_view(view);
 		}
 	}
 
@@ -719,9 +815,14 @@ impl InputConverter {
 
 	fn push_constants(&self, source: &SourceBinding, layers: &PreparedLayers, output: Output) -> PushConstants {
 		let layout = &self.layout;
-		let (output_format, luma_pitch, chroma_offset, chroma_pitch, blocks) = match (output, &self.direct) {
-			(Output::Image { .. }, Some(direct)) => (layout.extent.0, layout.extent.1, 0, 0, direct.blocks),
-			_ => (
+		let planes = match output {
+			Output::Image { .. } => self.direct.as_ref(),
+			Output::ExternalPlanes { .. } => self.external.as_ref(),
+			_ => None,
+		};
+		let (output_format, luma_pitch, chroma_offset, chroma_pitch, blocks) = match planes {
+			Some(pipeline) => (layout.extent.0, layout.extent.1, 0, 0, pipeline.blocks),
+			None => (
 				layout.info.code,
 				layout.luma_pitch,
 				layout.chroma_offset,
@@ -766,7 +867,7 @@ impl InputConverter {
 		if self.stalled {
 			return Err(vk::Result::TIMEOUT);
 		}
-		if !matches!(output, Output::Image { .. }) {
+		if matches!(output, Output::Copy(_) | Output::Host) {
 			self.ensure_output_buffer(false)
 				.map_err(|_| vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
 		}
@@ -777,13 +878,21 @@ impl InputConverter {
 		let cmd = self.command_buffer;
 		let sampler = self.sampler;
 
-		let (pipeline, output_views) = match (output, &mut self.direct) {
-			(Output::Image { views, .. }, Some(direct)) => (direct, Some(views)),
+		let (pipeline, output_views) = match (output, &mut self.direct, &mut self.external) {
+			(Output::Image { views, .. }, Some(direct), _) => (direct, Some(views)),
+			(Output::ExternalPlanes { views, .. }, _, Some(external)) => (external, Some(views)),
 			_ => (&mut self.pipeline, None),
 		};
 		// SAFETY: the previous submission was waited for, so nothing uses the
-		// descriptor set; the views live until this one completed.
-		unsafe { pipeline.bind_images(device, sampler, source.view, &layers.views, output_views) };
+		// descriptor set; the views and buffers live until this one completed.
+		unsafe {
+			pipeline.bind_images(device, sampler, source.view, &layers.views, output_views);
+			match output {
+				Output::ExternalBuffer(buffer) => pipeline.bind_output_buffer(device, buffer),
+				Output::Copy(_) | Output::Host => pipeline.bind_output_buffer(device, self.output_buffer),
+				Output::Image { .. } | Output::ExternalPlanes { .. } => {},
+			}
+		}
 
 		// Both queries are free: every conversion is waited for before the next.
 		let timestamps = self.query_pool != vk::QueryPool::null() && self.conversions.is_multiple_of(TIMESTAMP_STRIDE);
@@ -804,21 +913,38 @@ impl InputConverter {
 				device.cmd_write_timestamp(cmd, Stage::TOP_OF_PIPE, self.query_pool, 0);
 			}
 
-			let mut acquires = [vk::ImageMemoryBarrier::default(); 2 + MAX_OVERLAYS];
+			let mut acquires = [vk::ImageMemoryBarrier::default(); 3 + MAX_OVERLAYS];
 			let mut count = 0;
 			let mut acquire = |image_barrier| {
 				acquires[count] = image_barrier;
 				count += 1;
 			};
 			acquire(self.acquire_client_image(source.image, source.first_use, Layout::SHADER_READ_ONLY_OPTIMAL));
-			if let Output::Image { image, layout, .. } = output {
+			let mut buffer_acquire = None;
+			match output {
 				// Preserve untouched coded-extent padding past the conversion
 				// extent by transitioning from `layout` rather than `UNDEFINED`.
-				acquire(transition(
+				Output::Image { image, layout, .. } => acquire(transition(
 					image,
 					(layout, Layout::GENERAL),
 					(Access::MEMORY_READ | Access::MEMORY_WRITE, Access::SHADER_WRITE),
-				));
+				)),
+				// Acquire without preserving: the shader replaces every texel the
+				// encoder reads (the surface measures the conversion extent).
+				Output::ExternalPlanes { images, count, .. } => {
+					for &image in &images[..count] {
+						acquire(output::acquire_foreign(
+							image,
+							self.queue_family,
+							(Layout::UNDEFINED, Layout::GENERAL),
+							Access::SHADER_WRITE,
+						));
+					}
+				},
+				Output::ExternalBuffer(buffer) => {
+					buffer_acquire = Some(external_buffer_handoff(buffer, self.queue_family, Access::SHADER_WRITE)[0]);
+				},
+				Output::Copy(_) | Output::Host => {},
 			}
 			// Layers are other clients' buffers (e.g. XWayland's). Any layout
 			// transition after the first acquire can make the driver treat the
@@ -832,7 +958,7 @@ impl InputConverter {
 				device,
 				cmd,
 				(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER),
-				&[],
+				buffer_acquire.as_slice(),
 				&acquires[..count],
 			);
 			for texture in &mut self.layer_textures {
@@ -842,8 +968,9 @@ impl InputConverter {
 			// The previous conversion's copy (TRANSFER_READ of the output buffer)
 			// completed before the CPU waited on it; no barrier is needed before
 			// these writes.
-			let pipeline = match (output, &self.direct) {
-				(Output::Image { .. }, Some(direct)) => direct,
+			let pipeline = match (output, &self.direct, &self.external) {
+				(Output::Image { .. }, Some(direct), _) => direct,
+				(Output::ExternalPlanes { .. }, _, Some(external)) => external,
 				_ => &self.pipeline,
 			};
 			pipeline.record_dispatch(device, cmd, &push);
@@ -864,6 +991,17 @@ impl InputConverter {
 						(Access::SHADER_WRITE, Access::empty()),
 					);
 					barrier(device, cmd, end, &[], &[release_source, release_target]);
+				},
+				Output::ExternalPlanes { images, count, .. } => {
+					let release = images.map(|image| {
+						output::release_foreign(image, self.queue_family, Layout::GENERAL, Access::SHADER_WRITE)
+					});
+					let [first, second] = release;
+					barrier(device, cmd, end, &[], &[release_source, first, second][..1 + count]);
+				},
+				Output::ExternalBuffer(buffer) => {
+					let [_, release] = external_buffer_handoff(buffer, self.queue_family, Access::SHADER_WRITE);
+					barrier(device, cmd, end, &[release], &[release_source]);
 				},
 				Output::Copy(target) => {
 					self.record_copy(device, cmd, BufferWriter::Dispatch, target);
@@ -1098,8 +1236,8 @@ impl Drop for InputConverter {
 			for texture in &mut self.layer_textures {
 				texture.destroy(device);
 			}
-			if let Some(direct) = &mut self.direct {
-				direct.destroy(device);
+			for pipeline in self.direct.iter_mut().chain(&mut self.external) {
+				pipeline.destroy(device);
 			}
 			self.pipeline.destroy(device);
 			device.destroy_query_pool(self.query_pool, None);

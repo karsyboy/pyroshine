@@ -116,7 +116,9 @@ mod fake {
 		fn set_pressed(&self, flags: u32) {
 			self.log.push(format!("pressed {} {flags:#x}", self.id));
 		}
-		fn apply_update(&self, _: &GamepadUpdate) {}
+		fn apply_update(&self, _: &GamepadUpdate, buttons: u32) {
+			self.set_pressed(buttons);
+		}
 		fn set_touch_layout(&mut self, layout: gamepad::TouchLayout) {
 			self.log.push(format!("layout {} {layout:?}", self.id));
 		}

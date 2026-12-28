@@ -363,10 +363,31 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_static_recovery_decodes_to_the_latest_frame_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_copies_where_the_shader_cannot_write_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::nvenc_static_recovery_decodes_to_the_latest_frame_on_gpu"
+requires = ["render-node", "nvenc", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu"
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
+
+[[test]]
+name = "session::stream::video::pipeline::stall_tests::an_unfinished_render_is_not_encoded_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu"
@@ -379,6 +400,18 @@ name = "session::stream::video::pipeline::replacement_tests::a_broken_encoder_is
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
+
+[[test]]
+name = "session::stream::video::pipeline::replacement_tests::an_encoder_that_was_given_up_gets_no_more_frames_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
+name = "session::stream::video::pipeline::recovery_tests::a_request_during_the_capture_wait_shapes_the_next_frame_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::video::pipeline::nvenc::failure_tests::nvenc_keeps_buffers_the_driver_did_not_give_back"

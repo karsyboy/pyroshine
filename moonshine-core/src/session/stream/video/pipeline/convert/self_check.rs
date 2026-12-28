@@ -4,9 +4,10 @@ use ash::vk::{self, AccessFlags as Access, ImageLayout, PipelineStageFlags as St
 use pixelforge::VideoContext;
 
 use super::gpu::{allocate, barrier, color_range, creating, extent_2d, subresource, transition};
+use super::output::acquire_foreign;
 use super::{
-	ChromaSiting, ColorSpace, ConversionQueueMode, ConvertFormat, ConverterConfig, InputConverter, SourceBinding,
-	reference,
+	ChromaSiting, ColorSpace, ConversionQueueMode, ConvertFormat, ConverterConfig, InputConverter, Layout, Output,
+	SourceBinding, reference,
 };
 
 /// Frame and conversion extents of the self-check: one partial block in each
@@ -66,10 +67,25 @@ pub(crate) fn self_check(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format).map_err(|detail| SelfCheckFailure { format, detail })
+	self_check_inner(context, mode, format, false).map_err(|detail| SelfCheckFailure { format, detail })
 }
 
-fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: ConvertFormat) -> Result<(), String> {
+/// [`self_check`] of the shader that writes the planes of a VA-API surface, into
+/// ordinary images of the same formats.
+pub(super) fn self_check_external_planes(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+) -> Result<(), String> {
+	self_check_inner(context, mode, format, true).map_err(|detail| format!("{format:?} planes: {detail}"))
+}
+
+fn self_check_inner(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+	external_planes: bool,
+) -> Result<(), String> {
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
 	let extent = if subsampled {
@@ -94,10 +110,16 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 		.flat_map(|y| (0..frame.0).flat_map(move |x| self_check_pixel(x, y)))
 		.collect();
 	let source = SelfCheckSource::new(context, frame, &pixels)?;
-	let checked = check_conversion(&mut converter, &source, frame, extent);
+	let planes = if external_planes {
+		converter.external = Some(converter.create_external_pipeline()?);
+		Some(SelfCheckPlanes::new(context, converter.layout())?)
+	} else {
+		None
+	};
+	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent);
 	if converter.stalled {
-		// The GPU may still use it (see `InputConverter::stalled`).
-		crate::kept::keep(source);
+		// The GPU may still use them (see `InputConverter::stalled`).
+		crate::kept::keep((source, planes));
 	}
 	checked
 }
@@ -107,6 +129,7 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 fn check_conversion(
 	converter: &mut InputConverter,
 	source: &SelfCheckSource,
+	planes: Option<&SelfCheckPlanes>,
 	frame: (u32, u32),
 	extent: (u32, u32),
 ) -> Result<(), String> {
@@ -127,18 +150,18 @@ fn check_conversion(
 	};
 	for &siting in sitings {
 		converter.set_chroma_siting(siting);
-		converter
-			.convert_to_host(
-				&SourceBinding {
-					image: source.image,
-					view: source.view,
-					extent: frame,
-					scaled: false,
-					first_use: false,
-				},
-				&[None, None],
-			)
-			.map_err(|e| format!("conversion failed: {e}"))?;
+		let source = SourceBinding {
+			image: source.image,
+			view: source.view,
+			extent: frame,
+			scaled: false,
+			first_use: false,
+		};
+		match planes {
+			None => converter.convert_to_host(&source, &[None, None]),
+			Some(planes) => planes.convert_to_host(converter, &source),
+		}
+		.map_err(|e| format!("conversion failed: {e}"))?;
 		let actual = converter.layout().read_planes(converter.readback())?;
 		let expected = reference::convert(
 			format,
@@ -280,6 +303,139 @@ impl SelfCheckSource {
 			})
 		}
 		.map_err(creating("upload"))
+	}
+}
+
+/// Stand-ins for the planes of a VA-API surface, freed on drop.
+struct SelfCheckPlanes {
+	context: VideoContext,
+	images: [vk::Image; 2],
+	memories: [vk::DeviceMemory; 2],
+	views: [vk::ImageView; 2],
+}
+
+impl SelfCheckPlanes {
+	fn new(context: &VideoContext, layout: &Layout) -> Result<Self, String> {
+		let mut planes = Self {
+			context: context.clone(),
+			images: Default::default(),
+			memories: Default::default(),
+			views: Default::default(),
+		};
+		let formats = if layout.info.luma_bytes == 2 {
+			[vk::Format::R16_UNORM, vk::Format::R16G16_UNORM]
+		} else {
+			[vk::Format::R8_UNORM, vk::Format::R8G8_UNORM]
+		};
+		let extents = [layout.extent, layout.chroma_extent()];
+		for (index, (format, extent)) in formats.into_iter().zip(extents).enumerate() {
+			planes.create(index, format, extent)?;
+		}
+		Ok(planes)
+	}
+
+	fn create(&mut self, index: usize, format: vk::Format, extent: (u32, u32)) -> Result<(), String> {
+		let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
+		let (kind, tiling) = (vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL);
+		let info = vk::ImageCreateInfo::default()
+			.image_type(kind)
+			.format(format)
+			.extent(extent_2d(extent))
+			.mip_levels(1)
+			.array_layers(1)
+			.samples(vk::SampleCountFlags::TYPE_1)
+			.tiling(tiling)
+			.usage(usage)
+			.sharing_mode(vk::SharingMode::EXCLUSIVE)
+			.initial_layout(vk::ImageLayout::UNDEFINED);
+		let device = self.context.device();
+		// SAFETY: the objects are created on this device and stored immediately,
+		// so Drop frees them.
+		unsafe {
+			// Creating an unsupported image is invalid usage.
+			let _ = self
+				.context
+				.instance()
+				.get_physical_device_image_format_properties(
+					self.context.physical_device(),
+					format,
+					kind,
+					tiling,
+					usage,
+					vk::ImageCreateFlags::empty(),
+				)
+				.map_err(creating("plane"))?;
+			self.images[index] = device.create_image(&info, None).map_err(creating("plane"))?;
+			self.memories[index] = allocate(
+				&self.context,
+				device.get_image_memory_requirements(self.images[index]),
+				&[vk::MemoryPropertyFlags::DEVICE_LOCAL],
+				"plane memory",
+			)?;
+			device
+				.bind_image_memory(self.images[index], self.memories[index], 0)
+				.map_err(creating("bind plane memory"))?;
+			self.views[index] = device
+				.create_image_view(
+					&vk::ImageViewCreateInfo::default()
+						.image(self.images[index])
+						.view_type(vk::ImageViewType::TYPE_2D)
+						.format(format)
+						.subresource_range(color_range()),
+					None,
+				)
+				.map_err(creating("plane view"))?;
+		}
+		Ok(())
+	}
+
+	/// Convert into the planes and copy them into the converter's host-visible
+	/// buffer.
+	fn convert_to_host(&self, converter: &mut InputConverter, source: &SourceBinding) -> Result<(), vk::Result> {
+		let output = Output::ExternalPlanes {
+			images: self.images,
+			count: 2,
+			views: self.views,
+		};
+		converter.convert_and_wait(source, &[None, None], output)?;
+		let general = ImageLayout::GENERAL;
+		let acquire = self
+			.images
+			.map(|image| acquire_foreign(image, converter.queue_family, (general, general), Access::TRANSFER_READ));
+		let regions = converter.layout().plane_image_regions();
+		// SAFETY: the planes were written and given back in GENERAL; the buffer is a
+		// transfer destination, and everything lives until the copy was waited for.
+		unsafe {
+			converter.run(|converter, device, cmd| {
+				barrier(device, cmd, (Stage::TOP_OF_PIPE, Stage::TRANSFER), &[], &acquire);
+				for (&image, region) in self.images.iter().zip(regions) {
+					device.cmd_copy_image_to_buffer(cmd, image, general, converter.output_buffer, &[region]);
+				}
+				let written = vk::BufferMemoryBarrier::default()
+					.src_access_mask(Access::TRANSFER_WRITE)
+					.dst_access_mask(Access::HOST_READ)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.buffer(converter.output_buffer)
+					.size(vk::WHOLE_SIZE);
+				barrier(device, cmd, (Stage::TRANSFER, Stage::HOST), &[written], &[]);
+			})
+		}
+	}
+}
+
+impl Drop for SelfCheckPlanes {
+	fn drop(&mut self) {
+		let device = self.context.device();
+		// SAFETY: every submission that used them was waited for; destroying null
+		// handles is defined to do nothing.
+		unsafe {
+			for index in 0..self.images.len() {
+				device.destroy_image_view(self.views[index], None);
+				device.destroy_image(self.images[index], None);
+				device.free_memory(self.memories[index], None);
+			}
+		}
 	}
 }
 

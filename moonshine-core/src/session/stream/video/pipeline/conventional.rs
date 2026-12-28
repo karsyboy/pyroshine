@@ -89,7 +89,6 @@ struct EncodeInput {
 	layers: LayerImports,
 	/// The encoder's image the conversion writes.
 	target: Target,
-	imported_at: Instant,
 	/// Time the encoder's pipeline depth held the frame back.
 	slot_wait: Duration,
 }
@@ -385,8 +384,7 @@ impl<'a> ConventionalEpoch<'a> {
 			}
 			self.install_requested_rate()?;
 			self.fit_parity_into_rate();
-			self.collect_key_frame_requests();
-			self.collect_losses();
+			self.collect_requests();
 			// Release the encoder of a long-detached client once nothing is in
 			// flight, through the same drain as a reconfiguration.
 			if self.demand.release_due() && self.credits.outstanding() == 0 {
@@ -494,6 +492,15 @@ impl<'a> ConventionalEpoch<'a> {
 		self.recovery.key_frame = true;
 	}
 
+	/// Take what the client asked for since the last call into the next submitted
+	/// frame. A capture can take a whole interval to arrive, so this runs before
+	/// that wait and again after it: a request read only before it would be
+	/// answered a frame late.
+	fn collect_requests(&mut self) {
+		self.collect_key_frame_requests();
+		self.collect_losses();
+	}
+
 	fn collect_key_frame_requests(&mut self) {
 		loop {
 			match self.commands.idr.try_recv() {
@@ -567,6 +574,13 @@ impl<'a> ConventionalEpoch<'a> {
 
 	/// No capture arrived: the scene is static, or nobody watches it.
 	fn without_capture(&mut self) -> Result<(), LoopError> {
+		self.collect_requests();
+		// The consumer gives an encoder up before it asks for a key frame, which
+		// the next encoder then begins with. This one may take a second to refuse
+		// another frame.
+		if self.encoder_done.get().is_some() {
+			return Ok(());
+		}
 		let sharpen = self.still.due(Instant::now());
 		if (self.recovery.awaits_frame() || self.rate.pending.is_some() || sharpen)
 			&& self.has_encoded
@@ -695,18 +709,22 @@ impl<'a> ConventionalEpoch<'a> {
 		}
 
 		let received_at = Instant::now();
-		// A composited capture is handed over before its render finished.
+		// A composited capture is handed over before its render finished. Importing
+		// it reads nothing, so that is done while the render still runs. Only this
+		// thread submits to the encoders' device, and nothing until the conversion,
+		// so no other work is made to wait for the render.
+		let Some(input) = self.acquire_input(&frame)? else {
+			return Ok(NEXT);
+		};
 		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
 			let failure = EncodeFailure::new(EncodeStage::Import, Recovery::Terminal, SourceAccess::Unknown, error);
 			self.drop_capture(&frame, &failure)?;
 			return Ok(NEXT);
 		}
-		let Some(input) = self.acquire_input(&frame)? else {
-			return Ok(NEXT);
-		};
-		let imported_at = input.imported_at;
-		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, imported_at);
+		let ready_at = Instant::now();
+		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, ready_at);
 
+		self.collect_requests();
 		let display_order = self.encoder.next_display_order();
 		let conversion = self.convert(
 			&input.source,
@@ -729,6 +747,19 @@ impl<'a> ConventionalEpoch<'a> {
 		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
 		let (target, slot_wait) = (input.target, input.slot_wait);
+
+		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
+		// conversion has completed. Their drivers submit without this Vulkan
+		// device, so the imports below, still alive, do not delay them.
+		let (encoded, submit, submitted_at) = match conversion.encode {
+			Some(encoded) => (encoded, conversion.submit, conversion.finished_at),
+			None => {
+				let started = Instant::now();
+				let encoded = self.encoder.encode(target);
+				let finished = Instant::now();
+				(encoded, finished.duration_since(started), finished)
+			},
+		};
 		// Keep no client buffer imported between frames. Implicit
 		// synchronization makes this device's later submissions, the
 		// video encode among them, wait for whatever the game is
@@ -740,17 +771,6 @@ impl<'a> ConventionalEpoch<'a> {
 		// The converter destroyed its views of them after its fence.
 		drop(input);
 
-		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
-		// conversion has completed.
-		let (encoded, submit, submitted_at) = match conversion.encode {
-			Some(encoded) => (encoded, conversion.submit, conversion.finished_at),
-			None => {
-				let started = Instant::now();
-				let encoded = self.encoder.encode(target);
-				let finished = Instant::now();
-				(encoded, finished.duration_since(started), finished)
-			},
-		};
 		match encoded {
 			Ok(future) => {
 				self.failures.record_success();
@@ -767,7 +787,7 @@ impl<'a> ConventionalEpoch<'a> {
 					vrr_capture: frame.vrr_capture,
 					capture_origin: frame.origin,
 					channel_wait: received_at.duration_since(frame.created_at),
-					import: imported_at.duration_since(received_at),
+					import: ready_at.duration_since(received_at).saturating_sub(slot_wait),
 					convert: conversion.convert,
 					slot_wait,
 					outstanding: 0,
@@ -832,7 +852,6 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
-		let imported_at = Instant::now();
 		let (color_space, white_nits) = self.follow_color(frame)?;
 		self.converter
 			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
@@ -871,7 +890,6 @@ impl<'a> ConventionalEpoch<'a> {
 			format,
 			layers,
 			target,
-			imported_at,
 			slot_wait: slot_started.elapsed(),
 		}))
 	}
@@ -1050,7 +1068,8 @@ impl<'a> ConventionalEpoch<'a> {
 	/// Chaining Vulkan Video encode onto the converter's timeline semaphore
 	/// starts VCN as soon as compute finishes on the GPU. The conversion's fence
 	/// is then awaited immediately, to release the source DMA-BUF and drop its
-	/// import without extra buffer hold time or implicit-sync stalls.
+	/// import. On RADV the encode's fence stays on the buffer nevertheless (see
+	/// PIPELINE_OPTIMIZATION.md).
 	fn convert(
 		&mut self,
 		source: &DmaBufImport,

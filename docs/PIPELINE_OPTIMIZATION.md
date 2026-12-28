@@ -179,7 +179,9 @@ such as a video player's NV12 surface, is composited (`direct_reject_format`).
 Composition submits GLES and hands the frame to the encoder at once with the
 render's completion fence as a `sync_file` (`ExportedFrame::ready`); the
 encoder waits for it, at most 5 s, before it reads the buffer, and the slot
-stays owned until then. PyroWave imports the fence as a binary semaphore and
+stays owned until then. The conventional pipeline imports the buffer and takes
+its input slot during that wait; it submits nothing before the fence signals.
+PyroWave imports the fence as a binary semaphore and
 submits its encode at once, so the GPU does the waiting and the encode stands
 right behind the render in the queue instead of joining it, after a CPU wake,
 behind whatever the game submitted meanwhile. It checks the 5 s bound after the
@@ -220,9 +222,16 @@ any layered or cropped scene stay composited.
 
 Conventional conversion uses `pipeline/convert.rs`, the only RGB-to-YCbCr
 path of H.264, HEVC and AV1: one compute dispatch writes NV12, P010, 4:4:4 or
-4:4:4 10-bit planes into a buffer as whole 32-bit words (4x2 pixels per
-invocation, no atomics or buffer clear), optionally compositing the cursor and
-a notification, then one buffer-to-image copy fills the encoder input slot.
+4:4:4 10-bit planes, optionally compositing the cursor and a notification. It
+writes the encoder's input itself wherever the driver allows that:
+
+| Input | Written by |
+| --- | --- |
+| Vulkan Video slot, VA-API NV12 and P010 surface | The image shader, through `STORAGE` views of the planes (2x2 pixels per invocation), where the driver supports that for the image or the surface's modifier |
+| NVENC buffer | The buffer shader, as whole 32-bit words (4x2 pixels per invocation, no atomics or buffer clear) |
+| Any other: packed 4:4:4 VA-API surfaces, drivers without such views | The buffer shader into the converter's own buffer, then one buffer-to-image copy |
+
+The extra copy reads and writes the whole frame before the encode can start.
 
 4:2:0 chroma is generated where the encoder signals it. H.264 and HEVC use
 the 2x2 mean, centered in the block, and signal `chroma_sample_loc_type` 1.
@@ -279,8 +288,13 @@ loops. Every converter first converts a small edge-padded pattern on its queue
 `convert/reference.rs` (standard
 BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
-streaming corrupted color. Edit `pipeline/shaders/convert.comp` and regenerate
-the embedded SPIR-V with `scripts/build-shaders.sh`.
+streaming corrupted color. This check covers the buffer shader. The image shader that
+writes VA-API surfaces is checked the same way when the stream is set up, into ordinary
+images of the same formats; if it or its pipeline fails, frames are copied into the
+surfaces instead, with a warning in the log. The image shader of Vulkan Video slots has
+no check on the user's GPU, only the hardware tests. Edit `convert.comp` or
+`convert_image.glsl` in `pipeline/shaders/` and regenerate the embedded SPIR-V with
+`scripts/build-shaders.sh`.
 
 The conversion submits to the dedicated compute family by default
 (`conversion_queue`), which measured lower game-FPS impact than the graphics
@@ -294,7 +308,17 @@ so VCN starts as soon as compute finishes on the GPU without a CPU fence
 round-trip in between; `InputConverter::finish_convert` then waits directly on
 that timeline semaphore value (bounded at 5 s), samples GPU conversion timestamps 1-in-16, and releases the source
 DMA-BUF and
-transient imports immediately, keeping source buffer hold time unchanged. A GPU
+transient imports immediately. The encode is submitted while they are still
+imported, so RADV attaches its fence to the source buffer as a writer, although
+the encode never reads that buffer: an implicitly synchronized client that
+draws into it again waits for the encode too (3.5 ms for 4K HEVC on an
+RX 9070 XT). The compositor gives a client's buffer back at a later refresh
+tick, when the encode has usually ended, and clients held the 120 FPS of a 4K120
+stream; whether one that could draw faster loses frames was not measured.
+Submitting the encode only after the conversion leaves the buffer free at once.
+At 4K120 its delay was within the noise in three of four workloads, about 30 µs
+longer in the fourth, and it took about 3 % of a core less in three. Compare
+both orders again before releasing buffers sooner. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work
 because its submission is still pending. Everything that submission uses is then
@@ -304,8 +328,9 @@ them their Vulkan device, since destroying a device waits for its queues. The
 next session opens a device of its own. Once something was kept, Pyroshine ends without
 the drivers' exit handlers (`kept::exit_process`): NVENC's wait without end for a session
 that is still open. VA-API and NVENC continue to wait for
-conversion completion before submitting. Pixelforge's readback thread recycles
-caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
+conversion completion before submitting, and submit before the source's import is
+freed (0.4 to 0.7 ms on an RTX 3080): their drivers submit through contexts of their
+own, which never contain it. Pixelforge's readback thread recycles caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
 on large compressed frames.
 
@@ -346,12 +371,18 @@ what the moving picture left out. Captures that the compositor sends without a c
 (`ExportedFrame::unchanged`) do not start this again, and a game above ten frames a second
 never does. PyroWave does not need it: each of its frames is coded whole.
 
+The encoding thread reads the client's key frame requests and loss reports
+before it waits for a capture and again when that wait ends. The wait takes most
+of each interval, so most requests arrive during it; read only before it, they
+would be answered one frame later, also on a static scene.
+
 A requested IDR on a static scene (no new capture within a frame interval) is
 replayed from the converter, not from the encoder's input image: Pixelforge
 rotates two input slots and advances on every encode, so the current slot
-holds an older frame or none. The converter's output buffer still holds the
-last completed conversion and is copied into the current slot before it is
-encoded.
+holds an older frame or none. The last completed conversion is still in the slot
+the shader wrote, or in the converter's output buffer where the slot received a
+copy, and is copied into the current slot before it is encoded. For VA-API and
+NVENC the encode of that older slot may still run; both only read it.
 The IDR stays pending across loop iterations until a recovery or a new frame is
 actually submitted, including while network credits are exhausted.
 
@@ -557,6 +588,22 @@ with reference invalidation. A stream's encoder is the one its profile was
 probed with; it never changes during a stream, and a failure is reported like
 any other encoder failure.
 
+Mesa's VA-API driver for AMD GPUs gives the video engine a latency target only with its
+option `AMD_DEBUG=lowlatencyenc`: an RX 9070 XT encodes a 4K HEVC frame in 3.5 ms with
+it and in 9.4 ms without, to the same bitstream. Vulkan Video sets the target through its tuning
+mode, but VA-API has no parameter for it. The server and `moonshine-bench` therefore set
+the option when they start (`gpu.rs`, `request_low_latency_encoding`), before any thread
+runs and before the driver reads it. Applications, commands of clients, the tray and a
+restarted server get the variable as it was (`restore_driver_options`). Mesa knows the
+option since 24.2; older versions ignore names they do not know, so VA-API stays at its
+old speed there. Ubuntu 24.04 was released with Mesa 24.0 and has 25.2 in its updates.
+
+NVENC runs the P1 preset with ultra-low-latency tuning and keeps the first pass at a
+quarter of the resolution which that preset turns on; the debug log names what the
+driver chose. Without it an RTX 3080 encodes 4K HEVC in 5.2 instead of 6.7 ms, but at
+20 Mb/s single frames then exceed the one-frame budget by up to 30 % instead of 5 %,
+and quality drops by up to 0.3 dB.
+
 The native encoders share their input with other drivers, so ownership is
 explicit. The NVENC input buffer is released by the converter queue to
 `VK_QUEUE_FAMILY_EXTERNAL` (CUDA belongs to the same driver) before the
@@ -760,7 +807,7 @@ and the largest per-sample error per codec, chroma format and bit depth. The
 per-sample bound catches localized corruption and unencoded padding rows,
 which averages hide; the mean error applies to planes of at least one 8x8
 transform block (a 2x2 4:2:0 frame has a single chroma sample). On a host that
-only runs the packaged daemon, the converter self-check covers the same store
+only runs the packaged daemon, the self-check covers the buffer shader's store
 and layout path at startup (the **Color conversion** health check, which also
 withdraws the affected profiles) and at stream start: a failure is logged as
 `converter self-check failed on this GPU` with the differing plane and block
