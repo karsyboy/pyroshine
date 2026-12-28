@@ -521,6 +521,35 @@ refreshes the fallback name. Window retirement/destruction reuses normal focus
 selection. A client disconnect does not clear the channel; only compositor
 focus/lifetime events change its contents.
 
+## Limits for applications
+
+The compositor serves every application of the session on one thread of the server's process. A
+stack that overflows there, an allocation that fails, or Xlib's reaction to a lost connection ends the
+whole service, with the web interface and the game, and a thread that never comes back does so at the
+end of the session's teardown. So what an application can ask for is bounded:
+
+| Limit | Beyond it | Where |
+| --- | --- | --- |
+| 64 subsurfaces in each other, 64 popups on each other, no popup that is its own ancestor | The application is disconnected | `handlers/limits.rs` |
+| 8,192 surfaces of all applications | The application that makes one more is disconnected | `handlers/limits.rs` |
+| 1,024 rectangles of an opaque region | The region is ignored; it is only a hint | `handlers/limits.rs` |
+| 4 million pixels of a pointer or notification that is copied for the encoder or the client | GLES draws it into the frame; the client shows its own arrow | `cursor.rs` |
+| 2,048 pixels on a side of a pointer that the client draws, before and after scaling | The client shows its own arrow | `client_cursor.rs` |
+| 16 clipboard transfers at once in each direction | The next paste gets nothing | `clipboard.rs` |
+
+For subsurfaces it does not matter in which order a program builds the tree: the depth is counted upwards and downwards.
+For popups only the parents count. A program that makes the lowest surface a popup last can have a longer chain, which
+Smithay follows in a loop. Its tree of popups, which it walks by recursion, does not get deeper than the limit: closed
+popups are removed from it before a new one is added, and a program that makes a surface a popup twice at the same time is
+disconnected. Otherwise Smithay would place a new popup below the older popup of its parent's surface.
+The compositor's thread has a stack of 16 MiB as a second guard.
+
+Xlib and Smithay each have a connection to the session's X server, and any X11 application can close
+them with `XKillClient`. Xlib then ends the process, unless both its I/O error handler and the connection's
+exit handler do something else (`x11_focus/xlib.rs`). They only mark the connection as lost. Nothing uses it from then
+on, and the event loop ends the session, as it does when XWayland itself ends. The exit handler needs
+libX11 1.7 (2020); with an older one the server logs a warning and is not protected.
+
 ## Validation and runtime checks
 
 ### Automated tests
@@ -554,6 +583,9 @@ devices and typed text that leaves held keys down; `cursor` tests
 cover the hide hold (reverted hides never presented, sustained hides presented
 after one frame, no exposure of an inactive or destroyed cursor). They do not
 prove Steam or game behavior on hardware.
+
+`hostile_tests` plays programs that exceed the [limits](#limits-for-applications), once against
+Smithay alone, without a GPU, and in ignored tests against the whole compositor with XWayland. Another program must be served all the time.
 
 The ignored `xwayland_tests` start the compositor and XWayland on a GPU host (no
 session or systemd units). The `game_restored_when_steam_*` tests replay the

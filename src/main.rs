@@ -61,6 +61,14 @@ fn main() -> ExitCode {
 }
 
 fn bootstrap(args: Args) -> Result<(), Failure> {
+	// The commands that open an encoder.
+	if matches!(
+		&args.command,
+		None | Some(Command::Healthcheck | Command::Probe { .. } | Command::Diag { .. })
+	) {
+		// SAFETY: no thread was started yet.
+		unsafe { moonshine_core::request_low_latency_encoding() };
+	}
 	let _runtime = if matches!(&args.command, None | Some(Command::Healthcheck))
 		|| matches!(&args.command, Some(Command::Diag { .. })) && std::env::var_os("XDG_RUNTIME_DIR").is_none()
 	{
@@ -74,6 +82,7 @@ fn bootstrap(args: Args) -> Result<(), Failure> {
 	let worker_threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 2));
 	tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(worker_threads)
+		.on_thread_start(moonshine_core::session::scheduling::wake_early_on_the_runtime)
 		.enable_all()
 		.build()
 		.map_err(|e| format!("Failed to start the async runtime: {e}"))?

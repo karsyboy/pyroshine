@@ -17,7 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
 printf '%s  %s\n' "$sha" "$archive_file" | sha256sum --check -
 tar -xzf "$archive_file" -C "$tmp" --strip-components=1 "tokio-enet-$version"/{Cargo.toml,README.md,LICENSE,src,tests}
 for file in "$patches"/*.patch; do
-    patch --batch --fuzz=0 -d "$tmp" -p1 < "$file"
+    patch --batch --fuzz=0 --no-backup-if-mismatch -d "$tmp" -p1 < "$file"
 done
 case "${1:-}" in
     --check) diff -ru --exclude=LOCAL_CHANGES.md "$tmp" "$dest" ;;

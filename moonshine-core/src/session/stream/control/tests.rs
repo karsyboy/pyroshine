@@ -598,15 +598,16 @@ mod enet {
 				RemoteInputKeyId::new(1),
 			)));
 
-			let host = Host::new(HostConfig {
-				address: Some(SocketAddr::new(CLIENT_IP.into(), 0)),
+			// All addresses, as in a session.
+			let socket = ControlSocket::bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+			let config = HostConfig {
 				intercept: Some(crate::session::stream::control::roaming::is_roaming),
 				peer_count: 16,
 				channel_limit: 0x30,
 				..Default::default()
-			})
-			.unwrap();
-			let addr = host.local_addr().unwrap();
+			};
+			let host = Host::with_socket(config, Box::new(socket.clone())).unwrap();
+			let addr = SocketAddr::new(CLIENT_IP.into(), host.local_addr().unwrap().port());
 			let stop = ShutdownManager::new();
 			let (input_tx, input_events) = calloop::channel::channel();
 			let presses = Arc::new(AtomicUsize::new(0));
@@ -685,6 +686,7 @@ mod enet {
 				stop: stop.clone(),
 				input_handler,
 				host,
+				socket,
 				controls: ClientControls {
 					phase_lock: Some(phase_lock_tx),
 					cursor: Some(CursorEndpoint { separate, view }),
@@ -807,6 +809,42 @@ mod enet {
 			})
 			.expect("control port released");
 		}
+	}
+
+	/// ENet takes nothing from another address than the one it connected to, as C ENet does.
+	#[tokio::test]
+	async fn a_client_of_the_second_address_connects_and_hears_from_it() {
+		let mut server = Server::start(60);
+		server.addr.set_ip(Ipv4Addr::new(127, 0, 0, 2).into());
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert!(!client.received.is_empty(), "it hears of the picture's range");
+		assert!(!client.disconnected);
+		server.assert_alive("connected");
+	}
+
+	/// ENet answers before anybody proved anything, and an answer that cannot be sent must not end the session.
+	#[tokio::test]
+	async fn a_connection_request_to_everybody_does_not_end_the_session() {
+		let server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		let config = HostConfig {
+			address: Some(SocketAddr::new(CLIENT_IP.into(), 0)),
+			..Default::default()
+		};
+		let mut stranger = Host::new(config).unwrap();
+		let everybody = SocketAddr::new(Ipv4Addr::new(127, 255, 255, 255).into(), server.addr.port());
+		stranger.connect(everybody, 0x20, 5).unwrap();
+		for _ in 0..10 {
+			stranger.service(Duration::from_millis(10)).await.unwrap();
+		}
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert!(!client.disconnected);
+		server.assert_alive("after the request of another");
 	}
 
 	/// The client pauses the game: it hears so, nothing it does reaches the
@@ -1423,6 +1461,56 @@ mod enet {
 			.trigger_shutdown(SessionShutdownReason::UserStopped)
 			.unwrap();
 		server.stop.wait_shutdown_complete().await;
+	}
+
+	impl Server {
+		/// A browser that owns generation 2.
+		async fn browser(&self) -> crate::session::browser::BrowserLink {
+			let (endpoint, link) = crate::session::browser::BrowserEndpoint::new();
+			let generation = AuthorizationGeneration::new(2);
+			let authorization = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
+			self.authorization_tx
+				.send_replace(authorization.with_browser(Some(endpoint)));
+			let mut presence = self.presence.clone();
+			presence
+				.wait_for(|presence| presence.generation == generation && presence.attached)
+				.await
+				.unwrap();
+			link
+		}
+	}
+
+	/// Commands that come one after another do not wait for ENet's socket in between. The clock
+	/// stands still while anything can run, so it shows only what the control loop waits for.
+	#[tokio::test(start_paused = true)]
+	async fn a_browsers_commands_are_served_as_they_come() {
+		use crate::session::browser::BrowserCommand;
+		let mut server = Server::start(60);
+		let link = server.browser().await;
+		for command in 0..20 {
+			let sent = tokio::time::Instant::now();
+			link.commands.send(BrowserCommand::RequestKeyFrame).await.unwrap();
+			server.idr.recv().await.unwrap();
+			assert_eq!(sent.elapsed(), Duration::ZERO, "command {command}");
+		}
+	}
+
+	/// A browser that streams a paused application resumes it, and its input counts from then on.
+	#[tokio::test]
+	async fn a_browser_plays_an_application_that_was_paused() {
+		use crate::session::browser::BrowserCommand;
+		let server = Server::start(60);
+		server.pause.pause().await.unwrap();
+		let link = server.browser().await;
+		link.commands.send(BrowserCommand::Start).await.unwrap();
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while server.presses() == 0 {
+			assert!(std::time::Instant::now() < deadline, "no key press arrived");
+			let press = vec![0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0];
+			link.commands.send(BrowserCommand::Input(press)).await.unwrap();
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert_eq!(server.pause.state(), None);
 	}
 
 	#[tokio::test]

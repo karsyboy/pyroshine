@@ -602,6 +602,56 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	);
 }
 
+/// The operator's revocation ends the session of the client it removes, and
+/// nobody else's.
+#[tokio::test]
+async fn revocation_ends_the_revoked_clients_session() {
+	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+	use crate::session::stream::audio::AudioChannels;
+	use crate::session::{SessionContext, SessionKeys};
+
+	let harness = Harness::start().await;
+	let (owner, other) = ("ab".repeat(32), "cd".repeat(32));
+	for fingerprint in [&owner, &other] {
+		harness
+			.clients
+			.persistent_state()
+			.pair("0123456789ABCDEF".into(), fingerprint.clone())
+			.unwrap();
+	}
+	let _foreground = harness
+		.sessions
+		.reporting_session_for_test(SessionContext {
+			application: Default::default(),
+			application_id: 42,
+			launch_metadata: Default::default(),
+			resolution: (1920, 1080),
+			refresh_rate: 60,
+			hdr: false,
+			hdr_mode: None,
+			audio_channels: AudioChannels::Stereo,
+			audio_channel_mask: 3,
+			client_ip: "127.0.0.1".parse().unwrap(),
+			client_identity: Some(owner.clone()),
+			options: Default::default(),
+			browser: None,
+			keys: SessionKeys::Keys(SessionKeyData::new(
+				RemoteInputKey::from_bytes([7; 16]),
+				RemoteInputKeyId::new(1),
+			)),
+		})
+		.await;
+
+	harness.proxy.revoke_client(&other).await.unwrap();
+	assert!(!harness.clients.is_cert_paired(&other).unwrap());
+	assert!(harness.clients.is_cert_paired(&owner).unwrap());
+	assert!(harness.sessions.session_view().await.is_some());
+
+	harness.proxy.revoke_client(&owner).await.unwrap();
+	assert!(!harness.clients.is_cert_paired(&owner).unwrap());
+	assert!(harness.sessions.session_view().await.is_none());
+}
+
 #[tokio::test]
 async fn consoles_are_managed_and_announced() {
 	let harness = Harness::start().await;

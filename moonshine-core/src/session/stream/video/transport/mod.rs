@@ -17,6 +17,7 @@ mod pacing_timer;
 pub(crate) mod packet_size;
 pub(in crate::session::stream::video) mod packetizer;
 pub(in crate::session::stream::video) mod qdisc_stats;
+mod route;
 pub(in crate::session::stream) mod rtp_clock;
 pub(in crate::session::stream::video) mod shard_batch;
 

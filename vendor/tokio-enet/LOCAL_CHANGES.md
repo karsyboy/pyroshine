@@ -48,10 +48,31 @@ nothing for 500 ms, but counts unacknowledged packets too, so a client that gets
 for an acknowledgement put off the next ping. `Peer::take_measured_round_trip` gives the
 measurements themselves; the mean starts at 500 ms and needs dozens of them to be right.
 
+## Sending lost packets again
+
+The published crate sends an unacknowledged command again after `timeout_minimum` (5 s), the time
+that C ENet lets a peer stay silent. A lost "rumble off" or HDR message, and everything behind it
+on its channel, then came 5 s late. `ResendTimer` follows C ENet's rule instead: the mean round
+trip plus four variances, twice as long after each resend, up to 2 s or four round trips, as
+Nightjar's ENet does. The first measurement sets the mean; before it, the mean is 500 ms. The
+peer's own `round_trip_time` keeps the crate's arithmetic, because the packet throttle uses it to
+drop unreliable packets.
+
+As in C ENet, a command that waits longer after several resends does not hold back a newer one,
+and commands lost together keep their order. A peer is still given up only after 30 s of silence.
+`Host::next_resend` tells when the next resend is due, so that the caller's wait can end then.
+
+## A given socket
+
+`Host::with_socket` runs a host on a `DatagramSocket` that the caller implements, instead of one that the host binds.
+Pyroshine's answers each client from the address that this client wrote to, which a plain socket bound to all
+addresses does not (`moonshine-core/src/session/stream/port_socket.rs`). Without it nothing differs.
+
 ## Validation
 
 Run `scripts/vendor-tokio-enet.sh --check` and
 `scripts/vendor-tokio-enet.sh --test` from the repository root with the
 published archive in the Cargo cache. The mixed delivery tests exercise
-repeated contacts, duplicates, channel isolation and reordered reports.
+repeated contacts, duplicates, channel isolation and reordered reports. A test loses datagrams
+between two hosts and measures when their packets arrive.
 For client validation see [controller acceptance](../../docs/NATIVE_CONTROLLERS.md#per-game-profiles-and-touchpad-mouse-acceptance).

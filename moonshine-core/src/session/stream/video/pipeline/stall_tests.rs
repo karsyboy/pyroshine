@@ -1,8 +1,9 @@
 //! A GPU that stops in the middle of a conversion, on real hardware: nothing
 //! the pending work uses is freed, and the stream still ends with its cause.
 
+use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use ash::vk::{self, TaggedStructure};
@@ -18,6 +19,7 @@ use crate::session::capture::admission::{CaptureCredit, CaptureSender, capture_c
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, FrameOverlay, OverlayContent};
 use crate::session::failure::StopCause;
 use crate::session::ids::AuthorizationGeneration;
+use crate::session::stream::video::handle::ReferenceReport;
 use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat};
 
 const SIZE: (u32, u32) = (1280, 720);
@@ -99,8 +101,13 @@ pub(super) struct Ended {
 /// A stream's encoding thread fed by the test instead of a compositor.
 pub(super) struct Stream {
 	frames: CaptureSender,
+	/// The client's key frame requests and loss reports.
+	pub(super) key_frames: broadcast::Sender<()>,
+	pub(super) losses: broadcast::Sender<ReferenceReport>,
 	/// One for each frame that was sent.
 	pub(super) stats: broadcast::Receiver<FrameStats>,
+	/// The type of the last frame sent, as the client reads it (`FrameType`).
+	pub(super) frame_type: Arc<AtomicU8>,
 	reset: std::sync::mpsc::Sender<EpochActivation>,
 	demand: MediaDemand,
 	pub(super) ended: std::sync::mpsc::Receiver<Ended>,
@@ -109,7 +116,7 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-	fn start(context: &VideoContext, encoder: EncoderPreference) -> Self {
+	pub(super) fn start(context: &VideoContext, encoder: EncoderPreference) -> Self {
 		Self::start_with(context, encoder, || ())
 	}
 
@@ -127,17 +134,24 @@ impl Stream {
 		let (authorization_tx, authorization_rx) =
 			watch::channel(crate::session::authorization::StreamAuthorization::new(generation, peer).unwrap());
 		let (idr_tx, idr) = broadcast::channel(1);
-		let (reference_tx, references) = broadcast::channel(4);
+		let key_frames = idr_tx.clone();
+		let (losses, references) = broadcast::channel(4);
 		let (reset_tx, reset) = std::sync::mpsc::channel();
 		let (reconfigure_tx, reconfigure) = std::sync::mpsc::channel();
 		let (rate_tx, rate) = crate::session::stream::video::rate::channel(generation);
 		let (packets, mut sent) = mpsc::channel(128);
 		let runtime = tokio::runtime::Handle::current();
+		let frame_type = Arc::new(AtomicU8::new(0));
+		let sent_type = frame_type.clone();
 		// The network: every packet, and the credit it holds, is done at once.
 		runtime.spawn(async move {
 			while let Some(message) = sent.recv().await {
 				match message {
-					VideoPacketMessage::Batch(mut batch) => batch.notify_sent(),
+					VideoPacketMessage::Batch(mut batch) => {
+						// After RTP (16 bytes) and the NV packet header (16).
+						sent_type.store(batch.as_bytes()[32 + 3], Ordering::SeqCst);
+						batch.notify_sent();
+					},
 					VideoPacketMessage::BeginEpoch { ready, .. } => drop(ready.send(())),
 					_ => {},
 				}
@@ -181,7 +195,7 @@ impl Stream {
 				fps: 60,
 				bitrate: 10_000_000,
 				packet_size: 1024,
-				max_reference_frames: 1,
+				max_reference_frames: 4,
 				format: NegotiatedVideoFormat::sdr(
 					VideoCodec::Hevc,
 					ChromaFormat::Yuv420,
@@ -211,19 +225,32 @@ impl Stream {
 		});
 		Self {
 			frames,
+			key_frames,
+			losses,
 			stats,
+			frame_type,
 			reset: reset_tx,
 			demand,
 			ended,
 			stop,
-			_keep: Box::new((keys_tx, authorization_tx, reference_tx, reconfigure_tx, rate_tx)),
+			_keep: Box::new((keys_tx, authorization_tx, reconfigure_tx, rate_tx)),
 		}
 	}
 
 	/// Hand over a capture with an overlay; returns its `consumed` flag.
 	pub(super) fn send(&self) -> Arc<AtomicBool> {
+		self.send_after(|| ())
+	}
+
+	/// Hand over a capture; `request` runs just before, while the encoding
+	/// thread already waits for it.
+	pub(super) fn send_after(&self, request: impl FnOnce()) -> Arc<AtomicBool> {
+		self.send_changed(|_| request())
+	}
+
+	fn send_changed(&self, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
 		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
-		self.send_with(credit)
+		self.send_with(credit, change)
 	}
 
 	/// The client resumes with the same settings, as the session manager passes it on.
@@ -238,11 +265,11 @@ impl Stream {
 	/// Hand over a capture if one is requested.
 	pub(super) fn offer(&self) {
 		if let Some(credit) = self.frames.try_acquire() {
-			self.send_with(credit);
+			self.send_with(credit, |_| ());
 		}
 	}
 
-	fn send_with(&self, credit: CaptureCredit) -> Arc<AtomicBool> {
+	fn send_with(&self, credit: CaptureCredit, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
 		let consumed = Arc::new(AtomicBool::new(false));
 		let mut frame = ExportedFrame::from_dmabuf(&dmabuf(SIZE), 0, consumed.clone(), FrameColorSpace::Srgb, None);
 		frame.overlays[0] = Some(FrameOverlay {
@@ -254,6 +281,7 @@ impl Stream {
 			y: 8,
 			opacity: 1.0,
 		});
+		change(&mut frame);
 		// A new epoch may have dropped the request meanwhile.
 		let _ = self.frames.try_send(frame, credit);
 		consumed
@@ -363,7 +391,36 @@ fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
 	crate::kept::exit_process(0);
 }
 
-/// The same for the converter's self-check, whose source image is its own.
+/// A composited capture arrives while the compositor still renders into it:
+/// nothing reads it before its fence signals, and it is encoded after that.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core unfinished_render -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
+fn an_unfinished_render_is_not_encoded_on_gpu() {
+	let runtime = tokio::runtime::Runtime::new().unwrap();
+	let _runtime = runtime.enter();
+	let mut stream = Stream::start(&context(), EncoderPreference::Vulkan);
+	assert!(read(&stream.send()));
+	let sent = |stream: &mut Stream, limit| until(limit, || stream.stats.try_recv().ok()).is_some();
+	assert!(sent(&mut stream, Duration::from_secs(5)));
+
+	// Readable once written, like the fence of a finished render.
+	let (fence, finish) = std::io::pipe().unwrap();
+	let consumed = stream.send_changed(|frame| frame.ready = Some(fence.into()));
+	assert!(
+		!sent(&mut stream, Duration::from_millis(80)),
+		"encoded during the render"
+	);
+	assert!(!consumed.load(Ordering::Acquire), "released during the render");
+	(&finish).write_all(&[1]).unwrap();
+	assert!(sent(&mut stream, Duration::from_secs(5)));
+	assert!(read(&consumed));
+	let _ = stream.stop.trigger_shutdown(SessionShutdownReason::VideoEncoderStopped);
+	let ended = stream.ended.recv_timeout(Duration::from_secs(5)).expect("a clean end");
+	assert!(ended.cause.is_none());
+}
+
+/// A stalled conversion of the converter's self-check, whose source image is its own.
 /// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core stalled_self_check -- --ignored --nocapture`
 #[test]
 #[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]

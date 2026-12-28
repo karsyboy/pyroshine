@@ -5,11 +5,13 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
 
+pub(crate) mod addressed;
 pub mod audio;
 pub(crate) mod cipher;
 pub mod control;
 pub(crate) mod counters;
 pub mod encryption;
+pub(crate) mod port_socket;
 pub(crate) mod qos;
 pub mod video;
 
@@ -169,12 +171,19 @@ impl ReadableUdpSocket {
 	}
 
 	pub(crate) fn from_tokio(socket: tokio::net::UdpSocket) -> std::io::Result<Self> {
-		let std_socket = socket.into_std()?;
-		std_socket.set_nonblocking(true)?;
+		Self::registered(socket.into_std()?, tokio::io::Interest::READABLE)
+	}
+
+	/// One that [`Self::poll_write`] works with. Only for streams that send little.
+	pub(crate) fn from_std_both_ways(socket: std::net::UdpSocket) -> std::io::Result<Self> {
+		Self::registered(socket, tokio::io::Interest::READABLE.add(tokio::io::Interest::WRITABLE))
+	}
+
+	fn registered(socket: std::net::UdpSocket, interest: tokio::io::Interest) -> std::io::Result<Self> {
+		socket.set_nonblocking(true)?;
 		// SAFETY: `inner` owns the socket for as long as it is registered and is
 		// only ever borrowed immutably, so the descriptor is never closed or replaced.
-		let inner =
-			unsafe { tokio::io::unix::AsyncFd::register_with_interest(std_socket, tokio::io::Interest::READABLE)? };
+		let inner = unsafe { tokio::io::unix::AsyncFd::register_with_interest(socket, interest)? };
 		Ok(Self { inner })
 	}
 
@@ -182,24 +191,31 @@ impl ReadableUdpSocket {
 		self.inner.get_ref()
 	}
 
-	pub(crate) fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
-		self.inner.get_ref().local_addr()
+	/// `receive` something once there is something.
+	pub(crate) fn poll_read<R>(
+		&self,
+		cx: &mut std::task::Context<'_>,
+		mut receive: impl FnMut(&std::net::UdpSocket) -> std::io::Result<R>,
+	) -> std::task::Poll<std::io::Result<R>> {
+		loop {
+			let mut ready = std::task::ready!(self.inner.poll_read_ready(cx))?;
+			if let Ok(received) = ready.try_io(|socket| receive(socket.get_ref())) {
+				return std::task::Poll::Ready(received);
+			}
+		}
 	}
 
-	pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
-		self.inner
-			.async_io(tokio::io::Interest::READABLE, |socket| socket.recv_from(buf))
-			.await
-	}
-
-	/// Non-blocking send with a temporary `WRITABLE` registration only if the
-	/// kernel reports `WouldBlock`.
-	pub(crate) async fn send_to(&self, buf: &[u8], target: std::net::SocketAddr) -> std::io::Result<usize> {
-		match self.inner.get_ref().send_to(buf, target) {
-			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-				self.async_write_io(|| self.inner.get_ref().send_to(buf, target)).await
-			},
-			result => result,
+	/// `send` something once there is room. Only for a socket made with [`Self::from_std_both_ways`].
+	pub(crate) fn poll_write<R>(
+		&self,
+		cx: &mut std::task::Context<'_>,
+		mut send: impl FnMut(&std::net::UdpSocket) -> std::io::Result<R>,
+	) -> std::task::Poll<std::io::Result<R>> {
+		loop {
+			let mut ready = std::task::ready!(self.inner.poll_write_ready(cx))?;
+			if let Ok(sent) = ready.try_io(|socket| send(socket.get_ref())) {
+				return std::task::Poll::Ready(sent);
+			}
 		}
 	}
 
@@ -219,27 +235,21 @@ impl std::os::fd::AsRawFd for ReadableUdpSocket {
 	}
 }
 
-impl std::os::fd::AsFd for ReadableUdpSocket {
-	fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-		self.inner.as_fd()
-	}
-}
-
 #[cfg(test)]
 mod readable_udp_tests {
-	use super::*;
+	use super::port_socket::PortSocket;
 
 	#[tokio::test]
 	async fn readable_udp_socket_sends_and_receives_without_epollout() {
-		let receiver = ReadableUdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let sender = ReadableUdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let dest = receiver.local_addr().unwrap();
+		let mut receiver = PortSocket::bind("127.0.0.1:0").await.unwrap();
+		let sender = PortSocket::bind("127.0.0.1:0").await.unwrap();
+		let dest = receiver.as_std().local_addr().unwrap();
 
 		assert_eq!(sender.send_to(b"PING", dest).await.unwrap(), 4);
 		let mut buf = [0u8; 16];
 		let (len, from) = receiver.recv_from(&mut buf).await.unwrap();
 		assert_eq!(&buf[..len], b"PING");
-		assert_eq!(from, sender.local_addr().unwrap());
+		assert_eq!(from, sender.as_std().local_addr().unwrap());
 
 		#[cfg(target_os = "linux")]
 		{

@@ -131,7 +131,7 @@ impl X11Focus {
 	/// Read a single format-32 property of type `req_type` (see
 	/// [`Self::read_cardinal_prop_by_atom`]).
 	pub(super) fn read_prop32_by_atom(&self, window_id: Window, atom: Atom, req_type: Atom, default_val: u32) -> u32 {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return default_val;
 		}
 		with_xlib(|loaded| {
@@ -180,7 +180,7 @@ impl X11Focus {
 	///
 	/// Returns a Vec of u32 values. Empty vec if the property is not set.
 	pub(super) fn read_cardinal_array_prop(&self, window_id: Window, atom: Atom, max_items: libc_c_ulong) -> Vec<u32> {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return Vec::new();
 		}
 		with_xlib(|loaded| {
@@ -227,7 +227,7 @@ impl X11Focus {
 
 	/// Write a format-32 property of the given type with native `long` values.
 	pub(super) fn write_atom_prop(&self, window_id: Window, atom: Atom, type_atom: Atom, values: &[libc_c_long]) {
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -260,7 +260,7 @@ impl X11Focus {
 		if !self.root_property_changed(window_id, atom, RootProperty::Cardinals(vec![value])) {
 			return;
 		}
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -295,7 +295,7 @@ impl X11Focus {
 		if !self.root_property_changed(window_id, atom, RootProperty::Text(value.to_owned())) {
 			return;
 		}
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -325,7 +325,7 @@ impl X11Focus {
 		if !self.root_property_changed(window_id, atom, RootProperty::Cardinals(values.to_vec())) {
 			return;
 		}
-		if self.dpy.is_null() || values.is_empty() {
+		if self.is_lost() || values.is_empty() {
 			return;
 		}
 		with_xlib(|loaded| {
@@ -360,7 +360,7 @@ impl X11Focus {
 		if !self.root_property_changed(window_id, atom, RootProperty::Deleted) {
 			return;
 		}
-		if self.dpy.is_null() {
+		if self.is_lost() {
 			return;
 		}
 		with_xlib(|loaded| {

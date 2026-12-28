@@ -467,6 +467,7 @@ fn session_manager(
 				},
 				bench_pointer: super::bench_pointer(args),
 				detached_frame_rate: args.detached_frame_rate,
+				late_frame_callbacks: args.late_frame_callbacks,
 				..Default::default()
 			},
 			video: VideoStreamConfig {

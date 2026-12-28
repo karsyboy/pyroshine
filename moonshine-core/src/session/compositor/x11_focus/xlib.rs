@@ -3,6 +3,7 @@
 use libc::{RTLD_LAZY, c_long as libc_c_long, c_ulong as libc_c_ulong, dlopen, dlsym, pid_t};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // X11 FFI types
@@ -91,6 +92,16 @@ pub(super) type FnXInternAtom = unsafe extern "C" fn(*mut XDisplay, *const c_cha
 pub(super) type FnXErrorHandler = unsafe extern "C" fn(*mut XDisplay, *mut c_void) -> c_int;
 
 pub(super) type FnXSetErrorHandler = unsafe extern "C" fn(Option<FnXErrorHandler>) -> Option<FnXErrorHandler>;
+
+/// `XIOErrorHandler`: told that a connection is lost. Xlib's own calls `exit(1)`.
+pub(super) type FnXIOErrorHandler = unsafe extern "C" fn(*mut XDisplay) -> c_int;
+
+pub(super) type FnXSetIOErrorHandler = unsafe extern "C" fn(Option<FnXIOErrorHandler>) -> Option<FnXIOErrorHandler>;
+
+/// `XIOErrorExitHandler`: called after that. Xlib's own calls `exit(1)`, too.
+pub(super) type FnXIOErrorExitHandler = unsafe extern "C" fn(*mut XDisplay, *mut c_void);
+
+pub(super) type FnXSetIOErrorExitHandler = unsafe extern "C" fn(*mut XDisplay, FnXIOErrorExitHandler, *mut c_void);
 
 pub(super) type FnXGetWindowProperty = unsafe extern "C" fn(
 	*mut XDisplay,
@@ -202,6 +213,9 @@ pub(super) struct LoadedXlib {
 	pub(super) xinternatom: Option<FnXInternAtom>,
 	pub(super) xgetwindowproperty: Option<FnXGetWindowProperty>,
 	pub(super) xseterrorhandler: Option<FnXSetErrorHandler>,
+	pub(super) xsetioerrorhandler: Option<FnXSetIOErrorHandler>,
+	/// libX11 1.7 (2020) and later.
+	pub(super) xsetioerrorexithandler: Option<FnXSetIOErrorExitHandler>,
 	pub(super) xfree: Option<FnXFree>,
 	pub(super) xsetinputfocus: Option<FnXSetInputFocus>,
 	pub(super) xflush: Option<FnXFlush>,
@@ -296,6 +310,21 @@ where
 	LOADED_XLIB.get().and_then(f)
 }
 
+/// Process-wide handler for lost connections, installed when the connection opens. The default ends the
+/// process. Xlib goes on to the exit handler of the connection.
+pub(super) extern "C" fn returning_io_error(_dpy: *mut XDisplay) -> c_int {
+	0
+}
+
+/// The connection is gone: the X server ended, or a program closed it with `XKillClient`.
+///
+/// Notes that in `lost` (an `AtomicBool`) and returns, and the call that found it out then fails. Xlib calls
+/// this on the thread that made that call, with locks held, so it must not do more.
+pub(super) extern "C" fn note_lost_connection(_dpy: *mut XDisplay, lost: *mut c_void) {
+	// SAFETY: `X11Focus` owns the flag for as long as Xlib may use the connection.
+	unsafe { &*(lost as *const AtomicBool) }.store(true, Ordering::Release);
+}
+
 /// Silent X11 error handler — suppresses all X11 errors silently.
 /// Returns 0 to prevent the default error handler from printing.
 pub(super) extern "C" fn silent_x11_error(_dpy: *mut XDisplay, _err: *mut c_void) -> c_int {
@@ -357,6 +386,8 @@ pub(super) fn load_xlib() {
 				xinternatom: None,
 				xgetwindowproperty: None,
 				xseterrorhandler: None,
+				xsetioerrorhandler: None,
+				xsetioerrorexithandler: None,
 				xfree: None,
 				xsetinputfocus: None,
 				xflush: None,
@@ -382,6 +413,10 @@ pub(super) fn load_xlib() {
 		let xgetwindowproperty_ptr = dlsym(lib_ptr, c"XGetWindowProperty".as_ptr());
 		libc::dlerror();
 		let xseterrorhandler_ptr = dlsym(lib_ptr, c"XSetErrorHandler".as_ptr());
+		libc::dlerror();
+		let xsetioerrorhandler_ptr = dlsym(lib_ptr, c"XSetIOErrorHandler".as_ptr());
+		libc::dlerror();
+		let xsetioerrorexithandler_ptr = dlsym(lib_ptr, c"XSetIOErrorExitHandler".as_ptr());
 		libc::dlerror();
 		let xfree_ptr = dlsym(lib_ptr, c"XFree".as_ptr());
 		libc::dlerror();
@@ -412,6 +447,8 @@ pub(super) fn load_xlib() {
 			xinternatom: sym!(xinternatom_ptr, FnXInternAtom),
 			xgetwindowproperty: sym!(xgetwindowproperty_ptr, FnXGetWindowProperty),
 			xseterrorhandler: sym!(xseterrorhandler_ptr, FnXSetErrorHandler),
+			xsetioerrorhandler: sym!(xsetioerrorhandler_ptr, FnXSetIOErrorHandler),
+			xsetioerrorexithandler: sym!(xsetioerrorexithandler_ptr, FnXSetIOErrorExitHandler),
 			xfree: sym!(xfree_ptr, FnXFree),
 			xsetinputfocus: sym!(xsetinputfocus_ptr, FnXSetInputFocus),
 			xflush: sym!(xflush_ptr, FnXFlush),

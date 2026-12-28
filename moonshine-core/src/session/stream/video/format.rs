@@ -130,7 +130,21 @@ pub enum ColorPrimaries {
 pub enum MatrixCoefficients {
 	#[default]
 	Bt709,
+	/// Rec. ITU-R BT.601 (Kr 0.299, Kb 0.114). SDR only, for a client that
+	/// asks for it; H.273 code 6.
+	Bt601,
 	Bt2020Ncl,
+}
+
+impl MatrixCoefficients {
+	/// The name shown to the operator.
+	pub const fn label(self) -> &'static str {
+		match self {
+			Self::Bt709 => "BT.709",
+			Self::Bt601 => "BT.601",
+			Self::Bt2020Ncl => "BT.2020 NCL",
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -167,7 +181,12 @@ pub struct NegotiatedVideoFormat {
 	pub bit_depth: BitDepth,
 	pub primaries: ColorPrimaries,
 	pub transfer: TransferFunction,
+	/// The stream's matrix: of every frame of an SDR stream, and of the HDR
+	/// frames of an HDR one.
 	pub matrix: MatrixCoefficients,
+	/// The matrix of SDR frames: [`Self::matrix`] in an SDR stream, and what
+	/// an HDR stream of a conventional codec encodes SDR content with.
+	pub sdr_matrix: MatrixCoefficients,
 	pub range: ColorRange,
 	pub hdr: bool,
 }
@@ -181,6 +200,7 @@ impl NegotiatedVideoFormat {
 			primaries: ColorPrimaries::Bt709,
 			transfer: TransferFunction::Srgb,
 			matrix: MatrixCoefficients::Bt709,
+			sdr_matrix: MatrixCoefficients::Bt709,
 			range,
 			hdr: false,
 		}
@@ -194,9 +214,21 @@ impl NegotiatedVideoFormat {
 			primaries: ColorPrimaries::Bt2020,
 			transfer: TransferFunction::Pq,
 			matrix: MatrixCoefficients::Bt2020Ncl,
+			sdr_matrix: MatrixCoefficients::Bt709,
 			range,
 			hdr: true,
 		}
+	}
+
+	/// This format with its SDR frames in BT.601 instead of BT.709: the whole
+	/// of an SDR stream, and the SDR content of an HDR one. HDR frames keep
+	/// BT.2020.
+	pub const fn with_bt601_sdr(mut self) -> Self {
+		self.sdr_matrix = MatrixCoefficients::Bt601;
+		if !self.hdr {
+			self.matrix = MatrixCoefficients::Bt601;
+		}
+		self
 	}
 
 	pub const fn dynamic_range(self) -> VideoDynamicRange {
@@ -219,6 +251,13 @@ impl NegotiatedVideoFormat {
 		}
 		if !self.hdr && self.transfer == TransferFunction::Pq {
 			return Err("PQ transfer must be marked as HDR");
+		}
+		if self.sdr_matrix == MatrixCoefficients::Bt2020Ncl || (!self.hdr && self.matrix != self.sdr_matrix) {
+			return Err("SDR frames need the stream's BT.709 or BT.601 matrix");
+		}
+		// The PyroWave sequence header has one bit for the matrix: BT.709 or BT.2020.
+		if self.codec == VideoCodec::PyroWave && self.sdr_matrix != MatrixCoefficients::Bt709 {
+			return Err("PyroWave encodes SDR with the BT.709 matrix only");
 		}
 		Ok(())
 	}
@@ -277,5 +316,43 @@ mod tests {
 		let mut mode = NegotiatedVideoFormat::hdr10(VideoCodec::Av1, ChromaFormat::Yuv444, ColorRange::Full);
 		mode.bit_depth = BitDepth::Eight;
 		assert!(mode.validate().is_err());
+	}
+
+	#[test]
+	fn bt601_is_the_matrix_of_sdr_frames_only() {
+		use MatrixCoefficients::{Bt601, Bt709, Bt2020Ncl};
+		let sdr = NegotiatedVideoFormat::sdr(VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Ten, ColorRange::Full);
+		assert_eq!((sdr.matrix, sdr.sdr_matrix), (Bt709, Bt709));
+		let sdr = sdr.with_bt601_sdr();
+		assert_eq!((sdr.matrix, sdr.sdr_matrix), (Bt601, Bt601));
+		assert_eq!(sdr.validate(), Ok(()));
+
+		// An HDR stream keeps BT.2020 for its HDR frames.
+		let hdr = NegotiatedVideoFormat::hdr10(VideoCodec::Av1, ChromaFormat::Yuv420, ColorRange::Limited);
+		assert_eq!((hdr.matrix, hdr.sdr_matrix), (Bt2020Ncl, Bt709));
+		let hdr = hdr.with_bt601_sdr();
+		assert_eq!((hdr.matrix, hdr.sdr_matrix), (Bt2020Ncl, Bt601));
+		assert_eq!(hdr.validate(), Ok(()));
+
+		let mut mixed = sdr;
+		mixed.matrix = Bt709;
+		assert!(mixed.validate().is_err(), "an SDR stream has one matrix");
+		let wide = NegotiatedVideoFormat {
+			matrix: Bt2020Ncl,
+			..Default::default()
+		};
+		assert!(wide.validate().is_err(), "BT.2020 is not an SDR matrix here");
+		for pyrowave in [
+			NegotiatedVideoFormat::sdr(
+				VideoCodec::PyroWave,
+				ChromaFormat::Yuv420,
+				BitDepth::Eight,
+				ColorRange::Full,
+			),
+			NegotiatedVideoFormat::hdr10(VideoCodec::PyroWave, ChromaFormat::Yuv420, ColorRange::Full),
+		] {
+			assert_eq!(pyrowave.validate(), Ok(()));
+			assert!(pyrowave.with_bt601_sdr().validate().is_err(), "PyroWave has no BT.601");
+		}
 	}
 }

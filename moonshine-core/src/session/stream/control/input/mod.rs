@@ -114,6 +114,7 @@ impl InputHandler {
 		std::thread::Builder::new()
 			.name("gamepad-input".to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				let _worker = worker;
 				let rt = tokio::runtime::Builder::new_current_thread()
 					.enable_all()

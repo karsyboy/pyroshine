@@ -563,6 +563,9 @@ pub struct EncodeConfig {
     /// the newest one acknowledged for recovery; see
     /// [`Self::with_acknowledged_references`].
     pub acknowledged_references: bool,
+    /// Runs first on the thread that reads finished bitstreams back. See
+    /// [`Self::with_readback_thread_start`].
+    pub readback_thread_start: Option<fn()>,
     /// How many B-frames go between two reference frames; see
     /// [`Self::with_b_frames`].
     pub b_frames: u32,
@@ -633,6 +636,7 @@ impl EncodeConfig {
             max_reference_frames: DEFAULT_MAX_REFERENCE_FRAMES,
             active_reference_frames: None,
             acknowledged_references: false,
+            readback_thread_start: None,
             b_frames: 0,
             b_frame_references: BFrameReferences::Flat,
             virtual_buffer_size_ms: 1000,
@@ -725,6 +729,14 @@ impl EncodeConfig {
     /// references.
     pub fn with_acknowledged_references(mut self, enabled: bool) -> Self {
         self.acknowledged_references = enabled;
+        self
+    }
+
+    /// Run `start` first on the thread that reads finished bitstreams back,
+    /// for example to set its scheduling. Every finished frame waits for that
+    /// thread to wake up.
+    pub fn with_readback_thread_start(mut self, start: fn()) -> Self {
+        self.readback_thread_start = Some(start);
         self
     }
 

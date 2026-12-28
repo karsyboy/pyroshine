@@ -7,15 +7,16 @@ use ash::vk;
 use pixelforge::VideoContext;
 use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{BorrowedFd, IntoRawFd};
 use std::ptr;
 use std::rc::Rc;
 
 use super::ffi::{
-	Api, DeviceHandle, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS, Uuid, check, check_frame,
+	Api, DeviceHandle, GpuSyncOperation, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS,
+	SyncObjectCreateInfo, SyncObjectHandle, Uuid, check, check_frame,
 };
 
-/// Auto prefers graphics at normal priority; compute is an explicit opt-in.
+/// Automatic picks the queue by GPU and frame (see `PyroWaveQueueMode::queues`).
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PyroWaveQueueMode {
@@ -26,13 +27,40 @@ pub enum PyroWaveQueueMode {
 }
 
 impl PyroWaveQueueMode {
-	pub(super) fn flags(self) -> vk::QueueFlags {
-		if self == Self::Compute {
-			vk::QueueFlags::COMPUTE
-		} else {
-			vk::QueueFlags::GRAPHICS
-		}
+	/// The queues to encode on, on a GPU of `vendor_id` that has a compute queue
+	/// family of its own or not.
+	///
+	/// Automatic uses that family on AMD, for finished frames: beside a GPU-bound
+	/// game an encode on the graphics queue waits for the frames the game has
+	/// queued there, about 14 ms on an RX 9070 XT, while the compute queue starts
+	/// it at once, also without high priority, which the driver refuses to an
+	/// ordinary user. A composited frame has waited there already: its encode
+	/// follows the render on the graphics queue without another wait, where it
+	/// is not slowed down by the game either. On NVIDIA the queues measured the
+	/// same, and Intel was not measured.
+	pub(super) fn queues(self, vendor_id: u32, dedicated_compute: bool) -> Queues {
+		const AMD: u32 = 0x1002;
+		let (finished, rendering) = match self {
+			Self::Compute => (vk::QueueFlags::COMPUTE, vk::QueueFlags::COMPUTE),
+			Self::Auto if vendor_id == AMD && dedicated_compute => (vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS),
+			Self::Auto | Self::Graphics => (vk::QueueFlags::GRAPHICS, vk::QueueFlags::GRAPHICS),
+		};
+		Queues { finished, rendering }
 	}
+}
+
+/// Where encodes are submitted.
+///
+/// An encoder may change the queue between frames: one submission has finished
+/// before the next, Granite shares its buffers and uploaded images between the
+/// queue families, and every image the encoder writes is discarded at the start
+/// of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Queues {
+	/// For a frame the GPU has finished.
+	pub(super) finished: vk::QueueFlags,
+	/// For a composited frame whose render the GPU waits for.
+	pub(super) rendering: vk::QueueFlags,
 }
 
 // Compatibility creation starts on graphics, or on compute when HIGH global
@@ -40,10 +68,9 @@ impl PyroWaveQueueMode {
 // async compute). Failure of an optional queue preference leaves graphics
 // usable, including fallback API failure.
 pub(super) fn select_queue(
-	mode: PyroWaveQueueMode,
+	requested: vk::QueueFlags,
 	mut select: impl FnMut(vk::QueueFlags) -> ResultCode,
 ) -> (vk::QueueFlags, ResultCode) {
-	let requested = mode.flags();
 	let result = select(requested);
 	if result == SUCCESS {
 		(requested, result)
@@ -55,9 +82,8 @@ pub(super) fn select_queue(
 
 /// The global queue priority to request. Granite grants HIGH only to async
 /// compute (creating the device with it selects compute), so only an explicit
-/// compute preference asks for it. Automatic stays on graphics at normal
-/// priority: on AMD a GPU-bound game starved normal-priority compute (36 vs
-/// 54 FPS, 2026-10-14), and HIGH-priority compute has not been measured yet.
+/// compute preference asks for it. Automatic uses compute at normal priority;
+/// what HIGH costs the game has not been measured yet.
 pub(super) fn requested_global_priority(mode: PyroWaveQueueMode) -> vk::QueueGlobalPriorityKHR {
 	match mode {
 		PyroWaveQueueMode::Compute => vk::QueueGlobalPriorityKHR::HIGH,
@@ -69,6 +95,7 @@ pub(super) struct Device {
 	pub(super) api: Rc<Api>,
 	pub(super) handle: DeviceHandle,
 	pub(super) name: String,
+	pub(super) queues: Queues,
 }
 
 impl Device {
@@ -145,27 +172,46 @@ impl Device {
 		}
 		// SAFETY: `handle` is a valid live PyroWave device.
 		let actual_priority = unsafe { (api.get_global_priority)(handle) };
+		// SAFETY: a plain query on the live VideoContext.
+		let families = unsafe {
+			context
+				.instance()
+				.get_physical_device_queue_family_properties(context.physical_device())
+		};
+		let dedicated = families.iter().any(|q| {
+			q.queue_count != 0
+				&& q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+				&& !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+		});
 		// A compute preference holds HIGH priority when it was granted (without
 		// CAP_SYS_NICE, RADV refuses it and the device falls back to MEDIUM).
-		let (selected, result) = select_queue(mode, |flags| unsafe { (api.set_queue_type)(handle, flags) });
+		let mut queues = mode.queues(properties.properties.vendor_id, dedicated);
+		let (selected, result) = select_queue(queues.finished, |flags| unsafe { (api.set_queue_type)(handle, flags) });
+		queues.finished = selected;
 		if log_selection {
-			let families = unsafe {
-				context
-					.instance()
-					.get_physical_device_queue_family_properties(context.physical_device())
-			};
-			let dedicated = families.iter().any(|q| {
-				q.queue_count != 0
-					&& q.queue_flags.contains(vk::QueueFlags::COMPUTE)
-					&& !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-			});
-			tracing::info!(requested_mode = ?mode, queue_preference = ?selected, dedicated_compute_available = dedicated, selection_result = result, requested_priority = ?requested_priority, global_priority = ?actual_priority, "PyroWave queue selection (library falls back to graphics when compute is unavailable)");
+			tracing::info!(requested_mode = ?mode, queue_preference = ?selected, composited_queue_preference = ?queues.rendering, dedicated_compute_available = dedicated, selection_result = result, requested_priority = ?requested_priority, global_priority = ?actual_priority, "PyroWave queue selection (library falls back to graphics when compute is unavailable)");
 		}
 		Ok(Rc::new(Self {
 			api,
 			handle,
 			name: device_name,
+			queues,
 		}))
+	}
+
+	/// Choose the queue of the next encode, which waits for a render or not.
+	pub(super) fn select_queue_for(&self, rendering: bool) {
+		if self.queues.finished == self.queues.rendering {
+			return;
+		}
+		let queue = if rendering {
+			self.queues.rendering
+		} else {
+			self.queues.finished
+		};
+		// SAFETY: a live device; the call only stores the queue for later command
+		// buffers. It refuses nothing but unknown flags.
+		unsafe { (self.api.set_queue_type)(self.handle, queue) };
 	}
 }
 
@@ -198,6 +244,29 @@ impl Drop for ImportedImage {
 		// SAFETY: the image handle is owned by this wrapper and is dropped only
 		// when no submitted GPU work still reads it (or during encoder teardown).
 		unsafe { (self.device.api.destroy_image)(self.handle) };
+	}
+}
+
+/// The fence of the GPU work that writes the source, imported for the one
+/// submission that waits for it.
+pub(super) struct RenderFence {
+	device: Rc<Device>,
+	handle: SyncObjectHandle,
+}
+
+impl RenderFence {
+	/// What the submission waits for before it reads the source.
+	pub(super) fn acquire(&self) -> GpuSyncOperation {
+		// SAFETY: this wrapper owns the live sync object.
+		GpuSyncOperation::binary(unsafe { (self.device.api.get_sync_object_semaphore)(self.handle) })
+	}
+}
+
+impl Drop for RenderFence {
+	fn drop(&mut self) {
+		// SAFETY: the sync object is owned by this wrapper and is dropped only
+		// when no submitted GPU work still waits for it (or was never submitted).
+		unsafe { (self.device.api.destroy_sync_object)(self.handle) };
 	}
 }
 
@@ -261,6 +330,38 @@ pub(super) fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 }
 
 impl Device {
+	/// Import a `sync_file` as the binary semaphore of one submission. The
+	/// caller keeps its descriptor.
+	pub(super) fn import_fence(self: &Rc<Self>, fence: BorrowedFd<'_>) -> Result<RenderFence, String> {
+		let fd = fence
+			.try_clone_to_owned()
+			.map_err(|error| format!("duplicating the render fence: {error}"))?
+			.into_raw_fd();
+		let info = SyncObjectCreateInfo {
+			device: self.handle,
+			external_handle: fd as usize,
+			handle_type: vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD,
+			semaphore_type: vk::SemaphoreType::BINARY,
+			import_flags: vk::SemaphoreImportFlags::TEMPORARY,
+		};
+		let mut handle = ptr::null_mut();
+		// SAFETY: the device is live and both pointers are valid for the call. On
+		// success the semaphore owns `fd`.
+		let result = unsafe { (self.api.create_sync_object)(&info, &mut handle) };
+		if result != SUCCESS {
+			// SAFETY: the API only takes the descriptor on a successful import.
+			unsafe { libc::close(fd) };
+		}
+		check(result, "importing the compositor's render fence into PyroWave")?;
+		if handle.is_null() {
+			return Err("PyroWave returned a null sync object".to_string());
+		}
+		Ok(RenderFence {
+			device: Rc::clone(self),
+			handle,
+		})
+	}
+
 	/// Import one DMA-BUF for a single encode submission. Nothing reading the
 	/// source is submitted here, so every failure leaves it unreferenced by the GPU.
 	pub(super) fn import(self: &Rc<Self>, desc: &DmabufDesc<'_>) -> Result<(ImportedImage, ImageView), EncodeFailure> {
@@ -376,16 +477,27 @@ mod tests {
 	}
 
 	#[test]
-	fn queue_config_defaults_to_graphics_and_compute_is_explicit() {
+	fn automatic_encodes_finished_frames_on_async_compute_on_amd() {
+		const AMD: u32 = 0x1002;
+		const NVIDIA: u32 = 0x10de;
+		const INTEL: u32 = 0x8086;
 		let default_config = toml::from_str::<VideoStreamConfig>("").unwrap();
-		assert_eq!(default_config.pyrowave_queue.flags(), vk::QueueFlags::GRAPHICS);
-		for (mode, expected) in [
-			("auto", vk::QueueFlags::GRAPHICS),
-			("graphics", vk::QueueFlags::GRAPHICS),
-			("compute", vk::QueueFlags::COMPUTE),
-		] {
+		assert_eq!(default_config.pyrowave_queue, PyroWaveQueueMode::Auto);
+		let queue = |mode: &str, vendor, dedicated| {
 			let config = toml::from_str::<VideoStreamConfig>(&format!("pyrowave_queue = '{mode}'")).unwrap();
-			assert_eq!(config.pyrowave_queue.flags(), expected);
+			let queues = config.pyrowave_queue.queues(vendor, dedicated);
+			(queues.finished, queues.rendering)
+		};
+		const GRAPHICS: vk::QueueFlags = vk::QueueFlags::GRAPHICS;
+		const COMPUTE: vk::QueueFlags = vk::QueueFlags::COMPUTE;
+		assert_eq!(queue("auto", AMD, true), (COMPUTE, GRAPHICS));
+		assert_eq!(queue("auto", AMD, false), (GRAPHICS, GRAPHICS));
+		for vendor in [NVIDIA, INTEL] {
+			assert_eq!(queue("auto", vendor, true), (GRAPHICS, GRAPHICS));
+		}
+		for vendor in [AMD, NVIDIA, INTEL] {
+			assert_eq!(queue("graphics", vendor, true), (GRAPHICS, GRAPHICS));
+			assert_eq!(queue("compute", vendor, true), (COMPUTE, COMPUTE));
 		}
 		assert!(toml::from_str::<VideoStreamConfig>("pyrowave_queue = 'high'").is_err());
 	}
@@ -393,23 +505,14 @@ mod tests {
 	#[test]
 	fn compute_selection_failure_uses_safe_graphics_default() {
 		let mut attempts = Vec::new();
-		let (flags, result) = select_queue(PyroWaveQueueMode::Compute, |flags| {
+		let (flags, result) = select_queue(vk::QueueFlags::COMPUTE, |flags| {
 			attempts.push(flags);
 			if flags == vk::QueueFlags::COMPUTE { -1 } else { SUCCESS }
 		});
 		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
 		assert_eq!(result, -1);
 		assert_eq!(attempts, [vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS]);
-		let (flags, _) = select_queue(PyroWaveQueueMode::Compute, |_| -1);
-		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
-	}
-
-	#[test]
-	fn auto_never_requests_compute() {
-		let (flags, _) = select_queue(PyroWaveQueueMode::Auto, |flags| {
-			assert_eq!(flags, vk::QueueFlags::GRAPHICS);
-			SUCCESS
-		});
+		let (flags, _) = select_queue(vk::QueueFlags::COMPUTE, |_| -1);
 		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
 	}
 
@@ -419,8 +522,7 @@ mod tests {
 			requested_global_priority(PyroWaveQueueMode::Compute),
 			vk::QueueGlobalPriorityKHR::HIGH
 		);
-		// Requesting HIGH would move the device to compute, so Auto keeps
-		// graphics at normal priority.
+		// Requesting HIGH would move the device to compute on every GPU.
 		assert_eq!(
 			requested_global_priority(PyroWaveQueueMode::Auto),
 			vk::QueueGlobalPriorityKHR::MEDIUM

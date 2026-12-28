@@ -1,6 +1,5 @@
 //! Pairing approval authority and network ingress regressions (SEC-001,
 //! STAB-005), driven through the normal HTTP handlers.
-use super::authorization::authorize_operator_request;
 use super::config::WebserverConfig;
 use super::parameters::launch_client_metadata;
 use super::replacement::REPLACEMENT_CONFIRMATION;
@@ -8,7 +7,6 @@ use super::replacement::REPLACEMENT_CONFIRMATION_WINDOW;
 use super::replacement::ReplacementConfirmations;
 use super::server::MAX_HTTP_CONNECTIONS;
 use super::server::WebLimits;
-use super::server::operator_listen_address;
 use super::*;
 use crate::ShutdownReason;
 use crate::clients::ClientManager;
@@ -279,104 +277,69 @@ pub(super) fn caller(address: SocketAddr, local_address: Option<SocketAddr>, htt
 	}
 }
 
-#[test]
-fn operator_requests_require_local_peer_host_and_origin() {
-	let headers = |pairs: &[(&str, &str)]| {
-		let mut map = header::HeaderMap::new();
-		for (name, value) in pairs {
-			map.insert(
-				header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-				value.parse().unwrap(),
-			);
+/// Every application in a session and every local process reaches this port, so
+/// nothing about a request can prove that the operator sent it. Moonlight
+/// clients all pair with the same ID, so one request could remove them all.
+#[tokio::test]
+async fn plain_http_revokes_no_client_whoever_asks() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let certificates = ["ab".repeat(32), "cd".repeat(32)];
+	for certificate in &certificates {
+		client_manager
+			.persistent_state()
+			.pair("0123456789ABCDEF".into(), certificate.clone())
+			.unwrap();
+	}
+	let mut context = session_context(IpAddr::V4(Ipv4Addr::LOCALHOST));
+	context.client_identity = Some(certificates[0].clone());
+	let _foreground = server.session_manager.reporting_session_for_test(context).await;
+	let session = server.session_manager.session_view().await.unwrap();
+
+	let targets = [
+		"/unpair?uniqueid=0123456789ABCDEF".to_string(),
+		format!("/unpair?fingerprint={}", certificates[0]),
+	];
+	let hosts = ["localhost:47989", "LocalHost:47989", "127.0.0.1:47989", "[::1]:47989"];
+	let browser_headers = [
+		"",
+		"Origin: http://localhost:47989\r\n",
+		"Origin: http://127.0.0.1:47989\r\n",
+		"Sec-Fetch-Site: same-origin\r\n",
+		"Sec-Fetch-Site: none\r\n",
+		"Origin: http://localhost:47989\r\nSec-Fetch-Site: same-origin\r\n",
+	];
+	for peer in [LOCAL, "127.0.0.53:1", "[::1]:1", "[::ffff:127.0.0.1]:1", REMOTE] {
+		for host in hosts {
+			let unknown = http(&server, peer, post("/no-such-route", host, "", "")).await;
+			assert_eq!(unknown.0, 404);
+			for target in &targets {
+				for headers in browser_headers {
+					let answer = http(&server, peer, post(target, host, headers, "")).await;
+					assert_eq!(answer, unknown, "{peer} {host} {target} {headers:?}");
+				}
+				assert_eq!(
+					http(&server, peer, get(target, host)).await,
+					unknown,
+					"{peer} {host} {target}"
+				);
+			}
 		}
-		map
-	};
-	let local_host = headers(&[("host", "localhost:47989")]);
-	for peer in ["127.0.0.1:1", "127.0.0.53:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
-		assert_eq!(
-			authorize_operator_request(peer.parse().unwrap(), &local_host, HTTP_PORT),
-			Ok(()),
-			"{peer}"
-		);
-	}
-	for peer in ["192.168.1.50:1", "[::ffff:192.168.1.50]:1", "[fd00::1]:1", "0.0.0.0:1"] {
-		assert!(
-			authorize_operator_request(peer.parse().unwrap(), &local_host, HTTP_PORT).is_err(),
-			"{peer}"
-		);
 	}
 
-	let local: SocketAddr = LOCAL.parse().unwrap();
-	for host in ["localhost:47989", "LocalHost:47989", "127.0.0.1:47989", "[::1]:47989"] {
-		assert_eq!(
-			authorize_operator_request(local, &headers(&[("host", host)]), HTTP_PORT),
-			Ok(()),
-			"{host}"
-		);
-	}
-	// DNS rebinding: an attacker domain resolving to 127.0.0.1.
-	for host in [
-		"rebind.example:47989",
-		"localhost.example:47989",
-		"localhost:8080",
-		"localhost",
-		"192.168.1.10:47989",
-		"[::1]",
-		"[::1:47989",
-	] {
-		assert!(
-			authorize_operator_request(local, &headers(&[("host", host)]), HTTP_PORT).is_err(),
-			"{host}"
-		);
-	}
-	assert!(authorize_operator_request(local, &header::HeaderMap::new(), HTTP_PORT).is_err());
-
-	// CSRF: browser metadata must describe a same-origin loopback request.
-	for (name, value) in [
-		("origin", "http://localhost:47989"),
-		("origin", "http://127.0.0.1:47989"),
-		("sec-fetch-site", "same-origin"),
-		("sec-fetch-site", "none"),
-	] {
-		assert_eq!(
-			authorize_operator_request(
-				local,
-				&headers(&[("host", "localhost:47989"), (name, value)]),
-				HTTP_PORT
-			),
-			Ok(()),
-			"{name}: {value}"
-		);
-	}
-	for (name, value) in [
-		("origin", "https://attacker.example"),
-		("origin", "http://attacker.example:47989"),
-		("origin", "http://localhost:3000"),
-		("origin", "null"),
-		("sec-fetch-site", "cross-site"),
-		("sec-fetch-site", "same-site"),
-	] {
-		assert!(
-			authorize_operator_request(
-				local,
-				&headers(&[("host", "localhost:47989"), (name, value)]),
-				HTTP_PORT
-			)
-			.is_err(),
-			"{name}: {value}"
-		);
-	}
-}
-
-#[test]
-fn loopback_operator_listener_only_when_needed() {
-	for bound in ["0.0.0.0:47989", "[::]:47989", "127.0.0.1:47989", "[::1]:47989"] {
-		assert_eq!(operator_listen_address(bound.parse().unwrap()), None, "{bound}");
+	for certificate in &certificates {
+		assert!(client_manager.is_cert_paired(certificate).unwrap());
 	}
 	assert_eq!(
-		operator_listen_address("192.168.1.10:47989".parse().unwrap()),
-		Some("127.0.0.1:47989".parse().unwrap())
+		server.session_manager.session_view().await.map(|view| view.epoch),
+		Some(session.epoch),
+		"the session goes on"
 	);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
 /// The GameStream listeners offer no approval route at all, to anyone: the
@@ -1601,7 +1564,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	);
 }
 
-/// Administrative revocation is local and survives restart; another client's
+/// Administrative revocation survives restart; another client's
 /// certificate continues to authorize requests on existing TLS connections.
 #[tokio::test]
 async fn authorized_revocation_survives_restart_and_blocks_https() {
@@ -1619,21 +1582,8 @@ async fn authorized_revocation_survives_restart_and_blocks_https() {
 		.pair("B".into(), "cert-B".into())
 		.unwrap();
 	let uuid = client_manager.persistent_state().get_uuid().unwrap();
-	for (peer, extra) in [
-		(REMOTE, ""),
-		(
-			LOCAL,
-			"Origin: https://attacker.example\r\nSec-Fetch-Site: cross-site\r\n",
-		),
-	] {
-		let (status, _) = http(&server, peer, post("/unpair?uniqueid=A", "localhost:47989", extra, "")).await;
-		assert_eq!(status, 403);
-	}
-	let (status, _) = http(&server, REMOTE, get("/unpair?uniqueid=A", "192.168.1.10:47989")).await;
-	assert_eq!(status, 404);
-	assert!(client_manager.is_cert_paired("cert-A").unwrap());
-	let (status, _) = http(&server, LOCAL, post("/unpair?uniqueid=A", "localhost:47989", "", "")).await;
-	assert_eq!(status, 200);
+	let revoke = || client_manager.revoke_and_stop_session(&server.session_manager, "cert-A");
+	revoke().await.unwrap();
 	let restarted = crate::state::PersistentState::load(_directory.path().join("state.toml")).unwrap();
 	assert_eq!(restarted.get_uuid().unwrap(), uuid);
 	assert!(!restarted.has_paired_cert("cert-A".into()).unwrap());
@@ -1654,8 +1604,11 @@ async fn authorized_revocation_survives_restart_and_blocks_https() {
 			)
 			.is_none()
 	);
-	let (status, _) = http(&server, LOCAL, post("/unpair?uniqueid=A", "localhost:47989", "", "")).await;
-	assert_eq!(status, 400, "absent credentials must not report revocation success");
+	assert_eq!(
+		revoke().await,
+		Err(RevokeError::NotRevoked),
+		"absent credentials must not report revocation success"
+	);
 }
 
 #[tokio::test]
@@ -1718,7 +1671,7 @@ async fn revocation_blocks_keep_alive_and_full_tls_reconnects() {
 		assert_eq!(xml_value(std::str::from_utf8(&response).unwrap(), "PairStatus"), "1");
 
 		client_manager
-			.revoke_and_stop_session(&server.session_manager, None, Some(&fingerprint))
+			.revoke_and_stop_session(&server.session_manager, &fingerprint)
 			.await
 			.unwrap();
 		stream.write_all(get("/applist", "localhost").as_bytes()).await.unwrap();
@@ -1831,16 +1784,17 @@ async fn revocation_drains_in_flight_session_authorization() {
 		.pair("A".into(), "cert-A".into())
 		.unwrap();
 	let in_flight = client_manager.authorization_gate.read().await;
-	let server = server.clone();
-	let revoking =
-		tokio::spawn(async move { http(&server, LOCAL, post("/unpair?uniqueid=A", "localhost:47989", "", "")).await });
+	let revoking = tokio::spawn({
+		let (clients, sessions) = (client_manager.clone(), server.session_manager.clone());
+		async move { clients.revoke_and_stop_session(&sessions, "cert-A").await }
+	});
 	for _ in 0..10 {
 		tokio::task::yield_now().await;
 	}
 	assert!(!revoking.is_finished());
 	assert!(client_manager.is_cert_paired("cert-A").unwrap());
 	drop(in_flight);
-	assert_eq!(revoking.await.unwrap().0, 200);
+	revoking.await.unwrap().unwrap();
 	assert!(!client_manager.is_cert_paired("cert-A").unwrap());
 }
 
