@@ -224,7 +224,9 @@ An encoder becomes **encode tested** on a GPU and driver after:
    (decoded with `ffmpeg` and compared with the CPU reference, including an IDR
    request, reference invalidation and live bitrate changes mid-stream),
    `vaapi_loss_recovery_decodes_on_gpu` and `nvenc_loss_recovery_decodes_on_gpu`
-   (moving-picture loss, including loss of a recovery picture), and
+   (moving-picture loss, including loss of a recovery picture),
+   `bt601_stream_decodes_to_its_source_on_gpu` with its `vaapi_` and `nvenc_`
+   siblings (the colors of a client that asks for Rec.601), and
    `pyrowave_imports_compositor_dmabufs_on_gpu` for PyroWave (see
    [testing](TESTING.md)).
 

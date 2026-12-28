@@ -311,6 +311,9 @@ impl VideoStreamContext {
 		if self.format.matrix != format.matrix {
 			changed.push("matrix coefficients");
 		}
+		if self.format.sdr_matrix != format.sdr_matrix && self.format.matrix == format.matrix {
+			changed.push("SDR matrix coefficients");
+		}
 		if self.format.range != format.range {
 			changed.push("color range");
 		}
@@ -321,6 +324,7 @@ impl VideoStreamContext {
 			|| self.format.primaries != format.primaries
 			|| self.format.transfer != format.transfer
 			|| self.format.matrix != format.matrix
+			|| self.format.sdr_matrix != format.sdr_matrix
 			|| self.format.range != format.range;
 		if self.format != requested.format && !known_format_change {
 			changed.push("other video format property");

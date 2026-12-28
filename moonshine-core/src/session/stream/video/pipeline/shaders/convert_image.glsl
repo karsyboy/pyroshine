@@ -25,7 +25,8 @@ layout(push_constant) uniform PushConstants {
     // untouched so coded-extent granularity padding keeps its initial values).
     uint extent_x;
     uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
-                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB
+                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB; plus 8: the
+                         // BT.601 matrix in place of BT.709's (modes 0, 4 and 5)
     uint full_range;
     float sdr_white_nits;
     uint extent_y;
@@ -82,8 +83,15 @@ layout(binding = 3) uniform sampler2D layerImage1;
 
 const float BT709_KR = 0.2126;
 const float BT709_KB = 0.0722;
+const float BT601_KR = 0.299;
+const float BT601_KB = 0.114;
 const float BT2020_KR = 0.2627;
 const float BT2020_KB = 0.0593;
+
+// The conversion mode without the matrix choice in bit 3.
+uint color_mode() {
+    return params.color_space & 7u;
+}
 
 const float PQ_M1 = 0.1593017578125;
 const float PQ_M2 = 78.84375;
@@ -128,7 +136,7 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 // layer is unpremultiplied, converted to PQ at the SDR reference white, and
 // premultiplied again before the blend.
 vec4 layer_signal(vec4 o) {
-    if (params.color_space != 1u || o.a <= 0.0)
+    if (color_mode() != 1u || o.a <= 0.0)
         return o;
     vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
     return vec4(linear_to_pq(nits) * o.a, o.a);
@@ -177,25 +185,29 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
     }
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
-    if (params.color_space == 2u) {
+    uint mode = color_mode();
+    if (mode == 2u) {
         vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
     }
-    if (params.color_space == 3u) {
+    if (mode == 3u) {
         vec3 linear_2020 = bt709_to_bt2020(rgb);
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
     }
-    if (params.color_space >= 4u) {
-        float gamma = params.color_space == 4u ? 2.2 : 2.4;
+    if (mode >= 4u) {
+        float gamma = mode == 4u ? 2.2 : 2.4;
         return linear_to_srgb(pow(clamp(rgb, 0.0, 1.0), vec3(gamma)));
     }
     return rgb;
 }
 
 vec3 rgb_to_yuv(vec3 rgb) {
-    bool bt2020 = params.color_space >= 1u && params.color_space <= 3u;
-    float kr = bt2020 ? BT2020_KR : BT709_KR;
-    float kb = bt2020 ? BT2020_KB : BT709_KB;
+    uint mode = color_mode();
+    bool bt2020 = mode >= 1u && mode <= 3u;
+    // BT.601 is an SDR matrix: the BT.2020 modes never take it.
+    bool bt601 = (params.color_space & 8u) != 0u;
+    float kr = bt2020 ? BT2020_KR : (bt601 ? BT601_KR : BT709_KR);
+    float kb = bt2020 ? BT2020_KB : (bt601 ? BT601_KB : BT709_KB);
     float y = kr * rgb.r + (1.0 - kr - kb) * rgb.g + kb * rgb.b;
     float u = (rgb.b - y) * (0.5 / (1.0 - kb)) + 0.5;
     float v = (rgb.r - y) * (0.5 / (1.0 - kr)) + 0.5;

@@ -141,6 +141,63 @@ mod negotiation_domains {
 		}
 	}
 
+	/// `encoderCscMode`: bit 0 is the range, the bits above it the SDR
+	/// colorspace (0 Rec.601, 1 Rec.709). An HDR stream keeps the request for
+	/// its SDR frames; PyroWave has no BT.601.
+	#[tokio::test]
+	async fn the_colour_mode_picks_the_range_and_the_sdr_matrix() {
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
+		use crate::session::stream::video::MatrixCoefficients::{Bt601, Bt709, Bt2020Ncl};
+		use crate::session::stream::video::{ColorRange, NegotiatedVideoFormat, VideoCodec};
+		const MODE: &str = "x-nv-video[0].encoderCscMode";
+		const HDR: (&str, &str) = ("x-nv-video[0].dynamicRangeMode", "1");
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs =
+			CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+		let nightjar: Vec<(&str, &str)> = include_str!("../../tests/protocol/nightjar-announce.sdp")
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=")?.split_once(':'))
+			.collect();
+
+		for (mode, range, rec601) in [
+			(None, ColorRange::Limited, false),
+			(Some("0"), ColorRange::Limited, true),
+			(Some("1"), ColorRange::Full, true),
+			(Some("2"), ColorRange::Limited, false),
+			(Some("3"), ColorRange::Full, false),
+			// Rec.2020 for SDR is not encoded.
+			(Some("4"), ColorRange::Limited, false),
+		] {
+			let mode: Vec<(&str, &str)> = mode.map(|mode| (MODE, mode)).into_iter().collect();
+			let sdr_matrix = if rec601 { Bt601 } else { Bt709 };
+			let colors = |format: NegotiatedVideoFormat| (format.range, format.matrix, format.sdr_matrix, format.hdr);
+
+			let sdr = server.video_for_test(&sdp(&mode), &grant).await.format;
+			assert_eq!(
+				colors(sdr),
+				(range, sdr_matrix, sdr_matrix, false),
+				"SDR, mode {mode:?}"
+			);
+
+			let hdr = [&mode[..], &[HDR]].concat();
+			let hdr = server.video_for_test(&sdp(&hdr), &grant).await.format;
+			assert_eq!(colors(hdr), (range, Bt2020Ncl, sdr_matrix, true), "HDR, mode {mode:?}");
+
+			let pyrowave = [&nightjar[..], &mode[..]].concat();
+			let pyrowave = server.video_for_test(&sdp(&pyrowave), &grant).await.format;
+			assert_eq!(pyrowave.codec, VideoCodec::PyroWave);
+			assert_eq!(
+				(pyrowave.range, pyrowave.sdr_matrix, pyrowave.matrix != Bt601),
+				(range, Bt709, true),
+				"PyroWave, mode {mode:?}"
+			);
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
 	#[tokio::test]
 	async fn mandatory_policy_requires_audio_and_video_on_announce() {
 		let shutdown = ShutdownManager::new();

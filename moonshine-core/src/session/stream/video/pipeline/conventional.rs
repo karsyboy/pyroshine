@@ -19,9 +19,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFuture};
-use super::color::{
-	BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, color_description_for, drm_fourcc_to_vk, signaled,
-};
+use super::color::{color_description_for, drm_fourcc_to_vk, frame_color};
 use super::convert::{ColorSpace, InputConverter, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
@@ -37,8 +35,7 @@ use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
 use crate::session::capture::frame::{
-	CaptureOrigin, ExportedFrame, FrameColorSpace, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS,
-	OverlayContent,
+	CaptureOrigin, ExportedFrame, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS, OverlayContent,
 };
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::NegotiatedVideoFormat;
@@ -958,48 +955,15 @@ impl<'a> ConventionalEpoch<'a> {
 	}
 
 	/// Select the frame's conversion: its color space and the SDR reference
-	/// white in nits.
+	/// white in nits ([`frame_color`]).
 	///
-	/// In HDR mode the encoder's signalling also follows the frame: SDR frames
-	/// are encoded as sRGB and HDR frames as BT.2020+PQ. Gamma 2.2 frames are
-	/// re-encoded as the sRGB the stream signals, in SDR and HDR sessions alike.
+	/// In HDR mode the encoder's signalling also follows the frame.
 	fn follow_color(&mut self, frame: &ExportedFrame) -> Result<(ColorSpace, f32), LoopError> {
+		let (space, description, white_nits) = frame_color(self.ctx.format, frame.color_space);
 		if !self.ctx.format.hdr {
-			// SDR sessions keep the sRGB VUI; the compositor composes HDR-declared
-			// surfaces before they reach an SDR stream.
-			let space = match frame.color_space {
-				FrameColorSpace::Gamma22 => ColorSpace::Gamma22ToSrgb,
-				FrameColorSpace::Bt1886 => ColorSpace::Bt1886ToSrgb,
-				_ => ColorSpace::Bt709,
-			};
-			return Ok((space, BT2408_SDR_REFERENCE_NITS));
+			// One description for the whole SDR session, signaled at creation.
+			return Ok((space, white_nits));
 		}
-		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
-		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
-		let (space, description, white_nits) = match frame.color_space {
-			FrameColorSpace::Srgb => (ColorSpace::Bt709, ColorDescription::srgb(), BT2408_SDR_REFERENCE_NITS),
-			FrameColorSpace::Gamma22 => (
-				ColorSpace::Gamma22ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt1886 => (
-				ColorSpace::Bt1886ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt2020Pq => (
-				ColorSpace::Bt2020,
-				ColorDescription::bt2020_pq(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::ScrgbLinear => (
-				ColorSpace::Bt709LinearToBt2020Pq,
-				ColorDescription::bt2020_pq(),
-				SCRGB_REFERENCE_WHITE_NITS,
-			),
-		};
-		let description = signaled(description, self.ctx.format);
 		// Switch the encoder's signalling first: the converter follows only once
 		// the encoder accepted it, so the two stay in sync.
 		if self.signaled != Some(description) {
@@ -1054,7 +1018,10 @@ impl<'a> ConventionalEpoch<'a> {
 					"Content switched to HDR (BT.2020/PQ)"
 				),
 				(true, None) => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
-				(false, _) => tracing::info!("Content switched to SDR (sRGB)"),
+				(false, _) => tracing::info!(
+					"Content switched to SDR (sRGB, {} matrix)",
+					self.ctx.format.sdr_matrix.label()
+				),
 			}
 			self.hdr_state = state.clone();
 			let _ = self.hdr_metadata.send(state);
