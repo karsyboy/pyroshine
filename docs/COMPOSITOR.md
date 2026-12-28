@@ -521,6 +521,19 @@ refreshes the fallback name. Window retirement/destruction reuses normal focus
 selection. A client disconnect does not clear the channel; only compositor
 focus/lifetime events change its contents.
 
+## Limits for applications
+
+The compositor serves every application of the session on one thread of the server's process. A
+stack that overflows there, an allocation that fails, or Xlib's reaction to a lost connection ends the
+whole service, with the web interface and the game, and a thread that never comes back does so at the
+end of the session's teardown.
+
+Xlib and Smithay each have a connection to the session's X server, and any X11 application can close
+them with `XKillClient`. Xlib then ends the process, unless both its I/O error handler and the connection's
+exit handler do something else (`x11_focus/xlib.rs`). They only mark the connection as lost. Nothing uses it from then
+on, and the event loop ends the session, as it does when XWayland itself ends. The exit handler needs
+libX11 1.7 (2020); with an older one the server logs a warning and is not protected.
+
 ## Validation and runtime checks
 
 ### Automated tests
@@ -554,6 +567,8 @@ devices and typed text that leaves held keys down; `cursor` tests
 cover the hide hold (reverted hides never presented, sustained hides presented
 after one frame, no exposure of an inactive or destroyed cursor). They do not
 prove Steam or game behavior on hardware.
+
+The ignored `hostile_tests` play programs and an X server that break the compositor's X connections.
 
 The ignored `xwayland_tests` start the compositor and XWayland on a GPU host (no
 session or systemd units). The `game_restored_when_steam_*` tests replay the
