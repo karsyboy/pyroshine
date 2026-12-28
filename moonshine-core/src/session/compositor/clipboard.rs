@@ -159,7 +159,7 @@ impl MoonshineCompositor {
 		} else {
 			self.request_wayland(mime_type.to_string(), to);
 		}
-		self.clipboard.transfers.start("clipboard-read", move || {
+		self.clipboard.transfers.read(move || {
 			if let Some(item) = receive(from, kind.limit()).and_then(|data| ClipboardItem::new(kind, data)) {
 				let _ = reply.send(item);
 			}
@@ -193,21 +193,26 @@ impl MoonshineCompositor {
 	}
 }
 
-/// The most transfers at once. Each has a thread for up to [`PATIENCE`], and an application can ask for any number.
+/// The most transfers in each direction at once. Each has a thread for up to [`PATIENCE`], and an application can ask for any number.
 const MAX_TRANSFERS: usize = 16;
 
 /// The transfers under way. Applications may take their time, so none runs on the compositor's thread.
 #[derive(Default)]
-struct Transfers(Arc<()>);
+struct Transfers {
+	/// Pastes of the client's copy, which any application can ask for.
+	pastes: Arc<()>,
+	/// The client reading what an application copied. Pastes cannot take these places.
+	reads: Arc<()>,
+}
 
 impl Transfers {
 	/// With too many under way `work` is dropped, and with it its end of the pipe: whoever pastes gets nothing.
-	fn start(&self, name: &str, work: impl FnOnce() + Send + 'static) {
-		if Arc::strong_count(&self.0) > MAX_TRANSFERS {
+	fn start(places: &Arc<()>, name: &str, work: impl FnOnce() + Send + 'static) {
+		if Arc::strong_count(places) > MAX_TRANSFERS {
 			tracing::debug!("Too many clipboard transfers at once");
 			return;
 		}
-		let running = self.0.clone();
+		let running = places.clone();
 		let work = move || {
 			let _running = running;
 			work();
@@ -218,7 +223,11 @@ impl Transfers {
 	}
 
 	fn hand_over(&self, item: Arc<ClipboardItem>, to: OwnedFd) {
-		self.start("clipboard-write", move || send(item.bytes(), to));
+		Self::start(&self.pastes, "clipboard-write", move || send(item.bytes(), to));
+	}
+
+	fn read(&self, work: impl FnOnce() + Send + 'static) {
+		Self::start(&self.reads, "clipboard-read", work);
 	}
 }
 
@@ -294,23 +303,27 @@ mod tests {
 		let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let ask = || {
 			let (released, started) = (released.clone(), started.clone());
-			transfers.start("clipboard-write", move || {
+			Transfers::start(&transfers.pastes, "clipboard-write", move || {
 				started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				let _ = released.lock().unwrap().recv();
 			});
 		};
 		(0..1000).for_each(|_| ask());
-		assert_eq!(Arc::strong_count(&transfers.0) - 1, MAX_TRANSFERS);
+		assert_eq!(Arc::strong_count(&transfers.pastes) - 1, MAX_TRANSFERS);
+		// The client can still read what an application copied.
+		let (read, was_read) = std::sync::mpsc::channel();
+		transfers.read(move || read.send(()).unwrap());
+		was_read.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
 		// Those that are over make room.
 		drop(release);
 		let deadline = Instant::now() + std::time::Duration::from_secs(5);
-		while Arc::strong_count(&transfers.0) > 1 {
+		while Arc::strong_count(&transfers.pastes) > 1 {
 			assert!(Instant::now() < deadline, "the transfers end");
 			std::thread::yield_now();
 		}
 		assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), MAX_TRANSFERS);
 		ask();
-		while Arc::strong_count(&transfers.0) > 1 {
+		while Arc::strong_count(&transfers.pastes) > 1 {
 			assert!(Instant::now() < deadline, "another transfer runs");
 			std::thread::yield_now();
 		}
