@@ -721,8 +721,8 @@ whether this client may (`SleepAllowed`).
 
 - One permission covers all of them; both `sleep` and `restart_shutdown` report it.
 - logind has the last word (`power.rs`). The polkit rule for it is not active by
-  default: sandboxed applications share the service's groups and the system bus, so
-  they get what the rule allows.
+  default: applications outside of consoles share the service's groups and the system
+  bus, so they get what the rule allows. Consoles have no system bus.
 - Any session, an inhibitor of another program and, through logind, another user's
   login keep the PC on. All but the last are checked again right before it acts.
 - `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from

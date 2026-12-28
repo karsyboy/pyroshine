@@ -44,6 +44,7 @@ use crate::session::application::PrepCommand;
 mod mounts;
 mod process_io;
 mod registry;
+mod users;
 
 use self::mounts::{
 	CONTROL_GROUPS, INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_sockets,
@@ -83,6 +84,7 @@ const INFO_FD: RawFd = 3;
 const EXE_FD: RawFd = 5;
 const MANAGER_FD: RawFd = 6;
 const SESSION_SELECT_FD: RawFd = 8;
+const USERS_FD: RawFd = 9;
 
 /// What to start in the sandbox.
 pub(crate) struct LaunchSpec {
@@ -487,6 +489,8 @@ struct ChildPipes {
 	/// The content of `/run/host/container-manager`.
 	manager: OwnedFd,
 	session_select: Option<OwnedFd>,
+	/// See [`users::with_own_user`].
+	users: Option<OwnedFd>,
 }
 
 /// Pyroshine's ends of the pipes.
@@ -497,7 +501,7 @@ struct ParentPipes {
 }
 
 impl ChildPipes {
-	fn open(steam_integration: bool) -> Result<(Self, ParentPipes), LaunchError> {
+	fn open(steam_integration: bool, users: Option<&[u8]>) -> Result<(Self, ParentPipes), LaunchError> {
 		let executable = open_own_executable()?;
 		let (info_read, info) = pipe()?;
 		let (go, go_write) = pipe()?;
@@ -511,6 +515,7 @@ impl ChildPipes {
 			session_select: steam_integration
 				.then(|| pipe_with(STEAMOS_SESSION_SELECT.as_bytes()))
 				.transpose()?,
+			users: users.map(users::file_with).transpose()?,
 		};
 		let parent = ParentPipes {
 			info: info_read,
@@ -520,7 +525,7 @@ impl ChildPipes {
 		Ok((child, parent))
 	}
 
-	fn numbers(&self) -> [Option<(RawFd, RawFd)>; 6] {
+	fn numbers(&self) -> [Option<(RawFd, RawFd)>; 7] {
 		[
 			Some((self.info.as_raw_fd(), INFO_FD)),
 			Some((self.go.as_raw_fd(), GO_FD)),
@@ -530,6 +535,7 @@ impl ChildPipes {
 			self.session_select
 				.as_ref()
 				.map(|read| (read.as_raw_fd(), SESSION_SELECT_FD)),
+			self.users.as_ref().map(|file| (file.as_raw_fd(), USERS_FD)),
 		]
 	}
 }
@@ -558,7 +564,10 @@ async fn start_sandbox(
 			(Some(layers), Some(report))
 		},
 	};
-	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration)?;
+	// What only a console is kept from, or has of its own.
+	let console = spec.console || matches!(spec.view, View::Short { .. });
+	let users = console.then(users::with_own_user).flatten();
+	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration, users.as_deref())?;
 	// The compositor's sockets live in the service runtime, not in a runtime
 	// named by the application's configuration. Always isolate that directory.
 	let runtime_dir = dirs::runtime_dir()
@@ -629,6 +638,8 @@ async fn start_sandbox(
 				.map(|cgroup| cgroup.path().to_path_buf())
 		}),
 		run_entries: sight.run_entries,
+		own_locks: console,
+		own_users: users.is_some(),
 		home: home.to_path_buf(),
 		profile_home: spec.profile_home.clone(),
 		working_directory: sight.working_directory,
@@ -782,6 +793,10 @@ fn bwrap_command(
 		"DBUS_SESSION_BUS_ADDRESS",
 		crate::runtime::unix_address(&runtime_dir.join("bus")),
 	);
+	if spec.console {
+		// It has no system bus (see `view::keep_run_entries`).
+		command.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+	}
 	for variable in [
 		"DBUS_SESSION_BUS_PID",
 		"DBUS_SESSION_BUS_WINDOWID",

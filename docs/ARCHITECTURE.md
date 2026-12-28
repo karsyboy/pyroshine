@@ -257,7 +257,7 @@ without layers. For the others `consoles::ConsoleUpkeep` sets the fields.
 | --- | --- |
 | `profile_home` | This folder is mounted over the user's home path; `/tmp` and `/dev/shm` are fresh |
 | `view: View::Whole` | The whole disk, writable where the user may write (the default) |
-| `view: View::Short` | The system's files, read-only; `/sys`; the private runtime folder and the entries of `/run` for the system bus, name resolution and drivers; a `/run/lock` of its own; the profile's home; and the `extra` folders. Nothing else: not the user's home, other disks or Docker's socket. Needs `profile_home` |
+| `view: View::Short` | The system's files, read-only; `/sys`; the private runtime folder and the entries of `/run` for name resolution and drivers; a `/run/lock` of its own; the profile's home; and the `extra` folders. Nothing else: not the user's home, other disks or Docker's socket. Needs `profile_home` |
 | `folders` | Folders of the application's own, shown at other paths |
 | `layers` | Shared folders with a folder of the application's own on top (`LayerMount`) |
 
@@ -290,19 +290,35 @@ inside a shared folder are not part of it. The kernel leaves a folder without
 permissions in the work folder; `layers::remove_work_folder` deletes both.
 `layers::supported` tries a layer once and gives the reason when it cannot be made.
 
-### The sockets of other sessions
+### What keeps sessions apart
 
-An application is not trusted with other sessions, and it runs as the same user in the same
-network. What keeps it from their sockets, in every view:
+All applications run as the same user in the same network, so what separates sessions is what their
+sandboxes show. A console's application is not trusted with anything outside of its console. The
+host's (without a `profile_home`) is trusted: it has the user's files, `/tmp`, the system bus and
+the control groups, and could change or end a console's session through them. So is one with a sandbox
+profile from before there were consoles (`LaunchSpec::console` is not set, see
+`ConsoleRecord::is_console`): it has its own home, `/tmp` and `/dev/shm`, and the rest like the host's.
 
-| Socket | Kept apart by |
-| --- | --- |
-| X server | `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server. X clients then use the file |
-| Wayland, sound | The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session, with a name of its own, and removed after it (`session/runtime_folder.rs`) |
-| Management | It is in the runtime folder too, and is not shown |
-| uinput proxy, keyboard and mouse relay | A sandbox gets no node that creates devices but its session's proxy (`sandbox/hostdev.rs`) |
-| Control groups | Where Pyroshine's is delegated, the user may freeze and kill the processes in all of them. A sandbox with a `profile_home` shows them read-only, but for its own |
-| Video, sound, control and microphone ports | They are bound without `SO_REUSEADDR` and `SO_REUSEPORT`, with which another program could bind them too and receive the datagrams |
+| Resource | A console | An application of the host, and with a profile |
+| --- | --- | --- |
+| Other sessions' X server | Not shown. `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server | The same |
+| Other sessions' Wayland and sound sockets | Not shown. The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session and removed after it (`session/runtime_folder.rs`) | The same |
+| The management socket, also of another Pyroshine | Not shown: no `/run/pyroshine-*` is | The same |
+| uinput proxies, keyboard and mouse relay | No node that creates devices but its session's proxy (`sandbox/hostdev.rs`) | The same |
+| The ports of video, sound, control and microphone | Cannot be bound a second time: they have neither `SO_REUSEADDR` nor `SO_REUSEPORT` | The same |
+| `/run` | Only what is listed in `sandbox/view.rs`: name resolution, the journal, drivers; with the whole view also other disks. Not the system bus (logind lets a user end all of their logins), systemd's services, among them the user lookup (it gives a program of the user the hash of their password), or Docker | All of it |
+| Control groups | Read-only, but for its own. Where Pyroshine's is delegated, the user may freeze and kill the processes in all of them | Writable |
+| `/tmp`, `/dev/shm` | Its own | The host's; a profile's own |
+| `/run/lock` | Its own | The host's |
+| System V shared memory, message queues | Shared. The session's X server runs outside of the sandbox and uses shared memory with its clients, so an IPC namespace would break their pictures | Shared |
+| Abstract sockets of applications and the desktop, ports on the loopback address | Shared: there is one network namespace | Shared |
+
+A console's whole view still shows the rest of the disk, as the user sees it, with the sockets that are
+outside of `/run`, such as LXD's in `/var/snap`. The short view does not.
+
+Without the user lookup, programs in a console find the user's name in `/etc/passwd`. If it is not there
+(systemd-homed, a directory service), the console gets a copy of that file with a line for the user
+(`sandbox/launcher/users.rs`). Other such users have no name in a console, and neither has the user's group.
 
 In the place of every other X socket is `/dev/null`: an X server that the application starts, such as
 Gamescope's, must not take a display number that is in use. For the same reason the lock files of X
@@ -310,9 +326,9 @@ servers are mounted on themselves in a sandbox that has the host's `/tmp`, so th
 removed. The device helper does that, since bubblewrap would not start when an X server ends just then;
 whatever else is listed and can go away is bound with `-try`.
 
-Not kept apart are the abstract sockets that the desktop and the applications open themselves, ports on
-the loopback address, and System V shared memory: the session's X server runs outside of the sandbox and
-uses it with its clients, so an IPC namespace for the sandbox would break their pictures.
+Pyroshine makes no file by a fixed name in `/tmp`: an application of the host could put a pipe or a link
+there. The XWayland logs are in the service's runtime folder. The lock files of X displays have to be in
+`/tmp`; one that is not a file is passed over, and a launch without a free number ends at once.
 
 ## Session lifecycle and negotiation
 

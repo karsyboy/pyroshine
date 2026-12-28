@@ -112,6 +112,18 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "sandbox::launcher::view_tests::a_console_has_no_system_bus_and_a_profile_keeps_it"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_console_knows_the_name_of_its_user"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "sandbox::launcher::view_tests::a_layer_never_changes_the_shared_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
@@ -136,7 +148,7 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_short_view_has_its_own_folder_for_locks"
+name = "sandbox::launcher::view_tests::a_console_has_its_own_folder_for_locks"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60

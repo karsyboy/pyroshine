@@ -740,13 +740,83 @@ async fn a_console_cannot_freeze_or_kill_another_session() {
 	assert!(other.remove());
 }
 
+/// Looks for the sockets only: a test must not talk to the real system bus.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_short_view_has_its_own_folder_for_locks() {
+async fn a_console_has_no_system_bus_and_a_profile_keeps_it() {
+	require_sandbox();
+	let script = "for path in /run/pyroshine-*; do [ -e $path ] && echo $path; done
+		cd /run; command ls -A | sort > ~/run; cd systemd; command ls -A > ~/systemd
+		[ -e /run/dbus ] && echo bus
+		group=$(sed -n s/^0:://p /proc/self/cgroup); [ -w /sys/fs/cgroup${group%%/sandbox-*}/cgroup.procs ] && echo groups
+		echo address=$DBUS_SYSTEM_BUS_ADDRESS";
+	let run = |folder: &Path| -> Vec<String> {
+		let names = std::fs::read_dir(folder).unwrap().flatten();
+		names.map(|entry| entry.file_name().into_string().unwrap()).collect()
+	};
+	for (kind, console, short) in [("profile", false, false), ("whole", true, false), ("short", true, true)] {
+		let files = Console::new();
+		let mut spec = files.spec(short, false, script);
+		spec.console = console;
+		spec.envs.push("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/srv/bus".into());
+		let output = files.finish(spec).await;
+		let shown = std::fs::read_to_string(files.path("home/run")).unwrap();
+		let shown: Vec<&str> = shown.lines().collect();
+		let systemd = std::fs::read_to_string(files.path("home/systemd")).unwrap();
+		if console {
+			assert_eq!(output, "address=\n", "{kind}");
+			assert!(
+				!systemd.contains("userdb") && !systemd.contains("io.systemd.") && systemd.contains("system\n"),
+				"{kind}: {systemd}"
+			);
+			let other = ["dbus", "docker.sock", "varlink", "tailscale", "screen"];
+			assert!(other.iter().all(|name| !shown.contains(name)), "{kind}: {shown:?}");
+			assert_eq!(shown.contains(&"media"), !short && Path::new("/run/media").exists());
+		} else {
+			assert_eq!(output, "bus\ngroups\naddress=unix:path=/srv/bus\n", "{kind}");
+			let kept = |name: &String| {
+				name == "udev"
+					|| name.starts_with("pyroshine-")
+					|| name.starts_with('.')
+					|| shown.contains(&name.as_str())
+			};
+			assert!(run(Path::new("/run")).iter().all(kept), "{shown:?}");
+			assert_eq!(systemd.lines().count(), run(Path::new("/run/systemd")).len());
+		}
+	}
+}
+
+/// Also on a PC whose user is not in `/etc/passwd`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_knows_the_name_of_its_user() {
+	require_sandbox();
+	let console = Console::new();
+	let name = crate::runtime::account(|user| {
+		// SAFETY: the record has a C string.
+		let name = unsafe { std::ffi::CStr::from_ptr(user.pw_name) };
+		name.to_str().unwrap().to_owned()
+	});
+	let name = name.unwrap();
+	let script = "id -un; getent passwd $(id -u) | cut -d: -f1,2; getent passwd $(id -un) | cut -d: -f3";
+	for short in [false, true] {
+		assert_eq!(
+			console.run(short, false, script).await,
+			format!("{name}\n{name}:x\n{}\n", crate::runtime::uid()),
+			"short: {short}"
+		);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+async fn a_console_has_its_own_folder_for_locks() {
 	require_sandbox();
 	let console = Console::new();
 	let script = "ls -A /run/lock; echo > /var/lock/own && ls /run/lock; stat -c %a /run/lock";
-	assert_eq!(console.run(true, false, script).await, "own\n1777\n");
+	for short in [false, true] {
+		assert_eq!(console.run(short, false, script).await, "own\n1777\n", "short: {short}");
+	}
 	assert!(!Path::new("/run/lock/own").exists());
 }
 

@@ -65,7 +65,7 @@ created_at = 1766772000
 | --- | --- | --- |
 | `name` | 1 to 40 characters | Shown to people. No two consoles are given the same name, whatever the capital letters. A restored backup can still bring one, so nothing identifies a console by its name |
 | `color` | `#rrggbb`, optional | Shown with the name |
-| `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder |
+| `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder and the [services in `/run`](ARCHITECTURE.md#what-keeps-sessions-apart) |
 | `shared_games` | `"all"`, `"none"`, list of Steam app IDs | Which games of `[consoles] shared_libraries` the console has |
 | `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles, also after its settings change |
 
@@ -75,10 +75,19 @@ counts as missing.
 A missing record, and a missing `view` or `shared_games`, means what sandbox profiles always did:
 the id as the name, `view = "whole"`, `shared_games = "none"`. A console made through the
 management interface starts with `"short"` and `"all"`. So a profile folder from an earlier
-version is a console that behaves as before, and it gets a record with its first change.
+version is a console that behaves as before, and it gets a record with its first change. It also
+keeps the PC's system bus and services, which a console that was made as one (`created_at`), or has
+the short view, does not get (`ConsoleRecord::is_console`). If you give such a profile the short view, it
+does without them for as long as it has that view; back on the whole view it is a profile again, with
+the system bus.
 
 An id that only the configuration or a device names, with neither a record nor a home folder, is a new
-console: its first launch or change records it with `created_at`.
+console: its first launch or change records it with `created_at`. What a console does without:
+
+- Steam asks NetworkManager for the network devices, so in a console it shows its "no network" icon
+  although it is online.
+- Applications that need UPower, BlueZ, NetworkManager or logind do not get them. Run those, and whole
+  desktops, in the host or in a profile.
 
 ## Which console an application runs in
 

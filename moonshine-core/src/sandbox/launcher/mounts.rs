@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use super::{EXE_FD, INFO_FD, LaunchSpec, MANAGER_FD, SESSION_SELECT_FD};
+use super::{EXE_FD, INFO_FD, LaunchSpec, MANAGER_FD, SESSION_SELECT_FD, USERS_FD};
 
 /// Where the init (Pyroshine's own binary) is mounted in the sandbox.
 pub(super) const INIT_PATH: &str = "/run/.moonshine-init";
@@ -19,6 +19,9 @@ pub(super) const STEAM_HELPERS: &str = "/run/moonshine/bin";
 /// Steam started with `-steamos3` runs `steamos-session-select` for "Switch to Desktop" in its power
 /// menu. Pyroshine's version shuts Steam down, which ends the session.
 pub(super) const STEAMOS_SESSION_SELECT: &str = include_str!("../../../../dist/steamos-session-select");
+
+/// The list of users.
+pub(super) const USERS: &str = "/etc/passwd";
 
 /// The control groups (cgroup v2).
 pub(super) const CONTROL_GROUPS: &str = "/sys/fs/cgroup";
@@ -42,6 +45,10 @@ pub(in crate::sandbox) struct MountPlan {
 	pub control_groups: Option<Option<PathBuf>>,
 	/// The entries of the host's `/run` (without `udev`), and the target of each symbolic link.
 	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
+	/// Whether `/run/lock` is a folder of the sandbox's own. The entries of `/run` have none then.
+	pub own_locks: bool,
+	/// Whether the sandbox gets a list of users of its own (see [`users`](super::users)).
+	pub own_users: bool,
 	pub home: PathBuf,
 	pub profile_home: Option<PathBuf>,
 	pub working_directory: Option<String>,
@@ -163,6 +170,9 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		},
 	}
 
+	if plan.own_users {
+		push(&[&"--perms", &"0444", &"--ro-bind-data", &USERS_FD.to_string(), &USERS]);
+	}
 	if let Some(own) = &plan.control_groups {
 		push(&[&"--ro-bind", &CONTROL_GROUPS, &CONTROL_GROUPS]);
 		if let Some(own) = own {
@@ -206,7 +216,7 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			None => push(&[&"--bind-try", entry, entry]),
 		}
 	}
-	if plan.short.is_some() {
+	if plan.own_locks {
 		push(&[&"--perms", &"1777", &"--dir", &"/run/lock"]);
 	}
 	// After `/run`, which can hold other disks.
@@ -392,11 +402,11 @@ impl Sight {
 		let mut run_entries = run_entries();
 		let mut short = match &spec.view {
 			View::Whole => None,
-			View::Short { extra } => {
-				view::keep_run_entries(&mut run_entries);
-				Some(ShortView::new(extra, home))
-			},
+			View::Short { extra } => Some(ShortView::new(extra, home)),
 		};
+		if spec.console || short.is_some() {
+			view::keep_run_entries(&mut run_entries, short.is_none());
+		}
 		let mut hidden = match &mut short {
 			Some(short) => {
 				let configured = hidden_paths(&spec.sandbox.hide, home, false);
@@ -742,6 +752,7 @@ mod tests {
 		];
 		let mut plan = full_plan(true);
 		plan.control_groups = Some(None);
+		plan.own_users = true;
 		plan.short = Some(ShortView {
 			extra: vec![extra("/srv"), extra("/data:rw")],
 			..Default::default()
@@ -750,6 +761,22 @@ mod tests {
 			let known = OLD.contains(&option) || crate::sandbox::CHECKED_OPTIONS.contains(&option);
 			assert!(!option.starts_with("--") || known, "{option}");
 		}
+	}
+
+	/// Over the PC's `/etc`, in both views.
+	#[test]
+	fn a_console_gets_a_list_of_users_of_its_own() {
+		let mut plan = full_plan(true);
+		let list = "--perms 0444 --ro-bind-data 9 /etc/passwd";
+		assert!(!words(&plan).contains(list));
+		plan.own_users = true;
+		assert!(words(&plan).contains(&format!("--bind / / {list}")));
+		plan.short = Some(ShortView {
+			system: vec![Entry::Bind("/etc".into())],
+			..Default::default()
+		});
+		let arguments = words(&plan);
+		assert!(arguments.find("--ro-bind /etc /etc").unwrap() < arguments.find(list).unwrap());
 	}
 
 	fn words(plan: &MountPlan) -> String {
@@ -778,6 +805,7 @@ mod tests {
 			home_link: None,
 			extra: Vec::new(),
 		});
+		plan.own_locks = true;
 		let expected = whole
 			.replacen(
 				"--bind / /",
