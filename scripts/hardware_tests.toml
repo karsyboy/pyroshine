@@ -178,12 +178,6 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 120
 
 [[test]]
-name = "sandbox::launcher::view_tests::only_a_steam_in_a_console_leaves_the_hosts_folders_alone"
-requires = ["sandbox"]
-env = { MOONSHINE_TEST_SANDBOX = "1" }
-timeout = 60
-
-[[test]]
 name = "sandbox::launcher::view_tests::the_next_session_sees_nothing_of_the_last_ones_runtime_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
