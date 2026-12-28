@@ -156,15 +156,18 @@ pub(crate) struct FramePacing {
 }
 
 impl FramePacing {
-	/// The pacing for a client that left the link it was made for: a PyroWave
-	/// frame spreads across its bitrate window again. The burst of a conventional
-	/// frame depends on the bitrate, and `link_bps` on this host.
+	/// The pacing for a client that left the link it was made for, or whose link
+	/// does not carry it: a PyroWave frame spreads across its bitrate window again,
+	/// and a conventional one goes at no more than its multiple of the bitrate.
+	/// `link_bps` depends on this host.
 	pub(crate) fn on_an_unknown_link(self) -> Self {
-		let link_paced = !self.frame_interval.is_zero();
-		Self {
-			burst_bps: if link_paced { 0 } else { self.burst_bps },
-			..self
-		}
+		let burst_bps = if self.frame_interval.is_zero() {
+			self.burst_bps
+				.min(link_budget::conventional_burst_bps(self.bitrate_bps, 0))
+		} else {
+			0
+		};
+		Self { burst_bps, ..self }
 	}
 }
 
@@ -1489,7 +1492,7 @@ mod tests {
 	}
 
 	#[test]
-	fn only_a_link_paced_frame_slows_down_on_an_unknown_link() {
+	fn a_link_paced_frame_slows_down_on_an_unknown_link() {
 		let link_paced = FramePacing {
 			bitrate_bps: 200_000_000,
 			frame_interval: Duration::from_millis(16),
@@ -1503,11 +1506,23 @@ mod tests {
 				..link_paced
 			}
 		);
-		let conventional = FramePacing {
+		let conventional = |bitrate_bps| FramePacing {
+			bitrate_bps,
 			frame_interval: Duration::ZERO,
 			..link_paced
 		};
-		assert_eq!(conventional.on_an_unknown_link(), conventional);
+		// Four times the bitrate is already as much as the link's share, or less than that.
+		assert_eq!(
+			conventional(200_000_000).on_an_unknown_link(),
+			conventional(200_000_000)
+		);
+		assert_eq!(
+			conventional(50_000_000).on_an_unknown_link(),
+			FramePacing {
+				burst_bps: 200_000_000,
+				..conventional(50_000_000)
+			}
+		);
 	}
 
 	/// A client reports arrivals by the RTP sequence number, which the sender

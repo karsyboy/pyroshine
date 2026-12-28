@@ -48,6 +48,7 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--fec-percentage <N>` | `20` | Requested parity percentage; effective layout still obeys the protocol limits |
 | `--minimum-fec-packets <N>` | `2` | Negotiated minimum parity count |
 | `--packet-size <N>` | `1400` | Negotiated packet size, validated by the production setup path |
+| `--host-link-mbps <N>`, `--client-link-mbps <N>` | `0` | Pace packets as between wired links of these speeds; `0` is an unknown link or Wi-Fi. The packets still go over loopback, so this shows the send time and not what a network does with it |
 | `--codec <codec>` | `h264` | Video codec: `h264`, `hevc`, `av1`, or `pyrowave` |
 | `--chroma <mode>` | `420` | Chroma sampling: `420` or `444`, subject to codec support |
 | `--bit-depth <N>` | `8` (SDR), `10` (HDR) | Select `8` or `10` bits; incompatible formats are rejected |

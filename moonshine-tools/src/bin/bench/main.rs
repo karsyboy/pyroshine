@@ -59,6 +59,14 @@ struct Args {
 	minimum_fec_packets: u32,
 	#[arg(long, default_value_t = 1400)]
 	packet_size: usize,
+	/// Pace packets as if this PC had a wired link of this speed in Mb/s; 0: unknown. The packets
+	/// still go over loopback.
+	#[arg(long, default_value_t = 0)]
+	host_link_mbps: u64,
+	/// Pace packets as if the client reported a wired link of this speed in Mb/s; 0: unknown, as on
+	/// Wi-Fi.
+	#[arg(long, default_value_t = 0)]
+	client_link_mbps: u64,
 
 	/// Stream the running desktop (Desktop Mode, through the XDG Desktop
 	/// Portal) instead of launching `command` in the isolated compositor. The

@@ -17,6 +17,10 @@
 //! arrives, times the pace, is the hop's speed. A frame sent just below that is not much later
 //! than one that fills the hop, and the size of the buffer and the bitrate do not matter.
 //!
+//! The other codecs' frames go at the speed of the link too when both of its ends are known. A few
+//! lost frames end that for a while: they then go at their multiple of the bitrate, and all of the
+//! above starts from there, as if the link were unknown.
+//!
 //! After an idea of upstream Moonshine (c6025cc2).
 
 use std::collections::VecDeque;
@@ -59,8 +63,31 @@ const CARRIED_TENTHS: u64 = 9;
 /// How often a trial goes on at a still slower pace because PyroWave frames are lost at it too.
 const STEPS: u8 = 3;
 
+/// Frames of H.264, HEVC or AV1 leave at the link's pace until [`FRAMES`] are lost within this time.
+/// A wired link loses next to none, and a hop that loses only the largest ones may do so rarely.
+const LINK_WITHIN: Duration = Duration::from_secs(600);
+/// A frame with a block that misses this many packets counts there too, also when parity repaired it:
+/// a larger frame, or less parity, and it is lost.
+const LINK_MISSING: u16 = 3;
+/// So does a second in which one datagram in this many does not arrive, by the client's arrival
+/// reports. The FEC reports leave out parity that a block completed without, which is what a
+/// buffer that is a little too small drops of each frame. The controller of the bitrate stops
+/// raising it at twice this loss.
+const LINK_MISSING_ONE_IN: usize = 100;
+
 /// The client that a verdict is about, and how often it changed its address.
 pub(super) type Path = (AuthorizationGeneration, u32);
+
+/// How fast a frame of H.264, HEVC or AV1 leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pace {
+	/// At the share of the link that both ends report.
+	Link,
+	/// At a multiple of the bitrate.
+	Usual,
+	/// At [`SlowPace`].
+	Slower,
+}
 
 /// How the packets of a frame leave for a client that loses frames to bursts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +146,14 @@ struct State {
 	carried: VecDeque<u64>,
 	/// How often [`Self::pace_bps`] was lowered since the last frame at full speed.
 	steps: u8,
+	/// Since when the usual pace has replaced [`Pace::Link`], and how long it must do without loss
+	/// before the link's is tried again.
+	link_rest: Option<(Instant, Duration)>,
+	/// The last frame left at [`Pace::Link`].
+	at_link: bool,
+	/// Since when arrival reports are added up for [`LINK_MISSING_ONE_IN`], and the datagrams that
+	/// were missing and all that they count.
+	missing: Option<(Instant, usize, usize)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -143,6 +178,14 @@ impl State {
 		self.lost.clear();
 		self.lost_frames = 0;
 		self.carried.clear();
+	}
+
+	fn lost_at(&mut self, now: Instant) {
+		self.lost_frames = self.lost_frames.saturating_add(1);
+		if self.lost.len() == FRAMES as usize {
+			self.lost.pop_front();
+		}
+		self.lost.push_back(now);
 	}
 
 	fn losing(&self) -> bool {
@@ -264,9 +307,35 @@ impl State {
 				let until = now + WITHIN;
 				self.enter(Phase::Compare { until, slow: FRAMES }, frame);
 			},
-			Phase::Slower { until, .. } | Phase::Rest { until } if now >= until => self.enter(Phase::Full, frame),
+			Phase::Slower { until, .. } | Phase::Rest { until } if now >= until => {
+				self.enter(Phase::Full, frame);
+				if let Some((since, _)) = &mut self.link_rest {
+					*since = now;
+				}
+			},
 			_ => {},
 		}
+	}
+
+	/// Whether a frame may leave at the link's pace: not after it lost some.
+	fn at_link_pace(&mut self, frame: u32, now: Instant) -> bool {
+		let rests = |(since, holds)| now.saturating_duration_since(since) < holds;
+		if self.phase != Phase::Full || self.link_rest.is_some_and(rests) {
+			return false;
+		}
+		if self.lost.len() < FRAMES as usize || self.lost[self.lost.len() - 1] - self.lost[0] > LINK_WITHIN {
+			return true;
+		}
+		let holds = self
+			.link_rest
+			.map_or(ANSWER, |(_, held)| (held * 2).min(LONGEST_ANSWER));
+		self.link_rest = Some((now, holds));
+		tracing::info!(
+			seconds = holds.as_secs(),
+			"The client loses frames sent at the speed of its link: sending them more slowly for a while"
+		);
+		self.enter(Phase::Full, frame);
+		false
 	}
 
 	fn slower(&self) -> bool {
@@ -298,7 +367,9 @@ impl LossPace {
 			if state.carried.len() > FRAMES as usize {
 				state.carried.pop_front();
 			}
-		} else if received >= u32::from(status.total_data_packets) {
+		} else if received >= u32::from(status.total_data_packets)
+			&& !(state.at_link && status.missing_packets_before_highest >= LINK_MISSING)
+		{
 			// The client also reports a block that it could repair.
 			return;
 		}
@@ -306,15 +377,35 @@ impl LossPace {
 			return;
 		}
 		state.last_frame = Some(status.frame_index);
-		state.lost_frames = state.lost_frames.saturating_add(1);
-		if state.lost.len() == FRAMES as usize {
-			state.lost.pop_front();
+		state.lost_at(now);
+	}
+
+	/// The client's arrival report misses `lost` of `counted` datagrams.
+	pub(in crate::session::stream::video) fn missing(&self, lost: usize, counted: usize, now: Instant) {
+		let mut state = self.state();
+		if !state.at_link {
+			state.missing = None;
+			return;
 		}
-		state.lost.push_back(now);
+		let (since, before, all) = state.missing.unwrap_or((now, 0, 0));
+		let (lost, counted) = (before + lost, all + counted);
+		if now.saturating_duration_since(since) < Duration::from_secs(1) {
+			state.missing = Some((since, lost, counted));
+			return;
+		}
+		state.missing = None;
+		if lost >= usize::from(LINK_MISSING) && lost * LINK_MISSING_ONE_IN >= counted {
+			state.lost_at(now);
+		}
 	}
 
 	/// Whether `frame`, sent to `path` at `now`, goes at the slower pace.
 	pub(super) fn slows(&self, path: Path, frame: u32, now: Instant) -> bool {
+		self.pace(path, frame, now, false) == Pace::Slower
+	}
+
+	/// How fast `frame` goes to `path` at `now`; `link` if that may be at the link's pace.
+	pub(super) fn pace(&self, path: Path, frame: u32, now: Instant, link: bool) -> Pace {
 		let mut state = self.state();
 		if state.path != Some(path) || frame < state.first_frame {
 			// Another client or network, or a stream that counts its frames from 1 again.
@@ -324,8 +415,12 @@ impl LossPace {
 				..State::default()
 			};
 		}
+		state.at_link = link && state.at_link_pace(frame, now);
+		if state.at_link {
+			return Pace::Link;
+		}
 		state.advance(frame, now);
-		state.slower()
+		if state.slower() { Pace::Slower } else { Pace::Usual }
 	}
 
 	/// The pace that PyroWave's `frame`, sent to `path` at `now`, must not exceed.
@@ -361,6 +456,23 @@ mod tests {
 				path: (AuthorizationGeneration::new(1), 0),
 				frame: 0,
 			}
+		}
+
+		/// Send frames for `seconds` between two known ends. Each frame whose number `lost_at`
+		/// accepts for its pace is lost. Returns how many went at each pace, and how many were lost.
+		fn run_linked(&mut self, seconds: u32, lost_at: impl Fn(Pace, u32) -> bool) -> ([u32; 3], u32) {
+			let (mut paces, mut lost) = ([0; 3], 0);
+			for _ in 0..seconds * FPS {
+				self.frame += 1;
+				let now = self.start + Duration::from_secs(1) * self.frame / FPS;
+				let pace = self.pace.pace(self.path, self.frame, now, true);
+				paces[pace as usize] += 1;
+				if lost_at(pace, self.frame) {
+					lost += 1;
+					self.pace.report(&report(self.frame, 60, 10), now);
+				}
+			}
+			(paces, lost)
 		}
 
 		/// Send frames for `seconds`. A slower frame is lost when `slow` divides its number, a fast
@@ -494,6 +606,104 @@ mod tests {
 			stream.frame = 0;
 			assert_eq!(stream.run(1, 0, 0).0, 0);
 		}
+	}
+
+	#[test]
+	fn a_link_that_carries_its_pace_keeps_it() {
+		// A frame lost now and then has another reason.
+		let mut stream = Stream::new();
+		assert_eq!(
+			stream.run_linked(3600, |_, frame| frame.is_multiple_of(6 * 60 * FPS)),
+			([3600 * FPS, 0, 0], 10)
+		);
+	}
+
+	#[test]
+	fn a_link_that_loses_frames_at_its_pace_gets_the_usual_one() {
+		// A hop behind the link loses every frame, one in five, or only the largest, every 12 seconds.
+		for every in [1, 5, 12 * FPS] {
+			let mut stream = Stream::new();
+			let ([link, _, slower], lost) =
+				stream.run_linked(3600, |pace, frame| pace == Pace::Link && frame.is_multiple_of(every));
+			// Tried again after 30, 60, 120, 240, 480 and then always 600 seconds.
+			assert!((9 * FRAMES..=10 * FRAMES).contains(&lost), "{every}: {lost}");
+			assert_eq!(slower, 0);
+			assert!(link <= lost * every, "{every}: {link}");
+		}
+	}
+
+	#[test]
+	fn gaps_that_parity_repairs_end_the_link_pace_but_not_the_usual_one() {
+		for (link, paces) in [(true, [3, 57, 0]), (false, [0, 60, 0])] {
+			let mut stream = Stream::new();
+			stream.run_linked(1, |_, _| false);
+			let mut counts = [0; 3];
+			for _ in 0..FPS {
+				stream.frame += 1;
+				let now = stream.start + Duration::from_secs(1) * stream.frame / FPS;
+				counts[stream.pace.pace(stream.path, stream.frame, now, link) as usize] += 1;
+				for (number, missing) in [(stream.frame, LINK_MISSING), (stream.frame + 1, 1)] {
+					let status = FrameFecStatus {
+						missing_packets_before_highest: missing,
+						..report(number, 100 - missing, missing)
+					};
+					stream.pace.report(&status, now);
+				}
+			}
+			assert_eq!(counts, paces, "{link}");
+		}
+	}
+
+	/// The arrival reports come ten times a second.
+	#[test]
+	fn missing_parity_ends_the_link_pace_when_the_client_reports_every_datagram() {
+		// Lost of 1,000 datagrams while a frame goes at the link's pace, and how long that lasts.
+		for (lost, seconds) in [(20, Some(3)), (10, Some(3)), (9, None), (1, None), (0, None)] {
+			let mut stream = Stream::new();
+			let mut linked = 0;
+			for _ in 0..20 * FPS {
+				stream.frame += 1;
+				let now = stream.start + Duration::from_secs(1) * stream.frame / FPS;
+				let pace = stream.pace.pace(stream.path, stream.frame, now, true);
+				linked += u32::from(pace == Pace::Link);
+				if stream.frame.is_multiple_of(FPS / 10) {
+					let lost = if pace == Pace::Link { lost } else { 0 };
+					stream.pace.missing(lost, 1000, now);
+				}
+			}
+			match seconds {
+				Some(seconds) => assert!(linked.abs_diff(seconds * FPS) < FPS, "{lost}: {linked}"),
+				None => assert_eq!(linked, 20 * FPS, "{lost}"),
+			}
+		}
+		// The usual pace has its own rules.
+		let stream = Stream::new();
+		for frame in 1..=600 {
+			let now = stream.start + Duration::from_millis(100) * frame;
+			assert_eq!(stream.pace.pace(stream.path, frame, now, false), Pace::Usual);
+			stream.pace.missing(50, 1000, now);
+		}
+	}
+
+	#[test]
+	fn a_link_that_loses_frames_at_the_usual_pace_too_gets_the_slower_one() {
+		let mut stream = Stream::new();
+		let ([link, usual, slower], lost) =
+			stream.run_linked(3600, |pace, frame| pace != Pace::Slower && frame.is_multiple_of(5));
+		// Three frames at the link's pace, once, and then as without a known link.
+		let mut unknown = Stream::new();
+		let (unknown_slower, unknown_lost) = unknown.run(3600, 0, 5);
+		assert_eq!(lost, unknown_lost + FRAMES);
+		assert_eq!(link, 5 * FRAMES);
+		assert!(usual < 200, "{usual}");
+		assert!(slower.abs_diff(unknown_slower) < FPS, "{slower} {unknown_slower}");
+	}
+
+	#[test]
+	fn a_link_that_loses_frames_at_any_pace_loses_no_more_than_an_unknown_one() {
+		let mut stream = Stream::new();
+		let ([link, ..], _) = stream.run_linked(3600, |_, frame| frame.is_multiple_of(10));
+		assert!(link < 60 * FPS, "{link}");
 	}
 
 	#[test]

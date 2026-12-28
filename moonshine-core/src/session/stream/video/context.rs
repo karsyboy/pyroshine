@@ -7,6 +7,7 @@ use super::transport::fec::FecChoice;
 use super::transport::gso_socket::FramePacing;
 
 use super::pyrowave_protocol;
+use super::transport::link_budget::PyroWavePacing;
 use super::transport::{gso_socket, link_budget, packetizer};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,12 +68,12 @@ pub struct VideoStreamContext {
 	/// its pacing; see `link_budget.rs`.
 	pub link_mbps: u64,
 
-	/// Wired Ethernet speed in Mb/s the PyroWave client reported for its end
-	/// (`x-ss-pyrowave.linkMbps`), 0 when it reported none.
+	/// Wired Ethernet speed in Mb/s the client reported for its end
+	/// (`x-ss-video[0].pyrowaveLinkMbps`), 0 when it reported none.
 	pub client_link_mbps: u64,
 
-	/// Link whose burst share PyroWave frames are sent at, 0 to pace them at
-	/// the bitrate; resolved from `pyrowave_pacing` and both links at ANNOUNCE.
+	/// Link whose burst share frames are sent at, 0 to pace them by the bitrate;
+	/// see [`Self::pace_by_link`].
 	pub pacing_link_mbps: u64,
 
 	/// Pace in Mb/s at which a PyroWave client measured that frames reach it
@@ -90,19 +91,18 @@ impl VideoStreamContext {
 	/// single-chunk frames go out immediately, normal P-frames finish in a few
 	/// milliseconds, and large P-frames / unprotected IDR frames do not
 	/// overflow the OS default `SO_SNDBUF` (~208 KiB) or burst at host NIC
-	/// line rate into slower downstream hops.
+	/// line rate into slower downstream hops. Between two wired ends whose speeds
+	/// are known they go at the burst share of the slower one instead.
 	pub(super) fn frame_pacing(&self) -> Option<FramePacing> {
 		let bitrate_bps = u64::try_from(self.bitrate).unwrap_or(u64::MAX);
 		if bitrate_bps == 0 {
 			return None;
 		}
-		let path_link = self.path_link_mbps();
-		let link_bps = link_budget::usable_link_bps(path_link);
 		if self.format.codec == VideoCodec::PyroWave {
 			Some(FramePacing {
 				bitrate_bps,
 				frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
-				link_bps,
+				link_bps: link_budget::usable_link_bps(self.path_link_mbps()),
 				burst_bps: self.pyrowave_burst_bps(),
 			})
 		} else {
@@ -113,9 +113,34 @@ impl VideoStreamContext {
 				// `frame_interval` zero keeps `pacing_schedule` from compressing
 				// a large unprotected IDR back into a line-rate burst.
 				frame_interval: std::time::Duration::ZERO,
-				link_bps,
-				burst_bps: link_budget::conventional_burst_bps(bitrate_bps, path_link),
+				link_bps: link_budget::usable_link_bps(match self.pacing_link_mbps {
+					0 => self.link_mbps,
+					link => link,
+				}),
+				burst_bps: self.conventional_burst_bps(bitrate_bps),
 			})
+		}
+	}
+
+	/// Choose the link whose burst share frames are sent at, from both links and `mode`
+	/// (`pyrowave_pacing`).
+	///
+	/// The other codecs are sent at a known link only when both ends are: a frame spread over a
+	/// few times its bitrate is little later, so an unknown hop is not worth a lost frame, also
+	/// where `link` accepts that for PyroWave.
+	pub fn pace_by_link(&mut self, mode: PyroWavePacing) {
+		let mode = match mode {
+			PyroWavePacing::Link if self.format.codec != VideoCodec::PyroWave => PyroWavePacing::Auto,
+			mode => mode,
+		};
+		self.pacing_link_mbps = link_budget::pacing_link_mbps(mode, self.link_mbps, self.client_link_mbps);
+	}
+
+	/// Bits per second an H.264, HEVC or AV1 frame encoded at `bitrate_bps` is sent at.
+	pub(super) fn conventional_burst_bps(&self, bitrate_bps: u64) -> u64 {
+		match self.pacing_link_mbps {
+			0 => link_budget::conventional_burst_bps(bitrate_bps, self.link_mbps),
+			link => link_budget::burst_bps(link),
 		}
 	}
 
@@ -263,7 +288,7 @@ impl VideoStreamContext {
 		changed!(capture_timing, "capture timing");
 		changed!(link_mbps, "host link speed");
 		changed!(client_link_mbps, "client link speed");
-		changed!(pacing_link_mbps, "PyroWave pacing");
+		changed!(pacing_link_mbps, "link pacing");
 		changed!(measured_pace_mbps, "measured PyroWave pace");
 		if self.format.codec != format.codec {
 			changed.push("codec");
