@@ -67,7 +67,7 @@ created_at = 1766772000
 | `color` | `#rrggbb`, optional | Shown with the name |
 | `view` | `"short"`, `"whole"` | What the sandbox shows: only the system, the console's home and `[consoles] extra_folders`; or the whole file system except the host's home folder |
 | `shared_games` | `"all"`, `"none"`, list of Steam app IDs | Which games of `[consoles] shared_libraries` the console has |
-| `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles |
+| `created_at` | seconds since 1970, optional | Absent for a home folder from before there were consoles, also after its settings change |
 
 Names in a record that this version does not know stay in the file. A value that it cannot read
 counts as missing.
@@ -76,6 +76,9 @@ A missing record, and a missing `view` or `shared_games`, means what sandbox pro
 the id as the name, `view = "whole"`, `shared_games = "none"`. A console made through the
 management interface starts with `"short"` and `"all"`. So a profile folder from an earlier
 version is a console that behaves as before, and it gets a record with its first change.
+
+An id that only the configuration or a device names, with neither a record nor a home folder, is a new
+console: its first launch or change records it with `created_at`.
 
 ## Which console an application runs in
 
@@ -463,7 +466,8 @@ holds the records but no console's files. A support bundle shows ids and names a
   ignored tests do on real layers what Steam and games do: change, delete, replace, rename and
   link shared files, and remove a game and install it again. After each step, the shared library must be
   as before.
-- `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it.
+- `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it; a
+  new id is recorded as a console.
 - By hand, with a signed-in Steam: shared games show as installed, start, and can be updated and
   removed in the console.
 - By hand, with a signed-in Steam: reset a console that installed a game. Steam must ask for the

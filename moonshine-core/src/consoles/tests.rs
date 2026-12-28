@@ -103,6 +103,9 @@ fn profiles_are_consoles_that_work_as_before() {
 	assert!(!changed.is_console());
 	settings.view = ConsoleView::Short;
 	assert!(fixture.consoles.change("alex", settings).unwrap().is_console());
+	// The other two have no folder yet, so they are new.
+	let family = fixture.consoles.get("family").unwrap().unwrap();
+	assert!(fixture.consoles.change("family", family.settings).unwrap().is_console());
 	let mut made = named("Robin");
 	made.view = ConsoleView::Whole;
 	assert!(fixture.consoles.create(made).unwrap().is_console());

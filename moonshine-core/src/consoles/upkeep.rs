@@ -165,9 +165,12 @@ impl ConsoleUpkeep {
 	/// console's shared games in step. Nothing may run in the console.
 	pub(crate) async fn prepare(&self, id: &str) -> Result<LaunchFolders, SessionFailure> {
 		*self.running() = None;
-		let console = self.0.consoles.record(id).map_err(|error| {
-			tracing::error!(console = id, %error, "Cannot read the console's settings");
-			SessionFailure::see_log("console_unavailable", "The console's settings could not be read.")
+		let console = self.0.consoles.record_for_launch(id).map_err(|error| {
+			tracing::error!(console = id, %error, "Cannot read or save the console's settings");
+			SessionFailure::see_log(
+				"console_unavailable",
+				"The console's settings could not be read or saved.",
+			)
 		})?;
 		let is_console = console.is_console();
 		let settings = console.settings;
@@ -648,14 +651,13 @@ mod tests {
 		}
 	}
 
-	/// A profile from before there were consoles, one with a record that says the same, and one
-	/// that a client names for the first time.
+	/// A profile from before there were consoles, and one with a record that says the same.
 	#[tokio::test]
 	async fn an_old_profile_starts_as_it_always_did() {
 		let (upkeep, _folder, root) = pc("[consoles.sam]\nname = 'Sam'\nview = 'whole'\nshared_games = 'none'\n");
 		std::fs::create_dir_all(root.join("profiles/alex")).unwrap();
 		let before = everything(&root);
-		for id in ["alex", "sam", "new"] {
+		for id in ["alex", "sam"] {
 			let folders = upkeep.prepare(id).await.unwrap();
 			assert_eq!(folders, LaunchFolders::default(), "{id}");
 			assert_eq!((folders.view, folders.layers), (View::Whole, Vec::new()));
@@ -667,6 +669,20 @@ mod tests {
 			.await;
 		assert!(!watching, "nothing to look after");
 		assert_eq!(everything(&root), before);
+	}
+
+	/// An id that the configuration or a client names for the first time.
+	#[tokio::test]
+	async fn a_new_id_is_a_console_from_its_first_launch_on() {
+		let (upkeep, _folder, root) = pc("");
+		for launch in ["first", "second"] {
+			let folders = upkeep.prepare("kids").await.unwrap();
+			assert!(folders.console, "{launch}");
+			assert_eq!((folders.view, folders.layers), (View::Whole, Vec::new()));
+			std::fs::create_dir_all(root.join("profiles/kids")).unwrap();
+		}
+		let created_at = upkeep.0.consoles.record("kids").unwrap().created_at;
+		assert!(created_at.is_some());
 	}
 
 	#[tokio::test]

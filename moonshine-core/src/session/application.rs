@@ -892,6 +892,8 @@ mod tests {
 		let folder = tempfile::tempdir().unwrap();
 		let state = crate::state::PersistentState::isolated(folder.path().join("state.toml"));
 		let consoles = crate::consoles::ConsoleUpkeep::open(&state, &Default::default());
+		// A profile of an earlier version.
+		std::fs::create_dir_all(folder.path().join("profiles/bob")).unwrap();
 		let mut config = ApplicationConfig::default();
 		for profile in [None, Some("bob".to_string())] {
 			config.profile = profile;
@@ -902,7 +904,7 @@ mod tests {
 				assert_eq!((folders.folders, folders.layers), (Vec::new(), Vec::new()));
 			}
 		}
-		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
 	}
 
 	#[test]
