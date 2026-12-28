@@ -314,7 +314,9 @@ children. Existing custom units must allow the same stop budget.
 A deadline breach, an unconfirmed application exit, or a host command or
 helper whose termination is unconfirmed is terminal: new sessions are refused
 and the service shuts down for its supervisor to restart it. The last two are
-reported separately. A hook that merely fails is not terminal. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
+reported separately. The process then ends without the drivers' exit handlers
+(`kept::exit_process`): Mesa's waits for its threads, and one of them may be what
+hangs. A hook that merely fails is not terminal. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
 with status 0 only when the session manager is idle. A requested in-place
 restart does not exec a new process after incomplete teardown. The failed owner
 is retained only in the current process: the existing systemd restart policy may
