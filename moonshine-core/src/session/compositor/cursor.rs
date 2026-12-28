@@ -59,7 +59,7 @@ pub(crate) fn next_overlay_generation() -> u64 {
 
 /// The most pixels of a picture that is copied into the server's memory: a pointer, or a notification beside the
 /// frame. Its size is the application's to choose, up to gigabytes.
-pub(crate) const MAX_OVERLAY_PIXELS: u64 = 2048 * 2048;
+const MAX_OVERLAY_PIXELS: u64 = 2048 * 2048;
 
 /// Copy a `wl_shm` cursor buffer into a tightly packed BGRA overlay.
 /// Returns `None` for formats GLES would interpret differently, and above [`MAX_OVERLAY_PIXELS`].

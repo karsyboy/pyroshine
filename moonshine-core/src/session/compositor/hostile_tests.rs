@@ -159,15 +159,15 @@ impl Program {
 		assert_eq!(sent.unwrap(), bytes.len());
 	}
 
-	/// A transparent `wl_shm` buffer.
-	fn picture(&mut self, shm: u32, side: i32) -> u32 {
+	/// A black `wl_shm` buffer without transparency.
+	fn picture(&mut self, shm: u32, (width, height): (i32, i32)) -> u32 {
 		use std::os::fd::AsFd;
 		let file = tempfile::tempfile().unwrap();
-		let size = side * side * 4;
+		let size = width * height * 4;
 		file.set_len(size as u64).unwrap();
 		let pool = self.id();
 		self.send_with(&message(shm, 0, &[Uint(pool), Int(size)]), file.as_fd());
-		self.create(pool, 0, &[Int(0), Int(side), Int(side), Int(side * 4), Uint(0)])
+		self.create(pool, 0, &[Int(0), Int(width), Int(height), Int(width * 4), Uint(1)])
 	}
 }
 
@@ -524,7 +524,7 @@ fn a_vast_pointer_is_not_copied() {
 	it.program.sync().unwrap();
 	let serial = it.program.told[&shell_surface];
 	it.program.send(&message(shell_surface, 4, &[Uint(serial)]));
-	let picture = it.program.picture(shm, 512);
+	let picture = it.program.picture(shm, (512, 512));
 	it.program.send(&message(window, 1, &[Uint(picture), Int(0), Int(0)]));
 	it.commit(window);
 	it.program.sync().unwrap();
@@ -543,19 +543,38 @@ fn a_vast_pointer_is_not_copied() {
 	let image = it.surface();
 	it.program
 		.send(&message(pointer, 0, &[Uint(entered), Uint(image), Int(0), Int(0)]));
-	let small = it.program.picture(shm, 16);
 	let view = it.program.create(viewporter, 1, &[Uint(image)]);
-	let show = |it: &mut Attack, side: i32| {
-		it.program.send(&message(view, 2, &[Int(side), Int(side)]));
-		it.program.send(&message(image, 1, &[Uint(small), Int(0), Int(0)]));
-		it.program.send(&message(image, 2, &[Int(0), Int(0), Int(16), Int(16)]));
+	let mut show = |from: (i32, i32), to: (i32, i32)| {
+		let picture = it.program.picture(shm, from);
+		it.program.send(&message(view, 2, &[Int(to.0), Int(to.1)]));
+		it.program.send(&message(image, 1, &[Uint(picture), Int(0), Int(0)]));
+		it.program
+			.send(&message(image, 2, &[Int(0), Int(0), Int(from.0), Int(from.1)]));
 		it.commit(image);
-		it.program.sync()
+		it.program.sync().unwrap();
 	};
-	let shape = || cursor.view.borrow().as_ref().map(|view| view.shape.clone());
-	// 160 GB if it were copied.
-	show(&mut it, 200_000).unwrap();
-	assert!(wait_until(|| matches!(shape(), Some(CursorShape::Default))));
+	// The shape of a visible pointer.
+	let shape = || {
+		let view = cursor.view.borrow();
+		view.as_ref().filter(|view| view.visible).map(|view| view.shape.clone())
+	};
+	const PIXELS: i32 = 2048 * 2048;
+	for (from, to) in [
+		// 160 GB if it were copied.
+		((16, 16), (200_000, 200_000)),
+		// Few pixels, but each of the one is made of a row or column of the other.
+		((1, PIXELS), (PIXELS, 1)),
+		((2048, 2048), (PIXELS, 1)),
+		((1, PIXELS), (64, 64)),
+	] {
+		show((16, 16), (32, 32));
+		assert!(wait_until(|| matches!(shape(), Some(CursorShape::Image(_)))));
+		show(from, to);
+		assert!(
+			wait_until(|| matches!(shape(), Some(CursorShape::Default))),
+			"{from:?} shown at {to:?}"
+		);
+	}
 	it.program.sync().unwrap();
 	assert!(!stop.is_shutdown_triggered());
 	shut_down(stop);
