@@ -296,6 +296,55 @@ async fn connections_and_streams_are_limited() {
 	assert!(server.stop().await);
 }
 
+/// A client that comes while the process has no descriptor left is served once there is one, without another client
+/// that wakes the listener. Runs in a process of its own: the limit is the whole process's.
+#[test]
+fn a_client_waits_for_a_free_descriptor() {
+	const NAME: &str = "a_client_waits_for_a_free_descriptor";
+	if std::env::var_os("MOONSHINE_TEST_ALONE").is_none() {
+		let path = module_path!().split_once("::").unwrap().1;
+		let alone = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", &format!("{path}::{NAME}")])
+			.env("MOONSHINE_TEST_ALONE", "1")
+			.output()
+			.unwrap();
+		let output = String::from_utf8_lossy(&alone.stdout);
+		assert!(alone.status.success() && output.contains("1 passed"), "{output}");
+		return;
+	}
+	let server = Server::spawn();
+	let connect = || {
+		let client = UnixStream::connect(&server.path).unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		client
+	};
+	let served = |client: &mut UnixStream| {
+		client.write_all(&command(7, &pulse::Command::GetServerInfo)).unwrap();
+		answer(client) == Some((7, pulse::CommandTag::Reply))
+	};
+	// Stays: a descriptor that the server gives back later would serve the next client.
+	let mut first = connect();
+	assert!(served(&mut first));
+
+	let limit = libc::rlimit {
+		rlim_cur: 100,
+		rlim_max: 100,
+	};
+	// SAFETY: only reads `limit`.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+	let mut taken: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+	// One for the client, none for the server.
+	taken.pop();
+	let mut client = connect();
+	std::thread::sleep(Duration::from_millis(200));
+	assert!(
+		std::fs::File::open("/dev/null").is_err(),
+		"the server has not accepted it"
+	);
+	drop(taken);
+	assert!(served(&mut client) && served(&mut first));
+}
+
 /// All clients share the room for replies that nobody reads, but each has some for itself.
 #[test]
 fn unread_replies_of_all_clients_count_together() {

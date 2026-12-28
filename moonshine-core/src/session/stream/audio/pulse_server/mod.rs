@@ -96,6 +96,8 @@ pub(crate) struct PulseServer {
 	flush_tokens: Vec<mio::Token>,
 	clients: BTreeMap<mio::Token, Client>,
 	next_client: usize,
+	/// A client may still wait: accepting failed, and the listener does not become ready for it again.
+	accept_again: bool,
 	server_state: ServerState,
 	microphone_tick: Vec<f32>,
 	epoch: Instant,
@@ -128,6 +130,7 @@ impl PulseServer {
 			flush_tokens: Vec::new(),
 			clients: BTreeMap::new(),
 			next_client: FIRST_CLIENT,
+			accept_again: false,
 			server_state: ServerState::new(
 				config.channels,
 				config.microphone.is_some(),
@@ -183,7 +186,12 @@ impl PulseServer {
 			for event in &events {
 				match event.token() {
 					CLOCK => match self.clock.read() {
-						Ok(_) => self.clock_tick()?,
+						Ok(_) => {
+							self.clock_tick()?;
+							if self.accept_again {
+								self.accept_clients()?;
+							}
+						},
 						// A wakeup can race its own drain and find no expirations
 						// left to read; skip the tick, don't kill the session.
 						Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {},
@@ -214,10 +222,25 @@ impl PulseServer {
 		loop {
 			let mut socket = match self.listener.accept() {
 				Ok((socket, _)) => socket,
-				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-				// The client gave up, or descriptors have run out: no reason to end the session.
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+					self.accept_again = false;
+					return Ok(());
+				},
+				// That client gave up.
+				Err(e)
+					if matches!(
+						e.kind(),
+						std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+					) =>
+				{
+					continue;
+				},
+				// Descriptors have run out, for example: no reason to end the session.
 				Err(e) => {
-					tracing::warn!("Cannot accept a PulseAudio client: {e}");
+					if !self.accept_again {
+						tracing::warn!("Cannot accept a PulseAudio client, trying again: {e}");
+					}
+					self.accept_again = true;
 					return Ok(());
 				},
 			};
