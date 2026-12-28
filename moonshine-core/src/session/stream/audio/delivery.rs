@@ -13,17 +13,19 @@ use crate::session::authorization::{MediaStream, canonical_ip};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::MediaDemand;
+use crate::session::stream::addressed::Source;
+use crate::session::stream::port_socket::{Duplicate, PortSocket};
 use crate::session::stream::qos::{self, MediaClass};
-use crate::session::stream::{MediaDemand, ReadableUdpSocket};
 
 /// Direct UDP send target shared between the audio packet handler (which owns
 /// PING discovery, pause barriers and QoS) and `audio-encode`, so encoded audio
 /// datagrams go straight out from the encoder thread without per-packet `Vec`
 /// allocations or Tokio worker wakeups.
 pub(crate) struct DirectAudioTarget {
-	socket: std::net::UdpSocket,
+	socket: Duplicate,
 	authorization: AuthorizationReceiver,
-	endpoint: Mutex<Option<(AuthorizationGeneration, SocketAddr)>>,
+	endpoint: Mutex<Option<Endpoint>>,
 	active_generation: AtomicU64,
 	/// Packets queued onto the async fallback channel (e.g. after `WouldBlock`)
 	/// that have not yet been drained by the packet handler. While non-zero,
@@ -33,6 +35,15 @@ pub(crate) struct DirectAudioTarget {
 	/// (about 250 a second with FEC), so failures are logged at most every
 	/// [`SEND_ERROR_LOG_INTERVAL`].
 	last_send_error: Mutex<Option<Instant>>,
+}
+
+/// Where a generation's client gets its audio.
+#[derive(Clone, Copy)]
+struct Endpoint {
+	generation: AuthorizationGeneration,
+	address: SocketAddr,
+	/// The address of this PC that the client wrote to.
+	source: Option<Source>,
 }
 
 const SEND_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -48,14 +59,9 @@ pub(crate) enum DirectSendOutcome {
 }
 
 impl DirectAudioTarget {
-	pub(crate) fn from_tokio(
-		socket: &impl std::os::fd::AsFd,
-		authorization: AuthorizationReceiver,
-	) -> std::io::Result<Self> {
-		let owned = socket.as_fd().try_clone_to_owned()?;
-		let std_socket = std::net::UdpSocket::from(owned);
+	pub(crate) fn new(socket: &PortSocket, authorization: AuthorizationReceiver) -> std::io::Result<Self> {
 		Ok(Self {
-			socket: std_socket,
+			socket: socket.duplicate()?,
 			authorization,
 			endpoint: Mutex::new(None),
 			active_generation: AtomicU64::new(0),
@@ -87,13 +93,18 @@ impl DirectAudioTarget {
 		paused: bool,
 		active_generation: AuthorizationGeneration,
 		client_address: Option<(AuthorizationGeneration, SocketAddr)>,
+		source: Option<Source>,
 	) {
 		if started
 			&& !paused
 			&& let Some((discovered, addr)) = client_address
 			&& discovered == active_generation
 		{
-			*self.endpoint.lock().unwrap() = Some((active_generation, addr));
+			*self.endpoint.lock().unwrap() = Some(Endpoint {
+				generation: active_generation,
+				address: addr,
+				source,
+			});
 			self.active_generation.store(active_generation.get(), Ordering::Release);
 		} else {
 			self.active_generation.store(0, Ordering::Release);
@@ -122,14 +133,19 @@ impl DirectAudioTarget {
 		// `publish(..., paused = true, ...)` cannot acknowledge Pause until any
 		// in-flight direct send to the old endpoint has completed.
 		let endpoint = self.endpoint.lock().unwrap();
-		let Some((endpoint_gen, addr)) = *endpoint else {
+		let Some(Endpoint {
+			generation: endpoint_gen,
+			address: addr,
+			source,
+		}) = *endpoint
+		else {
 			return DirectSendOutcome::Drop;
 		};
 		// A client that moved is reached again with its next ping.
 		if endpoint_gen != generation || canonical_ip(addr.ip()) != client_ip {
 			return DirectSendOutcome::Drop;
 		}
-		match self.socket.send_to(data, addr) {
+		match self.socket.send(data, addr, source) {
 			Ok(_) => DirectSendOutcome::Sent,
 			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
 				drop(endpoint);
@@ -197,7 +213,7 @@ pub(crate) enum AudioPacketMessage {
 /// active generation discovered, while that generation is still current.
 pub(super) struct PacketHandler {
 	pub packets: mpsc::Receiver<AudioPacketMessage>,
-	pub socket: ReadableUdpSocket,
+	pub socket: PortSocket,
 	pub authorization: AuthorizationReceiver,
 	/// The active generation: packets of any other are dropped.
 	pub generation: AuthorizationGeneration,
@@ -266,7 +282,7 @@ impl Delivery {
 			}
 		}
 		if let Some(direct) = &self.handler.direct {
-			direct.publish(false, true, self.handler.generation, None);
+			direct.publish(false, true, self.handler.generation, None, None);
 		}
 		tracing::debug!("Audio packet stream stopped.");
 	}
@@ -344,6 +360,7 @@ impl Delivery {
 		};
 		tracing::trace!("Received audio stream PING message from {address}.");
 		self.client = Some((generation, address));
+		self.handler.socket.settle(address);
 		self.publish();
 	}
 
@@ -353,7 +370,10 @@ impl Delivery {
 		let waiting = self.started && !self.paused && self.client.is_none_or(|(found, _)| found != generation);
 		self.handler.wait.follow(waiting.then_some(generation));
 		if let Some(direct) = &self.handler.direct {
-			direct.publish(self.started, self.paused, self.handler.generation, self.client);
+			let source = self
+				.client
+				.and_then(|(_, address)| self.handler.socket.source_for(address));
+			direct.publish(self.started, self.paused, self.handler.generation, self.client, source);
 		}
 	}
 }

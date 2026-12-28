@@ -239,14 +239,16 @@ impl Delivery {
 	/// generation may (re)discover the destination; the source port may change
 	/// (NAT, client sockets).
 	fn discover(&mut self, address: SocketAddr, datagram: &[u8]) {
-		let authorization = self.sender.authorization.borrow();
+		let sender = &mut self.sender;
+		let authorization = sender.authorization.borrow();
 		if authorization.admits_media_ping(MediaStream::Video, address, datagram) {
 			tracing::trace!("Received video stream PING message from {address}.");
 			self.endpoint = Some(((authorization.generation(), authorization.moves()), address));
 			if authorization.roamed() {
 				// Before the encoder makes the key frame for the new address.
-				self.sender.socket.jumbo_path().give_up("the client changed networks");
+				sender.socket.jumbo_path().give_up("the client changed networks");
 			}
+			sender.socket.settle(address);
 		} else {
 			tracing::debug!(%address, len = datagram.len(), "Ignoring unauthorized video endpoint discovery datagram");
 		}

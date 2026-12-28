@@ -36,6 +36,77 @@ async fn poll_expect_none(host: &mut Host, duration: Duration) {
     }
 }
 
+/// A socket whose first datagram somebody else received.
+struct HandedOver {
+    first: Option<(Vec<u8>, std::net::SocketAddr)>,
+    socket: tokio::net::UdpSocket,
+}
+
+impl tokio_enet::DatagramSocket for HandedOver {
+    fn poll_recv_from(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<std::net::SocketAddr>> {
+        if let Some((datagram, from)) = self.first.take() {
+            buf.put_slice(&datagram);
+            return std::task::Poll::Ready(Ok(from));
+        }
+        self.socket.poll_recv_from(cx, buf)
+    }
+
+    fn poll_send_to(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+        address: std::net::SocketAddr,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.socket.poll_send_to(cx, data, address)
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.socket.local_addr()
+    }
+}
+
+/// A host that is given its socket and the connection request, which came before it had the
+/// socket, answers that request itself: the client does not have to repeat it.
+#[tokio::test]
+async fn a_given_socket_and_first_datagram_connect_at_once() {
+    let desk = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Host::new(HostConfig {
+        channel_limit: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    client.connect(desk.local_addr().unwrap(), 2, 7).unwrap();
+    client.flush().await.unwrap();
+    let mut buffer = [0; 4096];
+    let (length, from) = desk.recv_from(&mut buffer).await.unwrap();
+
+    let socket = HandedOver {
+        first: Some((buffer[..length].to_vec(), from)),
+        socket: desk,
+    };
+    let config = HostConfig {
+        channel_limit: 2,
+        ..Default::default()
+    };
+    let mut server = Host::with_socket(config, Box::new(socket)).unwrap();
+    let started = Instant::now();
+    let connected = tokio::spawn(async move {
+        let event = poll_until(&mut client, |event| matches!(event, Event::Connect { .. })).await;
+        // The server knows of the connection once this is acknowledged.
+        client.flush().await.unwrap();
+        event
+    });
+    let event = poll_until(&mut server, |event| matches!(event, Event::Connect { .. })).await;
+    assert!(matches!(event, Some(Event::Connect { data: 7, .. })));
+    assert!(connected.await.unwrap().is_some());
+    // ENet repeats a request after 500 ms at the earliest.
+    assert!(started.elapsed() < Duration::from_millis(400));
+}
+
 /// Test that a client can connect to a server and exchange reliable data.
 #[tokio::test]
 async fn connect_and_exchange_reliable() {

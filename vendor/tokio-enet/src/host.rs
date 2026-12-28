@@ -11,7 +11,7 @@ use crate::protocol::codec;
 use crate::protocol::commands::Command;
 use crate::protocol::header::{CommandHeader, ProtocolHeader};
 use crate::protocol::{self, COMMAND_FLAG_ACKNOWLEDGE};
-use crate::socket::EnetSocket;
+use crate::socket::{DatagramSocket, EnetSocket};
 use crate::time;
 
 // Host constants matching C ENet.
@@ -109,6 +109,21 @@ pub struct Host {
 impl Host {
     /// Create a new host bound to the given address.
     pub fn new(config: HostConfig) -> Result<Self, Error> {
+        let bind_addr = config
+            .address
+            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+        Self::on(config, || EnetSocket::bind(bind_addr))
+    }
+
+    /// Create a new host on `socket`, which it does not bind; [`HostConfig::address`] does not count.
+    pub fn with_socket(config: HostConfig, socket: Box<dyn DatagramSocket>) -> Result<Self, Error> {
+        Self::on(config, || Ok(EnetSocket::Given(socket)))
+    }
+
+    fn on(
+        config: HostConfig,
+        socket: impl FnOnce() -> Result<EnetSocket, Error>,
+    ) -> Result<Self, Error> {
         let peer_count = config.peer_count;
         if peer_count == 0 || peer_count > protocol::PROTOCOL_MAXIMUM_PEER_ID {
             return Err(Error::Protocol(format!(
@@ -122,11 +137,7 @@ impl Host {
             protocol::PROTOCOL_MAXIMUM_CHANNEL_COUNT,
         );
 
-        let bind_addr = config
-            .address
-            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-        let socket = EnetSocket::bind(bind_addr)?;
-
+        let socket = socket()?;
         let local_addr = socket.local_addr()?;
         tracing::info!(%local_addr, peer_count, channel_limit, "ENet host created");
 

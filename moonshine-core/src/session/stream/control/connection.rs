@@ -23,6 +23,7 @@ use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::control::input::InputStopped;
 use crate::session::stream::encryption::EncryptionPolicy;
+use crate::session::stream::port_socket::ControlSocket;
 use crate::session::stream::video::VideoStreamHandle;
 use async_shutdown::ShutdownManager;
 use std::net::SocketAddr;
@@ -83,6 +84,8 @@ fn send_to_peer(
 /// client (disconnect or liveness timeout) detaches the session instead.
 struct ControlLoop {
 	host: Host,
+	/// The host's socket.
+	socket: ControlSocket,
 	/// Only the peer that authenticated the current generation is dispatched to
 	/// and receives feedback.
 	peers: ControlPeers,
@@ -169,7 +172,7 @@ pub(super) struct ClientMedia {
 
 pub(super) async fn run_control_loop(
 	stream_timeout: Duration,
-	host: Host,
+	(host, socket): (Host, ControlSocket),
 	input: InputHandler,
 	media: ClientMedia,
 	context: ControlStreamContext,
@@ -204,6 +207,7 @@ pub(super) async fn run_control_loop(
 	let display = authorization_rx.borrow().options().display_luminance;
 	let mut control = ControlLoop {
 		host,
+		socket,
 		peers: ControlPeers::new(generation, stream_timeout),
 		browser: endpoint.and_then(BrowserControl::adopt),
 		authorization_rx,
@@ -926,6 +930,7 @@ impl ControlLoop {
 					return;
 				}
 				self.host.set_peer_address(peer_id, source);
+				self.socket.settle(source);
 				tracing::info!(from = %current, to = %source, "The client's address changed; its stream goes on there");
 				// Media follow with the client's next pings, and start with this.
 				self.video.request_idr_frame();
@@ -949,8 +954,16 @@ impl ControlLoop {
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
 		let received = Instant::now();
 		self.cipher.sync(&self.keys_rx.borrow());
+		let known = self.peers.active();
 		let decrypted = match self.peers.authenticate_with(peer_id, data, &mut self.cipher) {
-			Ok(decrypted) => decrypted,
+			Ok(decrypted) => {
+				if known != Some(peer_id)
+					&& let Some(peer) = self.host.peer(peer_id)
+				{
+					self.socket.settle(peer.address());
+				}
+				decrypted
+			},
 			// The authenticated client keeps its session; a bad packet is dropped.
 			Err(rejection) if self.peers.active() == Some(peer_id) => {
 				tracing::debug!(?rejection, "Dropping control packet from the active peer");
