@@ -2,6 +2,7 @@
 //! stops writing must not trap the server's single thread. Each case is judged
 //! by whether the server still serves reconfiguration, capture ticks and stop.
 
+use crate::session::stream::audio::pulse_server::client::MAX_HELD;
 use crate::session::stream::audio::pulse_server::playback::write_request_message;
 use crate::session::stream::audio::pulse_server::server_state::sink_channel_map_names;
 use crate::session::stream::audio::pulse_server::*;
@@ -345,17 +346,69 @@ fn a_client_waits_for_a_free_descriptor() {
 	assert!(served(&mut client) && served(&mut first));
 }
 
-/// All clients share the room for replies that nobody reads, but each has some for itself.
+/// All clients share the room for replies that nobody reads and for all that is kept, but each has some for itself.
 #[test]
-fn unread_replies_of_all_clients_count_together() {
+fn what_is_kept_for_all_clients_counts_together() {
 	let (socket, _peer) = mio::net::UnixStream::pair().unwrap();
 	let mut client = Client::new(0, socket);
-	let others = |unread| Shares { streams: 0, unread };
+	let others = |unread| Shares {
+		streams: 0,
+		unread,
+		held: unread,
+	};
+	let keep = |held| Shares {
+		held,
+		..Default::default()
+	};
 	client.outgoing.resize(512 * 1024, 0);
 	assert!(!client.is_stuck(others(usize::MAX / 2)), "a little is always allowed");
 	client.outgoing.resize(8 * 1024 * 1024, 0);
 	assert!(!client.is_stuck(others(0)));
 	assert!(client.is_stuck(others(MAX_OUTGOING_BUFFER - 8 * 1024 * 1024 + 1)));
+	client.outgoing.clear();
+	client.incoming.resize(2 * 1024 * 1024, 0);
+	assert!(!client.is_stuck(keep(MAX_HELD - 2 * 1024 * 1024)));
+	assert!(
+		client.is_stuck(keep(MAX_HELD)),
+		"requests that are not complete count, too"
+	);
+	client.incoming.truncate(1024 * 1024);
+	assert!(!client.is_stuck(keep(usize::MAX / 2)));
+}
+
+/// Many clients that each have a request under way are too much together, although none is by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_requests_of_all_clients_are_limited() {
+	const REQUEST: usize = 4 * 1024 * 1024;
+	let mut server = Server::spawn();
+	let mut request = Vec::new();
+	let descriptor = pulse::Descriptor {
+		length: REQUEST as u32,
+		channel: 0,
+		offset: 0,
+		flags: pulse::DescriptorFlags::empty(),
+	};
+	pulse::write_descriptor(&mut request, &descriptor).unwrap();
+	request.resize(REQUEST, 0);
+	let clients: Vec<_> = (0..MAX_HELD / REQUEST + 8)
+		.map(|_| {
+			let mut client = UnixStream::connect(&server.path).unwrap();
+			client.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+			let written = client.write_all(&request);
+			(client, written.is_ok())
+		})
+		.collect();
+	assert!(server.responsive().await);
+	let mut left = 0;
+	for (mut client, written) in clients {
+		client.set_nonblocking(true).unwrap();
+		let waits = client
+			.read(&mut [0])
+			.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+		left += usize::from(written && waits);
+	}
+	assert_eq!(left, MAX_HELD / REQUEST);
+	assert!(server.stop().await);
 }
 
 /// Section 9 B/E: clients send mutated command and playback streams in

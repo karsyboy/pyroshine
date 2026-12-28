@@ -462,7 +462,8 @@ The server's single Pulse thread serves every client, the capture clock and
 reconfiguration, so no client may hold it: a receive pass reads at most
 256 KiB before others get a turn. Nor may they use the server up: there are at most 128
 connections and 256 streams, a stream buffers at most 4 MiB, and once the unread replies of all
-clients exceed 64 MiB, a client with more than 1 MiB of them is dropped.
+clients exceed 64 MiB, a client with more than 1 MiB of them is dropped. So is one with more than 1 MiB once the server
+keeps 256 MiB for all of them, with the sound that waits and requests that are not complete.
 
 ## Control and input path
 
