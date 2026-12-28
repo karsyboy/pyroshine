@@ -62,6 +62,12 @@ As in C ENet, a command that waits longer after several resends does not hold ba
 and commands lost together keep their order. A peer is still given up only after 30 s of silence.
 `Host::next_resend` tells when the next resend is due, so that the caller's wait can end then.
 
+## A given socket
+
+`Host::with_socket` runs a host on a `DatagramSocket` that the caller implements, instead of one that the host binds.
+Pyroshine's answers each client from the address that this client wrote to, which a plain socket bound to all
+addresses does not (`moonshine-core/src/session/stream/port_socket.rs`). Without it nothing differs.
+
 ## Validation
 
 Run `scripts/vendor-tokio-enet.sh --check` and

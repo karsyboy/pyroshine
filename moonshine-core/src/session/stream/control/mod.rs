@@ -26,6 +26,7 @@ use crate::session::pause::GamePause;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::encryption::EncryptionPolicy;
+use crate::session::stream::port_socket::ControlSocket;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
@@ -113,6 +114,8 @@ pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: InputHandler,
 	host: Host,
+	/// The host's socket.
+	socket: ControlSocket,
 	controls: ClientControls,
 	commands: Vec<PcCommand>,
 }
@@ -144,14 +147,14 @@ impl ControlStream {
 		// once (`disconnect_now`), so 16 slots cover reconnect overlap. ENet
 		// scans every slot on each service call.
 		let host_config = HostConfig {
-			address: Some(socket_address),
 			peer_count: 16,
 			channel_limit: 0x30,
 			intercept: Some(roaming::is_roaming),
 			..Default::default()
 		};
 
-		let host = Host::new(host_config).map_err(StreamSetupError::Control)?;
+		let socket = ControlSocket::bind(socket_address).map_err(StreamSetupError::Socket)?;
+		let host = Host::with_socket(host_config, Box::new(socket.clone())).map_err(StreamSetupError::Control)?;
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 
@@ -159,6 +162,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			socket,
 			controls,
 			commands: config.commands,
 		})
@@ -194,7 +198,15 @@ impl ControlStream {
 		};
 		tokio::spawn(async move {
 			let _worker = worker;
-			run_control_loop(stream_timeout, self.host, self.input_handler, media, context, self.stop).await;
+			run_control_loop(
+				stream_timeout,
+				(self.host, self.socket),
+				self.input_handler,
+				media,
+				context,
+				self.stop,
+			)
+			.await;
 		});
 	}
 }
