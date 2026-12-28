@@ -343,7 +343,7 @@ impl Delivery {
 	}
 
 	async fn send(&mut self, mut batch: ShardBatch) -> ControlFlow<()> {
-		let mut sent_to = None;
+		let mut sent = None;
 		if let Some(address) = self.deliverable() {
 			if batch.shard_count() == 0 {
 				return ControlFlow::Continue(());
@@ -357,8 +357,12 @@ impl Delivery {
 				self.release(batch, CompletionDisposition::Discarded);
 				return ControlFlow::Continue(());
 			};
-			self.record(&batch, &stats);
-			sent_to = Some(address);
+			if tracing::enabled!(tracing::Level::TRACE) {
+				trace_frame(&batch, &stats, self.sender.fps);
+			}
+			// Before the frame is released: the next one may be made into packets right after.
+			self.watch_jumbo_packets(&stats);
+			sent = Some((address, stats));
 		}
 		// A client replaced while its last shards left is not credited with them.
 		if self.deliverable().is_some() {
@@ -367,9 +371,10 @@ impl Delivery {
 		} else {
 			self.release(batch, CompletionDisposition::Discarded);
 		}
-		// Asks the kernel, and nothing needs to wait for that: the pipeline has the
-		// frame's credit and buffer back.
-		if let Some(address) = sent_to {
+		// Writes to the log and asks the kernel, and nothing needs to wait for that: the
+		// pipeline has the frame's credit and buffer back.
+		if let Some((address, stats)) = sent {
+			self.record(&stats);
 			self.count_queue_drops(address);
 		}
 		ControlFlow::Continue(())
@@ -471,7 +476,7 @@ impl Delivery {
 			.record(&SendStats::released(completion), self.sender.packets.len());
 	}
 
-	fn record(&mut self, batch: &ShardBatch, stats: &SendStats) {
+	fn record(&mut self, stats: &SendStats) {
 		let sender = &self.sender;
 		self.window.record(stats, sender.packets.len());
 		sender
@@ -491,10 +496,6 @@ impl Delivery {
 			);
 			self.last_send_warning = Some(Instant::now());
 		}
-		if tracing::enabled!(tracing::Level::TRACE) {
-			trace_frame(batch, stats, sender.fps);
-		}
-		self.watch_jumbo_packets(stats);
 	}
 
 	/// Go on with normal packets once jumbo packets cannot arrive.
@@ -639,14 +640,15 @@ mod tests {
 		(delivery, (packets_tx, pauses_tx, authorization_tx))
 	}
 
-	/// The next frame may wait for this one's credit, and the kernel may take a
-	/// while to answer.
+	/// The next frame may wait for this one's credit, and the log and the kernel
+	/// may take a while.
 	#[tokio::test]
-	async fn a_sent_frame_is_released_before_the_queue_is_read() {
+	async fn a_sent_frame_is_released_before_the_summary_and_the_queue_reading() {
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let address = client.local_addr().unwrap();
 		let (mut delivery, _senders) = delivery(address).await;
 		let created = delivery.queue_drops.checked();
+		delivery.window = TransportWindow::due();
 
 		let mut batch = ShardBuf::new(3, 64, 0).into_batch();
 		let (sent, completed) = std::sync::mpsc::sync_channel(1);
@@ -658,6 +660,23 @@ mod tests {
 		// The first frame to a client always takes a reading.
 		assert!(delivery.queue_drops.checked() > created);
 		assert!(delivery.queue_drops.checked() >= completion.finished_at);
+		assert!(delivery.window.started() >= completion.finished_at, "summary");
+	}
+
+	/// The next frame may be made into packets as soon as this one is released.
+	#[tokio::test]
+	async fn jumbo_packets_are_given_up_before_the_frame_is_released() {
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let (mut delivery, _senders) = delivery(client.local_addr().unwrap()).await;
+		let jumbo = delivery.sender.socket.jumbo_path();
+		assert_eq!(jumbo.packet_size(8192, 1_000_000), 8192);
+		assert!(jumbo.in_use());
+		// No route takes a datagram of this size.
+		let mut batch = ShardBuf::new(1, super::super::gso_socket::MAX_UDP_PAYLOAD + 1, 0).into_batch();
+		let (released, in_use) = std::sync::mpsc::sync_channel(1);
+		batch.observe_completion(move |_| released.send(jumbo.in_use()).unwrap());
+		assert!(delivery.send(batch).await.is_continue());
+		assert!(!in_use.try_recv().unwrap());
 	}
 
 	/// A frame of 365 packets, 1474 bytes each with their headers: 6.62 ms at 650 Mb/s.
