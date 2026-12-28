@@ -736,7 +736,7 @@ Deferred work needs specific evidence before implementation:
 | Explicit EGL-to-Vulkan fence transport for H.264, HEVC and AV1 (PyroWave has it) | Driver support, fd ownership on import failure, semaphore/buffer lifetime, reconfiguration and every encoder backend |
 | Direct scaling | Matching crop, origin, borders, sampling and color output |
 | RGB conversion/DWT fusion | Equivalent rounding/dithering/HDR output and lower GPU cost across representative devices; a previously measured candidate failed quality/performance checks |
-| Overlapping PyroWave encodes | Double-buffered PyroWave encoder resources (a codec patch) and a measured gain under GPU contention, where the synchronous encode limits the rate |
+| Overlapping PyroWave encodes | The C API already has two sets of output buffers and fences (`pyrowave_encoder_set_frame_context`), but Granite recycles its own ring of only two frame contexts, and every destroyed import advances it: with a second encode in flight that step would wait for it. Needs a longer ring, or a destroy that does not advance it (a codec patch), submission and readback as separate steps, replay state per context, and a measured gain under GPU contention, where the synchronous encode limits the rate |
 
 Converter changes need the GPU fixtures on every available vendor (select a
 device with `VK_DRIVER_FILES`), plus a decoded stream from a real client:
