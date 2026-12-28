@@ -7,12 +7,13 @@ use ash::vk;
 use pixelforge::VideoContext;
 use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{BorrowedFd, IntoRawFd};
 use std::ptr;
 use std::rc::Rc;
 
 use super::ffi::{
-	Api, DeviceHandle, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS, Uuid, check, check_frame,
+	Api, DeviceHandle, GpuSyncOperation, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS,
+	SyncObjectCreateInfo, SyncObjectHandle, Uuid, check, check_frame,
 };
 
 /// Auto prefers graphics at normal priority; compute is an explicit opt-in.
@@ -201,6 +202,29 @@ impl Drop for ImportedImage {
 	}
 }
 
+/// The fence of the GPU work that writes the source, imported for the one
+/// submission that waits for it.
+pub(super) struct RenderFence {
+	device: Rc<Device>,
+	handle: SyncObjectHandle,
+}
+
+impl RenderFence {
+	/// What the submission waits for before it reads the source.
+	pub(super) fn acquire(&self) -> GpuSyncOperation {
+		// SAFETY: this wrapper owns the live sync object.
+		GpuSyncOperation::binary(unsafe { (self.device.api.get_sync_object_semaphore)(self.handle) })
+	}
+}
+
+impl Drop for RenderFence {
+	fn drop(&mut self) {
+		// SAFETY: the sync object is owned by this wrapper and is dropped only
+		// when no submitted GPU work still waits for it (or was never submitted).
+		unsafe { (self.device.api.destroy_sync_object)(self.handle) };
+	}
+}
+
 /// A DMA-BUF to import: a frame's source or a late-composition layer. The
 /// borrowed descriptors stay open for the borrow (owned by the frame).
 pub(super) struct DmabufDesc<'a> {
@@ -261,6 +285,38 @@ pub(super) fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 }
 
 impl Device {
+	/// Import a `sync_file` as the binary semaphore of one submission. The
+	/// caller keeps its descriptor.
+	pub(super) fn import_fence(self: &Rc<Self>, fence: BorrowedFd<'_>) -> Result<RenderFence, String> {
+		let fd = fence
+			.try_clone_to_owned()
+			.map_err(|error| format!("duplicating the render fence: {error}"))?
+			.into_raw_fd();
+		let info = SyncObjectCreateInfo {
+			device: self.handle,
+			external_handle: fd as usize,
+			handle_type: vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD,
+			semaphore_type: vk::SemaphoreType::BINARY,
+			import_flags: vk::SemaphoreImportFlags::TEMPORARY,
+		};
+		let mut handle = ptr::null_mut();
+		// SAFETY: the device is live and both pointers are valid for the call. On
+		// success the semaphore owns `fd`.
+		let result = unsafe { (self.api.create_sync_object)(&info, &mut handle) };
+		if result != SUCCESS {
+			// SAFETY: the API only takes the descriptor on a successful import.
+			unsafe { libc::close(fd) };
+		}
+		check(result, "importing the compositor's render fence into PyroWave")?;
+		if handle.is_null() {
+			return Err("PyroWave returned a null sync object".to_string());
+		}
+		Ok(RenderFence {
+			device: Rc::clone(self),
+			handle,
+		})
+	}
+
 	/// Import one DMA-BUF for a single encode submission. Nothing reading the
 	/// source is submitted here, so every failure leaves it unreferenced by the GPU.
 	pub(super) fn import(self: &Rc<Self>, desc: &DmabufDesc<'_>) -> Result<(ImportedImage, ImageView), EncodeFailure> {

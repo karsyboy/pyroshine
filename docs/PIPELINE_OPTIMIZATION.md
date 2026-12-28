@@ -179,7 +179,14 @@ such as a video player's NV12 surface, is composited (`direct_reject_format`).
 Composition submits GLES and hands the frame to the encoder at once with the
 render's completion fence as a `sync_file` (`ExportedFrame::ready`); the
 encoder waits for it, at most 5 s, before it reads the buffer, and the slot
-stays owned until then. The compositor thread, which also dispatches input and
+stays owned until then. PyroWave imports the fence as a binary semaphore and
+submits its encode at once, so the GPU does the waiting and the encode stands
+right behind the render in the queue instead of joining it, after a CPU wake,
+behind whatever the game submitted meanwhile. It checks the 5 s bound after the
+submission: a render that never finishes ends the stream, and everything
+submitted with that encode is kept until the process ends (`crate::kept`). A
+driver that refuses the fence falls back to the CPU wait, and `encode_wait`
+starts when the render finished in both cases. The compositor thread, which also dispatches input and
 frame callbacks, no longer waits: behind a GPU-bound 4K game that wait averaged
 10.7 ms (up to 14.6 ms) per composited capture on an RX 9070 XT. The frame
 callbacks and presentation feedback of that capture are sent when the fence
@@ -667,8 +674,8 @@ Composited captures hand their render fence to the encoder (see
 [direct export and composition](#direct-export-and-composition));
 `render_fence_handoffs` in the capture summary counts them and
 `render_fence_wait_*` measures only the fallback wait on the compositor thread.
-Under a GPU-bound game composited frames still age about 15 ms (HEVC) and
-24 ms (PyroWave 4:4:4) at 4K60: the render itself waits behind the game on the
+Beside a GPU-bound load composited frames still age about 15 ms at 4K60 (HEVC,
+and PyroWave in 4:2:0 and 4:4:4): the render itself waits behind the load on the
 graphics queue.
 
 [Benchmarking](BENCHMARKING.md) defines latency/GPU/throughput denominators;
@@ -680,7 +687,7 @@ Deferred work needs specific evidence before implementation:
 
 | Candidate | Required evidence/contract |
 | --- | --- |
-| Explicit EGL-to-Vulkan fence transport | Driver support, fd ownership on import failure, semaphore/buffer lifetime, reconfiguration and both encoder paths |
+| Explicit EGL-to-Vulkan fence transport for H.264, HEVC and AV1 (PyroWave has it) | Driver support, fd ownership on import failure, semaphore/buffer lifetime, reconfiguration and every encoder backend |
 | Direct scaling | Matching crop, origin, borders, sampling and color output |
 | RGB conversion/DWT fusion | Equivalent rounding/dithering/HDR output and lower GPU cost across representative devices; a previously measured candidate failed quality/performance checks |
 | Overlapping PyroWave encodes | Double-buffered PyroWave encoder resources (a codec patch) and a measured gain under GPU contention, where the synchronous encode limits the rate |

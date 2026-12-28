@@ -18,7 +18,7 @@ use super::credits::{MAX_FRAMES_IN_FLIGHT, pyrowave_credit_limit};
 use super::demand::DemandTracker;
 use super::epoch::{EpochActivation, LoopExit};
 use super::error::{LoopError, apply_failure};
-use super::failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess};
+use super::failure::FailurePolicy;
 use super::io::{ConsumerOutputs, EncoderCommands, PipelineIo};
 use super::overlay::OverlaySupport;
 use super::worker::{ConsumerThread, send_blocking};
@@ -650,13 +650,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		self.resend_last = false;
 		let received_at = Instant::now();
 		let pacing_origin = frame.pacing_origin();
-		// A composited capture is handed over before its render finished.
-		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
-			let failure = EncodeFailure::new(EncodeStage::Import, Recovery::Terminal, SourceAccess::Unknown, error);
-			apply_failure(&mut self.failures, &failure, Some(&frame.consumed))?;
-			return Ok(None);
-		}
-		let mapped = match self.encoder.encode_mapped(&frame) {
+		let mapped = match self.encoder.encode_mapped(&mut frame, RENDER_READY_BOUND) {
 			Ok(mapped) => mapped,
 			Err(failure) => {
 				// A dropped frame needs no IDR, only the source release the failure

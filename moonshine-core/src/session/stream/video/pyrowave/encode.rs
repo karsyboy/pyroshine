@@ -1,5 +1,6 @@
 //! Encoding one frame: import, late composition, submission and readback.
 
+use std::os::fd::AsFd;
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use ash::vk;
 
 use super::PyroWaveEncoder;
 use super::codec::MappedBuffers;
-use super::device::{DmabufDesc, ImportedImage};
+use super::device::{DmabufDesc, ImportedImage, RenderFence};
 use super::ffi::{ImageView, Overlay, OverlayLayer, ScaledEncodeInfo};
 use super::mapped::{EncodeTimes, FrameShape, MappedPyroWaveFrame};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayContent, OverlayFormat};
@@ -88,14 +89,21 @@ impl BudgetWatch {
 	}
 }
 
-/// The images of one submission: the source, then its DMA-BUF layers.
+/// What one submission uses: the source, its DMA-BUF layers and the fence of a
+/// render that was still running.
 #[derive(Default)]
-struct FrameImports {
+pub(super) struct FrameImports {
 	images: [Option<ImportedImage>; 1 + MAX_OVERLAYS],
 	count: usize,
+	render: Option<RenderFence>,
 }
 
 impl FrameImports {
+	/// The number of images.
+	pub(super) fn count(&self) -> usize {
+		self.count
+	}
+
 	fn add(&mut self, image: ImportedImage) {
 		self.images[self.count] = Some(image);
 		self.count += 1;
@@ -123,9 +131,20 @@ impl PyroWaveEncoder {
 	/// Encode one frame and borrow its persistently mapped raw bitstream for
 	/// single-copy packetization directly into network shard storage.
 	///
+	/// A composited frame arrives before its render finished
+	/// ([`ExportedFrame::ready`]). The GPU waits for that render, so the encode
+	/// already stands behind it in the queue instead of joining, one CPU wake
+	/// later, behind whatever the game submitted meanwhile. A render that takes
+	/// longer than `render_bound` ends the stream.
+	///
 	/// On every return, including errors, no submitted GPU work still reads the
-	/// frame's source (see `ffi::frame_failure`); the returned failure states so.
-	pub(crate) fn encode_mapped(&mut self, frame: &ExportedFrame) -> Result<MappedPyroWaveFrame<'_>, EncodeFailure> {
+	/// frame's source, unless the returned failure says that this is unknown (see
+	/// `ffi::frame_failure`).
+	pub(crate) fn encode_mapped(
+		&mut self,
+		frame: &mut ExportedFrame,
+		render_bound: Duration,
+	) -> Result<MappedPyroWaveFrame<'_>, EncodeFailure> {
 		let started = Instant::now();
 		self.log_scaling(frame);
 		let mut imports = FrameImports::default();
@@ -144,12 +163,23 @@ impl PyroWaveEncoder {
 		let scaling = self.scaling(view, frame.color_space, shape.hdr);
 		let pixels = overlay_pixels(frame);
 		let (layers, layer_count) = self.overlay_layers(frame, &pixels, &mut imports)?;
-		// SAFETY: `imports` holds every imported image until the wait below
-		// returned, or is retained when that is unknown. `pixels` and the
+		imports.render = self.import_render_fence(frame);
+		let waited = match imports.render {
+			Some(_) => Duration::ZERO,
+			// Without a fence for the GPU, the CPU waits for the render first.
+			None => frame.wait_ready(render_bound).map_err(render_failure)?,
+		};
+		let acquire = imports.render.as_ref().map(RenderFence::acquire);
+		// SAFETY: `imports` holds every imported image and the fence until the wait
+		// below returned, or is retained when that is unknown. `pixels` and the
 		// frame's texels outlive the call.
 		let submission = unsafe {
-			self.codec
-				.submit(&scaling, &layers[..layer_count], self.maximum_frame_bytes)
+			self.codec.submit(
+				acquire.as_ref(),
+				&scaling,
+				&layers[..layer_count],
+				self.maximum_frame_bytes,
+			)
 		};
 		if let Err(failure) = submission {
 			self.keep_if_in_use(&failure, imports);
@@ -160,6 +190,14 @@ impl PyroWaveEncoder {
 		// buffers, so invalidate the prior replay snapshot until readback finishes.
 		self.last_mapped = None;
 		let submitted = Instant::now();
+		// The wait for the encode has no bound of its own, so the render's is
+		// checked here.
+		if let Err(error) = frame.wait_ready(render_bound) {
+			self.codec.set_stalled();
+			crate::kept::keep(imports);
+			return Err(render_failure(error));
+		}
+		let rendered = Instant::now();
 
 		let buffers = match self.codec.wait() {
 			Ok(buffers) => buffers,
@@ -170,8 +208,8 @@ impl PyroWaveEncoder {
 		};
 		let times = EncodeTimes {
 			import: imported.duration_since(started),
-			submit: submitted.duration_since(imported),
-			wait: submitted.elapsed(),
+			submit: submitted.duration_since(imported).saturating_sub(waited),
+			wait: rendered.elapsed(),
 		};
 		// The GPU fence has signaled, so release this frame's imported DMA-BUFs
 		// immediately instead of keeping them in RADV's device-wide BO list
@@ -190,10 +228,24 @@ impl PyroWaveEncoder {
 		Ok(view)
 	}
 
+	/// The fence of `frame`'s render for the GPU to wait on; `None` when the
+	/// frame is finished or the device takes no fence.
+	fn import_render_fence(&mut self, frame: &ExportedFrame) -> Option<RenderFence> {
+		let fence = frame.ready.as_ref().filter(|_| !self.fences_rejected)?;
+		self.codec
+			.device()
+			.import_fence(fence.as_fd())
+			.inspect_err(|error| {
+				tracing::warn!(%error, "PyroWave waits for composited frames on the CPU instead of the GPU");
+				self.fences_rejected = true;
+			})
+			.ok()
+	}
+
 	/// Keep the images of a failed encode the GPU may still read.
 	fn keep_if_in_use(&mut self, failure: &EncodeFailure, imports: FrameImports) {
 		if !failure.releases_source() {
-			self.retained_on_unknown.extend(imports.images.into_iter().flatten());
+			self.retained_on_unknown.push(imports);
 		}
 	}
 
@@ -339,6 +391,12 @@ fn is_ycbcr(view: &ImageView) -> bool {
 		view.view_format,
 		vk::Format::G8_B8R8_2PLANE_420_UNORM | vk::Format::G16_B16R16_2PLANE_420_UNORM
 	)
+}
+
+/// A composited frame's render did not finish: whether its GPU work, or an
+/// encode waiting for it, still runs is unknown.
+fn render_failure(message: String) -> EncodeFailure {
+	EncodeFailure::new(EncodeStage::Import, Recovery::Terminal, SourceAccess::Unknown, message)
 }
 
 fn not_imported(message: &str) -> EncodeFailure {

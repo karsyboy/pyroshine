@@ -20,6 +20,8 @@ pub(super) type EncoderHandle = *mut c_void;
 
 pub(super) type ImageHandle = *mut c_void;
 
+pub(super) type SyncObjectHandle = *mut c_void;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Uuid {
@@ -40,6 +42,43 @@ pub(super) struct ImageCreateInfo {
 	pub(super) external_handle: usize,
 	pub(super) handle_type: vk::ExternalMemoryHandleTypeFlags,
 	pub(super) image_create_info: *const vk::ImageCreateInfo<'static>,
+}
+
+#[repr(C)]
+pub(super) struct SyncObjectCreateInfo {
+	pub(super) device: DeviceHandle,
+	pub(super) external_handle: usize,
+	pub(super) handle_type: vk::ExternalSemaphoreHandleTypeFlags,
+	pub(super) semaphore_type: vk::SemaphoreType,
+	pub(super) import_flags: vk::SemaphoreImportFlags,
+}
+
+/// `pyrowave_gpu_sync_operation` with its `pyrowave_sync_point`: what a
+/// submission waits for (acquire) or signals (release).
+#[repr(C)]
+pub(super) struct GpuSyncOperation {
+	/// Images whose queue family ownership moves; Pyroshine passes none.
+	images: *const c_void,
+	num_images: usize,
+	semaphore: vk::Semaphore,
+	/// Zero for a binary semaphore.
+	value: u64,
+}
+
+impl GpuSyncOperation {
+	pub(super) fn binary(semaphore: vk::Semaphore) -> Self {
+		Self {
+			images: ptr::null(),
+			num_images: 0,
+			semaphore,
+			value: 0,
+		}
+	}
+
+	#[cfg(test)]
+	pub(super) fn semaphore(&self) -> vk::Semaphore {
+		self.semaphore
+	}
 }
 
 #[repr(C)]
@@ -147,18 +186,25 @@ pub(super) type DestroyImage = unsafe extern "C" fn(ImageHandle);
 pub(super) type GetImageView =
 	unsafe extern "C" fn(ImageHandle, vk::ImageAspectFlags, vk::ImageUsageFlags, *mut ImageView) -> ResultCode;
 
+pub(super) type CreateSyncObject =
+	unsafe extern "C" fn(*const SyncObjectCreateInfo, *mut SyncObjectHandle) -> ResultCode;
+
+pub(super) type GetSyncObjectSemaphore = unsafe extern "C" fn(SyncObjectHandle) -> vk::Semaphore;
+
+pub(super) type DestroySyncObject = unsafe extern "C" fn(SyncObjectHandle);
+
 pub(super) type EncodeScaled = unsafe extern "C" fn(
 	EncoderHandle,
-	*const c_void,
-	*const c_void,
+	*const GpuSyncOperation,
+	*const GpuSyncOperation,
 	*const ScaledEncodeInfo,
 	*const RateControl,
 ) -> ResultCode;
 
 pub(super) type EncodeScaledLayers = unsafe extern "C" fn(
 	EncoderHandle,
-	*const c_void,
-	*const c_void,
+	*const GpuSyncOperation,
+	*const GpuSyncOperation,
 	*const ScaledEncodeInfo,
 	*const OverlayLayer,
 	u32,
@@ -183,6 +229,9 @@ pub(super) struct Api {
 	pub(super) create_image: CreateImage,
 	pub(super) destroy_image: DestroyImage,
 	pub(super) get_image_view: GetImageView,
+	pub(super) create_sync_object: CreateSyncObject,
+	pub(super) get_sync_object_semaphore: GetSyncObjectSemaphore,
+	pub(super) destroy_sync_object: DestroySyncObject,
 	pub(super) encode_scaled: EncodeScaled,
 	pub(super) encode_scaled_layers: EncodeScaledLayers,
 	pub(super) get_mapped_raw_bitstream: GetMappedRawBitstream,
@@ -303,6 +352,9 @@ impl Api {
 					create_image: symbol!("pyrowave_image_create", CreateImage),
 					destroy_image: symbol!("pyrowave_image_destroy", DestroyImage),
 					get_image_view: symbol!("pyrowave_image_get_image_view", GetImageView),
+					create_sync_object: symbol!("pyrowave_sync_object_create", CreateSyncObject),
+					get_sync_object_semaphore: symbol!("pyrowave_sync_object_get_semaphore", GetSyncObjectSemaphore),
+					destroy_sync_object: symbol!("pyrowave_sync_object_destroy", DestroySyncObject),
 					encode_scaled: symbol!("pyrowave_encoder_encode_gpu_scaled", EncodeScaled),
 					encode_scaled_layers: symbol!("pyrowave_encoder_encode_gpu_scaled_layers", EncodeScaledLayers),
 					get_mapped_raw_bitstream: symbol!(
@@ -315,6 +367,90 @@ impl Api {
 			}
 		}
 		Err(format!("PyroWave shared library was not found ({})", errors.join("; ")))
+	}
+}
+
+/// The calls of a stand-in library; the others are not made while encoding.
+#[cfg(test)]
+pub(super) struct TestCalls {
+	pub(super) create_encoder: CreateEncoder,
+	pub(super) destroy_encoder: DestroyEncoder,
+	pub(super) destroy_device: DestroyDevice,
+	pub(super) create_image: CreateImage,
+	pub(super) destroy_image: DestroyImage,
+	pub(super) get_image_view: GetImageView,
+	pub(super) create_sync_object: CreateSyncObject,
+	pub(super) get_sync_object_semaphore: GetSyncObjectSemaphore,
+	pub(super) destroy_sync_object: DestroySyncObject,
+	pub(super) encode_scaled: EncodeScaled,
+	pub(super) get_mapped_raw_bitstream: GetMappedRawBitstream,
+}
+
+#[cfg(test)]
+impl Api {
+	pub(super) fn for_test(calls: TestCalls) -> Self {
+		unsafe extern "C" fn create_device_by_compat(
+			_: u32,
+			_: u32,
+			_: *const Uuid,
+			_: *const Uuid,
+			_: *const c_void,
+			_: vk::QueueGlobalPriorityKHR,
+			_: *mut DeviceHandle,
+		) -> ResultCode {
+			ERROR_NOT_IMPLEMENTED
+		}
+		unsafe extern "C" fn confirm_interop(_: DeviceHandle) -> bool {
+			true
+		}
+		unsafe extern "C" fn get_global_priority(_: DeviceHandle) -> vk::QueueGlobalPriorityKHR {
+			vk::QueueGlobalPriorityKHR::MEDIUM
+		}
+		unsafe extern "C" fn set_queue_type(_: DeviceHandle, _: vk::QueueFlags) -> ResultCode {
+			SUCCESS
+		}
+		unsafe extern "C" fn report_performance(
+			_: DeviceHandle,
+			_: unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char),
+			_: *mut c_void,
+			_: bool,
+		) {
+		}
+		unsafe extern "C" fn set_color_metadata(_: EncoderHandle, _: *const ColorMetadata) -> ResultCode {
+			SUCCESS
+		}
+		unsafe extern "C" fn encode_scaled_layers(
+			_: EncoderHandle,
+			_: *const GpuSyncOperation,
+			_: *const GpuSyncOperation,
+			_: *const ScaledEncodeInfo,
+			_: *const OverlayLayer,
+			_: u32,
+			_: *const RateControl,
+		) -> ResultCode {
+			ERROR_NOT_IMPLEMENTED
+		}
+		Self {
+			_library: libloading::os::unix::Library::this().into(),
+			create_device_by_compat,
+			confirm_interop,
+			get_global_priority,
+			set_queue_type,
+			report_performance,
+			destroy_device: calls.destroy_device,
+			create_encoder: calls.create_encoder,
+			destroy_encoder: calls.destroy_encoder,
+			set_color_metadata,
+			create_image: calls.create_image,
+			destroy_image: calls.destroy_image,
+			get_image_view: calls.get_image_view,
+			create_sync_object: calls.create_sync_object,
+			get_sync_object_semaphore: calls.get_sync_object_semaphore,
+			destroy_sync_object: calls.destroy_sync_object,
+			encode_scaled: calls.encode_scaled,
+			encode_scaled_layers,
+			get_mapped_raw_bitstream: calls.get_mapped_raw_bitstream,
+		}
 	}
 }
 
