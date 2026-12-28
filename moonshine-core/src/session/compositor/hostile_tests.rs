@@ -276,15 +276,18 @@ impl Attack {
 		}
 	}
 
-	/// Each popup is opened on the one before, which then moves to the window: none is ever nested deep.
-	fn popups_that_move(&mut self, count: usize) {
+	/// Each popup is opened on the one before, which then moves to the window: none is ever nested deep. Without `close`
+	/// the surface becomes a second popup there and stays the first.
+	fn popups_that_move(&mut self, count: usize, close: bool) {
 		let window = self.shell_surface();
 		self.program.create(window, 1, &[]);
 		let mut last = window;
 		let mut popup = None;
 		for at in 0..count {
 			if let Some(popup) = popup.filter(|_| at >= MAX_NESTED) {
-				self.program.send(&message(popup, 0, &[]));
+				if close {
+					self.program.send(&message(popup, 0, &[]));
+				}
 				self.popup(last, window);
 			}
 			let next = self.shell_surface();
@@ -324,7 +327,7 @@ type Case = (&'static str, Option<&'static str>, fn(&mut Attack));
 const NESTED: Option<&str> = Some("More than 64 surfaces in each other");
 const ON_EACH_OTHER: Option<&str> = Some("More than 64 popups on each other, or one on itself");
 
-const CASES: [Case; 15] = [
+const CASES: [Case; 16] = [
 	("surfaces in each other", None, |it| {
 		it.nested_surfaces(MAX_NESTED, true)
 	}),
@@ -346,7 +349,12 @@ const CASES: [Case; 15] = [
 	("many popups on each other, inside out", None, |it| {
 		it.popups_inside_out(1000)
 	}),
-	("popups that move", None, |it| it.popups_that_move(3000)),
+	("popups that move", None, |it| it.popups_that_move(3000, true)),
+	(
+		"popups that are two at once",
+		Some("The surface is an open popup already"),
+		|it| it.popups_that_move(MAX_NESTED + 1, false),
+	),
 	("popups closed from below", None, Attack::popups_closed_from_below),
 	("an outline in pieces", None, |it| it.outline(2 * MAX_OPAQUE_RECTANGLES)),
 	("many surfaces", None, |it| it.surfaces(MAX_SURFACES * 3 / 4)),

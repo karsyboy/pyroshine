@@ -6,12 +6,13 @@
 //! whole service, not only the session.
 
 use smithay::desktop::PopupManager;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{
 	CompositorHandler, SurfaceAttributes, add_pre_commit_hook, get_children, get_parent, get_role, with_states,
 };
-use smithay::wayland::shell::xdg::{PopupSurface, XDG_POPUP_ROLE, XdgPopupSurfaceData};
+use smithay::wayland::shell::xdg::{PopupSurface, XDG_POPUP_ROLE, XdgPopupSurfaceData, XdgShellSurfaceUserData};
 
 /// The most subsurfaces inside each other, and popups on each other. Toolkits, browsers, Wine and video players nest
 /// a handful.
@@ -76,15 +77,16 @@ impl Surfaces {
 	}
 }
 
-/// Whether the new `popup` may be tracked in `popups`: its parents end, within [`MAX_NESTED`]. A program can make a popup
-/// its own ancestor; Smithay would follow that circle for good. Otherwise the popup loses its parent, so that nothing
-/// follows it later, and its program is disconnected.
+/// Whether the new `popup` may be tracked in `popups`: its parents end, within [`MAX_NESTED`], and its surface is no open
+/// popup yet. A program can make a popup its own ancestor; Smithay would follow that circle for good. Such a popup loses
+/// its parent, so that nothing follows it later. The program is disconnected in either case.
 ///
 /// Only the parents count, so a program that makes the lowest surface a popup last can have a longer chain. That does no
 /// harm: Smithay follows it in a loop, and keeps each of these popups in a tree of its own.
 pub(in crate::session::compositor) fn admit_popup(popups: &mut PopupManager, popup: &PopupSurface) -> bool {
 	// Smithay finds the place in its tree by the parent's surface. A popup that is gone would still be there, and its surface
-	// may be a popup elsewhere by now: the tree would grow deeper than the parents say.
+	// may be a popup elsewhere by now: the tree would grow deeper than the parents say. The same goes for a surface that
+	// is two open popups, which the protocol does not allow and Smithay does not check.
 	popups.cleanup();
 	let parent_of = |surface: &WlSurface| {
 		with_states(surface, |states| {
@@ -93,20 +95,31 @@ pub(in crate::session::compositor) fn admit_popup(popups: &mut PopupManager, pop
 		})
 	};
 	let mut above = popup.get_parent_surface();
-	for _ in 0..MAX_NESTED {
-		match above {
-			Some(parent) if get_role(&parent) == Some(XDG_POPUP_ROLE) => above = parent_of(&parent),
-			_ => return true,
+	let mut followed = 0;
+	while let Some(parent) = above.filter(|parent| get_role(parent) == Some(XDG_POPUP_ROLE)) {
+		followed += 1;
+		if followed == MAX_NESTED {
+			with_states(popup.wl_surface(), |states| {
+				if let Some(popup) = states.data_map.get::<XdgPopupSurfaceData>() {
+					popup.lock().unwrap().parent = None;
+				}
+			});
+			let reason = format!("More than {MAX_NESTED} popups on each other, or one on itself");
+			disconnect(popup.wl_surface(), reason);
+			return false;
 		}
+		above = parent_of(&parent);
 	}
-	with_states(popup.wl_surface(), |states| {
-		if let Some(popup) = states.data_map.get::<XdgPopupSurfaceData>() {
-			popup.lock().unwrap().parent = None;
+	if popups.find_popup(popup.wl_surface()).is_some() {
+		let reason = "The surface is an open popup already";
+		tracing::warn!(reason, "Disconnecting a program");
+		if let Some(data) = popup.xdg_popup().data::<XdgShellSurfaceUserData>() {
+			data.xdg_surface()
+				.post_error(xdg_surface::Error::AlreadyConstructed, reason);
 		}
-	});
-	let reason = format!("More than {MAX_NESTED} popups on each other, or one on itself");
-	disconnect(popup.wl_surface(), reason);
-	false
+		return false;
+	}
+	true
 }
 
 /// Ignore the opaque region of a commit if it is too fragmented.

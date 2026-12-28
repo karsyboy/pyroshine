@@ -539,8 +539,9 @@ end of the session's teardown. So what an application can ask for is bounded:
 
 For subsurfaces it does not matter in which order a program builds the tree: the depth is counted upwards and downwards.
 For popups only the parents count. A program that makes the lowest surface a popup last can have a longer chain, which
-Smithay follows in a loop. Its tree of popups, which it walks by recursion, does not get deeper than the limit, because
-closed popups are removed from it before a new one is added.
+Smithay follows in a loop. Its tree of popups, which it walks by recursion, does not get deeper than the limit: closed
+popups are removed from it before a new one is added, and a program that makes a surface a popup twice at the same time is
+disconnected. Otherwise Smithay would place a new popup below the older popup of its parent's surface.
 The compositor's thread has a stack of 16 MiB as a second guard.
 
 Xlib and Smithay each have a connection to the session's X server, and any X11 application can close
