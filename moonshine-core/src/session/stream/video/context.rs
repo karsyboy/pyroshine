@@ -116,7 +116,7 @@ pub struct VideoStreamContext {
 
 impl VideoStreamContext {
 	pub(crate) fn hdr10_plus_base(format: NegotiatedVideoFormat) -> bool {
-		format.codec == VideoCodec::Hevc
+		(format.codec == VideoCodec::Hevc || (format.codec == VideoCodec::Av1 && format.chroma == ChromaFormat::Yuv420))
 			&& format.bit_depth == BitDepth::Ten
 			&& format.hdr
 			&& format.transfer == TransferFunction::Pq
@@ -212,7 +212,7 @@ impl VideoStreamContext {
 		crate::session::negotiation::validate_display_mode(self.width, self.height, self.fps)?;
 		self.format.validate().map_err(str::to_string)?;
 		if self.hdr10_plus && !Self::hdr10_plus_base(self.format) {
-			return Err("HDR10+ requires 10-bit HEVC PQ".into());
+			return Err("HDR10+ requires 10-bit HEVC PQ or AV1 Main10 PQ".into());
 		}
 		if let Some(profile) = self.dolby_vision
 			&& (self.hdr10_plus || DolbyVisionProfile::for_base(self.format) != Some(profile))

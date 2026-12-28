@@ -1,7 +1,7 @@
 //! Single-window SMPTE ST 2094-40 Application 4, version 1 (Profile A).
 
 use super::super::{convert::LuminanceSample, padding::start_code};
-use super::escape_rbsp;
+use super::{Obu, escape_rbsp, leb128};
 
 const REGISTRATION: [u8; 6] = [0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04];
 const USER_DATA_REGISTERED: u8 = 4;
@@ -95,6 +95,68 @@ pub(in crate::session::stream::video::pipeline) fn inject_hdr10_plus(
 	false
 }
 
+/// Insert T.35 metadata before the packet's single coded picture, after
+/// the temporal delimiter, sequence header and any static metadata.
+pub(in crate::session::stream::video::pipeline) fn inject_av1_hdr10_plus(
+	data: &mut Vec<u8>,
+	sample: &LuminanceSample,
+) -> bool {
+	const ITUT_T35: u8 = 4;
+	const METADATA_HEADER: u8 = (5 << 3) | 0x02;
+	let mut remaining = data.as_slice();
+	let mut frame = None;
+	while !remaining.is_empty() {
+		let Some(obu) = Obu::parse(remaining) else {
+			return false;
+		};
+		match obu.kind {
+			1 if frame.is_some() => return false,
+			2 if remaining.len() != data.len() || !obu.payload.is_empty() => return false,
+			3 | 6 => {
+				if !obu.starts_frame() || frame.is_some() {
+					return false;
+				}
+				frame = Some((data.len() - remaining.len(), obu.extension));
+			},
+			5 => {
+				if let Some((kind, width)) = leb128(obu.payload)
+					&& kind == u64::from(ITUT_T35)
+					&& obu.payload[width..].starts_with(&REGISTRATION)
+				{
+					return false;
+				}
+			},
+			_ => {},
+		}
+		remaining = obu.remaining;
+	}
+	let Some((at, extension)) = frame else {
+		return false;
+	};
+	// Type and byte-aligned trailing bits count toward obu_size. This payload
+	// is fixed size and fits a one-byte LEB128. No Annex B escaping applies.
+	const OBU_SIZE: u8 = (1 + PAYLOAD_LEN + 1) as u8;
+	const _: () = assert!(1 + PAYLOAD_LEN + 1 < 128);
+	let mut obu = [0; 3 + OBU_SIZE as usize];
+	let header_len = if let Some(extension) = extension {
+		obu[0] = METADATA_HEADER | 0x04;
+		obu[1] = extension;
+		2
+	} else {
+		obu[0] = METADATA_HEADER;
+		1
+	};
+	let len = header_len + 1 + OBU_SIZE as usize;
+	obu[header_len..header_len + 2].copy_from_slice(&[OBU_SIZE, ITUT_T35]);
+	obu[header_len + 2..len - 1].copy_from_slice(&payload(sample));
+	obu[len - 1] = 0x80;
+	let original_len = data.len();
+	data.resize(original_len + len, 0);
+	data.copy_within(at..original_len, at + len);
+	data[at..at + len].copy_from_slice(&obu[..len]);
+	true
+}
+
 fn has_registration(ebsp: &[u8]) -> bool {
 	let mut zeros = 0;
 	let mut rbsp = ebsp.iter().copied().filter(|&byte| {
@@ -133,6 +195,64 @@ fn has_registration(ebsp: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn av1_hdr10_plus_follows_delimiter_sequence_header_and_static_metadata() {
+		let sample = LuminanceSample::test_sample(1000.0);
+		let key = [0x12, 0, 0x0a, 1, 0x80, 0x32, 1, 0x81];
+		let mut data = super::super::inject_av1_metadata(&key, &super::super::tests::test_metadata());
+		let base = data.clone();
+		let at = base.len() - 3;
+		assert!(inject_av1_hdr10_plus(&mut data, &sample));
+		assert_eq!(&data[..at], &base[..at]);
+		let metadata = Obu::parse(&data[at..]).unwrap();
+		assert_eq!(metadata.kind, 5);
+		assert_eq!(metadata.payload, [&[4][..], &payload(&sample), &[0x80]].concat());
+		assert_eq!(metadata.remaining, &base[at..]);
+		let once = data.clone();
+		assert!(!inject_av1_hdr10_plus(&mut data, &sample));
+		assert_eq!(data, once);
+	}
+
+	#[test]
+	fn av1_hdr10_plus_handles_size_boundaries_and_split_frame_obus() {
+		let sample = LuminanceSample::test_sample(500.0);
+		for (len, size) in [(127, &[127][..]), (128, &[0x80, 1]), (128, &[0x80, 0x81, 0x80, 0])] {
+			// A different T.35 registration must survive and does not suppress ours.
+			let mut prefix = [0x2a][..].to_vec();
+			prefix.extend_from_slice(size);
+			prefix.extend([4, 0xb5, 0, 0x31]);
+			prefix.resize(1 + size.len() + len, 0x80);
+			// Match the frame header's temporal ID. The last tile group has no size.
+			let frame = [0x1e, 0x20, 1, 0x81, 0x24, 0x20, 0x81];
+			let mut data = [prefix.as_slice(), &frame].concat();
+			assert!(inject_av1_hdr10_plus(&mut data, &sample));
+			assert!(data.starts_with(&prefix));
+			let obu = Obu::parse(&data[prefix.len()..]).unwrap();
+			assert_eq!(obu.extension, Some(0x20));
+			assert_eq!(obu.remaining, frame);
+		}
+	}
+
+	#[test]
+	fn av1_hdr10_plus_leaves_malformed_or_ambiguous_packets_untouched() {
+		let sample = LuminanceSample::test_sample(500.0);
+		for malformed in [
+			&[0x12, 0, 0x0a, 1, 0x80][..], // no picture
+			&[0x36],                       // truncated extension
+			&[0x32, 0x80],                 // unterminated size
+			&[0x32, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0x81],
+			&[0x32, 0x81, 0x80, 0x80, 0x80, 0x10, 0x81], // size exceeds u32
+			&[0x32, 2, 0x81],                            // size exceeds the packet
+			&[0x32, 0],                                  // empty frame
+			&[0x32, 1, 0x81, 0x12, 0, 0x32, 1, 0x81],    // two temporal units
+			&[0x32, 1, 0x81, 0x0a, 1, 0x80],             // sequence change after picture
+		] {
+			let mut data = malformed.to_vec();
+			assert!(!inject_av1_hdr10_plus(&mut data, &sample));
+			assert_eq!(data, malformed);
+		}
+	}
 
 	#[test]
 	fn hdr10_plus_insertion_is_idempotent_and_preserves_static_metadata_and_order() {

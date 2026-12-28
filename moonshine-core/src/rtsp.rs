@@ -10,8 +10,8 @@ use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::config::RuntimeConfig;
+use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444};
 use crate::ingress::{Ingress, Listener};
-use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444};
 use crate::session::authorization::canonical_ip;
 use crate::session::failure::Problem;
 use crate::session::manager::SessionManager;
@@ -75,11 +75,14 @@ pub struct RtspServer {
 	route_to: fn(IpAddr) -> HostRoute,
 }
 
-fn nvenc_dynamic_hdr_profiles(encoders: &EncoderTable) -> u32 {
+fn dynamic_hdr_profiles(encoders: &EncoderTable) -> u32 {
+	// AV1 T.35 OBUs are written after encode on every backend. HEVC dynamic
+	// metadata remains limited to the exact profiles probed through NVENC.
+	let av1 = encoders.get(CODEC_AV1_MAIN10).map_or(0, |_| CODEC_AV1_MAIN10);
 	[CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444]
 		.into_iter()
 		.filter(|&bit| encoders.get(bit) == Some(EncoderBackend::Nvenc))
-		.fold(0, |mask, bit| mask | bit)
+		.fold(av1, |mask, bit| mask | bit)
 }
 
 impl RtspServer {
@@ -99,7 +102,7 @@ impl RtspServer {
 			control_config: settings.stream.control.clone(),
 			session_manager,
 			supported_codecs: runtime.host.supported_codecs,
-			dynamic_hdr_profiles: nvenc_dynamic_hdr_profiles(&runtime.host.encoder_table),
+			dynamic_hdr_profiles: dynamic_hdr_profiles(&runtime.host.encoder_table),
 			dolby_vision: settings.compositor.hdr && settings.compositor.dolby_vision,
 			limits: RtspLimits::default(),
 			route_to: HostRoute::to,

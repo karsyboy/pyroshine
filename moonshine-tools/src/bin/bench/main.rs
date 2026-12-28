@@ -18,7 +18,7 @@ struct Args {
 	#[arg(long, requires = "hdr", conflicts_with_all = ["desktop", "cycles", "reconnect_cycles", "matrix", "pyrowave_matrix"],
 		value_parser = ["auto", "vulkan_itm", "true_hdr"])]
 	auto_hdr_backend: Option<String>,
-	/// Measure per-frame HDR10+ metadata on 10-bit HEVC PQ with NVENC.
+	/// Measure HDR10+ on AV1 Main10 PQ or 10-bit HEVC PQ with NVENC.
 	#[arg(long, requires = "hdr", conflicts_with_all = ["desktop", "cycles", "reconnect_cycles", "matrix", "pyrowave_matrix"])]
 	hdr10_plus: bool,
 	/// Measure Dolby Vision 8.1 on native PQ, limited-range HEVC Main10 4:2:0.
@@ -406,7 +406,8 @@ async fn run_capabilities(args: &Args) -> Result<(), Box<dyn std::error::Error>>
 
 /// Capabilities to gate workloads with, when `--skip-unsupported` asks for it.
 async fn gating_capabilities(args: &Args) -> Result<Option<Capabilities>, Box<dyn std::error::Error>> {
-	if !args.skip_unsupported {
+	let needs_av1_hdr10_plus_probe = args.hdr10_plus && args.codec == "av1";
+	if !(args.skip_unsupported || needs_av1_hdr10_plus_probe) {
 		return Ok(None);
 	}
 	let capabilities = probe_capabilities(args).await?;
@@ -440,8 +441,13 @@ fn write_json(args: &Args, capabilities: Option<&Capabilities>, runs: Vec<serde_
 async fn run_single(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 	if args.auto_hdr_backend.is_some() || args.hdr10_plus {
 		let format = selected_format(args, parse_codec(&args.codec))?;
-		if args.hdr10_plus && (format.codec != VideoCodec::Hevc || format.bit_depth != BitDepth::Ten) {
-			return Err(boxed_error("--hdr10-plus requires 10-bit HEVC PQ"));
+		if args.hdr10_plus {
+			match format.codec {
+				VideoCodec::Hevc if args.encoder == "nvenc" => {},
+				VideoCodec::Hevc => return Err(boxed_error("HEVC --hdr10-plus requires --encoder nvenc")),
+				VideoCodec::Av1 if format.chroma == ChromaFormat::Yuv420 => {},
+				_ => return Err(boxed_error("--hdr10-plus requires 10-bit HEVC PQ or AV1 Main10 PQ")),
+			}
 		}
 		if args.auto_hdr_backend.is_some()
 			&& (format.codec != VideoCodec::Hevc
@@ -450,9 +456,6 @@ async fn run_single(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 		{
 			return Err(boxed_error("--auto-hdr-backend requires HEVC Main10 4:2:0 HDR"));
 		}
-	}
-	if args.hdr10_plus && args.encoder != "nvenc" {
-		return Err(boxed_error("--hdr10-plus requires --encoder nvenc"));
 	}
 	let started = unix_now();
 	let capabilities = gating_capabilities(args).await?;

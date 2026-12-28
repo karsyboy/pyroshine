@@ -277,7 +277,8 @@ p50, p95 and p99 at 1080p and 2160p.
 
 [Game Mode negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode)
 enables analysis for accepted HDR10+ streams on 10-bit NVENC HEVC PQ in
-4:2:0 and 4:4:4. It uses the same
+4:2:0 and 4:4:4, and on AV1 Main10 PQ when the selected Game Mode encoder
+passes that profile's probe. It uses the same
 conversion slot to measure the maximum of each RGB component, mean MaxRGB
 with 0.1 cd/m² input steps, and the MaxRGB distribution. The distribution
 uses the luminance histogram's bin boundaries and clamps percentile estimates
@@ -285,15 +286,18 @@ to the measured maximum. Content statistics use absolute ST 2084 units.
 The single-window Application 4 version 1 message leaves tone mapping to the
 receiver.
 
-The packet consumer adds one registered T.35 HEVC prefix SEI to a native PQ
-or Vulkan ITM access unit with a valid sample, before its first coded slice.
-Key frames retain MDCV and CLLI. An existing HDR10+ registration is preserved.
+The packet consumer adds registered T.35 metadata to a native PQ or Vulkan
+ITM picture with a valid sample. HEVC carries it in a prefix SEI before its
+first coded slice. AV1 carries it in a sized metadata OBU after the temporal
+delimiter, sequence header and any static metadata, before the frame or
+frame header OBU. Key frames retain MDCV and CLLI. An existing HDR10+
+registration is preserved.
 A static re-encode carries the sample of the exact converted pixels it
 replays within the same authorization. A new capture replaces that sample,
 including on SDR, TrueHDR or missing measurements. A failed conversion or
 new authorization clears it. SDR, TrueHDR and frames without a valid
 matching sample use their ordinary signaling. Use `moonshine_core::hdr10_plus=trace` to
-correlate inserted SEI with the authorization generation and frame number
+correlate inserted metadata with the authorization generation and frame number
 before packetization. Confirm receipt and use separately on the decoder.
 
 ### Dolby Vision 8.1

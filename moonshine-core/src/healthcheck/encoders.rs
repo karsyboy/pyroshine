@@ -313,9 +313,9 @@ fn probe_profile(
 ) -> Result<(), String> {
 	let limited_sdr = NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Limited);
 	probe_backend(ctx, backend, limited_sdr)?;
-	// The protocol uses the same HEVC flag for both sample ranges and, at
-	// 10 bits, both SDR and PQ. A backend must accept every format of that
-	// flag before the host advertises it.
+	// The protocol uses one profile bit for both sample ranges and, at
+	// 10 bits, both SDR and PQ. Probe PQ explicitly for the AV1 Main10
+	// profile as well as HEVC before advertising it.
 	if codec == VideoCodec::Hevc {
 		probe_backend(
 			ctx,
@@ -323,11 +323,13 @@ fn probe_profile(
 			NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Full),
 		)
 		.map_err(|error| format!("full-range SDR: {error}"))?;
-		if depth == BitDepth::Ten {
-			for range in [ColorRange::Limited, ColorRange::Full] {
-				probe_backend(ctx, backend, NegotiatedVideoFormat::hdr10(codec, chroma, range))
-					.map_err(|error| format!("{range:?}-range PQ: {error}"))?;
-			}
+	}
+	if depth == BitDepth::Ten
+		&& (codec == VideoCodec::Hevc || (codec == VideoCodec::Av1 && chroma == ChromaFormat::Yuv420))
+	{
+		for range in [ColorRange::Limited, ColorRange::Full] {
+			probe_backend(ctx, backend, NegotiatedVideoFormat::hdr10(codec, chroma, range))
+				.map_err(|error| format!("{range:?}-range PQ: {error}"))?;
 		}
 	}
 	Ok(())

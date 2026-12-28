@@ -495,7 +495,7 @@ A successful ANNOUNCE with any of these fields includes `X-SS-Dynamic-HDR`.
 | Value | Selection |
 | --- | --- |
 | `0` | Ordinary base, including a base-only preference or a profile selected on another backend. |
-| `1` | HDR10+ on 10-bit HEVC PQ with 4:2:0 or 4:4:4, when the Game Mode probe selected NVENC for the requested profile. |
+| `1` | HDR10+ on 10-bit HEVC PQ with 4:2:0 or 4:4:4 probed through NVENC, or AV1 Main10 4:2:0 PQ when the selected Game Mode encoder passed its probe. |
 | `4` | Dolby Vision 8.1 on limited-range HEVC Main10 4:2:0 PQ, with NVENC, the [host Dolby Vision setting](CONFIGURATION.md#compositor), a matching offer and Direct Surface. |
 | `5` | Dolby Vision 8.4 on limited-range HEVC Main10 4:2:0 HLG, with NVENC probed for HLG, the same host setting, capability mask `16` and Direct Surface. |
 
@@ -506,6 +506,9 @@ When applicable, `X-SS-Dynamic-HDR-Fallback` explains the choice using
 `codec_unsupported`, `colorspace_unsupported`, `client_caps_missing`,
 `direct_surface_missing`, `encoder_unsupported` or `preference`.
 The base uses the negotiated transfer, bit depth, chroma and sample range.
+Without a verified AV1 Main10 encoder the host omits that profile from
+`ServerCodecModeSupport`, and an explicit AV1 Main10 request receives RTSP
+415. A client can negotiate a verified HEVC profile on the same host.
 A client offering both Dolby Vision profiles gives priority to 8.1. An
 HLG request should offer 8.4 alone among the Dolby Vision profiles.
 The Game Mode negotiation summary includes the accepted choice and reason.

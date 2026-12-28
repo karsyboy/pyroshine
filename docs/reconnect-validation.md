@@ -81,6 +81,10 @@ epoch's metadata. An identical HDR10+ resume continues with fresh frame
 measurements and restarted counters.
 Repeat between HEVC 4:2:0 and 4:4:4 when both profiles were probed on NVENC.
 Read the chroma from the new SPS and verify HDR10+ on its first eligible IDR.
+Repeat the base and HDR10+ transitions on a host with a verified AV1 Main10
+encoder. Verify the AV1 sequence header and first key frame, including the
+T.35 metadata OBU in the dynamic case. Repeat HEVC → AV1 → HEVC with a client
+that supports both profiles.
 
 For HLG, reconnect with the same settings, then change HLG → PQ → HLG.
 Read each epoch's first IDR for transfer, range and static metadata.

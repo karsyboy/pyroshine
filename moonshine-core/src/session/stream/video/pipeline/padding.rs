@@ -175,7 +175,7 @@ fn write_leb128(field: &mut [u8], mut value: u64) {
 }
 
 /// Decode an unsigned LEB128 value of at most 8 bytes: (value, bytes read).
-fn leb128(data: &[u8]) -> Option<(u64, usize)> {
+pub(super) fn leb128(data: &[u8]) -> Option<(u64, usize)> {
 	let mut value = 0u64;
 	for (index, &byte) in data.iter().take(8).enumerate() {
 		value |= u64::from(byte & 0x7F) << (7 * index);

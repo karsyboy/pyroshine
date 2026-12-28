@@ -276,16 +276,17 @@ async fn receive(packets: &mut mpsc::Receiver<VideoPacketMessage>) -> Option<Vid
 
 #[tokio::test]
 async fn hdr_luminance_and_hdr10_plus_follow_packet_futures_across_drops_and_resume() {
-	dynamic_metadata_follows_packet_futures(None).await;
+	dynamic_metadata_follows_packet_futures(VideoCodec::Hevc, None).await;
+	dynamic_metadata_follows_packet_futures(VideoCodec::Av1, None).await;
 }
 
 #[tokio::test]
 async fn dolby_vision_follows_packet_futures_across_drops_and_resume() {
-	dynamic_metadata_follows_packet_futures(Some(DolbyVisionProfile::Pq)).await;
-	dynamic_metadata_follows_packet_futures(Some(DolbyVisionProfile::Hlg)).await;
+	dynamic_metadata_follows_packet_futures(VideoCodec::Hevc, Some(DolbyVisionProfile::Pq)).await;
+	dynamic_metadata_follows_packet_futures(VideoCodec::Hevc, Some(DolbyVisionProfile::Hlg)).await;
 }
 
-async fn dynamic_metadata_follows_packet_futures(dolby_vision: Option<DolbyVisionProfile>) {
+async fn dynamic_metadata_follows_packet_futures(codec: VideoCodec, dolby_vision: Option<DolbyVisionProfile>) {
 	use tokio::sync::oneshot;
 
 	#[derive(Clone, Default)]
@@ -320,7 +321,7 @@ async fn dynamic_metadata_follows_packet_futures(dolby_vision: Option<DolbyVisio
 	let (packets, mut received) = mpsc::channel(4);
 	let credits = Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT));
 	let mut format = crate::session::stream::video::NegotiatedVideoFormat::hdr10(
-		crate::session::stream::video::VideoCodec::Hevc,
+		codec,
 		crate::session::stream::video::ChromaFormat::Yuv420,
 		Default::default(),
 	);
@@ -392,7 +393,11 @@ async fn dynamic_metadata_follows_packet_futures(dolby_vision: Option<DolbyVisio
 	};
 	let packet = || {
 		Ok(Packet {
-			data: vec![0, 0, 0, 1, 0x26, 1, 0x80],
+			data: if codec == VideoCodec::Av1 {
+				vec![0x12, 0, 0x32, 1, 0x81]
+			} else {
+				vec![0, 0, 0, 1, 0x26, 1, 0x80]
+			},
 			is_key_frame: true,
 			asks_acknowledgement: false,
 		})
@@ -459,6 +464,8 @@ async fn dynamic_metadata_follows_packet_futures(dolby_vision: Option<DolbyVisio
 	assert_eq!(records.len(), 2, "{trace}");
 	let message = if dolby_vision.is_some() {
 		"Prepared Dolby Vision RPU"
+	} else if codec == VideoCodec::Av1 {
+		"Prepared HDR10+ metadata OBU"
 	} else {
 		"Prepared HDR10+ prefix SEI"
 	};

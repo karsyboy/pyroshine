@@ -134,6 +134,22 @@ fn hdr10_plus_changes_require_a_new_video_epoch() {
 	base_444.hdr10_plus = false;
 	assert_video_reconfigure(&plus_444, &base_444);
 	assert_video_reconfigure(&base_444, &plus_444);
+	let mut av1_plus = plus.clone();
+	av1_plus.format.codec = VideoCodec::Av1;
+	assert!(av1_plus.validate().is_ok());
+	assert_video_reconfigure(&plus, &av1_plus);
+	assert_video_reconfigure(&av1_plus, &plus);
+	let mut av1_base = av1_plus.clone();
+	av1_base.hdr10_plus = false;
+	assert_video_reconfigure(&av1_base, &av1_plus);
+	assert_video_reconfigure(&av1_plus, &av1_base);
+	assert_eq!(
+		reconnect_decision(&av1_plus, &av1_plus, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+	av1_plus.format.chroma = ChromaFormat::Yuv444;
+	assert!(av1_plus.validate().is_err());
+
 	let sdr = VideoStreamContext {
 		hdr10_plus: true,
 		dolby_vision: None,

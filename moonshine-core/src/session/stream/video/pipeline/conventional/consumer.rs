@@ -5,7 +5,6 @@ use crate::session::AuthorizationReceiver;
 use crate::session::browser::{EncodedFrame, FrameReport};
 use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
 use crate::session::ids::AuthorizationGeneration;
-use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
 use crate::session::stream::video::pipeline::backend::{Packet, PacketFuture};
 use crate::session::stream::video::pipeline::convert::LuminanceSample;
@@ -21,6 +20,7 @@ use crate::session::stream::video::transport::fec::{FecChoice, FecController, Fr
 use crate::session::stream::video::transport::packetizer::{FrameInfo, FrameType, Packetizer};
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{BatchObserver, FrameCredits, NetworkCredit, QueueDepth};
+use crate::session::stream::video::{FrameStats, VideoCodec};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -313,7 +313,12 @@ impl PacketConsumer {
 				generation = %self.generation,
 				frame = self.frame_number,
 				replay = !context.new_content,
-				"Prepared HDR10+ prefix SEI"
+				"{}",
+				if self.outputs.context.format.codec == VideoCodec::Av1 {
+					"Prepared HDR10+ metadata OBU"
+				} else {
+					"Prepared HDR10+ prefix SEI"
+				}
 			);
 		}
 		let stats = FrameStats {
@@ -521,10 +526,11 @@ impl PacketConsumer {
 			self.write_dolby_vision(packet, context, profile);
 		}
 		context.inject_hdr10_plus
-			&& context
-				.luminance
-				.as_ref()
-				.is_some_and(|sample| hdr_sei::inject_hdr10_plus(&mut packet.data, sample))
+			&& context.luminance.as_ref().is_some_and(|sample| match codec {
+				VideoCodec::Hevc => hdr_sei::inject_hdr10_plus(&mut packet.data, sample),
+				VideoCodec::Av1 => hdr_sei::inject_av1_hdr10_plus(&mut packet.data, sample),
+				_ => false,
+			})
 	}
 
 	fn write_dolby_vision(

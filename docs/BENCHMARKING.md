@@ -58,7 +58,7 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--duration <N>` | `0` | Seconds to run before stopping (`0` = run until Ctrl+C) |
 | `--warmup <N>` | `4` | Seconds to discard before recording stats |
 | `--hdr` | off | Enable HDR mode |
-| `--hdr10-plus` | off | Measure HDR10+ on a single `--encoder nvenc --codec hevc --hdr` run with 4:2:0 or `--chroma 444` |
+| `--hdr10-plus` | off | Measure HDR10+ on a single `--encoder nvenc --codec hevc --hdr` run with 4:2:0 or `--chroma 444`, or an AV1 Main10 run with `--codec av1 --hdr` and a probed encoder |
 | `--dolby-vision81` | off | Measure Dolby Vision profile 8.1 on a single `--encoder nvenc --codec hevc --hdr` run with 4:2:0 and limited range. This flag applies to the benchmark. |
 | `--verbose` | off | Print per-frame stats instead of periodic summary |
 | `--detach-seconds <N>` | `0` | After the run, measure N s attached, then N s with both media epochs paused by a reconnecting client's ANNOUNCE (no PLAY), then PLAY and time the first frame; reports frames, process CPU and per-engine GPU time of the benchmark process |

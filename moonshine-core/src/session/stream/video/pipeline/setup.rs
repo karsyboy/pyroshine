@@ -83,8 +83,11 @@ impl VideoPipelineInner {
 			convert::ConverterError::SelfCheck(failure) => EncoderError::ColorConversion(failure),
 		})?;
 		if ctx.hdr10_plus || ctx.dolby_vision.is_some() {
-			if self.capture_sdr_only || setup.backend != EncoderBackend::Nvenc {
-				return Err(EncoderError::Setup("Dynamic HDR requires Game Mode and NVENC".into()));
+			if self.capture_sdr_only {
+				return Err(EncoderError::Setup("Dynamic HDR requires Game Mode".into()));
+			}
+			if ctx.format.codec == VideoCodec::Hevc && setup.backend != EncoderBackend::Nvenc {
+				return Err(EncoderError::Setup("Dynamic HDR on HEVC requires NVENC".into()));
 			}
 			converter.enable_luminance().map_err(EncoderError::Setup)?;
 		}

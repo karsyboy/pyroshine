@@ -1162,11 +1162,90 @@ mod dynamic_hdr_tests {
 		] {
 			encoders.insert(bit, EncoderBackend::Nvenc);
 			encoders.insert(other_bit, EncoderBackend::Vulkan);
-			server.dynamic_hdr_profiles = crate::rtsp::nvenc_dynamic_hdr_profiles(&encoders);
+			server.dynamic_hdr_profiles = crate::rtsp::dynamic_hdr_profiles(&encoders);
 			assert_eq!(select(&server, pq(chroma)), DynamicHdrFormat::Hdr10Plus);
 			assert_eq!(select(&server, pq(other_chroma)), DynamicHdrFormat::Base);
 			let sdr = NegotiatedVideoFormat::sdr(VideoCodec::Hevc, chroma, BitDepth::Ten, ColorRange::Limited);
 			assert_eq!(select(&server, sdr), DynamicHdrFormat::Base);
+		}
+		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn av1_hdr10_plus_requires_a_probed_main10_profile() {
+		use crate::ShutdownReason;
+		use crate::healthcheck::{CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10};
+		use crate::session::dynamic_hdr::Fallback;
+		use crate::session::manager::SessionManager;
+		use crate::session::stream::video::{EncoderBackend, EncoderTable};
+
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let mut server = RtspServer::for_test(manager, crate::rtsp::RtspLimits::default());
+		let offer = dynamic_hdr_offer(parse("a=x-ss-video[0].dynamicHdrCaps:1\r\n"))
+			.unwrap()
+			.unwrap();
+		let axes = (VideoDynamicRange::Hdr, VideoChromaSampling::Yuv420, BitDepth::Ten);
+		let range = ColorRange::Limited;
+		let mut encoders = EncoderTable::default();
+		encoders.insert(CODEC_HEVC_MAIN10, EncoderBackend::Nvenc);
+		encoders.insert(CODEC_AV1_MAIN8, EncoderBackend::Vaapi);
+		encoders.insert(CODEC_AV1_HIGH_10444, EncoderBackend::Vulkan);
+		server.dynamic_hdr_profiles = crate::rtsp::dynamic_hdr_profiles(&encoders);
+		let av1 = NegotiatedVideoFormat::hdr10(VideoCodec::Av1, axes.1, range);
+		let rejection = RtspServer::supported_format(
+			CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN8,
+			VideoCodec::Av1,
+			axes,
+			RequestedColor { range, rec601: false },
+		)
+		.expect_err("AV1 Main8 cannot satisfy an AV1 Main10 offer");
+		assert_eq!(rejection.status, StatusCode::UnsupportedMediaType);
+		let hevc = RtspServer::supported_format(
+			CODEC_HEVC_MAIN10,
+			VideoCodec::Hevc,
+			axes,
+			RequestedColor { range, rec601: false },
+		)
+		.ok()
+		.unwrap();
+		assert_eq!(
+			offer.select(hevc.into(), server.dynamic_hdr_caps(hevc)).format,
+			DynamicHdrFormat::Hdr10Plus
+		);
+		assert_eq!(
+			offer.select(av1.into(), server.dynamic_hdr_caps(av1)).fallback,
+			Some(Fallback::EncoderUnsupported)
+		);
+
+		for backend in [EncoderBackend::Vulkan, EncoderBackend::Vaapi, EncoderBackend::Nvenc] {
+			encoders.insert(CODEC_AV1_MAIN10, backend);
+			server.dynamic_hdr_profiles = crate::rtsp::dynamic_hdr_profiles(&encoders);
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				let av1 = NegotiatedVideoFormat::hdr10(VideoCodec::Av1, axes.1, range);
+				assert_eq!(
+					offer.select(av1.into(), server.dynamic_hdr_caps(av1)).format,
+					DynamicHdrFormat::Hdr10Plus
+				);
+			}
+			let base = Offer {
+				preference: Preference::Base,
+				..offer
+			};
+			assert_eq!(
+				base.select(av1.into(), server.dynamic_hdr_caps(av1)).format,
+				DynamicHdrFormat::Base
+			);
+			let av1_sdr = NegotiatedVideoFormat::sdr(VideoCodec::Av1, axes.1, BitDepth::Ten, range);
+			assert_eq!(
+				offer.select(av1_sdr.into(), server.dynamic_hdr_caps(av1_sdr)).fallback,
+				Some(Fallback::ColorspaceUnsupported)
+			);
+			let av1_444 = NegotiatedVideoFormat::hdr10(VideoCodec::Av1, VideoChromaSampling::Yuv444, range);
+			assert_eq!(
+				offer.select(av1_444.into(), server.dynamic_hdr_caps(av1_444)).format,
+				DynamicHdrFormat::Base
+			);
 		}
 		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 	}
@@ -1221,7 +1300,7 @@ mod dynamic_hdr_tests {
 		encoders.insert(CODEC_HEVC_MAIN10, EncoderBackend::Nvenc);
 		encoders.insert(CODEC_HEVC_REXT_10444, EncoderBackend::Nvenc);
 		encoders.insert(CODEC_HEVC_MAIN10_HLG, EncoderBackend::Nvenc);
-		server.dynamic_hdr_profiles = crate::rtsp::nvenc_dynamic_hdr_profiles(&encoders);
+		server.dynamic_hdr_profiles = crate::rtsp::dynamic_hdr_profiles(&encoders);
 		for preference in [0, 1] {
 			assert_reply(
 				reply(&server, limited, 9, preference, 1),
@@ -1258,7 +1337,7 @@ mod dynamic_hdr_tests {
 			assert_reply(reply(&server, format, 9, 1, 1), 1, Some("colorspace_unsupported"));
 		}
 		encoders.insert(CODEC_HEVC_MAIN10_HLG, EncoderBackend::Vulkan);
-		server.dynamic_hdr_profiles = crate::rtsp::nvenc_dynamic_hdr_profiles(&encoders);
+		server.dynamic_hdr_profiles = crate::rtsp::dynamic_hdr_profiles(&encoders);
 		assert_reply(reply(&server, hlg_limited, 16, 1, 1), 0, Some("encoder_unsupported"));
 		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 	}
