@@ -170,6 +170,32 @@ impl MoonshineCompositor {
 		}
 	}
 
+	/// Take what XWayland sent, and answer it, while X11 events are handled.
+	///
+	/// Handling an event asks the X server several things and waits for the answers. XWayland answers each only after
+	/// 5 ms while its Wayland socket is full, and it is full once some windows have come without anybody reading it.
+	///
+	/// Only where Smithay holds no lock, as in the callbacks for a window that is mapped, and not in
+	/// `XwmHandler::xwm_state`: Smithay also calls that with a window locked, and a commit that is read
+	/// then waits for that lock for good.
+	pub(in crate::session::compositor) fn read_xwayland(&mut self) {
+		let Some(client) = self.x11.client.as_ref().map(Client::id) else {
+			return;
+		};
+		let Some(wayland) = self.wayland.take() else {
+			return;
+		};
+		{
+			let mut source = wayland.as_source_mut();
+			// SAFETY: the Display stays owned by the dispatcher.
+			let display = unsafe { source.get_mut() }.backend();
+			// An error is that XWayland is gone, which the X11 connection tells, too.
+			let _ = display.dispatch_single_client(self, client.clone());
+			let _ = display.flush(Some(client));
+		}
+		self.wayland = Some(wayland);
+	}
+
 	/// Watch the root window for Steam focus-control changes.
 	///
 	/// Steam signals "the game is up, focus it" by reordering

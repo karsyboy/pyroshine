@@ -356,6 +356,7 @@ impl XwmHandler for MoonshineCompositor {
 	}
 
 	fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+		self.read_xwayland();
 		tracing::debug!(
 			target: "focus",
 			title = ?window.title(),
@@ -418,6 +419,7 @@ impl XwmHandler for MoonshineCompositor {
 	}
 
 	fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+		self.read_xwayland();
 		tracing::debug!(
 			target: "focus",
 			title = ?window.title(),

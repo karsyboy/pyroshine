@@ -552,6 +552,11 @@ exit handler do something else (`x11_focus/xlib.rs`). They only mark the connect
 on, and the event loop ends the session, as it does when XWayland itself ends. The exit handler needs
 libX11 1.7 (2020); with an older one the server logs a warning and is not protected.
 
+Handling an X11 event asks the X server several things and waits for each answer. XWayland gives one only after
+5 ms while its Wayland socket is full, and nobody reads that meanwhile. So the compositor reads it whenever a window is
+mapped (`read_xwayland`, `state/processes.rs`). It must not do so in `XwmHandler::xwm_state`, which Smithay also calls
+while it has a window locked: a commit that is read there can wait for the same lock for good.
+
 A reset of the GPU loses the compositor's OpenGL context. Mesa's driver for AMD ends the process if a context did
 not ask to be told, so the compositor makes its context itself, with the notification (`gl_context.rs`), and looks for a
 loss after each frame that it composed. A loss ends the session; the server and its web interface go on. If the driver has no

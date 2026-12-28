@@ -8,6 +8,7 @@ use std::time::Duration;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::res::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::handlers::limits::{MAX_NESTED, MAX_OPAQUE_RECTANGLES, MAX_SURFACES};
 use super::xwayland_tests::{launch, shut_down, wait_until};
@@ -541,6 +542,55 @@ fn a_lost_x_connection_ends_the_session_alone() {
 		drop(conn);
 		shut_down(stop);
 	}
+}
+
+/// Steam or Wine can open many windows at once. XWayland answered the window manager only slowly then, and with 60 the
+/// session stood still for more than five seconds. They need a color: XWayland sends nothing for one without a picture.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn many_x11_windows_at_once_do_not_hold_up_the_session() {
+	use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+	const WINDOWS: u32 = 200;
+	let (stop, _handles, launched) = launch();
+	let (conn, screen) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen].root;
+	let mut other = Program::over(Program::socket(&launched));
+	let started = std::time::Instant::now();
+	for _ in 0..WINDOWS {
+		let window = conn.generate_id().unwrap();
+		conn.create_window(
+			0,
+			window,
+			root,
+			0,
+			0,
+			50,
+			50,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			0,
+			&CreateWindowAux::new().background_pixel(0x00ff_00ff),
+		)
+		.unwrap();
+		conn.map_window(window).unwrap();
+	}
+	conn.sync().unwrap();
+	// All of them are mapped once the window manager says so.
+	let listed = || {
+		let atom = conn
+			.intern_atom(false, b"_NET_CLIENT_LIST")
+			.unwrap()
+			.reply()
+			.unwrap()
+			.atom;
+		let property = conn.get_property(false, root, atom, 33u32, 0, 4096).unwrap();
+		property.reply().unwrap().value_len
+	};
+	assert!(wait_until(|| listed() == WINDOWS), "after {:?}", started.elapsed());
+	other.sync().unwrap();
+	assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+	assert!(!stop.is_shutdown_triggered());
+	shut_down(stop);
 }
 
 /// XWayland can crash, too.

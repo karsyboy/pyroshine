@@ -144,6 +144,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A session survives a moment without network.** When the PC lost its network for a second, Pyroshine ended the session and the game with it. Now the stream goes on, or can be resumed.
 - **A reset of the graphics card no longer ends Pyroshine itself.** With an AMD card the whole service ended if the reset came while Pyroshine composed the picture. Now only the session ends, and the web interface goes on.
 - **Pyroshine restarts after a session that could not stop.** When a part of Pyroshine hung in the graphics driver, the service gave up on the session after some minutes, as intended, but then waited for that driver again and did not end by itself. Now it ends at once, and systemd starts it again.
+- **Many windows at once no longer freeze a Game Mode session.** When X11 programs, such as Steam or Windows games, opened dozens of windows at once, the picture could stand still for many seconds. Hundreds now take less than a second.
 
 ### Security
 

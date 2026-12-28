@@ -131,6 +131,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::hostile_tests::many_x11_windows_at_once_do_not_hold_up_the_session"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::hostile_tests::an_x_server_that_ends_takes_the_session_alone_with_it"
 requires = ["render-node", "xwayland"]
 timeout = 120
