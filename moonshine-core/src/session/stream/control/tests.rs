@@ -927,6 +927,7 @@ mod enet {
 		server.foreground_tx.send_replace(Some(ForegroundApplication {
 			title: "Game".into(),
 			steam: false,
+			app_id: 0,
 		}));
 		client.pump(Duration::from_millis(700)).await;
 		assert_eq!(phases(&client, &KEY).last(), Some(&5), "ready");

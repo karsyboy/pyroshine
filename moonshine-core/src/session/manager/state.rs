@@ -122,6 +122,8 @@ pub(crate) struct SessionView {
 	pub started_at: SystemTime,
 	pub application_title: String,
 	pub application_id: i32,
+	/// Its application is Steam, or a game that Steam starts.
+	pub starts_steam: bool,
 	/// The console it runs in, by id.
 	pub console: Option<String>,
 	pub foreground_application: Option<crate::session::status::ForegroundApplication>,

@@ -1,4 +1,4 @@
-import { HOST_CONSOLE, type Console, type ConsoleSizes, type PairedClient, type SessionConsole } from "../api/types";
+import { HOST_CONSOLE, type Console, type ConsolePlayTime, type ConsoleSizes, type PairedClient, type PlayTimesSnapshot, type SessionConsole } from "../api/types";
 import { bytes } from "../util/format";
 
 /// What the interface calls this PC's own account where it lists consoles.
@@ -78,6 +78,20 @@ export function sizeText(sizes: ConsoleSizes): string {
   const games = `${bytes(sizes.games_bytes)} of games`;
   if (sizes.games_bytes === 0) return own;
   return sizes.home_bytes < BARE ? games : `${bytes(total)}: ${own}, ${games}`;
+}
+
+/// "45 min", "3 h 20 min", "31 h": in hours, however many days they fill, and never broken over two lines.
+export function playTime(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  const [hours, rest] = [Math.floor(minutes / 60), minutes % 60];
+  return [hours > 0 && `${hours} h`, (rest > 0 || hours === 0) && `${rest} min`].filter(Boolean).join(" ").replaceAll(" ", "\u00a0");
+}
+
+/// How long a console was played in each of the two periods, which are one if the history keeps too little.
+export function playedTexts({ recent_ms, played_ms }: ConsolePlayTime, { recent_days, days }: PlayTimesSnapshot): string[] {
+  const text = (ms: number, count: number) => `${playTime(ms)} in the last ${count === 1 ? "day" : `${count} days`}`;
+  const recent = recent_days < days && recent_ms >= 60_000 ? [text(recent_ms, recent_days)] : [];
+  return [...recent, text(played_ms, days)];
 }
 
 export function deviceName(device: { label: string | null }): string {

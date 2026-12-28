@@ -751,6 +751,39 @@ pub struct SharedGame {
 	pub size_bytes: Option<u64>,
 }
 
+/// How long the consoles were played, from the session history, sent by `GET consoles/played`.
+/// Time counts while a client streams and the game is not paused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayTimesSnapshot {
+	/// The shorter period, in days up to now: 7, or less if the history keeps less.
+	pub recent_days: u32,
+	/// The longer period: 30, or less if the history keeps less.
+	pub days: u32,
+	/// Those that were played in the longer period, by id. Without a history there are none.
+	pub consoles: Vec<ConsolePlayTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolePlayTime {
+	/// [`Console::id`].
+	pub id: String,
+	/// In the shorter period.
+	pub recent_ms: u64,
+	/// In the longer period, which includes the shorter one.
+	pub played_ms: u64,
+	/// Up to three games with the most time in the longer period, most played first. Empty if
+	/// only Steam itself was open.
+	pub games: Vec<PlayedGame>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayedGame {
+	/// The title in the application list, or of the game's window. A program in the console can
+	/// choose the latter, so it is nothing but text to show.
+	pub title: String,
+	pub played_ms: u64,
+}
+
 /// The console a session runs in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConsole {

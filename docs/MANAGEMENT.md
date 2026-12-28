@@ -312,11 +312,16 @@ The bell at the top of the page says when a console was emptied.
 Each card shows the devices that use the console, its shared games and the space it
 takes. The space is measured while nothing streams.
 
+Once a console was played, its card also shows for how long in the last 7 and 30 days, and
+its most played games. Time counts while a device streams and the game is not paused. It comes
+from the [session history](#session-history), so there is none while that is off or after you
+clear it, and with a history that is kept for less than 30 days the card shows fewer days.
+
 | Button | What it does |
 | --- | --- |
 | **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
 | **Copy** | Makes a new console with the same settings, games, sign-in and saves. See [copy a console](#copy-a-console) |
-| **Reset** | Deletes its Steam sign-in, settings and saves. The console and its devices stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the console goes to somebody else. The person signs in again |
+| **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and its play times stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the console goes to somebody else. The person signs in again |
 | **Delete** | Deletes the console with everything in it. Devices that used it go back to this PC's own Steam; one limited to **Only this console** is offered nothing until you choose another |
 
 Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's

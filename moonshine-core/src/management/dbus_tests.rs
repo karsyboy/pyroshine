@@ -325,6 +325,7 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 		sender.send_replace(title.map(|title| ForegroundApplication {
 			title: title.into(),
 			steam: false,
+			app_id: 0,
 		}));
 		let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
 			loop {

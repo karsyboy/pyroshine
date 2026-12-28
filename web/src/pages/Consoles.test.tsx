@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
-import type { ClientsSnapshot, Console, ConsoleCopy, ConsolesSnapshot, PairedClient } from "../api/types";
+import type { ClientsSnapshot, Console, ConsoleCopy, ConsolesSnapshot, PairedClient, PlayTimesSnapshot } from "../api/types";
 import { ConsoleCard, ConsolesPage, CopyText, DeleteText, ResetText } from "./Consoles";
 
 const fixture = fixtureJson as ConsolesSnapshot;
@@ -14,7 +14,7 @@ const daemon = vi.hoisted(() => ({
 }));
 vi.mock("../state/daemon", () => ({ useDaemon: () => daemon }));
 
-const text = (html: string) => html.replace(/<style.*?<\/style>|<[^>]+>/g, "").replaceAll("&#x27;", "'");
+const text = (html: string) => html.replace(/<style.*?<\/style>|<[^>]+>/g, "").replaceAll("&#x27;", "'").replaceAll("\u00a0", " ");
 const copy: ConsoleCopy = {
   source: "sam",
   name: "Sam copy",
@@ -84,12 +84,13 @@ describe("consoles page", () => {
 });
 
 describe("console card", () => {
-  const card = (console: Console, streaming = false, copy: ConsoleCopy | null = null) =>
+  const card = (console: Console, streaming = false, copy: ConsoleCopy | null = null, playTimes: PlayTimesSnapshot | null = null) =>
     renderToStaticMarkup(
       <ConsoleCard
         console={console}
         consoles={fixture.consoles}
         copy={copy}
+        playTimes={playTimes}
         streaming={streaming}
         navigate={() => {}}
         onEdit={() => {}}
@@ -116,6 +117,29 @@ describe("console card", () => {
   it("shows a mark if it empties itself, and nothing about that otherwise", () => {
     expect(text(card({ ...sam, empties_itself: true }))).toMatch(/After each use\s*Empties itself/);
     for (const console of [alex, family, sam]) expect(text(card(console))).not.toContain("After each use");
+  });
+
+  it("shows how long it was played, and what", () => {
+    const hour = 3_600_000;
+    const times: PlayTimesSnapshot = {
+      recent_days: 7,
+      days: 30,
+      consoles: [
+        { id: "alex", recent_ms: 2 * hour, played_ms: 9 * hour, games: [{ title: "Harbor Lights", played_ms: 6 * hour }, { title: "<b>Moss</b>", played_ms: hour }] },
+        { id: "family", recent_ms: 0, played_ms: hour, games: [] },
+      ],
+    };
+    const html = card(alex, false, null, times);
+    expect(text(html)).toContain("Played2 h in the last 7 days9 h in the last 30 days");
+    expect(html.match(/<li/g)).toHaveLength(4);
+    expect(text(html)).toContain("Harbor Lights (6 h)");
+    expect(html).toContain("<bdi>&lt;b&gt;Moss&lt;/b&gt;</bdi> (1\u00a0h)");
+    // Only Steam itself was open.
+    expect(text(card(family, false, null, times))).toContain("Played1 h in the last 30 days");
+    expect(card(family, false, null, times)).not.toContain("Most played");
+    // Never played: as if there were no play times.
+    expect(card(sam, false, null, times)).toBe(card(sam));
+    expect(card(sam)).not.toContain("layed");
   });
 
   it("cannot be copied, reset or deleted while it is on", () => {
@@ -151,6 +175,7 @@ describe("what an action does", () => {
     expect(reset(false)).toContain("the games it installed and this PC's own games");
     expect(reset(false)).toContain("Also delete the games and updates it downloaded (1.0 GiB)");
     expect(reset(true)).not.toContain("the games it installed and");
+    expect(reset(true)).toContain("Kept: the console, its devices, the play times on its card and this PC's own games.");
   });
 
   it("a copy says what it takes and whose sign-in it has", () => {
