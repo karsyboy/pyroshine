@@ -144,6 +144,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Windows nested without end no longer crash or freeze Pyroshine.** A Wayland program could put thousands of surfaces or menus into each other, or a menu on itself. The service then crashed, or never answered again and restarted when you ended the session. Such a program is now disconnected.
 - **A program with a huge number of surfaces no longer freezes Pyroshine.** One that opens more than 8,192 at once is disconnected, and a surface's outline is ignored if it has more than 1,024 pieces.
 - **A pointer image of absurd size no longer takes gigabytes of memory.** Pyroshine copied it into its own memory, whatever size a program gave it. Images above 4 million pixels are now drawn by the GPU, or replaced by the usual arrow.
+- **A program can no longer use up the memory through its sound.** Nothing limited its connections and streams, and what Pyroshine kept for them added up to many gigabytes. There may now be 128 connections and 256 streams at once. PulseAudio itself takes 64 connections.
 
 ## [v0.26.0] - 2026-12-22
 

@@ -22,7 +22,7 @@ use crossbeam_channel::{Receiver, TryRecvError, TrySendError};
 use mio::net::UnixListener;
 use pulseaudio::protocol::{self as pulse};
 
-use self::client::{Client, ClientWriter, FlushResult, MAX_OUTGOING_BUFFER, Received};
+use self::client::{Client, ClientWriter, FlushResult, MAX_OUTGOING_BUFFER, Received, Shares};
 use self::server_state::ServerState;
 pub(super) use self::server_state::sink_channel_map;
 use crate::session::ids::AuthorizationGeneration;
@@ -39,6 +39,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 const LISTENER: mio::Token = mio::Token(0);
 const CLOCK: mio::Token = mio::Token(1);
 const FIRST_CLIENT: usize = 1024;
+/// The most connections at once. PulseAudio takes 64.
+const MAX_CLIENTS: usize = 128;
 /// How long the loop may sleep before it looks at lifecycle commands again.
 const COMMAND_POLL: Duration = Duration::from_millis(50);
 
@@ -213,8 +215,16 @@ impl PulseServer {
 			let mut socket = match self.listener.accept() {
 				Ok((socket, _)) => socket,
 				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-				Err(e) => return Err(e.into()),
+				// The client gave up, or descriptors have run out: no reason to end the session.
+				Err(e) => {
+					tracing::warn!("Cannot accept a PulseAudio client: {e}");
+					return Ok(());
+				},
 			};
+			if self.clients.len() >= MAX_CLIENTS {
+				tracing::warn!("Refusing a PulseAudio client: there are {MAX_CLIENTS} already");
+				continue;
+			}
 			let token = mio::Token(self.next_client);
 			self.next_client += 1;
 			tracing::debug!("PulseAudio client connected (id={})", token.0);
@@ -223,6 +233,18 @@ impl PulseServer {
 				.register(&mut socket, token, mio::Interest::READABLE)?;
 			self.clients.insert(token, Client::new(token.0 as u32, socket));
 		}
+	}
+
+	/// What the clients other than `token` hold together.
+	fn others(&self, token: mio::Token) -> Shares {
+		let others = self.clients.iter().filter(|(other, _)| **other != token);
+		others.fold(Shares::default(), |sum, (_, client)| {
+			let shares = client.shares();
+			Shares {
+				streams: sum.streams + shares.streams,
+				unread: sum.unread + shares.unread,
+			}
+		})
 	}
 
 	fn remove_client(&mut self, token: mio::Token) {
@@ -235,6 +257,7 @@ impl PulseServer {
 	/// One receive pass for a readable client. Removes it at end of stream or
 	/// on error; returns whether it must be continued (budget exhausted).
 	fn service_client(&mut self, token: mio::Token) -> bool {
+		self.server_state.others = self.others(token);
 		let Some(client) = self.clients.get_mut(&token) else {
 			return false;
 		};
@@ -260,12 +283,13 @@ impl PulseServer {
 	/// Flush a client's pending outgoing data, managing `WRITABLE` interest and
 	/// dropping clients that are stuck or whose socket has failed.
 	fn flush_client(&mut self, token: mio::Token) {
+		let others = self.others(token);
 		let Some(client) = self.clients.get_mut(&token) else {
 			return;
 		};
-		if client.outgoing.len() > MAX_OUTGOING_BUFFER {
+		if client.is_stuck(others) {
 			tracing::warn!(
-				"PulseAudio client {} is stuck (outgoing buffer {} B exceeds cap), dropping",
+				"PulseAudio client {} is stuck (outgoing buffers exceed {} B), dropping",
 				client.id,
 				MAX_OUTGOING_BUFFER,
 			);
