@@ -70,6 +70,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A picture that stops moving gets sharp at once.** H.264, HEVC and AV1 streams sharpened a still picture by one step a second, so it stayed blurred for several seconds at low bitrates. The last picture is now sent again at the stream's frame rate for half a second.
 - **Unpairing a device no longer ends another device's stream.** Pyroshine now knows which paired device a session belongs to, and ends it only when that device is unpaired.
 - **Fewer lost pictures behind a slow network port** (H.264, HEVC and AV1; based on upstream Moonshine's, by Hans Gaiser). When a device loses several pictures in a short time, Pyroshine tries sending each picture's packets more slowly, which a slow port or adapter with little memory can take. It keeps doing so only if that helps; otherwise it goes back to full speed, so other kinds of loss get no lasting extra delay.
+- **Faster encoding with VA-API on AMD graphics cards** (H.264, HEVC and AV1 with `encoder = "vaapi"`). A Radeon RX 9070 XT now encodes a 4K HEVC picture in 3.5 instead of 9.4 ms, with the same quality and bitrate: Pyroshine asks Mesa's driver for low latency instead of low power. The default setting, **auto**, was already that fast on AMD.
 
 ### Fixed
 

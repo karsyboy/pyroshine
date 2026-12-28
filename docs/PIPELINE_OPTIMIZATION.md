@@ -504,6 +504,16 @@ with reference invalidation. A stream's encoder is the one its profile was
 probed with; it never changes during a stream, and a failure is reported like
 any other encoder failure.
 
+Mesa's VA-API driver for AMD GPUs gives the video engine a latency target only with its
+option `AMD_DEBUG=lowlatencyenc`: an RX 9070 XT encodes a 4K HEVC frame in 3.5 ms with
+it and in 9.4 ms without, to the same bitstream. Vulkan Video sets the target through its tuning
+mode, but VA-API has no parameter for it. The server and `moonshine-bench` therefore set
+the option when they start (`gpu.rs`, `request_low_latency_encoding`), before any thread
+runs and before the driver reads it. Applications, commands of clients, the tray and a
+restarted server get the variable as it was (`restore_driver_options`). Mesa knows the
+option since 24.2; older versions ignore names they do not know, so VA-API stays at its
+old speed there. Ubuntu 24.04 was released with Mesa 24.0 and has 25.2 in its updates.
+
 The native encoders share their input with other drivers, so ownership is
 explicit. The NVENC input buffer is released by the converter queue to
 `VK_QUEUE_FAMILY_EXTERNAL` (CUDA belongs to the same driver) before the

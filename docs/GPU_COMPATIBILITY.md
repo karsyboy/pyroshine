@@ -137,7 +137,10 @@ advertised resolution.
   H.264 4:4:4 is NVIDIA-only. Compositor capture and late composition handle
   NVIDIA's EGL-only modifiers (see [compositor](COMPOSITOR.md)).
 - **AMD:** no conventional 4:4:4 profile; AV1 frames must be at least
-  320x128; rate-control filler is removed from the bitstream.
+  320x128; rate-control filler is removed from the bitstream. For VA-API, Pyroshine
+  turns on Mesa's low-latency encoding (Mesa 24.2 or newer), without which a frame
+  takes almost three times as long to encode; the video engine then draws somewhat
+  more power while it encodes, as with Vulkan Video.
 - **AMD integrated graphics:** AV1 can hang the video engine of some
   (`ring vcn_unified_0 timeout` in the kernel log), so Pyroshine avoids what
   causes it. This is based on other projects' reports, not tested here on that
