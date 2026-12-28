@@ -570,7 +570,9 @@ pub(crate) trait VirtualGamepad {
 	/// Return every persistent input to rest without removing the device.
 	fn neutralize(&mut self);
 	fn set_pressed(&self, button_flags: u32);
-	fn apply_update(&self, update: &GamepadUpdate);
+	/// Set `buttons` with the sticks and triggers of `update` (not its buttons, which are not
+	/// remapped yet) as one change.
+	fn apply_update(&self, update: &GamepadUpdate, buttons: u32);
 	fn set_touch_layout(&mut self, layout: TouchLayout);
 	fn touch(&mut self, touch: &GamepadTouch);
 	fn set_motion(&self, motion: &GamepadMotion);
@@ -889,6 +891,16 @@ impl Gamepad {
 			touch_layout: info.touch_layout(kind),
 		})
 	}
+
+	/// A pad on `fd`, one end of a socket pair, instead of a uhid device.
+	#[cfg(test)]
+	pub(super) fn on_fd(fd: std::os::fd::OwnedFd, kind: ProfileKind) -> std::io::Result<Self> {
+		Ok(Self {
+			pad: VirtualPad::with_fd(fd, kind, kind.name(), "test", [0; 6], |_| {})?,
+			next_touch_id: 0,
+			touch_layout: TouchLayout::Fingers,
+		})
+	}
 }
 
 impl VirtualGamepad for Gamepad {
@@ -903,9 +915,9 @@ impl VirtualGamepad for Gamepad {
 		self.pad.update(|state| state.buttons = button_flags);
 	}
 
-	/// Apply a gamepad update (sticks, triggers) to the device.
-	fn apply_update(&self, update: &GamepadUpdate) {
+	fn apply_update(&self, update: &GamepadUpdate, buttons: u32) {
 		self.pad.update(|state| {
+			state.buttons = buttons;
 			state.left_stick = update.left_stick;
 			state.right_stick = update.right_stick;
 			state.left_trigger = update.left_trigger;
