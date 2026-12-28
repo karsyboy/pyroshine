@@ -88,6 +88,8 @@ enum Source {
 		/// `localconfig.vdf` of the account that Steam ran with last.
 		played: PathBuf,
 		collections: PathBuf,
+		/// Its non-Steam games: only this file says when one was started last.
+		shortcuts: PathBuf,
 	},
 	Lutris(PathBuf),
 	Heroic(PathBuf),
@@ -102,6 +104,7 @@ impl Source {
 				Some(Self::Steam {
 					played: config.join("localconfig.vdf"),
 					collections: config.join("cloudstorage/cloud-storage-namespace-1.json"),
+					shortcuts: config.join("shortcuts.vdf"),
 				})
 			},
 			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris(expand_path_for(
@@ -118,7 +121,11 @@ impl Source {
 
 	fn files(&self) -> Vec<PathBuf> {
 		match self {
-			Self::Steam { played, collections } => vec![played.clone(), collections.clone()],
+			Self::Steam {
+				played,
+				collections,
+				shortcuts,
+			} => vec![played.clone(), collections.clone(), shortcuts.clone()],
 			Self::Lutris(database) => {
 				let mut journal = database.clone().into_os_string();
 				journal.push("-wal");
@@ -130,9 +137,16 @@ impl Source {
 
 	fn read(&self, records: &mut PlayRecords) {
 		match self {
-			Self::Steam { played, collections } => {
+			Self::Steam {
+				played,
+				collections,
+				shortcuts,
+			} => {
 				if let Some(text) = read_text(played) {
 					steam_play_times(&text, records);
+				}
+				if let Some(bytes) = read_bytes(shortcuts) {
+					steam_shortcut_starts(&bytes, records);
 				}
 				if let Some(text) = read_text(collections) {
 					steam_collections(&text, records);
@@ -155,6 +169,10 @@ impl Source {
 }
 
 fn read_text(path: &Path) -> Option<String> {
+	read_bytes(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_bytes(path: &Path) -> Option<Vec<u8>> {
 	// Opening anything else, such as a pipe, could wait forever.
 	if !std::fs::metadata(path).ok()?.is_file() {
 		return None;
@@ -162,7 +180,7 @@ fn read_text(path: &Path) -> Option<String> {
 	let mut bytes = Vec::new();
 	let file = std::fs::File::open(path).ok()?;
 	file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
-	(bytes.len() as u64 <= MAX_FILE).then(|| String::from_utf8_lossy(&bytes).into_owned())
+	(bytes.len() as u64 <= MAX_FILE).then_some(bytes)
 }
 
 /// The `config` directory of the account whose settings changed last.
@@ -230,6 +248,75 @@ fn steam_play_times(text: &str, records: &mut PlayRecords) {
 					record.minutes = record.minutes.max(Some(number));
 				}
 			},
+		}
+	}
+}
+
+/// `LastPlayTime` (seconds) of the non-Steam games in an account's
+/// `shortcuts.vdf`. Steam's settings hold only how long these were played.
+fn steam_shortcut_starts(data: &[u8], records: &mut PlayRecords) {
+	for (app_id, started) in shortcut_starts(data).unwrap_or_default() {
+		// The catalog lists only shortcuts with an ID of this range.
+		if app_id >= 0x8000_0000 && started >= EARLIEST_START {
+			let identity = format!("steam:{}", super::steam::shortcut_game_id(app_id));
+			let record = records.entry(identity).or_default();
+			record.last_played = record.last_played.max(Some(started));
+		}
+	}
+}
+
+/// The app ID and `LastPlayTime` of each game in a `shortcuts.vdf`, which is in
+/// Valve's binary format. `None` for a file that is cut short, as while Steam
+/// writes it, or not in this format.
+fn shortcut_starts(mut data: &[u8]) -> Option<Vec<(u32, u64)>> {
+	const BLOCK: u8 = 0;
+	const STRING: u8 = 1;
+	const INT32: u8 = 2;
+	const END: u8 = 8;
+	/// The depth of a game's fields: the file's block, then the game's.
+	const GAME: usize = 2;
+
+	fn skip_text(data: &mut &[u8]) -> Option<()> {
+		let end = data.iter().position(|byte| *byte == 0)?;
+		*data = &data[end + 1..];
+		Some(())
+	}
+
+	let mut games = Vec::new();
+	let (mut app_id, mut started) = (None, 0);
+	let mut depth = 0;
+	loop {
+		let kind = *data.split_off_first()?;
+		if kind == END {
+			if depth == GAME {
+				let started = std::mem::take(&mut started);
+				if let Some(app_id) = app_id.take() {
+					games.push((app_id, started));
+				}
+			}
+			depth = usize::checked_sub(depth, 1)?;
+			if depth == 0 {
+				return Some(games);
+			}
+			continue;
+		}
+		let end = data.iter().position(|byte| *byte == 0)?;
+		let (key, rest) = data.split_at(end);
+		data = &rest[1..];
+		match kind {
+			BLOCK => depth += 1,
+			STRING => skip_text(&mut data)?,
+			INT32 => {
+				let (value, rest) = data.split_first_chunk()?;
+				data = rest;
+				let value = u32::from_le_bytes(*value);
+				if depth == GAME && key.eq_ignore_ascii_case(b"appid") {
+					app_id = Some(value);
+				} else if depth == GAME && key.eq_ignore_ascii_case(b"LastPlayTime") {
+					started = u64::from(value);
+				}
+			},
+			_ => return None,
 		}
 	}
 }
@@ -427,6 +514,55 @@ mod tests {
 		}
 	}
 
+	/// A `shortcuts.vdf` with these games: app ID and when it was started last.
+	fn shortcuts_file(games: &[(u32, u32)]) -> Vec<u8> {
+		let mut file = b"\0shortcuts\0".to_vec();
+		for (index, (app_id, started)) in games.iter().enumerate() {
+			file.extend(format!("\0{index}\0\x02appid\0").bytes());
+			file.extend(app_id.to_le_bytes());
+			file.extend(b"\x01AppName\0Made-up Racer\0\x01Exe\0\"/games/run\"\0\x02IsHidden\0\0\0\0\0");
+			file.extend(b"\x02LastPlayTime\0");
+			file.extend(started.to_le_bytes());
+			file.extend(b"\0tags\0\x010\0Racing\0\x08\x08");
+		}
+		file.extend(b"\x08\x08");
+		file
+	}
+
+	#[test]
+	fn non_steam_games_get_their_last_start_from_the_shortcuts() {
+		let app_id = -298_552_135_i32 as u32;
+		let file = shortcuts_file(&[(app_id, 1_788_025_796), (0x9000_0001, 0), (7, 1_788_025_796)]);
+		let mut records = PlayRecords::new();
+		steam_play_times(LOCAL_CONFIG, &mut records);
+		steam_shortcut_starts(&file, &mut records);
+		let shortcut = (u64::from(app_id) << 32) | 0x0200_0000;
+		assert_eq!(
+			records[&format!("steam:{shortcut}")],
+			PlayData {
+				last_played: Some(1_788_025_796),
+				minutes: Some(61),
+				collections: Vec::new(),
+			}
+		);
+		assert_eq!(
+			records.len(),
+			3,
+			"a game never started, or with an old ID, adds no record"
+		);
+
+		// A file that Steam is writing just now: the last byte closes it.
+		for end in 0..file.len() - 1 {
+			assert_eq!(shortcut_starts(&file[..end]), None, "{end}");
+		}
+		assert_eq!(
+			shortcut_starts(b"\0shortcuts\0\x07big\0"),
+			None,
+			"a type Steam does not write here"
+		);
+		assert_eq!(shortcut_starts(b"\0shortcuts\0\x08\x08"), Some(Vec::new()));
+	}
+
 	#[test]
 	fn collections_name_their_games_but_not_the_hidden_ones() {
 		let text = Value::Array(vec![
@@ -481,6 +617,14 @@ mod tests {
 		assert!(Arc::ptr_eq(&first, &reader.read()), "nothing changed");
 		write("2", "300", 10);
 		assert_eq!(reader.read()["steam:620"].minutes, Some(300));
+
+		// That account's non-Steam games, once Steam wrote them.
+		let app_id = -298_552_135_i32 as u32;
+		let shortcut = format!("steam:{}", (u64::from(app_id) << 32) | 0x0200_0000);
+		assert_eq!(reader.read()[&shortcut].last_played, None);
+		let file = root.join("userdata/2/config/shortcuts.vdf");
+		std::fs::write(file, shortcuts_file(&[(app_id, 1_788_025_796)])).unwrap();
+		assert_eq!(reader.read()[&shortcut].last_played, Some(1_788_025_796));
 	}
 
 	#[test]

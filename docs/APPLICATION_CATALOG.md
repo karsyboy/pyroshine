@@ -112,7 +112,7 @@ collections it is in (`app_scanner/play_data.rs`):
 
 | Launcher | Source |
 | --- | --- |
-| Steam | `localconfig.vdf` and the cloud storage of the account whose settings changed last. Dynamic collections are left out, since only Steam can apply their rules, and so is the user's "hidden" one. |
+| Steam | `localconfig.vdf` and the cloud storage of the account whose settings changed last. Dynamic collections are left out, since only Steam can apply their rules, and so is the user's "hidden" one. A non-Steam game's last start comes from that account's `shortcuts.vdf`: the settings hold only how long it was played. |
 | Lutris | `lastplayed` and `playtime` in `pga.db` |
 | Heroic | `store/timestamp.json`, for the games of all its stores |
 
