@@ -45,7 +45,7 @@ struct Args {
 	/// Limiter for `--frame-limit`.
 	#[arg(long, default_value = "proton", value_parser = ["proton", "mangohud"])]
 	frame_limit_method: String,
-	/// PyroWave queue preference at normal priority; auto prefers graphics.
+	/// PyroWave queue preference; auto prefers async compute on AMD and graphics elsewhere.
 	#[arg(long, default_value = "auto", value_parser = ["auto", "graphics", "compute"])]
 	pyrowave_queue: String,
 	/// Transport measurement controls; encoding bitrate/quality remains unchanged.
