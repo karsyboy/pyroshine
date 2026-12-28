@@ -102,7 +102,7 @@ pub(crate) struct LaunchSpec {
 	pub command: Vec<String>,
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
-	/// The display of the session's X server. The application does not see other sessions'.
+	/// The display of the session's X server. The application sees no other.
 	pub x11_display: Option<u32>,
 	/// The expanded, absolute working directory.
 	pub working_directory: Option<String>,

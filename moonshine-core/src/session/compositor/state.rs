@@ -549,7 +549,7 @@ fn create_seat(
 ///
 /// Smithay's own search ends at a lock file that cannot be opened. A sandbox shows its application the
 /// lock file of its session, for compositors that it starts, and the application can take away
-/// everybody's right to open it. That must not keep another session from starting.
+/// everybody's right to open it. That must not keep the next session from starting.
 fn first_free_name<T>(mut bind: impl FnMut(&str) -> Result<T, BindError>) -> Result<T, BindError> {
 	let mut failure = BindError::AlreadyInUse;
 	for number in 1..33 {

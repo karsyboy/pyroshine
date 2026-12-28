@@ -702,7 +702,8 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 	}
 }
 
-/// The kernel would allow it: every session's processes and control groups are the same user's.
+/// The other one can be another Pyroshine's. The kernel would allow it: all of their processes and
+/// control groups are the same user's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs bubblewrap and a delegated cgroup: MOONSHINE_TEST_SANDBOX=1"]
 async fn a_console_cannot_freeze_or_kill_another_session() {

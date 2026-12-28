@@ -41,7 +41,7 @@ pub(in crate::sandbox) struct MountPlan {
 	/// The session's uinput proxy, bound at `/dev/uinput`.
 	pub uinput: Option<PathBuf>,
 	/// Shows the control groups read-only, but for the sandbox's own (if it has one). `None` leaves
-	/// them writable where the user may write, which are those of every session and of Pyroshine.
+	/// them writable where the user may write, Pyroshine's own among them.
 	pub control_groups: Option<Option<PathBuf>>,
 	/// The entries of the host's `/run` (without `udev`), and the target of each symbolic link.
 	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,

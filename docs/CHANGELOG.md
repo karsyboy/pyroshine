@@ -156,7 +156,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 ### Security
 
 - **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
-- **Other programs cannot take over a stream's input.** A program of the same account on the PC could take the control connection of a running stream, which cut off its keyboard, mouse and controllers. The windows of a stream's X applications are now also out of reach for the applications of any other stream on the PC.
+- **Other programs cannot take over a stream's input.** A program of the same account on the PC could take the control connection of a running stream, which cut off its keyboard, mouse and controllers.
 - **A game or program on this PC can no longer unpair your devices.** Any program could send `POST /unpair` to Pyroshine's HTTP port, which removed every Moonlight device at once and ended the stream. That request is gone. To remove a device, use **Clients → Revoke** in the web interface, or [the command for a terminal](SECURITY_ADMINISTRATION.md#revoke-a-client).
 - **A device that is not paired can no longer end your session.** One connection request that Pyroshine could not answer, sent by any device on the network, ended the running session and the game with it. Such requests are now ignored.
 - **Closing Pyroshine's connection to the game's X server, or a crash of that X server, no longer ends Pyroshine.** Any X11 program could close that connection. The whole service then ended, with the web interface and the game. Now only that session ends.

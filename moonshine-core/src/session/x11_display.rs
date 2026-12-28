@@ -1,12 +1,12 @@
-//! The names of the sessions' X displays in the PC's network namespace.
+//! The name of the session's X display in the PC's network namespace.
 //!
 //! An X client looks for display `:N` at the abstract socket name `@/tmp/.X11-unix/XN` first, and
 //! at the file of that name only when nobody answers there. Every program on the PC, in a sandbox
-//! or not, shares the abstract names, so a session's X server must not listen at one: each other
-//! session's application could connect to it, read its keys and send it input. Leaving the name
-//! free is no better, since another program could take it and pose as the session's X server.
+//! or not, shares the abstract names, so the session's X server must not listen at one: each of them
+//! could connect to it, read its keys and send it input. Leaving the name free is no better, since
+//! another program could take it and pose as the session's X server.
 //!
-//! So a session holds its name with a socket that does not listen. Clients get "connection
+//! So the session holds its name with a socket that does not listen. Clients get "connection
 //! refused" there and go on to the file, which only the session's own sandbox shows.
 
 use std::io;

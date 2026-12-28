@@ -292,17 +292,19 @@ permissions in the work folder; `layers::remove_work_folder` deletes both.
 
 ### What keeps sessions apart
 
-All applications run as the same user in the same network, so what separates sessions is what their
-sandboxes show. A console's application is not trusted with anything outside of its console. The
-host's (without a `profile_home`) is trusted: it has the user's files, `/tmp`, the system bus and
-the control groups, and could change or end a console's session through them. So is one with a sandbox
-profile from before there were consoles (`LaunchSpec::console` is not set, see
-`ConsoleRecord::is_console`): it has its own home, `/tmp` and `/dev/shm`, and the rest like the host's.
+One session runs at a time. Its application must not reach the PC's desktop and services or the session
+of another Pyroshine on the PC, nor leave something behind for the sessions after it. All of these run as
+the same user in the same network, so what separates them is what the sandbox shows. A console's
+application is not trusted with anything outside of its console. The host's (without a `profile_home`)
+is trusted: it has the user's files, those of the consoles too, `/tmp`, the system bus and the control
+groups. So is one with a sandbox profile from before there were consoles (`LaunchSpec::console` is not
+set, see `ConsoleRecord::is_console`): it has its own home, `/tmp` and `/dev/shm`, and the rest like the
+host's.
 
 | Resource | A console | An application of the host, and with a profile |
 | --- | --- | --- |
-| Other sessions' X server | Not shown. `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server | The same |
-| Other sessions' Wayland and sound sockets | Not shown. The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session and removed after it (`session/runtime_folder.rs`) | The same |
+| Other X servers: the desktop's, another Pyroshine's | Not shown. `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server | The same |
+| Other Wayland and sound sockets | Not shown. The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session and removed after it (`session/runtime_folder.rs`) | The same |
 | The management socket, also of another Pyroshine | Not shown: no `/run/pyroshine-*` is | The same |
 | uinput proxies, keyboard and mouse relay | No node that creates devices but its session's proxy (`sandbox/hostdev.rs`) | The same |
 | The ports of video, sound, control and microphone | Cannot be bound a second time: they have neither `SO_REUSEADDR` nor `SO_REUSEPORT` | The same |

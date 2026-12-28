@@ -111,7 +111,8 @@ pub(crate) fn init_pid(name: &str) -> Option<u32> {
 		.filter(|pid| *pid != 0)
 }
 
-/// The PID namespaces of the sandboxes that have a home folder of their own.
+/// The PID namespaces of the sandboxes that have a home folder of their own. While one session runs at a
+/// time there is none at a launch: the sandbox of the last session was stopped before.
 ///
 /// A process stays in the PID namespace it was born in, or in one below it, whatever it does. So
 /// no program can seem to run in one of these sandboxes, or make another program seem to.
