@@ -399,9 +399,10 @@ measurement; `1` restores the serialized pipeline. It is a diagnostic, not a
 setting.
 
 Under a GPU-bound game the PyroWave encode itself, not the transport, limits
-the rate: its work (about 0.6 ms at 4K) queues behind the game on the graphics
-queue for 7–15 ms, and the synchronous encode cannot take the next capture
-before it finishes. Overlapping the transport does not change that.
+the rate: its work (about 0.6 ms at 4K) takes 4–6 ms on AMD's compute queue
+beside the game, or queues behind the game on the graphics queue for 7–15 ms,
+and the synchronous encode cannot take the next capture before it finishes.
+Overlapping the transport does not change that.
 PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link). Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
 
 A client behind a slow port or adapter with a small buffer can lose conventional frames to these
@@ -431,8 +432,53 @@ the rendering GPU's `sdma1` PRIME blit for the next frame while PyroWave itself
 took under 3 ms. The price of per-frame import is small (~15–100 µs CPU plus
 mapping at submission).
 
-`[stream.video] pyrowave_queue = "auto"` requests `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` (which Granite activates on async compute when the process holds `CAP_SYS_NICE` or root) and drops back to the normal-priority graphics queue if `HIGH` priority is not granted. Explicit `graphics`/`compute` modes support A/B measurement. Optional selection failure retains a graphics fallback. The logged value records both the requested and achieved priority.
-Measure real-game contention before drawing conclusions from cube benchmarks.
+`[stream.video] pyrowave_queue = "auto"` encodes on the graphics queue, except on
+AMD GPUs with a compute queue family of their own: there a finished frame (direct
+export, Desktop Mode, or a composited one the CPU waited for) is encoded on the
+async compute queue, and a composited frame whose render is still running behind
+that render on the graphics queue. Both use normal (`MEDIUM`) priority. The queue may change between two frames, because each
+submission has finished before the next one is made
+(`every_queue_encodes_the_same_picture_on_gpu`). `graphics` and `compute` fix the
+queue for A/B measurement. Only `compute` requests
+`VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR`, which Granite applies to async compute alone
+and AMD's driver grants only with `CAP_SYS_NICE`; without it the encode stays on
+compute at normal priority. A queue that cannot be selected falls back to
+graphics, and the `PyroWave queue selection` log line records the queue and the
+requested and achieved priority.
+
+On the graphics queue an encode waits for the frames a GPU-bound game has queued
+there, usually two. Measured on an RX 9070 XT beside `gpuload`
+(`scripts/gpu_interference/`), a synthetic load that renders 140 FPS alone and
+stands in for the game:
+
+| Streamed application | Graphics queue | Compute queue |
+| --- | --- | --- |
+| vkcube, 4K120 4:2:0 | 62 FPS, 14.3 ms median age | 120 FPS, 7.5 ms |
+| vkcube, 2880x1920 at 120 FPS, 4:4:4 | 62 FPS, 13.4 ms | 120 FPS, 6.7 ms |
+| noise shader, 4K120 4:2:0, 1 Gb/s | 63 FPS, 20.2 ms | 80 FPS, 8.2 ms |
+| noise shader, 4K120 4:4:4, 1 Gb/s | 61 FPS, 21.4 ms | 79 FPS, 8.8 ms |
+
+The load kept its frame rate (141 against 139 FPS). `auto` applies this to every
+AMD GPU with a separate compute family, although only the RX 9070 XT was
+measured: not integrated GPUs, older generations or AMD's other drivers.
+
+Without a load the compute queue is the slower one: an encode takes 0.1 ms
+(1440p 4:2:0) to 0.6 ms (4K 4:4:4) longer, and at 4K 4:2:0 the frames arrive less
+evenly (standard deviation 192 instead of 63 µs). Under bitrate pacing the frame
+still leaves within its window. Under link pacing, which a wired Nightjar client
+gets, it leaves that much later: 6.3 instead of 5.9 ms after the capture at 4K120
+4:2:0 and 6.9 instead of 6.3 ms at 4:4:4 (1 Gb/s, 2.5 GbE).
+
+An older measurement of direct frames had graphics ahead (54 against 36 FPS), when
+the encoder still ran 84 to 96 dispatches per frame instead of a few large ones, so
+measure both queues again after a change to the encoder's passes, with a GPU-bound
+load: vkcube alone shows no contention. NVIDIA measured the same on either queue,
+and Intel was not measured.
+
+Composited frames are the opposite case: their render has already waited behind
+the load. 4K60 ran at 60 FPS with the encode right behind the render, at 40 FPS
+with it on the compute queue, and at 30 FPS when it joined the graphics queue
+after the render.
 
 Capture follows client demand. A pause (client detached or reconnecting)
 clears the stream's media demand until the next epoch is activated: the encoder

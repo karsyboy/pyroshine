@@ -108,6 +108,7 @@ impl Codec {
 		let rate = RateControl {
 			maximum_bitstream_size: maximum_frame_bytes,
 		};
+		self.device.select_queue_for(acquire.is_some());
 		let api = &self.device.api;
 		let acquire = acquire.map_or(ptr::null(), ptr::from_ref);
 		// SAFETY: the caller keeps the images alive; everything else is valid

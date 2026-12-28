@@ -322,6 +322,16 @@ requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pyrowave::queue_tests::an_encode_waits_for_its_fence_on_gpu"
+requires = ["render-node", "pyrowave-library"]
+env = { MOONSHINE_TEST_GPU = "1", MOONSHINE_TEST_PYROWAVE = "1" }
+
+[[test]]
+name = "session::stream::video::pyrowave::queue_tests::every_queue_encodes_the_same_picture_on_gpu"
+requires = ["render-node", "pyrowave-library"]
+env = { MOONSHINE_TEST_GPU = "1", MOONSHINE_TEST_PYROWAVE = "1" }
+
+[[test]]
 name = "session::stream::video::pyrowave::tests::ffi_loads_pinned_api"
 requires = ["pyrowave-library"]
 env = { MOONSHINE_TEST_PYROWAVE = "1" }

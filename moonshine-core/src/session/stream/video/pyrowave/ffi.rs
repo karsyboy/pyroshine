@@ -373,6 +373,7 @@ impl Api {
 /// The calls of a stand-in library; the others are not made while encoding.
 #[cfg(test)]
 pub(super) struct TestCalls {
+	pub(super) set_queue_type: SetQueueType,
 	pub(super) create_encoder: CreateEncoder,
 	pub(super) destroy_encoder: DestroyEncoder,
 	pub(super) destroy_device: DestroyDevice,
@@ -406,9 +407,6 @@ impl Api {
 		unsafe extern "C" fn get_global_priority(_: DeviceHandle) -> vk::QueueGlobalPriorityKHR {
 			vk::QueueGlobalPriorityKHR::MEDIUM
 		}
-		unsafe extern "C" fn set_queue_type(_: DeviceHandle, _: vk::QueueFlags) -> ResultCode {
-			SUCCESS
-		}
 		unsafe extern "C" fn report_performance(
 			_: DeviceHandle,
 			_: unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char),
@@ -435,7 +433,7 @@ impl Api {
 			create_device_by_compat,
 			confirm_interop,
 			get_global_priority,
-			set_queue_type,
+			set_queue_type: calls.set_queue_type,
 			report_performance,
 			destroy_device: calls.destroy_device,
 			create_encoder: calls.create_encoder,

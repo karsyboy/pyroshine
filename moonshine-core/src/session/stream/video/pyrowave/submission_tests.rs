@@ -14,7 +14,7 @@ use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
 use smithay::backend::allocator::{Fourcc, Modifier};
 
 use super::codec::Codec;
-use super::device::Device;
+use super::device::{Device, Queues};
 use super::encode::BudgetWatch;
 use super::ffi::*;
 use super::mapped::RawBitstreamPacket;
@@ -157,11 +157,26 @@ unsafe extern "C" fn destroy_device(_: DeviceHandle) {
 	call("destroy device");
 }
 
+unsafe extern "C" fn set_queue_type(_: DeviceHandle, queue: vk::QueueFlags) -> ResultCode {
+	call(if queue == vk::QueueFlags::COMPUTE {
+		"compute queue"
+	} else {
+		"graphics queue"
+	});
+	SUCCESS
+}
+
 /// An encoder on the stand-in, for tests without a GPU.
 pub(crate) fn encoder() -> PyroWaveEncoder {
+	encoder_on(vk::QueueFlags::GRAPHICS)
+}
+
+/// An encoder that takes finished frames to the queue `finished`.
+fn encoder_on(finished: vk::QueueFlags) -> PyroWaveEncoder {
 	calls();
 	let device = Rc::new(Device {
 		api: Rc::new(Api::for_test(TestCalls {
+			set_queue_type,
 			create_encoder,
 			destroy_encoder,
 			destroy_device,
@@ -176,6 +191,10 @@ pub(crate) fn encoder() -> PyroWaveEncoder {
 		})),
 		handle: OBJECT,
 		name: "stand-in".into(),
+		queues: Queues {
+			finished,
+			rendering: vk::QueueFlags::GRAPHICS,
+		},
 	});
 	PyroWaveEncoder {
 		retained_on_unknown: Vec::new(),
@@ -234,6 +253,19 @@ fn a_composited_frame_is_submitted_before_its_render_finished() {
 		calls()[..4],
 		["import image", "import fence", "submit after fence", "wait"]
 	);
+}
+
+/// A composited frame's encode follows the render on its queue; any other frame
+/// avoids the game's work there.
+#[test]
+fn the_queue_follows_the_frame() {
+	let mut encoder = encoder_on(vk::QueueFlags::COMPUTE);
+	let queue = |calls: Vec<&'static str>| calls.into_iter().find(|call| call.ends_with("queue")).unwrap();
+	let mut frame = composited("submit after fence");
+	encoder.encode_mapped(&mut frame, BOUND).map(drop).unwrap();
+	assert_eq!(queue(calls()), "graphics queue");
+	encoder.encode_mapped(&mut finished_frame(), BOUND).map(drop).unwrap();
+	assert_eq!(queue(calls()), "compute queue");
 }
 
 #[test]

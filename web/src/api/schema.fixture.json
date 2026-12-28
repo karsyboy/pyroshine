@@ -317,7 +317,7 @@
         "kind": {
           "options": [
             {
-              "description": "Graphics queue (recommended).",
+              "description": "The compute queue on AMD, the graphics queue on other GPUs (recommended).",
               "label": "Automatic",
               "value": "auto"
             },

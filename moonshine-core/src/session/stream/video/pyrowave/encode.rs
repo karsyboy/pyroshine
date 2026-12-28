@@ -294,7 +294,7 @@ impl PyroWaveEncoder {
 	}
 
 	/// How the GPU turns the source into the negotiated planes.
-	fn scaling(&mut self, view: ImageView, color_space: FrameColorSpace, hdr: bool) -> ScaledEncodeInfo {
+	pub(super) fn scaling(&mut self, view: ImageView, color_space: FrameColorSpace, hdr: bool) -> ScaledEncodeInfo {
 		ScaledEncodeInfo {
 			view,
 			input_color_space: self.input_color_space(color_space),

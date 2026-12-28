@@ -18,6 +18,8 @@ mod encode;
 mod ffi;
 mod mapped;
 #[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
 mod submission_tests;
 mod timings;
 

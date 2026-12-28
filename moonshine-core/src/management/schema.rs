@@ -135,7 +135,10 @@ fn fec_mode(mode: FecMode) -> (&'static str, &'static str) {
 
 fn queue_mode(mode: PyroWaveQueueMode) -> (&'static str, &'static str) {
 	match mode {
-		PyroWaveQueueMode::Auto => ("Automatic", "Graphics queue (recommended)."),
+		PyroWaveQueueMode::Auto => (
+			"Automatic",
+			"The compute queue on AMD, the graphics queue on other GPUs (recommended).",
+		),
 		PyroWaveQueueMode::Graphics => ("Graphics", "Graphics queue at medium priority."),
 		PyroWaveQueueMode::Compute => (
 			"Compute",
