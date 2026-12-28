@@ -220,6 +220,7 @@ impl AudioEncoder {
 		std::thread::Builder::new()
 			.name("audio-encode".to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				let _worker = worker;
 				thread.run();
 				tracing::debug!("Audio encoder stopped.");

@@ -71,6 +71,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Unpairing a device no longer ends another device's stream.** Pyroshine now knows which paired device a session belongs to, and ends it only when that device is unpaired.
 - **Fewer lost pictures behind a slow network port** (H.264, HEVC and AV1; based on upstream Moonshine's, by Hans Gaiser). When a device loses several pictures in a short time, Pyroshine tries sending each picture's packets more slowly, which a slow port or adapter with little memory can take. It keeps doing so only if that helps; otherwise it goes back to full speed, so other kinds of loss get no lasting extra delay.
 - **Pictures leave the PC a little earlier.** Pyroshine sends a picture in small groups of packets, and Linux ended each short wait between two groups about 0.05 ms late. These waits now end on time more often.
+- **Steadier streams beside a game that uses the whole processor** (Linux 6.12 or later). The parts of Pyroshine that capture, encode and send the picture now wait less for a busy game. The game keeps its share of the processor, and there is nothing to set.
 
 ### Fixed
 

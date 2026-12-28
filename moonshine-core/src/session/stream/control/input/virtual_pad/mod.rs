@@ -522,7 +522,10 @@ impl VirtualPad {
 		let (stop_rx, stop_tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
 		let thread = std::thread::Builder::new().name("virtual-pad".into()).spawn({
 			let shared = shared.clone();
-			move || run(&shared, &stop_rx, period, battery_period, &on_feedback)
+			move || {
+				crate::session::scheduling::wake_early();
+				run(&shared, &stop_rx, period, battery_period, &on_feedback)
+			}
 		})?;
 
 		Ok(Self {

@@ -458,10 +458,53 @@ Each encoder epoch packetizes on its own `video-packetize` thread, so FEC and
 encryption (about 1 ms for a 1 MB encrypted 4K frame) never occupy a Tokio
 worker. Frames are still packetized one at a time in order. On the
 multi-threaded runtime the paced sender has its own `video-tx` thread, which
-sleeps with `clock_nanosleep` until each chunk's deadline. It sets its timer
-slack to 1 ns first (`session/scheduling.rs`): the default ends each sleep
-about 50 µs late. A chunk can still leave late when the thread wakes up late.
-Processes would inherit the setting, but this thread starts none.
+sleeps with `clock_nanosleep` until each chunk's deadline.
+
+As their first call, most of the stream's threads ask the scheduler for what
+they need (`session/scheduling.rs`), without a privilege. With a shorter EEVDF
+slice (`sched_setattr`, Linux 6.12 and later; older kernels are left alone) a
+woken thread runs before a game's thread has used up its own slice, for the
+same share of the CPU. A thread whose slice ends before its work waits for the
+game again, so threads with more to do get a longer one. Packetizing can take
+longer than its slice too, but there the shorter wait for an encoded frame
+gained more:
+
+| Slice | Threads |
+| --- | --- |
+| 100 µs | NVENC and VA-API readback, `video-packetize`, `video-tx`, sound capture and encoding, `gamepad-input`, `virtual-pad`, `uinput-proxy` |
+| 1 ms | compositor or desktop capture, `video-pipeline` |
+
+The `video-fec-*` threads keep the default slice: with 100 µs or 1 ms,
+packetizing a 4K60 HEVC frame beside a busy game took twice as long.
+
+The compositor's 1 ms is a compromise for input. Beside threads that never
+pause, frames do better with its default slice (p99 from capture to last packet
+5.2 instead of 5.5 ms for HEVC 1440p120, 8.7 instead of 9.5 ms for PyroWave
+4K120), and without any slice direct captures start more punctually still.
+Beside a game that pauses now and then, frames do the same either way, captures
+are 0.2 to 0.6 ms more punctual at p99 with 1 ms, and a mouse event waits about
+0.2 instead of 0.6 ms at p99.
+
+`video-tx` also sets its timer slack to 1 ns; the default ends each of its
+sleeps about 50 µs late.
+
+Limits:
+
+- What these threads start, Xwayland included, gets the default slice again
+  (`SCHED_FLAG_RESET_ON_FORK`). The flag also keeps a raised priority from
+  passing on: when somebody raises the server's priority while it runs
+  (`renice`, `ananicy-cpp`), what these threads start later is still back at
+  the normal one.
+- For that reason a thread that already has a raised priority does not set the
+  flag. Where the service has one from its start (NixOS), Xwayland keeps the
+  short slice.
+- Timer slack has no such flag, so only `video-tx`, which starts nothing,
+  changes it.
+
+Beside 16 threads that behave like a CPU-bound game on a 16-thread CPU, this
+took the p99 from capture to last packet from 17.4 to 9.3 ms for PyroWave 4K120 at
+1 Gb/s and from 12.1 to 10.9 ms for HEVC 4K60. A nice value of -10, which needs a
+privilege, did less than the slice.
 
 The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
 256-byte table of GF(256) inverses. For parity row `j` and data column `i`,
