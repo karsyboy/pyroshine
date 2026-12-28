@@ -1,0 +1,432 @@
+diff -ruN a/src/host.rs b/src/host.rs
+--- a/src/host.rs	2026-12-27 01:09:26.992248018 -0500
++++ b/src/host.rs	2026-12-27 01:29:51.770291291 -0500
+@@ -345,6 +345,24 @@
+         Ok(())
+     }
+ 
++    /// How long until a command that was not acknowledged is sent again, if one waits.
++    /// [`Self::service`] does it when it is called and after each datagram it receives, not in
++    /// between: wait no longer than this to resend in time.
++    pub fn next_resend(&self) -> Option<Duration> {
++        let now = self.enet_time();
++        self.peers
++            .iter()
++            .filter(|peer| !matches!(peer.state, PeerState::Disconnected | PeerState::Zombie))
++            .flat_map(|peer| &peer.sent_reliable_commands)
++            .filter(|sent| sent.sent_time != 0)
++            .map(|sent| {
++                let waited = time::time_difference(now, sent.sent_time);
++                sent.round_trip_timeout.saturating_sub(waited)
++            })
++            .min()
++            .map(|left| Duration::from_millis(left.into()))
++    }
++
+     /// Poll for the next event. Returns `None` if no event occurs before the timeout.
+     pub async fn service(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
+         self.service_time = self.enet_time();
+@@ -1675,21 +1693,20 @@
+             }
+ 
+             // Check for reliable command timeouts.
+-            // Process ALL timed-out commands, not just the first (matching C ENet).
+-            loop {
+-                let peer = &self.peers[i];
+-                if peer.sent_reliable_commands.is_empty() {
+-                    break;
+-                }
+-                let earliest = &peer.sent_reliable_commands[0];
+-                if earliest.sent_time == 0 {
+-                    break;
+-                }
+-                let earliest_sent_time = earliest.sent_time;
+-                let earliest_rtt_timeout = earliest.round_trip_timeout;
+-                let elapsed = time::time_difference(service_time, earliest_sent_time);
+-                if elapsed < earliest_rtt_timeout {
+-                    break;
++            // Look at every command as C ENet does: one that already waits longer after
++            // several resends must not hold back those behind it. Resends keep their order
++            // and go out before what was never sent.
++            let mut index = 0;
++            let mut resends = 0;
++            while let Some(sent) = self.peers[i].sent_reliable_commands.get(index) {
++                let earliest_sent_time = sent.sent_time;
++                let send_attempts = sent.send_attempts;
++                if earliest_sent_time == 0
++                    || time::time_difference(service_time, earliest_sent_time)
++                        < sent.round_trip_timeout
++                {
++                    index += 1;
++                    continue;
+                 }
+ 
+                 // Track earliest_timeout for this peer.
+@@ -1703,7 +1720,6 @@
+                 let earliest_timeout = peer.earliest_timeout;
+                 let timeout_minimum = peer.timeout_minimum;
+                 let timeout_maximum = peer.timeout_maximum;
+-                let send_attempts = peer.sent_reliable_commands[0].send_attempts;
+ 
+                 // C ENet timeout: elapsed since earliest_timeout >= timeout_maximum,
+                 // or exponential backoff: 2^send_attempts >= timeout_minimum
+@@ -1733,15 +1749,15 @@
+ 
+                 // Retransmit: move from sent back to outgoing.
+                 // Deduct reliable_data_in_transit (C ENet does this here).
+-                let mut cmd = self.peers[i].sent_reliable_commands.pop_front().unwrap();
++                let mut cmd = self.peers[i].sent_reliable_commands.remove(index).unwrap();
+                 if cmd.packet_data_len > 0 {
+                     self.peers[i].reliable_data_in_transit = self.peers[i]
+                         .reliable_data_in_transit
+                         .saturating_sub(cmd.packet_data_len as u32);
+                 }
+-                cmd.round_trip_timeout =
+-                    std::cmp::min(cmd.round_trip_timeout * 2, self.peers[i].timeout_maximum);
+-                self.peers[i].outgoing_commands.push_front(cmd);
++                cmd.round_trip_timeout = self.peers[i].resend_timer.next(cmd.round_trip_timeout);
++                self.peers[i].outgoing_commands.insert(resends, cmd);
++                resends += 1;
+ 
+                 tracing::debug!(peer_id = i, "retransmitting timed-out reliable command");
+             }
+@@ -1924,11 +1940,7 @@
+                     // unacknowledged traffic must not put off the next ping.
+                     self.peers[peer_idx].last_send_time = service_time;
+                     if cmd.round_trip_timeout == 0 {
+-                        cmd.round_trip_timeout = std::cmp::max(
+-                            self.peers[peer_idx].round_trip_time
+-                                + 4 * self.peers[peer_idx].round_trip_time_variance,
+-                            self.peers[peer_idx].timeout_minimum,
+-                        );
++                        cmd.round_trip_timeout = self.peers[peer_idx].resend_timer.first();
+                     }
+                     if cmd.packet_data_len > 0 {
+                         self.peers[peer_idx].reliable_data_in_transit += cmd.packet_data_len as u32;
+@@ -2162,6 +2174,64 @@
+         assert_eq!(received(&mut host), [12, 0]);
+     }
+ 
++    /// What `check_timeouts` queues again at `now`, by channel and sequence number.
++    fn resent(host: &mut Host, now: u32) -> Vec<(u8, u16)> {
++        host.service_time = now;
++        host.check_timeouts();
++        let peer = &mut host.peers[0];
++        peer.outgoing_commands
++            .drain(..)
++            .map(|mut sent| {
++                sent.sent_time = now;
++                sent.send_attempts += 1;
++                let id = (sent.header.channel_id, sent.header.reliable_sequence_number);
++                peer.sent_reliable_commands.push_back(sent);
++                id
++            })
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn lost_commands_are_resent_in_order_with_growing_waits() {
++        let mut host = receiver();
++        // Pings would only be in the way.
++        host.peers[0].set_ping_interval(u32::MAX);
++        host.peers[0].update_round_trip_time(10);
++        let send = |host: &mut Host, channel: u8, now: u32| {
++            let peer = &mut host.peers[0];
++            let packet = Packet::new(&[1], PacketMode::ReliableSequenced);
++            peer.send(channel, packet).unwrap();
++            let mut sent = peer.outgoing_commands.pop_back().unwrap();
++            sent.sent_time = now;
++            sent.send_attempts = 1;
++            sent.round_trip_timeout = peer.resend_timer.first();
++            peer.sent_reliable_commands.push_back(sent);
++        };
++        for channel in [0, 0, 1] {
++            send(&mut host, channel, 1000);
++        }
++        assert_eq!(resent(&mut host, 1029), []);
++        assert_eq!(resent(&mut host, 1030), [(0, 1), (0, 2), (1, 1)]);
++        assert_eq!(resent(&mut host, 1089), []);
++        assert_eq!(resent(&mut host, 1090), [(0, 1), (0, 2), (1, 1)]);
++        // They wait for 120 ms now. A newer command does not wait with them.
++        send(&mut host, 1, 1100);
++        assert_eq!(resent(&mut host, 1130), [(1, 2)]);
++
++        // The peer is still given up only after its longest silence.
++        let mut now = 1130;
++        while host.peers[0].state == PeerState::Connected {
++            now += 1;
++            resent(&mut host, now);
++            assert!(now < 40_000);
++        }
++        let silence = now - 1000;
++        assert!(
++            (peer::TIMEOUT_MAXIMUM..peer::TIMEOUT_MAXIMUM + 2000).contains(&silence),
++            "{silence}"
++        );
++    }
++
+     #[tokio::test]
+     async fn sender_wrap_and_fragment_groups_follow_queue_order() {
+         let mut host = receiver();
+diff -ruN a/src/peer.rs b/src/peer.rs
+--- a/src/peer.rs	2026-12-27 01:09:26.992248018 -0500
++++ b/src/peer.rs	2026-12-27 01:11:57.750115145 -0500
+@@ -53,6 +53,57 @@
+ pub const UNSEQUENCED_WINDOW_SIZE: usize = 1024;
+ const FREE_UNSEQUENCED_WINDOWS: usize = 32;
+ 
++/// When a command that nobody acknowledged is sent again, by C ENet's rule (1.3.18): after the
++/// mean round trip plus four times its variance. The first measurement replaces the mean's
++/// starting value, and halves round up, so that the mean reaches the real value.
++///
++/// The peer's own mean stays apart from this one. It decides which unreliable packets the
++/// throttle drops, and a sharper one drops more of them on a link with jitter.
++#[derive(Debug, Clone, Copy, Default)]
++pub(crate) struct ResendTimer {
++    /// The mean round trip and its variance, once measured.
++    round_trip: Option<(u32, u32)>,
++}
++
++impl ResendTimer {
++    /// The wait doubles with each resend up to this, or to four round trips on a slower link.
++    /// The peer is given up only after `timeout_maximum`; without a limit, a message sent
++    /// while the link was away would wait about as long again once it is back. Nightjar's
++    /// ENet has the same limit.
++    const LONGEST: u32 = 2000;
++
++    fn measured(&mut self, round_trip_time: u32) {
++        self.round_trip = Some(match self.round_trip {
++            None => (round_trip_time, round_trip_time.div_ceil(2)),
++            Some((mean, variance)) => {
++                let difference = round_trip_time.abs_diff(mean);
++                let step = difference.div_ceil(8);
++                let mean = if round_trip_time >= mean {
++                    mean + step
++                } else {
++                    mean - step
++                };
++                let variance = variance - variance.div_ceil(4) + difference.div_ceil(4);
++                (mean, variance)
++            }
++        });
++    }
++
++    /// The wait before the first resend.
++    pub(crate) fn first(&self) -> u32 {
++        let (mean, variance) = self.round_trip.unwrap_or((DEFAULT_ROUND_TRIP_TIME, 0));
++        mean + 4 * variance.max(1)
++    }
++
++    /// The wait after another resend, which followed `previous`.
++    pub(crate) fn next(&self, previous: u32) -> u32 {
++        let mean = self
++            .round_trip
++            .map_or(DEFAULT_ROUND_TRIP_TIME, |(mean, _)| mean);
++        (previous * 2).min(Self::LONGEST.max(4 * mean))
++    }
++}
++
+ /// A queued acknowledgement to be sent.
+ #[derive(Debug, Clone)]
+ pub struct Acknowledgement {
+@@ -102,6 +153,7 @@
+     pub(crate) highest_round_trip_time_variance: u32,
+     /// The newest acknowledgement's round trip, until it is taken.
+     pub(crate) measured_round_trip: Option<u32>,
++    pub(crate) resend_timer: ResendTimer,
+ 
+     // Throttling.
+     pub(crate) packet_throttle: u32,
+@@ -199,6 +251,7 @@
+             lowest_round_trip_time: DEFAULT_ROUND_TRIP_TIME,
+             highest_round_trip_time_variance: 0,
+             measured_round_trip: None,
++            resend_timer: ResendTimer::default(),
+             packet_throttle: DEFAULT_PACKET_THROTTLE,
+             packet_throttle_limit: PACKET_THROTTLE_SCALE,
+             packet_throttle_counter: 0,
+@@ -644,6 +697,7 @@
+         self.lowest_round_trip_time = DEFAULT_ROUND_TRIP_TIME;
+         self.highest_round_trip_time_variance = 0;
+         self.measured_round_trip = None;
++        self.resend_timer = ResendTimer::default();
+         self.packet_throttle = DEFAULT_PACKET_THROTTLE;
+         self.packet_throttle_limit = PACKET_THROTTLE_SCALE;
+         self.packet_throttle_counter = 0;
+@@ -789,6 +843,7 @@
+ 
+         let round_trip_time = round_trip_time.max(1);
+         self.measured_round_trip = Some(round_trip_time);
++        self.resend_timer.measured(round_trip_time);
+ 
+         // Exponential moving average, matching C ENet signed arithmetic.
+         let diff = round_trip_time.abs_diff(self.round_trip_time);
+@@ -845,6 +900,36 @@
+     }
+ 
+     #[test]
++    fn the_resend_timer_follows_the_round_trip_and_backs_off() {
++        let mut timer = ResendTimer::default();
++        assert_eq!(timer.first(), DEFAULT_ROUND_TRIP_TIME + 4);
++        timer.measured(20);
++        assert_eq!(timer.first(), 20 + 4 * 10);
++        for _ in 0..20 {
++            timer.measured(20);
++        }
++        assert_eq!(timer.first(), 20 + 4);
++        // Jitter makes it wait longer than the slowest answer.
++        for round in 0..20 {
++            timer.measured(if round % 2 == 0 { 10 } else { 30 });
++        }
++        assert!((31..=70).contains(&timer.first()), "{timer:?}");
++
++        let mut wait = 24;
++        let waits: Vec<_> = std::iter::repeat_with(|| {
++            wait = timer.next(wait);
++            wait
++        })
++        .take(8)
++        .collect();
++        assert_eq!(waits, [48, 96, 192, 384, 768, 1536, 2000, 2000]);
++        for _ in 0..100 {
++            timer.measured(900);
++        }
++        assert_eq!(timer.next(2000), 3600);
++    }
++
++    #[test]
+     fn unsequenced_groups_are_accepted_once_across_windows_and_the_wrap() {
+         let mut peer = peer();
+         for group in (1..=u16::MAX).chain(0..=2000) {
+diff -ruN a/tests/connection.rs b/tests/connection.rs
+--- a/tests/connection.rs	2026-12-27 01:09:26.992476457 -0500
++++ b/tests/connection.rs	2026-12-27 10:40:07.300801756 -0500
+@@ -345,3 +345,128 @@
+         None
+     );
+ }
++
++/// Two connected hosts with a relay between them that can lose what the server sends.
++struct LossyLink {
++    server: Host,
++    client: Host,
++    peer: tokio_enet::PeerId,
++    /// How many of the server's next datagrams are lost.
++    lose: std::sync::Arc<std::sync::atomic::AtomicUsize>,
++    relay: tokio::task::JoinHandle<()>,
++}
++
++impl LossyLink {
++    async fn new() -> Self {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        let host = || {
++            Host::new(HostConfig {
++                address: Some("127.0.0.1:0".parse().unwrap()),
++                ..Default::default()
++            })
++            .unwrap()
++        };
++        let (mut server, mut client) = (host(), host());
++        let server_addr = server.local_addr().unwrap();
++        let client_addr = client.local_addr().unwrap();
++        let link = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let link_addr = link.local_addr().unwrap();
++        let lose = std::sync::Arc::new(AtomicUsize::new(0));
++        let relay = tokio::spawn({
++            let lose = lose.clone();
++            async move {
++                let mut buffer = [0; 2048];
++                loop {
++                    let (len, from) = link.recv_from(&mut buffer).await.unwrap();
++                    let to = if from == server_addr {
++                        let lost = |left: usize| left.checked_sub(1);
++                        if lose
++                            .try_update(Ordering::SeqCst, Ordering::SeqCst, lost)
++                            .is_ok()
++                        {
++                            continue;
++                        }
++                        client_addr
++                    } else {
++                        server_addr
++                    };
++                    link.send_to(&buffer[..len], to).await.unwrap();
++                }
++            }
++        });
++        let _ = client.connect(link_addr, 2, 0).unwrap();
++        let mut peer = None;
++        for _ in 0..200 {
++            let _ = client.service(Duration::from_millis(5)).await.unwrap();
++            if let Some(Event::Connect { peer_id, .. }) =
++                server.service(Duration::from_millis(5)).await.unwrap()
++            {
++                peer = Some(peer_id);
++                break;
++            }
++        }
++        let peer = peer.expect("connected");
++        Self {
++            server,
++            client,
++            peer,
++            lose,
++            relay,
++        }
++    }
++
++    fn send(&mut self, channel: u8, data: &[u8]) {
++        let packet = Packet::new(data, PacketMode::ReliableSequenced);
++        let peer = self.server.peer_mut(self.peer).unwrap();
++        peer.send(channel, packet).unwrap();
++    }
++
++    /// Run both hosts until the client received `count` packets, or for `limit`.
++    async fn receive(&mut self, count: usize, limit: Duration) -> Vec<(Duration, Vec<u8>)> {
++        let start = Instant::now();
++        let mut received = Vec::new();
++        while received.len() < count && start.elapsed() < limit {
++            let _ = self.server.service(Duration::from_millis(1)).await.unwrap();
++            let next = self.server.next_resend();
++            assert!(next.is_none_or(|wait| wait <= Duration::from_secs(2)));
++            let event = self.client.service(Duration::from_millis(1)).await.unwrap();
++            if let Some(Event::Receive { packet, .. }) = event {
++                received.push((start.elapsed(), packet.data().to_vec()));
++            }
++        }
++        received
++    }
++}
++
++impl Drop for LossyLink {
++    fn drop(&mut self) {
++        self.relay.abort();
++    }
++}
++
++/// A lost reliable packet is sent again after about a round trip, not after the seconds that
++/// a peer may stay silent.
++#[tokio::test]
++async fn a_lost_reliable_packet_is_resent_after_about_a_round_trip() {
++    use std::sync::atomic::Ordering;
++    let mut link = LossyLink::new().await;
++    link.send(0, b"first");
++    assert_eq!(link.receive(1, Duration::from_secs(1)).await.len(), 1);
++
++    link.lose.store(1, Ordering::SeqCst);
++    link.send(0, b"rumble off");
++    link.server.flush().await.unwrap();
++    link.send(0, b"next");
++    let received = link.receive(2, Duration::from_secs(8)).await;
++    let data: Vec<_> = received.iter().map(|(_, data)| &data[..]).collect();
++    assert_eq!(data, [&b"rumble off"[..], b"next"]);
++    assert!(received[1].0 < Duration::from_millis(4900), "{received:?}");
++
++    // It waits longer each time, but not much longer than the link was away. The bounds leave
++    // room for a busy machine; the time that a peer may stay silent is 5 s.
++    link.lose.store(6, Ordering::SeqCst);
++    link.send(0, b"again");
++    let received = link.receive(1, Duration::from_secs(8)).await;
++    assert_eq!(received.len(), 1);
++    assert!(received[0].0 < Duration::from_millis(4900), "{received:?}");
++}

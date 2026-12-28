@@ -261,8 +261,7 @@ where
 			Some(slot) => {
 				slot.claim(owner);
 				let now = Instant::now();
-				slot.apply_buttons(update.button_flags(), update.recover_share, now);
-				slot.device.apply_update(update);
+				slot.apply_update(update, now);
 			},
 			None => tracing::warn!("Received input for gamepad {index}, which is not connected."),
 		}
@@ -362,6 +361,48 @@ async fn run_timer_task<D: VirtualGamepad>(gamepads: Slots<D>, wake: Arc<Notify>
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A client's report that changes buttons and sticks is one report of the pad: a game never
+	/// reads the new buttons with the old sticks.
+	#[tokio::test]
+	async fn a_clients_report_is_one_report_of_the_pad() {
+		use super::super::gamepad::Gamepad;
+
+		let (pad_end, kernel) = std::os::unix::net::UnixDatagram::pair().unwrap();
+		pad_end.set_nonblocking(true).unwrap();
+		kernel.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+		let pad_end = std::cell::RefCell::new(Some(std::os::fd::OwnedFd::from(pad_end)));
+		let gamepads = Gamepads {
+			slots: Arc::new(Mutex::new([const { None }; SLOTS])),
+			identities: Default::default(),
+			config: GamepadConfig::default(),
+			timer_wake: Arc::default(),
+			create: |_: &GamepadInfo, _, identity| Gamepad::on_fd(pad_end.take().unwrap(), identity),
+			awaited: Default::default(),
+			trouble: Arc::default(),
+		};
+		let mut packet = [0u8; 26];
+		packet[4] = 1;
+		packet[8..10].copy_from_slice(&0x1000u16.to_le_bytes());
+		packet[10] = 255;
+		packet[12..14].copy_from_slice(&i16::MAX.to_le_bytes());
+		let (owner, _feedback) = mpsc::channel(1);
+		let update = InputEvent::GamepadUpdate(GamepadUpdate::from_bytes(&packet).unwrap());
+		gamepads.apply(update, &owner).await;
+
+		let mut event = [0; 4096];
+		// The device's creation, as an Xbox pad: it repeats nothing on its own, so every report
+		// is counted.
+		kernel.recv(&mut event).unwrap();
+		kernel.recv(&mut event).unwrap();
+		// The event's type and size come before the report: its ID, the left stick's X axis, and
+		// further on the left trigger and the face buttons.
+		let report = &event[6..];
+		assert_eq!(report[1..3], [0xff, 0xff], "the stick");
+		assert_eq!(report[9..11], 1023u16.to_le_bytes(), "the trigger");
+		assert_eq!(report[14], 1, "the A button");
+		assert!(kernel.recv(&mut event).is_err(), "one report");
+	}
 
 	#[test]
 	fn a_pad_made_at_the_launch_waits_only_so_long() {

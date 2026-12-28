@@ -125,4 +125,11 @@ impl FrameStats {
 	pub fn composition_reason(&self) -> Option<&'static str> {
 		self.capture_origin.composition_reason.map(|reason| reason.id())
 	}
+
+	/// How long the application's frame lay finished before the capture that
+	/// carries it. `None` for a replay, a capture without a new application
+	/// frame, and Desktop Mode.
+	pub fn latch_to_capture(&self) -> Option<std::time::Duration> {
+		self.content_time.and(self.capture_origin.latch_to_capture)
+	}
 }

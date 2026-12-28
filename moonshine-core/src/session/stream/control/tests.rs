@@ -1424,6 +1424,56 @@ mod enet {
 		server.stop.wait_shutdown_complete().await;
 	}
 
+	impl Server {
+		/// A browser that owns generation 2.
+		async fn browser(&self) -> crate::session::browser::BrowserLink {
+			let (endpoint, link) = crate::session::browser::BrowserEndpoint::new();
+			let generation = AuthorizationGeneration::new(2);
+			let authorization = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
+			self.authorization_tx
+				.send_replace(authorization.with_browser(Some(endpoint)));
+			let mut presence = self.presence.clone();
+			presence
+				.wait_for(|presence| presence.generation == generation && presence.attached)
+				.await
+				.unwrap();
+			link
+		}
+	}
+
+	/// Commands that come one after another do not wait for ENet's socket in between. The clock
+	/// stands still while anything can run, so it shows only what the control loop waits for.
+	#[tokio::test(start_paused = true)]
+	async fn a_browsers_commands_are_served_as_they_come() {
+		use crate::session::browser::BrowserCommand;
+		let mut server = Server::start(60);
+		let link = server.browser().await;
+		for command in 0..20 {
+			let sent = tokio::time::Instant::now();
+			link.commands.send(BrowserCommand::RequestKeyFrame).await.unwrap();
+			server.idr.recv().await.unwrap();
+			assert_eq!(sent.elapsed(), Duration::ZERO, "command {command}");
+		}
+	}
+
+	/// A browser that streams a paused application resumes it, and its input counts from then on.
+	#[tokio::test]
+	async fn a_browser_plays_an_application_that_was_paused() {
+		use crate::session::browser::BrowserCommand;
+		let server = Server::start(60);
+		server.pause.pause().await.unwrap();
+		let link = server.browser().await;
+		link.commands.send(BrowserCommand::Start).await.unwrap();
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while server.presses() == 0 {
+			assert!(std::time::Instant::now() < deadline, "no key press arrived");
+			let press = vec![0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0];
+			link.commands.send(BrowserCommand::Input(press)).await.unwrap();
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert_eq!(server.pause.state(), None);
+	}
+
 	#[tokio::test]
 	async fn a_closed_browser_link_detaches_the_session_for_resume() {
 		use crate::session::browser::BrowserEndpoint;

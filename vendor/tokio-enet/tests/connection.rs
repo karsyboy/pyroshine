@@ -345,3 +345,128 @@ async fn unsequenced_traffic_does_not_hold_back_pings() {
         None
     );
 }
+
+/// Two connected hosts with a relay between them that can lose what the server sends.
+struct LossyLink {
+    server: Host,
+    client: Host,
+    peer: tokio_enet::PeerId,
+    /// How many of the server's next datagrams are lost.
+    lose: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+impl LossyLink {
+    async fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let host = || {
+            Host::new(HostConfig {
+                address: Some("127.0.0.1:0".parse().unwrap()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let (mut server, mut client) = (host(), host());
+        let server_addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let link = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let link_addr = link.local_addr().unwrap();
+        let lose = std::sync::Arc::new(AtomicUsize::new(0));
+        let relay = tokio::spawn({
+            let lose = lose.clone();
+            async move {
+                let mut buffer = [0; 2048];
+                loop {
+                    let (len, from) = link.recv_from(&mut buffer).await.unwrap();
+                    let to = if from == server_addr {
+                        let lost = |left: usize| left.checked_sub(1);
+                        if lose
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, lost)
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                        client_addr
+                    } else {
+                        server_addr
+                    };
+                    link.send_to(&buffer[..len], to).await.unwrap();
+                }
+            }
+        });
+        let _ = client.connect(link_addr, 2, 0).unwrap();
+        let mut peer = None;
+        for _ in 0..200 {
+            let _ = client.service(Duration::from_millis(5)).await.unwrap();
+            if let Some(Event::Connect { peer_id, .. }) =
+                server.service(Duration::from_millis(5)).await.unwrap()
+            {
+                peer = Some(peer_id);
+                break;
+            }
+        }
+        let peer = peer.expect("connected");
+        Self {
+            server,
+            client,
+            peer,
+            lose,
+            relay,
+        }
+    }
+
+    fn send(&mut self, channel: u8, data: &[u8]) {
+        let packet = Packet::new(data, PacketMode::ReliableSequenced);
+        let peer = self.server.peer_mut(self.peer).unwrap();
+        peer.send(channel, packet).unwrap();
+    }
+
+    /// Run both hosts until the client received `count` packets, or for `limit`.
+    async fn receive(&mut self, count: usize, limit: Duration) -> Vec<(Duration, Vec<u8>)> {
+        let start = Instant::now();
+        let mut received = Vec::new();
+        while received.len() < count && start.elapsed() < limit {
+            let _ = self.server.service(Duration::from_millis(1)).await.unwrap();
+            let next = self.server.next_resend();
+            assert!(next.is_none_or(|wait| wait <= Duration::from_secs(2)));
+            let event = self.client.service(Duration::from_millis(1)).await.unwrap();
+            if let Some(Event::Receive { packet, .. }) = event {
+                received.push((start.elapsed(), packet.data().to_vec()));
+            }
+        }
+        received
+    }
+}
+
+impl Drop for LossyLink {
+    fn drop(&mut self) {
+        self.relay.abort();
+    }
+}
+
+/// A lost reliable packet is sent again after about a round trip, not after the seconds that
+/// a peer may stay silent.
+#[tokio::test]
+async fn a_lost_reliable_packet_is_resent_after_about_a_round_trip() {
+    use std::sync::atomic::Ordering;
+    let mut link = LossyLink::new().await;
+    link.send(0, b"first");
+    assert_eq!(link.receive(1, Duration::from_secs(1)).await.len(), 1);
+
+    link.lose.store(1, Ordering::SeqCst);
+    link.send(0, b"rumble off");
+    link.server.flush().await.unwrap();
+    link.send(0, b"next");
+    let received = link.receive(2, Duration::from_secs(8)).await;
+    let data: Vec<_> = received.iter().map(|(_, data)| &data[..]).collect();
+    assert_eq!(data, [&b"rumble off"[..], b"next"]);
+    assert!(received[1].0 < Duration::from_millis(4900), "{received:?}");
+
+    // It waits longer each time, but not much longer than the link was away. The bounds leave
+    // room for a busy machine; the time that a peer may stay silent is 5 s.
+    link.lose.store(6, Ordering::SeqCst);
+    link.send(0, b"again");
+    let received = link.receive(1, Duration::from_secs(8)).await;
+    assert_eq!(received.len(), 1);
+    assert!(received[0].0 < Duration::from_millis(4900), "{received:?}");
+}
