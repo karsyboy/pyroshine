@@ -106,12 +106,12 @@ describe("console card", () => {
   it("shows its devices, games and space", () => {
     const shown = text(card(alex));
     expect(shown).toContain("Handheld");
-    expect(shown).toContain("TV (may switch to it)");
+    expect(shown).toContain("TV");
     expect(shown).toContain("All of this PC's installed games");
     expect(shown).toContain("Sees only its own");
     expect(shown).toContain("6.0 GiB");
     expect(text(card(sam))).toContain("2 chosen games");
-    expect(text(card(sam))).toContain("Choose a device");
+    expect(text(card(sam))).toContain("None yet");
   });
 
   it("shows a mark if it empties itself, and nothing about that otherwise", () => {
@@ -193,23 +193,14 @@ describe("what an action does", () => {
     expect(shown(family, false, true)).toContain("It is measured when nothing streams.");
   });
 
-  const client = (fingerprint: string, console_only: boolean, console_choices: string[] = []) =>
-    ({ fingerprint, label: null, settings: { console: "alex", console_choices, console_only } }) as unknown as PairedClient;
+  const client = (label: string, ...console_choices: string[]) => ({ label, settings: { console_choices } }) as unknown as PairedClient;
   const remove = (console: Console, clients: PairedClient[]) => text(renderToStaticMarkup(<DeleteText console={console} clients={clients} />));
 
-  it("a delete names its devices and where they go", () => {
-    const shown = remove(alex, [client("ab".repeat(32), false)]);
+  it("a delete names the devices that get the Main console", () => {
+    const shown = remove(alex, [client("Handheld", "alex"), client("TV", "alex", "sam")]);
     expect(shown).toContain("(6.0 GiB)");
     expect(shown).toContain("This PC's own games and saves stay.");
-    // The TV may only switch to it.
-    expect(shown).toContain("Handheld goes back to this PC's own Steam.");
-    expect(shown).not.toContain("offered nothing");
-    expect(remove(sam, [])).not.toContain("back to");
-  });
-
-  it("a delete warns about a device that is limited to the console", () => {
-    const shown = remove(alex, [client("ab".repeat(32), true)]);
-    expect(shown).not.toContain("back to");
-    expect(shown).toContain("Unnamed device may use only its console, so it is offered nothing");
+    expect(shown).toContain("Handheld has no other console, so it gets the Main console");
+    expect(remove(sam, [])).not.toContain("Main console");
   });
 });

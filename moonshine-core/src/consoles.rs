@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use moonshine_management::dto::{ClientSettings, ConsoleSettings, ConsoleView, NewConsole, SharedGame, SharedGames};
+use moonshine_management::dto::{
+	ClientSettings, ConsoleSettings, ConsoleView, HOST_CONSOLE, NO_CONSOLE, NewConsole, SharedGame, SharedGames,
+};
 use serde::de::DeserializeOwned;
 
 use crate::config::Config;
@@ -46,6 +48,8 @@ pub(crate) use self::upkeep::Emptied;
 pub use self::upkeep::{ConsoleUpkeep, UpkeepTask};
 pub(crate) use self::upkeep::{LaunchFolders, Turn};
 
+/// What people call the account that runs Pyroshine, among the consoles.
+pub(crate) const MAIN_CONSOLE: &str = "Main console";
 /// The longest name of a console, in characters.
 const MAX_NAME: usize = 40;
 /// The longest id made from a name, which leaves room for a number behind it.
@@ -80,7 +84,7 @@ pub(crate) enum ConsoleError {
 	Unknown(String),
 	#[error("Another console is called {0:?}.")]
 	NameTaken(String),
-	/// Clients, by name, use the console or may switch to it.
+	/// These clients, by name, are assigned to the console.
 	#[error("{} still use{} this console.", .0.join(", "), if .0.len() == 1 { "s" } else { "" })]
 	UsedByClients(Vec<String>),
 	#[error("The configuration runs {0} in this console. Change that first.")]
@@ -300,10 +304,10 @@ impl Consoles {
 	}
 
 	/// The ids of all consoles: the recorded ones, the home folders, and the ones that a
-	/// client uses or the configuration names.
+	/// client is assigned to or the configuration names.
 	fn known(&self) -> Result<BTreeSet<String>, StateError> {
 		let (clients, _) = self.state.paired_credentials()?;
-		let used = clients.into_iter().filter_map(|client| client.settings.console);
+		let used = clients.into_iter().flat_map(|client| client.settings.console_choices);
 		let mut known: BTreeSet<_> = self.state.consoles()?.into_keys().chain(used).collect();
 		known.extend(folders(&self.homes));
 		known.extend(self.pinned.iter().map(|pinned| pinned.console.clone()));
@@ -318,10 +322,11 @@ impl Consoles {
 		new: &ClientSettings,
 		current: &ClientSettings,
 	) -> Result<(), ConsoleError> {
-		let named = new.console.iter().chain(&new.console_choices);
-		let mut added = named
-			.filter(|id| *id != moonshine_management::dto::HOST_CONSOLE)
-			.filter(|id| !crate::clients::settings::names_console(current, id))
+		let mut added = new
+			.console_choices
+			.iter()
+			.filter(|id| *id != HOST_CONSOLE && *id != NO_CONSOLE)
+			.filter(|id| !current.is_assigned_to(id))
 			.peekable();
 		if added.peek().is_none() {
 			return Ok(());
@@ -331,6 +336,15 @@ impl Consoles {
 			Some(id) => Err(ConsoleError::Unknown(id.clone())),
 			None => Ok(()),
 		}
+	}
+
+	/// Assign the paired clients in `clients` to the console `id`, or with [`HOST_CONSOLE`] to the Main
+	/// console, and take it from all others.
+	pub(crate) fn set_clients(&self, id: &str, clients: &HashSet<String>) -> Result<bool, ConsoleError> {
+		if id != HOST_CONSOLE {
+			self.existing(id)?;
+		}
+		Ok(self.state.set_console_clients(id, clients)?)
 	}
 
 	/// Add a console. Its folder follows with its first launch.
@@ -471,9 +485,9 @@ impl Consoles {
 		Ok(Some(removed))
 	}
 
-	/// Delete the console with its files. While clients name it, that needs `clear_clients`,
-	/// which takes it out of their settings. One limited to its console stays limited and is
-	/// offered nothing until it gets another.
+	/// Delete the console with its files. While clients are assigned to it, that needs
+	/// `clear_clients`, which takes it from them. One that had no other then has the Main console,
+	/// as whenever its last console is taken from a client: whoever asks says so to the operator first.
 	///
 	/// No session may run in the console, and the caller has the [`Self::turn`]. The files are out
 	/// of the way when this returns;
@@ -487,7 +501,7 @@ impl Consoles {
 			let (clients, _) = self.state.paired_credentials()?;
 			let users: Vec<_> = clients
 				.into_iter()
-				.filter(|client| crate::clients::settings::names_console(&client.settings, id))
+				.filter(|client| client.settings.is_assigned_to(id))
 				.map(|client| client.label.unwrap_or_else(|| "A device without a name".into()))
 				.collect();
 			if !users.is_empty() {
@@ -616,7 +630,8 @@ impl Consoles {
 		let taken = self
 			.list()?
 			.iter()
-			.any(|console| Some(console.id.as_str()) != own && console.settings.name.to_lowercase() == wanted);
+			.any(|console| Some(console.id.as_str()) != own && console.settings.name.to_lowercase() == wanted)
+			|| wanted == MAIN_CONSOLE.to_lowercase();
 		let copy = self.turns.copy();
 		if taken || copy.as_ref().is_some_and(|copy| copy.name.to_lowercase() == wanted) {
 			return Err(ConsoleError::NameTaken(name.to_string()));

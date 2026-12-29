@@ -61,5 +61,21 @@
       "in_session": false
     }
   ],
+  "main_console": {
+    "clients": [
+      {
+        "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "label": "TV",
+        "current": true
+      },
+      {
+        "fingerprint": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+        "label": "Phone",
+        "current": true,
+        "by_default": true
+      }
+    ],
+    "in_session": false
+  },
   "shared_games_unavailable": null
 }

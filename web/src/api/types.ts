@@ -239,8 +239,11 @@ export interface ClientPermissions {
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
 
-/// Stands for this PC's own account in a list of console ids.
+/// Stands for the Main console, this PC's own account, in a list of console ids.
 export const HOST_CONSOLE = "@host";
+
+/// In place of the consoles of a device that has none at all and is offered nothing. Assigning it to one ends that.
+export const NO_CONSOLE = "@none";
 
 /// How a client's streams differ from the settings; `null` is as they say.
 export interface ClientSettings {
@@ -250,12 +253,12 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
-  /** The id of the console in which Steam runs for it; `null` is this PC's own Steam. */
+  /** The id of the console that it used last, or if it used none yet of its first; `null` is the Main console. */
   console: string | null;
-  /** The consoles it may switch between from its list of games, by id or `HOST_CONSOLE`. */
+  /** The consoles it is assigned to, by id or `HOST_CONSOLE`. Empty: to none, and it has the Main console. Only `NO_CONSOLE`: it has not even that. */
   console_choices: string[];
-  /** Its list holds only what runs in its console: nothing of this PC's own, no Desktop Mode. */
-  console_only: boolean;
+  /** Whether it is offered Desktop Mode. Only a device that has the Main console ever is. */
+  desktop_mode: boolean;
 }
 
 export interface PairedClient {
@@ -334,7 +337,7 @@ export interface Console extends ConsoleSettings {
   home: string;
   /** Null until measured. Loading the consoles starts that, and a `consoles` event brings it. */
   sizes: ConsoleSizes | null;
-  /** The devices that use it or may switch to it. */
+  /** The devices that are assigned to it. */
   clients: ConsoleClient[];
   /** What the settings always run in it. While there is any, it cannot be deleted. */
   applications: string[];
@@ -382,13 +385,25 @@ export interface ConsoleCopy {
 export interface ConsoleClient {
   fingerprint: string;
   label: string | null;
-  /** It uses this console now; otherwise it only may switch to it. */
+  /** It used this one last. */
   current: boolean;
+  /** Only in the Main console: it is assigned to no console, and so has this one. Absent when not. */
+  by_default?: boolean;
+}
+
+/// The account that runs Pyroshine, with its own Steam and all its applications.
+export interface MainConsole {
+  /** The devices that have it. Only these can have Desktop Mode, unless `ClientSettings.desktop_mode` says no. */
+  clients: ConsoleClient[];
+  /** A session runs in it, which may be Desktop Mode. */
+  in_session: boolean;
 }
 
 export interface ConsolesSnapshot {
-  /** By name. */
+  /** By name, without the Main console. */
   consoles: Console[];
+  /** Absent without other consoles: every device has it then. */
+  main_console?: MainConsole;
   /** The copy that runs, or how the last one ended until it is dismissed. Absent without one. */
   copy?: ConsoleCopy | null;
   /** Why this PC cannot give consoles the shared games; null when it can or that was not checked. */

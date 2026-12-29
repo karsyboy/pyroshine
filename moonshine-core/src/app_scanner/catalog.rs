@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use super::artwork::Picture;
 use super::identity::{IdentityStore, app_uuid, derived_id, legacy_id, title_key};
 use super::overrides::{ApplicationOverride, ClearField};
-use super::{ArtworkOrigin, Cover, Discovered, ScannerKind};
+use super::{ArtworkOrigin, Discovered, ScannerKind};
 use crate::session::application::ApplicationConfig;
 
 /// Where an entry comes from.
@@ -48,9 +48,6 @@ pub enum Origin {
 		/// The unit (library folder, file, directory) it was found in.
 		unit: String,
 	},
-	/// Opens a console, or without an id the account that runs Pyroshine, and makes it the
-	/// client's. No catalog has these: they are put in the list of a client that has a choice.
-	Console { id: Option<String>, cover: Cover },
 }
 
 /// Whether and why an entry is offered to clients.
@@ -173,15 +170,6 @@ impl CatalogSnapshot {
 	pub fn find_key(&self, key: &str) -> Option<&CatalogEntry> {
 		self.entries.iter().find(|entry| entry.key == key)
 	}
-}
-
-/// The ID of the entry that opens a console: always the same one for its `key`, and none that an
-/// entry of `catalog` has.
-pub(crate) fn console_entry_id(key: &str, catalog: &CatalogSnapshot) -> i32 {
-	(0..)
-		.map(|attempt| derived_id(key, attempt))
-		.find(|id| catalog.entries.iter().all(|entry| entry.id != *id))
-		.expect("there is always another ID")
 }
 
 /// One unit's current entries.

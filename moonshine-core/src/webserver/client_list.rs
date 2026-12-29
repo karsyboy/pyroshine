@@ -1,34 +1,30 @@
 //! What a client is offered. `/applist`, box art, the native library and `/launch` all go by the
 //! same list, so that a client can start exactly what it was shown.
 //!
-//! A client without settings for consoles gets the catalog of this PC as it is. One with a
-//! console gets the games of that console's Steam instead of this PC's; one with choices also
-//! gets an entry for each of them, which opens that console and makes it the client's.
+//! A client that is assigned to no console gets the catalog of this PC as it is. One with consoles
+//! gets the games of all of them, each once, and what the Main console has only if that is one of
+//! them.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use moonshine_management::dto::{ClientSettings, HOST_CONSOLE};
+use moonshine_management::dto::{ClientSettings, HOST_CONSOLE, NO_CONSOLE};
 
 use super::Webserver;
 use super::responses::Rejection;
 use super::session::unknown_application;
-use crate::app_scanner::catalog::console_entry_id;
 use crate::app_scanner::console::ConsoleFolders;
-use crate::app_scanner::play_data::PlayDataReader;
+use crate::app_scanner::identity::title_key;
+use crate::app_scanner::play_data::{PlayDataReader, PlayRecords};
 use crate::app_scanner::updates::GameUpdates;
-use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Cover, EntryState, Library, Origin};
+use crate::app_scanner::{CatalogEntry, CatalogSnapshot, launcher_target};
 use crate::config::Config;
-use crate::consoles::{ConsoleRecord, Consoles, ConsolesConfig};
+use crate::consoles::{Consoles, ConsolesConfig, MAIN_CONSOLE};
 use crate::session::application::ApplicationConfig;
 use crate::session::manager::SessionOwner;
 use crate::session::steam_instance::runs_steam;
 use crate::session::{SessionContext, SessionScope};
 use crate::state::PersistentState;
-
-/// The title of the entry for the account that runs Pyroshine.
-const HOST_TITLE: &str = "This PC";
-/// What the keys of the entries that open a console start with.
-const CONSOLE_KEY: &str = "console:";
 
 /// The consoles that clients use, and what the configuration says about all of them.
 #[derive(Clone)]
@@ -40,20 +36,39 @@ pub(super) struct ClientConsoles {
 /// How current a list has to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Read {
-	/// As the console's files are now.
+	/// As the consoles' files are now.
 	Now,
 	/// As a client was last told.
 	Last,
 }
 
+/// What one console has for its clients.
+struct Shelf {
+	/// The console, or `None` for the Main console.
+	console: Option<String>,
+	catalog: Arc<CatalogSnapshot>,
+	updates: Arc<GameUpdates>,
+	/// Reads the play times and collections of the games.
+	play_data: Arc<PlayDataReader>,
+}
+
 /// What one client is offered.
 pub(super) struct ClientList {
+	/// Every application that it may start, once.
 	pub(super) catalog: Arc<CatalogSnapshot>,
-	pub(super) updates: Arc<GameUpdates>,
-	/// Reads the play times and collections of the games.
-	pub(super) play_data: Arc<PlayDataReader>,
-	/// The client's console.
+	/// The client's consoles, the one that it used last first.
+	shelves: Vec<Shelf>,
+	/// It has the Main console.
+	main_console: bool,
+	desktop_mode: bool,
+}
+
+/// An application of a client's list in one of the consoles where the client may start it.
+pub(super) struct Place<'a> {
+	/// `None` is the Main console.
 	pub(super) console: Option<String>,
+	/// As that console has it.
+	pub(super) entry: &'a CatalogEntry,
 }
 
 impl ClientConsoles {
@@ -76,88 +91,126 @@ impl ClientConsoles {
 		ConsoleFolders::new(id, &settings, home, layers, &self.config)
 	}
 
-	/// The entries that open the consoles in `choices`, with IDs that nothing in `catalog` has.
-	/// A console that is gone has none: opening it would make a new, empty one.
-	fn entries(
-		&self,
-		choices: &[String],
-		catalog: &CatalogSnapshot,
-		big_picture: &ApplicationConfig,
-	) -> Vec<CatalogEntry> {
-		let known: Vec<(&String, Option<ConsoleRecord>)> = choices
-			.iter()
-			.filter_map(|choice| {
-				if choice == HOST_CONSOLE {
-					return Some((choice, None));
-				}
-				let console = self
-					.registry
-					.get(choice)
-					.inspect_err(|error| tracing::error!(%error, "Cannot read the consoles"));
-				Some((choice, Some(console.ok()??)))
-			})
-			.collect();
-		let title = |console: &Option<ConsoleRecord>| match console {
-			Some(console) => console.settings.name.clone(),
-			None => HOST_TITLE.to_owned(),
+	/// What people call the console, or the Main console.
+	fn name(&self, console: Option<&str>) -> String {
+		let Some(id) = console else {
+			return MAIN_CONSOLE.into();
 		};
-		let titles: Vec<_> = known.iter().map(|(_, console)| title(console).to_lowercase()).collect();
-		known
-			.iter()
-			.map(|(choice, console)| {
-				let mut title = title(console);
-				let same = titles.iter().filter(|other| **other == title.to_lowercase()).count();
-				if let Some(console) = console
-					&& same > 1
-				{
-					title = format!("{title} ({})", console.id);
-				}
-				let id = console.as_ref().map(|console| console.id.clone());
-				let key = format!("{CONSOLE_KEY}{choice}");
-				CatalogEntry {
-					id: console_entry_id(&key, catalog),
-					key,
-					application: ApplicationConfig {
-						title,
-						boxart: None,
-						profile: id.clone(),
-						..big_picture.clone()
-					},
-					origin: Origin::Console {
-						id,
-						cover: match console {
-							Some(console) => Cover::of_console(&console.id, console.settings.color.as_deref()),
-							None => Cover::Host,
-						},
-					},
-					artwork: Vec::new(),
-					icons_in_place: Vec::new(),
-					artwork_origin: None,
-					state: EntryState::Available,
-				}
-			})
-			.collect()
+		self.registry
+			.record(id)
+			.map_or_else(|_| id.to_owned(), |record| record.settings.name)
 	}
 }
 
-/// The console in which `application` runs for a client whose console is `console`: its own, and
-/// for Steam and its games the client's.
+/// Whether `application` runs in the console of the client that starts it: Steam and its games do,
+/// unless the configuration names a console for them.
+pub(super) fn follows_client(application: &ApplicationConfig) -> bool {
+	application.profile.is_none() && application.mode.is_game() && runs_steam(&application.command)
+}
+
+/// The console in which `application` runs when it is started in the console `console`: its own, and
+/// for Steam and its games that one.
 fn console_of(application: &ApplicationConfig, console: Option<&str>) -> Option<String> {
-	let own = application.profile.clone();
-	own.or_else(|| {
-		console
-			.filter(|_| application.mode.is_game() && runs_steam(&application.command))
-			.map(str::to_owned)
-	})
+	match follows_client(application) {
+		true => console.map(str::to_owned),
+		false => application.profile.clone(),
+	}
+}
+
+/// The consoles in `settings`, the one used last first. `None` is the Main console.
+fn consoles_of(settings: &ClientSettings) -> Vec<Option<String>> {
+	if settings.console_choices.is_empty() {
+		return vec![None];
+	}
+	let assigned = settings
+		.console_choices
+		.iter()
+		.filter(|choice| *choice != NO_CONSOLE)
+		.map(|choice| (choice != HOST_CONSOLE).then(|| choice.clone()));
+	let (mut consoles, others): (Vec<_>, Vec<_>) = assigned.partition(|console| *console == settings.console);
+	consoles.extend(others);
+	consoles
 }
 
 impl ClientList {
-	/// The console in which `entry` runs when the client starts it.
-	pub(super) fn console_of(&self, entry: &CatalogEntry) -> Option<String> {
-		match &entry.origin {
-			Origin::Console { id, .. } => id.clone(),
-			_ => console_of(&entry.application, self.console.as_deref()),
+	/// Whether the client is offered `entry`, which `shelf` has.
+	fn offers(&self, shelf: &Shelf, entry: &CatalogEntry) -> bool {
+		let application = &entry.application;
+		if self.main_console {
+			return application.mode.is_game() || self.desktop_mode;
 		}
+		application.mode.is_game()
+			&& shelf.console.is_some()
+			&& console_of(application, shelf.console.as_deref()) == shelf.console
+	}
+
+	/// Where the client may start the application with the Moonlight ID `id`: Steam in each of its
+	/// consoles, a game of Steam in those that have it, the one that it used last first, and anything
+	/// else in one place. Empty if it may not.
+	pub(super) fn places(&self, id: i32) -> Vec<Place<'_>> {
+		let mut places = Vec::new();
+		let mut elsewhere = None;
+		for shelf in &self.shelves {
+			let Some(entry) = shelf.catalog.find(id).filter(|entry| self.offers(shelf, entry)) else {
+				continue;
+			};
+			let place = Place {
+				console: console_of(&entry.application, shelf.console.as_deref()),
+				entry,
+			};
+			if follows_client(&entry.application) {
+				places.push((shelf, place));
+			} else {
+				elsewhere.get_or_insert(place);
+			}
+		}
+		// A configured application starts its game wherever it is told to.
+		let game = places
+			.first()
+			.and_then(|(_, place)| launcher_target(&place.entry.application.command));
+		if let Some(game) = game {
+			let has_game = |shelf: &Shelf| shelf.catalog.find_key(&game).is_some();
+			if places.iter().any(|(shelf, _)| has_game(shelf)) {
+				places.retain(|(shelf, _)| has_game(shelf));
+			}
+		}
+		// A game that the client's own consoles have is theirs, also if the configuration runs it in
+		// another one.
+		if places.is_empty() {
+			return elsewhere.into_iter().collect();
+		}
+		places.into_iter().map(|(_, place)| place).collect()
+	}
+
+	/// Whether the client may start the application with the Moonlight ID `id` in `console`.
+	fn starts_in(&self, id: i32, console: &Option<String>) -> bool {
+		self.places(id).iter().any(|place| place.console == *console)
+	}
+
+	/// The updates that the games wait for, of which only a running Steam downloads any.
+	/// `steam_runs` says whether that of a console does.
+	pub(super) fn updates(&self, steam_runs: impl Fn(Option<&str>) -> bool) -> GameUpdates {
+		let mut updates = GameUpdates::new();
+		for shelf in self.shelves.iter().rev() {
+			let runs = std::cell::LazyCell::new(|| steam_runs(shelf.console.as_deref()));
+			updates.extend(super::native_api::updates_now(&shelf.updates, || *runs));
+		}
+		updates
+	}
+
+	/// The play times and collections of the games, as the console used last has them. Reads files.
+	pub(super) fn play_records(&self) -> PlayRecords {
+		let mut records = PlayRecords::new();
+		for shelf in self.shelves.iter().rev() {
+			records.extend(
+				shelf
+					.play_data
+					.read()
+					.iter()
+					.map(|(key, played)| (key.clone(), played.clone())),
+			);
+		}
+		records
 	}
 }
 
@@ -165,40 +218,59 @@ impl Webserver {
 	/// What `client` is offered. Callers without a certificate get the catalog of this PC.
 	pub(super) async fn client_list(&self, client: Option<&str>, read: Read) -> ClientList {
 		let settings = client.map_or_else(ClientSettings::default, |client| self.client_manager.settings(client));
-		self.list_for(settings, read).await
-	}
-
-	/// What a client with these `settings` is offered.
-	async fn list_for(&self, settings: ClientSettings, read: Read) -> ClientList {
-		let ClientSettings {
-			console,
-			console_choices: choices,
-			console_only: only,
-			..
-		} = settings;
-		let mut list = self.console_list(console, read).await;
-		if choices.is_empty() && !only {
-			return list;
+		let mut shelves = Vec::new();
+		for console in consoles_of(&settings) {
+			shelves.push(self.shelf(console, read).await);
 		}
-		let mut entries = self
-			.consoles
-			.entries(&choices, &list.catalog, self.library.big_picture());
-		let in_console = |entry: &&CatalogEntry| {
-			entry.application.mode.is_game() && list.console.is_some() && list.console_of(entry) == list.console
+		let mut list = ClientList {
+			catalog: Default::default(),
+			shelves,
+			main_console: settings.has_main_console(),
+			desktop_mode: settings.desktop_mode,
 		};
-		entries.extend(
-			list.catalog
-				.offered()
-				.filter(|entry| !only || in_console(entry))
-				.cloned(),
-		);
-		list.catalog = Arc::new(CatalogSnapshot::new(list.catalog.generation, entries));
+		list.catalog = match &list.shelves[..] {
+			// The same snapshot, not a copy.
+			[shelf] if list.main_console && list.desktop_mode => shelf.catalog.clone(),
+			_ => Arc::new(self.merge(&list)),
+		};
 		list
 	}
 
-	/// What a client of `console` is offered, without choices.
-	async fn console_list(&self, console: Option<String>, read: Read) -> ClientList {
-		let library: &Library = &self.library;
+	/// One catalog of what `list` offers of all its consoles. An application has the same ID in each.
+	fn merge(&self, list: &ClientList) -> CatalogSnapshot {
+		// What it looks like, and what else there is, is as in the Main console, if it has that.
+		let (main, others): (Vec<_>, Vec<_>) = list.shelves.iter().partition(|shelf| shelf.console.is_none());
+		let mut listed = HashSet::new();
+		let mut entries: Vec<(&Shelf, CatalogEntry)> = Vec::new();
+		for shelf in main.into_iter().chain(others) {
+			let offered = shelf.catalog.offered().filter(|entry| list.offers(shelf, entry));
+			let new = offered.filter(|entry| listed.insert(entry.id));
+			entries.extend(new.map(|entry| (shelf, entry.clone())));
+		}
+		if list.shelves.len() > 1 {
+			// Configured ones first, as in every list, then the games by title, whoever has them.
+			entries.sort_by_cached_key(|(_, entry)| (!entry.is_manual()).then(|| title_key(&entry.application.title)));
+			// Two people may give two things in their Steam one name, and a client shows only that.
+			let mut titles: HashMap<String, usize> = HashMap::new();
+			for (_, entry) in &entries {
+				*titles.entry(title_key(&entry.application.title)).or_default() += 1;
+			}
+			for (shelf, entry) in &mut entries {
+				let title = &mut entry.application.title;
+				if titles[&title_key(title)] > 1
+					&& matches!(&list.places(entry.id)[..], [place] if place.console == shelf.console)
+				{
+					*title = format!("{title} ({})", self.consoles.name(shelf.console.as_deref()));
+				}
+			}
+		}
+		let generation = list.shelves.first().map_or(0, |shelf| shelf.catalog.generation);
+		CatalogSnapshot::new(generation, entries.into_iter().map(|(_, entry)| entry).collect())
+	}
+
+	/// What `console` has, or without one the Main console.
+	async fn shelf(&self, console: Option<String>, read: Read) -> Shelf {
+		let library = &self.library;
 		if let Some(id) = &console {
 			let last = match read {
 				Read::Now => None,
@@ -210,7 +282,7 @@ impl Webserver {
 				(None, None) => None,
 			};
 			if let Some(found) = found {
-				return ClientList {
+				return Shelf {
 					catalog: found.catalog,
 					updates: found.updates,
 					play_data: found.play_data,
@@ -219,7 +291,7 @@ impl Webserver {
 			}
 		}
 		let view = library.view();
-		ClientList {
+		Shelf {
 			catalog: view.catalog.clone(),
 			updates: view.updates.clone(),
 			play_data: library.play_data(),
@@ -227,71 +299,61 @@ impl Webserver {
 		}
 	}
 
-	/// The sessions that `client` may resume or end. For one that is limited to its consoles, that
-	/// is besides its permissions only a session of an application that it could start: as its list
-	/// is now, or as it is in another of the consoles that it may open. The same game in another
-	/// console is not that application. Its own session in one of these consoles needs no entry:
-	/// its game may have been uninstalled or hidden meanwhile. The error is the refusal; the client
-	/// may then still end a session of its own.
+	/// The sessions that `client` may resume or end. For one without the Main console, or without
+	/// Desktop Mode, that is besides its permissions only a session of an application that it could
+	/// start in that console. The same game in another console is not that application. Its own
+	/// session in one of its consoles needs no entry: its game may have been uninstalled or hidden
+	/// meanwhile. The error is the refusal; the client may then still end a session of its own.
 	pub(super) async fn sessions_of(&self, client: &str) -> Result<SessionScope, Rejection> {
 		let scope = self.session_scope(Some(client));
 		let settings = self.client_manager.settings(client);
-		if !settings.console_only {
+		if settings.has_main_console() && settings.desktop_mode {
 			return Ok(scope);
 		}
 		let Some(session) = self.session_manager.session_view().await else {
 			return Ok(scope);
 		};
+		let (_, running) = self.session_manager.client_session(client).await;
+		let desktop = running.as_ref().is_some_and(|running| running.desktop);
+		if settings.has_main_console() && !desktop {
+			return Ok(scope);
+		}
 		let allowed = match scope {
 			SessionScope::Any => SessionScope::Session(session.epoch),
 			scope => scope,
 		};
-		let may_open = match &session.console {
-			Some(console) => crate::clients::settings::names_console(&settings, console),
-			None => settings.console_choices.iter().any(|choice| choice == HOST_CONSOLE),
-		};
-		if may_open {
-			let (_, running) = self.session_manager.client_session(client).await;
-			if running.is_some_and(|running| running.owner == SessionOwner::You && !running.desktop) {
-				return Ok(allowed);
-			}
+		let own = running.is_some_and(|running| running.owner == SessionOwner::You);
+		let in_its_console = session
+			.console
+			.as_ref()
+			.is_some_and(|console| settings.is_assigned_to(console));
+		if own && !desktop && in_its_console {
+			return Ok(allowed);
 		}
-		let choices = settings
-			.console_choices
-			.iter()
-			.map(|choice| (choice != HOST_CONSOLE).then(|| choice.clone()));
-		let consoles = std::iter::once(settings.console.clone())
-			.chain(choices.filter(|console| *console == session.console && *console != settings.console));
-		for console in consoles {
-			let settings = ClientSettings {
-				console,
-				..settings.clone()
-			};
-			let list = self.list_for(settings, Read::Now).await;
-			let entry = list.catalog.find(session.application_id);
-			if entry.is_some_and(|entry| list.console_of(entry) == session.console) {
-				return Ok(allowed);
-			}
+		let list = self.client_list(Some(client), Read::Now).await;
+		match list.starts_in(session.application_id, &session.console) {
+			true => Ok(allowed),
+			false => Err(unknown_application(session.application_id)),
 		}
-		Err(unknown_application(session.application_id))
 	}
 
 	/// Whether the application of `session` would run in another console if a client had started
 	/// it. `list` is what that client is offered.
 	pub(super) fn starts_elsewhere(&self, list: &ClientList, session: &SessionContext) -> bool {
 		let (id, running) = (session.application_id, &session.application.profile);
-		if let Some(entry) = list.catalog.find(id) {
-			return list.console_of(entry) != *running;
+		if list.catalog.find(id).is_some() {
+			return !list.starts_in(id, running);
 		}
 		// Another client started it from a list of its own.
-		if session.launch_metadata.application_key.starts_with(CONSOLE_KEY) {
-			return list.console != *running;
-		}
 		let theirs = running
 			.as_deref()
 			.and_then(|console| self.library.last_of_console(console));
 		let host = self.library.catalog();
 		let entry = host.find(id).or_else(|| theirs.as_ref()?.catalog.find(id));
-		entry.is_some_and(|entry| list.console_of(entry) != *running)
+		let runs_there = |entry: &CatalogEntry| {
+			let mut consoles = list.shelves.iter().map(|shelf| shelf.console.as_deref());
+			consoles.any(|console| console_of(&entry.application, console) == *running)
+		};
+		entry.is_some_and(|entry| !runs_there(entry))
 	}
 }

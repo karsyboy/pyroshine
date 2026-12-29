@@ -226,7 +226,6 @@ pub struct Library {
 	play_data: Arc<PlayDataReader>,
 	/// The last answer about each console.
 	consoles: Arc<Mutex<HashMap<String, ConsoleLibrary>>>,
-	big_picture: Arc<ApplicationConfig>,
 }
 
 fn unix_millis() -> u64 {
@@ -329,7 +328,7 @@ impl Library {
 		timing: Timing,
 	) -> Self {
 		let (publish, view) = watch::channel(Arc::new(initial_view(&manual, &scanners, &options)));
-		let mut library = Self::without_worker(view, &manual, &scanners, &paths);
+		let mut library = Self::without_worker(view, &scanners, &paths);
 		let wake = match Wake::new() {
 			Ok(wake) => Arc::new(wake),
 			Err(error) => {
@@ -369,7 +368,6 @@ impl Library {
 
 	fn without_worker(
 		view: watch::Receiver<Arc<LibraryView>>,
-		manual: &[ApplicationConfig],
 		scanners: &[ApplicationScannerConfig],
 		paths: &LibraryPaths,
 	) -> Self {
@@ -382,7 +380,6 @@ impl Library {
 			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
 			play_data: Arc::new(PlayDataReader::new(scanners)),
 			consoles: Default::default(),
-			big_picture: Arc::new(super::console::big_picture(manual, scanners)),
 		}
 	}
 
@@ -391,7 +388,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (_, receiver) = watch::channel(Arc::new(view));
-		Self::without_worker(receiver, applications, &[], &Default::default())
+		Self::without_worker(receiver, &[], &Default::default())
 	}
 
 	/// A library whose views a test publishes directly.
@@ -400,10 +397,7 @@ impl Library {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
 		let (sender, receiver) = watch::channel(Arc::new(view));
-		(
-			Self::without_worker(receiver, applications, &[], &Default::default()),
-			sender,
-		)
+		(Self::without_worker(receiver, &[], &Default::default()), sender)
 	}
 
 	/// Wait until the initial scan has been published, or `timeout`.
@@ -495,13 +489,6 @@ impl Library {
 		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
 		let artwork = self.artwork.clone();
 		tokio::task::spawn_blocking(move || artwork.render(&candidates).map(|rendered| rendered.into_bytes()))
-			.await
-			.map_err(|error| error.to_string())?
-	}
-
-	pub(crate) async fn render_cover(&self, cover: super::Cover) -> Result<Vec<u8>, String> {
-		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
-		tokio::task::spawn_blocking(move || cover.render())
 			.await
 			.map_err(|error| error.to_string())?
 	}

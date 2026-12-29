@@ -46,10 +46,9 @@ fn named(name: &str) -> NewConsole {
 }
 
 fn uses(console: &str) -> ClientSettings {
-	ClientSettings {
-		console: Some(console.into()),
-		..Default::default()
-	}
+	let mut settings = ClientSettings::default();
+	settings.assign(console, true);
+	settings
 }
 
 #[test]
@@ -334,6 +333,46 @@ fn a_used_console_is_emptied_once_with_its_games() {
 }
 
 #[test]
+fn a_console_is_given_to_clients_and_taken_from_the_others() {
+	let fixture = fixture("", "");
+	for name in ["Alex", "Sam"] {
+		fixture.consoles.create(named(name)).unwrap();
+	}
+	let assigned = || ["a", "b"].map(|client| fixture.state.client_settings(client).unwrap().console_choices);
+	let set = |id: &str, clients: &[&str]| {
+		let clients = clients.iter().map(|client| client.to_string()).collect();
+		fixture.consoles.set_clients(id, &clients)
+	};
+	let none = Vec::<String>::new;
+	assert!(set("alex", &["a", "b"]).unwrap());
+	assert_eq!(assigned(), [["alex"], ["alex"]]);
+	assert!(!set("alex", &["b", "a"]).unwrap(), "no change");
+	assert!(set("sam", &["b"]).unwrap());
+	assert!(set("alex", &["a"]).unwrap());
+	assert_eq!(assigned(), [["alex"], ["sam"]]);
+	assert!(set(HOST_CONSOLE, &["a"]).unwrap());
+	assert_eq!(
+		assigned(),
+		[vec!["alex".to_string(), HOST_CONSOLE.into()], vec!["sam".into()]]
+	);
+	assert!(set("alex", &[]).unwrap());
+	assert!(set("sam", &[]).unwrap());
+	assert_eq!(assigned(), [vec![HOST_CONSOLE.to_string()], none()]);
+
+	assert!(matches!(set("nobody", &["a"]), Err(ConsoleError::Unknown(_))));
+	let unknown = set("alex", &["b", "stranger"]).unwrap_err();
+	assert!(matches!(unknown, ConsoleError::State(StateError::UnknownClient)));
+	let many = ClientSettings {
+		console_choices: (0..32).map(|index| format!("c{index}")).collect(),
+		..Default::default()
+	};
+	fixture.state.set_client_settings("a", &many).unwrap();
+	let refused = set("alex", &["a", "b"]).unwrap_err();
+	assert!(matches!(refused, ConsoleError::State(StateError::Settings(_))));
+	assert_eq!(assigned()[1], none(), "all or nothing");
+}
+
+#[test]
 fn clients_get_only_consoles_that_exist() {
 	let fixture = fixture("", "");
 	fixture.consoles.create(named("Alex")).unwrap();
@@ -341,6 +380,8 @@ fn clients_get_only_consoles_that_exist() {
 	let host = ClientSettings::default();
 	check(&host, &host).unwrap();
 	check(&uses("alex"), &host).unwrap();
+	let nothing: ClientSettings = toml::from_str("console_only = true").unwrap();
+	check(&nothing, &host).unwrap();
 	let choices = |ids: &[&str]| ClientSettings {
 		console_choices: ids.iter().map(|id| id.to_string()).collect(),
 		..Default::default()
@@ -665,7 +706,7 @@ fn a_console_in_use_is_not_deleted_by_accident() {
 	fixture.folder("profiles/alex/.config");
 	let limited = ClientSettings {
 		console_choices: vec!["alex".into(), HOST_CONSOLE.into()],
-		console_only: true,
+		desktop_mode: false,
 		night_mode: Some(true),
 		..uses("alex")
 	};
@@ -696,6 +737,13 @@ fn a_console_in_use_is_not_deleted_by_accident() {
 	assert_eq!(fixture.state.client_settings("a").unwrap(), expected);
 	assert_eq!(fixture.state.client_settings("b").unwrap(), uses("sam"));
 	assert!(!fixture.text().contains("alex"));
+	fixture.consoles.remove("sam", true).unwrap().delete();
+	let left = fixture.state.client_settings("b").unwrap();
+	assert_eq!(
+		left,
+		ClientSettings::default(),
+		"without its last console it has the Main console"
+	);
 }
 
 #[test]

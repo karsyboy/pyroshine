@@ -4,7 +4,7 @@
 //! request, and what it switches during a stream, still comes first; the bitrate limit always
 //! holds.
 
-use moonshine_management::dto::{ClientFrameLimit, ClientSettings, HOST_CONSOLE};
+use moonshine_management::dto::{ClientFrameLimit, ClientSettings, HOST_CONSOLE, NO_CONSOLE};
 
 use crate::consoles;
 use crate::session::frame_limit;
@@ -12,13 +12,16 @@ use crate::session::stream::audio::ListeningChoice;
 
 /// In kbit/s. Less is no picture, more no network.
 const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
-/// The most consoles that one client switches between.
+/// The most consoles that one client is assigned to.
 const MAX_CONSOLE_CHOICES: usize = 32;
 /// The name of `console` in the state file: the one from before Pyroshine had consoles, so that an
 /// older version still runs Steam there.
 const STORED_CONSOLE: &str = "steam_profile";
 const CONSOLE: &str = "console";
 const CHOICES: &str = "console_choices";
+const DESKTOP_MODE: &str = "desktop_mode";
+/// True for a client that has no console at all, not even the Main console; the versions before the
+/// consoles that a client is assigned to were one list limited a client to its consoles with it.
 /// Written even if false when there is a copy of the consoles' settings. A version that knows
 /// [`STORED_CONSOLE`] keeps it, so without it a missing console was not cleared but dropped.
 const ONLY: &str = "console_only";
@@ -44,58 +47,107 @@ pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 	settings.console.iter().try_for_each(validate_id)?;
 	let choices = &settings.console_choices;
 	if choices.len() > MAX_CONSOLE_CHOICES {
-		return Err(format!(
-			"A client can switch between at most {MAX_CONSOLE_CHOICES} consoles"
-		));
+		return Err(format!("A client can have at most {MAX_CONSOLE_CHOICES} consoles"));
 	}
-	for (index, choice) in choices.iter().enumerate() {
-		if choice != HOST_CONSOLE {
-			validate_id(choice)?;
-		}
-		if choices[..index].contains(choice) {
-			return Err(format!("The console {choice:?} is listed twice"));
-		}
-	}
-	Ok(())
+	let named = choices
+		.iter()
+		.filter(|choice| *choice != HOST_CONSOLE && *choice != NO_CONSOLE);
+	named.cloned().try_for_each(|choice| validate_id(&choice))
 }
 
 /// The settings in `stored`, a table of the state file. They are not trust: ones that cannot be
-/// read leave the client with the configuration's instead of refusing it. Only `console_only`
-/// stays, so that a client limited to a console does not get everything else by that.
+/// read leave the client with the configuration's instead of refusing it. But they never give it
+/// the Main console or Desktop Mode, which it may have been kept from.
 pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	let Some(stored) = stored else {
 		return ClientSettings::default();
 	};
 	let mut current = stored.clone();
-	if current.contains_key(STORED_CONSOLE) {
-		current.remove(CONSOLE);
+	for name in [STORED_CONSOLE, CONSOLE, CHOICES, ONLY] {
+		current.remove(name);
 	}
-	current
+	let settings = current
 		.try_into()
 		.map_err(|error: toml::de::Error| error.to_string())
 		.and_then(|settings| validate(&settings).map(|()| settings))
 		.unwrap_or_else(|error| {
 			tracing::warn!(error, "Ignoring the unreadable stream settings of a client");
+			let desktop_mode = stored.get(DESKTOP_MODE);
 			ClientSettings {
-				console_only: stored.get(ONLY).and_then(toml::Value::as_bool) == Some(true),
+				desktop_mode: desktop_mode.is_none_or(|allowed| allowed.as_bool() == Some(true)),
 				..Default::default()
 			}
-		})
+		});
+	let (console, console_choices) = read_consoles(stored);
+	let mut settings = ClientSettings {
+		console,
+		console_choices,
+		..settings
+	};
+	settings.settle();
+	settings
+}
+
+/// The console that the client in `stored` used last, and those that it is assigned to. Also
+/// from before these were one list, when it could have the applications of the Main console beside another
+/// console: it never gets more than it had, and does not keep those.
+fn read_consoles(stored: &toml::Table) -> (Option<String>, Vec<String>) {
+	let id = |value: &toml::Value| {
+		let id = value
+			.as_str()
+			.filter(|id| *id == HOST_CONSOLE || consoles::validate_id(id).is_ok());
+		id.map(str::to_owned)
+	};
+	let last = stored.get(STORED_CONSOLE).or_else(|| stored.get(CONSOLE));
+	let choices = stored.get(CHOICES);
+	let limited = stored.get(ONLY).is_some_and(|only| only.as_bool() != Some(false));
+	let mut assigned: Vec<_> = choices
+		.and_then(toml::Value::as_array)
+		.into_iter()
+		.flatten()
+		.filter_map(id)
+		.take(MAX_CONSOLE_CHOICES)
+		.collect();
+	if limited {
+		assigned.retain(|choice| choice != HOST_CONSOLE);
+	} else if last.is_none() && !assigned.is_empty() && !assigned.iter().any(|choice| choice == HOST_CONSOLE) {
+		// It was in the Main console, before or because an older version put it there: with other
+		// consoles alone, the last one is always named.
+		assigned.push(HOST_CONSOLE.into());
+	}
+	let console = last.and_then(id);
+	let says_nothing = last.is_none() && choices.is_none_or(|choices| choices.as_array().is_some_and(Vec::is_empty));
+	if console.is_none() && assigned.is_empty() && (limited || !says_nothing) {
+		if !limited {
+			tracing::warn!("The consoles of a client cannot be read. It is offered nothing until it is given one");
+		}
+		assigned.push(NO_CONSOLE.into());
+	}
+	(console, assigned)
 }
 
 /// Put what `settings` say into `stored`: the ones at their default are left out. Names this
 /// version does not know stay for the version that does.
 pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Result<(), toml::ser::Error> {
-	for name in ClientSettings::NAMES.into_iter().chain([STORED_CONSOLE]) {
+	for name in ClientSettings::NAMES.into_iter().chain([STORED_CONSOLE, ONLY]) {
 		stored.remove(name);
 	}
+	let is_only = |console: &str| settings.console_choices == [console];
 	let defaults = toml::Table::try_from(ClientSettings::default())?;
-	let mut settings = toml::Table::try_from(settings)?;
-	if let Some(console) = settings.remove(CONSOLE) {
-		settings.insert(STORED_CONSOLE.into(), console);
+	let mut table = toml::Table::try_from(settings)?;
+	if is_only(NO_CONSOLE) {
+		table.remove(CHOICES);
+		table.insert(ONLY.into(), true.into());
+	}
+	// An older version that gives such a client another console, or none, changes all there is.
+	if settings.console.as_deref().is_some_and(is_only) {
+		table.remove(CHOICES);
+	}
+	if let Some(console) = table.remove(CONSOLE) {
+		table.insert(STORED_CONSOLE.into(), console);
 	}
 	stored.extend(
-		settings
+		table
 			.into_iter()
 			.filter(|(name, value)| defaults.get(name) != Some(value)),
 	);
@@ -104,7 +156,7 @@ pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Resu
 
 /// The settings about consoles in `stored`, a table of the state file.
 pub(crate) fn about_consoles(stored: &toml::Table) -> toml::Table {
-	let names = [STORED_CONSOLE, CONSOLE, CHOICES, ONLY];
+	let names = [STORED_CONSOLE, CONSOLE, CHOICES, ONLY, DESKTOP_MODE];
 	let settings = names.into_iter().filter_map(|name| stored.get_key_value(name));
 	settings.map(|(name, value)| (name.clone(), value.clone())).collect()
 }
@@ -140,11 +192,6 @@ pub(crate) fn recover(stored: &mut toml::Table, saved: toml::Table) -> bool {
 	stored.len() > before
 }
 
-/// Whether the client uses the console `id` or may switch to it.
-pub(crate) fn names_console(settings: &ClientSettings, id: &str) -> bool {
-	settings.console.as_deref() == Some(id) || settings.console_choices.iter().any(|choice| choice == id)
-}
-
 /// As much of `bitrate`, in bit/s, as the client may get.
 pub(crate) fn within_limit(settings: &ClientSettings, bitrate: usize) -> usize {
 	settings
@@ -172,7 +219,7 @@ mod tests {
 			headphone_surround: Some(false),
 			console: Some("alex".into()),
 			console_choices: vec!["alex".into(), HOST_CONSOLE.into()],
-			console_only: true,
+			desktop_mode: false,
 		}
 	}
 
@@ -207,11 +254,9 @@ mod tests {
 			"max_bitrate_kbps = 'fast'",
 			"frame_limit = 'sometimes'",
 			"frame_limit = { fps = 1 }",
-			"steam_profile = '../alex'",
-			"steam_profile = ''",
 			"console = '@host'",
-			"console_choices = ['../alex']",
-			"console_choices = ['alex', 'alex']",
+			"console_choices = []",
+			"console_only = false",
 		] {
 			let stored = toml::from_str(text).unwrap();
 			assert_eq!(read(Some(&stored)), ClientSettings::default(), "{text}");
@@ -222,6 +267,11 @@ mod tests {
 			..Default::default()
 		};
 		assert!(validate(&many).is_err());
+		let unknown_word = ClientSettings {
+			console_choices: vec!["@other".into()],
+			..Default::default()
+		};
+		assert!(validate(&unknown_word).is_err());
 		let stored = toml::from_str("frame_limit = 'stream'\nfuture = 1").unwrap();
 		assert_eq!(read(Some(&stored)).frame_limit, Some(ClientFrameLimit::Stream));
 	}
@@ -239,13 +289,115 @@ mod tests {
 		assert_eq!(read(Some(&both)).console.as_deref(), Some("sam"));
 	}
 
+	/// The console used last, and those that the client is assigned to, in the settings `text`.
+	fn consoles_in(text: &str) -> (Option<String>, Vec<String>) {
+		let stored = toml::from_str(text).unwrap();
+		let settings = read(Some(&stored));
+		let mut written = stored;
+		write(&mut written, &settings).unwrap();
+		assert_eq!(read(Some(&written)), settings, "{text} becomes {written}");
+		(settings.console, settings.console_choices)
+	}
+
+	/// Every form that the versions before wrote. No client gets more of this PC than it had there.
 	#[test]
-	fn an_unreadable_setting_does_not_free_a_limited_client() {
-		let stored = toml::from_str("console = 'alex'\nconsole_only = true\nmax_bitrate_kbps = 'fast'").unwrap();
-		let expected = ClientSettings {
-			console_only: true,
-			..Default::default()
+	fn the_consoles_of_older_versions_are_read() {
+		for (text, last, assigned) in [
+			("steam_profile = 'alex'", Some("alex"), &["alex"][..]),
+			("steam_profile = 'alex'\nconsole_only = false", Some("alex"), &["alex"]),
+			("steam_profile = 'alex'\nconsole_only = true", Some("alex"), &["alex"]),
+			(
+				"steam_profile = 'alex'\nconsole_choices = ['alex', 'sam']",
+				Some("alex"),
+				&["alex", "sam"],
+			),
+			(
+				"steam_profile = 'robin'\nconsole_choices = ['alex']",
+				Some("robin"),
+				&["robin", "alex"],
+			),
+			(
+				"steam_profile = 'alex'\nconsole_choices = ['alex', '@host']",
+				Some("alex"),
+				&["alex", "@host"],
+			),
+			// Its entry for this PC was Steam alone.
+			(
+				"steam_profile = 'alex'\nconsole_choices = ['alex', '@host']\nconsole_only = true",
+				Some("alex"),
+				&["alex"],
+			),
+			// It was in this PC, with or without an entry that went back there.
+			("console_choices = ['alex', '@host']", None, &["alex", "@host"]),
+			("console_choices = ['alex']", None, &["alex", "@host"]),
+			(
+				"console_choices = ['alex']\nconsole_only = true",
+				Some("alex"),
+				&["alex"],
+			),
+			("console_choices = ['@host']", None, &["@host"]),
+			// It was offered nothing, or only this PC's Steam.
+			("console_only = true", None, &["@none"]),
+			("console_choices = ['@host']\nconsole_only = true", None, &["@none"]),
+		] {
+			let assigned = assigned.iter().map(|id| id.to_string()).collect();
+			assert_eq!(consoles_in(text), (last.map(Into::into), assigned), "{text}");
+		}
+	}
+
+	#[test]
+	fn unreadable_consoles_do_not_give_a_client_the_main_console() {
+		for (text, last, assigned) in [
+			("steam_profile = '../alex'", None, &["@none"][..]),
+			("steam_profile = ''", None, &["@none"]),
+			("steam_profile = 5", None, &["@none"]),
+			("console_choices = ['../alex']", None, &["@none"]),
+			("console_choices = 'alex'", None, &["@none"]),
+			(
+				"steam_profile = '../alex'\nconsole_choices = ['sam', 5]",
+				Some("sam"),
+				&["sam"],
+			),
+			(
+				"steam_profile = 'alex'\nmax_bitrate_kbps = 'fast'",
+				Some("alex"),
+				&["alex"],
+			),
+			("steam_profile = 'alex'\nconsole_only = 'yes'", Some("alex"), &["alex"]),
+			("console_only = 'yes'", None, &["@none"]),
+		] {
+			let assigned = assigned.iter().map(|id| id.to_string()).collect();
+			assert_eq!(consoles_in(text), (last.map(Into::into), assigned), "{text}");
+		}
+		for text in ["desktop_mode = false\nmax_bitrate_kbps = 'fast'", "desktop_mode = 'no'"] {
+			assert!(!read(Some(&toml::from_str(text).unwrap())).desktop_mode, "{text}");
+		}
+		assert!(read(Some(&toml::from_str("max_bitrate_kbps = 'fast'").unwrap())).desktop_mode);
+	}
+
+	/// One console is stored as the versions know it that had one Steam profile for each client.
+	#[test]
+	fn only_what_differs_is_stored() {
+		let stored = |assigned: &[&str]| {
+			let mut settings = ClientSettings::default();
+			assigned.iter().for_each(|id| settings.assign(id, true));
+			let mut stored = toml::Table::new();
+			write(&mut stored, &settings).unwrap();
+			stored
 		};
-		assert_eq!(read(Some(&stored)), expected);
+		assert_eq!(stored(&[]), toml::Table::new());
+		assert_eq!(stored(&["alex"]), toml::from_str("steam_profile = 'alex'").unwrap());
+		assert_eq!(
+			stored(&["alex", "sam"]),
+			toml::from_str("steam_profile = 'alex'\nconsole_choices = ['alex', 'sam']").unwrap()
+		);
+		assert_eq!(
+			stored(&["@host"]),
+			toml::from_str("console_choices = ['@host']").unwrap()
+		);
+		assert_eq!(
+			stored(&["@host", "alex"]),
+			toml::from_str("console_choices = ['@host', 'alex']").unwrap()
+		);
 	}
 }

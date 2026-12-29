@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use super::Webserver;
 use super::client_list::Read;
 use super::responses::{bad_request, escape_xml, not_found_because};
-use crate::app_scanner::Origin;
 
 impl Webserver {
 	pub(super) async fn app_list(&self, client: &str) -> Response<Full<Bytes>> {
@@ -54,11 +53,7 @@ impl Webserver {
 				return not_found_because(message);
 			},
 		};
-		let cover = match entry.origin {
-			Origin::Console { cover, .. } => Some(cover),
-			_ => None,
-		};
-		if cover.is_none() && entry.artwork.is_empty() {
+		if entry.artwork.is_empty() {
 			// 404, as hosts answer for an app without art: Nightjar shows the title
 			// or a cover from elsewhere for it, and retries a 400 as a failed load.
 			let message = format!("No boxart defined for app '{}'.", entry.application.title);
@@ -68,11 +63,7 @@ impl Webserver {
 
 		// Decoding and resizing run on a blocking thread, bounded and cached
 		// (see `app_scanner::artwork`), never on the network runtime.
-		let rendered = match cover {
-			Some(cover) => self.library.render_cover(cover).await,
-			None => self.library.render_artwork(entry.pictures()).await,
-		};
-		let buffer = match rendered {
+		let buffer = match self.library.render_artwork(entry.pictures()).await {
 			Ok(buffer) => buffer,
 			Err(reason) => {
 				let message = format!("No usable boxart for app '{}': {reason}", entry.application.title);

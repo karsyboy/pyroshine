@@ -30,7 +30,6 @@ import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
 import type { ClientPermissions, ClientSettings, PairedClient, PairingLink, PendingPairing } from "../api/types";
-import { ClientConsole } from "../components/ClientConsole";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
 import { labelOf } from "../state/consoles";
@@ -376,7 +375,6 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
             onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
           />
         )}
-        <ClientConsole settings={settings} consoles={daemon.consoles?.consoles ?? []} busy={busy} onChange={(changes) => void change(changes)} />
       </Box>
     </Box>
   );
@@ -398,11 +396,10 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
     row.current?.scrollIntoView({ block: "start" });
   }, [opened]);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const { console_choices, console_only, ...streams } = client.settings;
-  const changed = Object.values(streams).filter((value) => value !== null).length + (console_choices.length > 0 ? 1 : 0) + (console_only ? 1 : 0);
+  const { console: uses, console_choices: _consoles, desktop_mode: _desktop, ...streams } = client.settings;
+  const changed = Object.values(streams).filter((value) => value !== null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const consoles = daemon.consoles?.consoles ?? [];
-  const uses = client.settings.console;
   const used = consoles.find((console) => console.id === uses);
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 

@@ -1,6 +1,5 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
-use crate::app_scanner::Origin;
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
 	application::SessionMode,
@@ -25,7 +24,7 @@ use std::{
 };
 
 use super::Webserver;
-use super::client_list::Read;
+use super::client_list::{Read, follows_client};
 use super::parameters::{LaunchRequest, request_keys, resume_parameters};
 use super::replacement::REPLACEMENT_CONFIRMATION;
 use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
@@ -270,15 +269,18 @@ impl Webserver {
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
 		let list = self.client_list(client_identity.as_deref(), Read::Now).await;
-		let entry = list
-			.catalog
-			.find(application_id)
+		// THE ONE PLACE that decides between several consoles: the one that the client used last, or
+		// the first, without asking.
+		let place = list
+			.places(application_id)
+			.into_iter()
+			.next()
 			.ok_or_else(|| unknown_application(application_id))?;
+		let entry = place.entry;
 		let mut application = entry.application.clone();
-		let profile = list.console_of(entry);
-		if application.profile != profile {
-			tracing::info!(console = profile, "Steam runs in this client's console");
-			application.profile = profile;
+		if application.profile != place.console {
+			tracing::info!(console = place.console, "Steam runs in this client's console");
+			application.profile = place.console;
 		}
 		let mut launch_metadata = request.metadata;
 		launch_metadata.set_application(entry);
@@ -316,11 +318,8 @@ impl Webserver {
 			tracing::info!("Desktop Mode streams SDR content; the client's HDR request falls back to SDR");
 		}
 
-		// What the client changes to once this runs.
-		let opened = match (&entry.origin, client_identity.clone()) {
-			(Origin::Console { id, .. }, Some(client)) => Some((client, id.clone())),
-			_ => None,
-		};
+		let used = client_identity.clone().filter(|_| follows_client(&entry.application));
+		let console = application.profile.clone();
 		let title = application.title.clone();
 		let failed = |failure| LaunchError::Failed {
 			title: title.clone(),
@@ -367,25 +366,27 @@ impl Webserver {
 			let _ = self.session_manager.stop_session().await;
 			return Err(failed(failure));
 		}
-		if let Some((client, console)) = opened {
-			self.enter_console(&client, console);
+		if let Some(client) = used {
+			self.remember_console(&client, console);
 		}
 		Ok(())
 	}
 
-	/// Make `console`, or the account that runs Pyroshine, the one of a client that opened it from
-	/// its list.
-	pub(super) fn enter_console(&self, client: &str, console: Option<String>) {
+	/// Note that the client used `console` last, or the Main console, if it has the choice.
+	pub(super) fn remember_console(&self, client: &str, console: Option<String>) {
+		let settings = self.client_manager.settings(client);
+		if settings.console == console || settings.console_choices.len() < 2 {
+			return;
+		}
 		let changed = self.client_manager.change_settings(client, |settings| {
-			let choice = console.as_deref().unwrap_or(HOST_CONSOLE);
-			// The operator may have taken the choice away meanwhile.
-			if settings.console_choices.iter().any(|offered| offered == choice) {
+			// The operator may have taken it away meanwhile.
+			if settings.is_assigned_to(console.as_deref().unwrap_or(HOST_CONSOLE)) {
 				settings.console = console;
 			}
 		});
 		if let Err(error) = changed {
-			// It plays all the same; only its list stays that of the console before.
-			tracing::error!(%error, "Cannot save which console a client changed to");
+			// It plays all the same.
+			tracing::error!(%error, "Cannot save which console a client used last");
 		}
 	}
 

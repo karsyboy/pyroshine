@@ -42,6 +42,13 @@ pub(crate) fn fingerprint(value: &str) -> Result<String, ManagementError> {
 	}
 }
 
+fn settings_not_saved(error: StateError) -> ManagementError {
+	match error {
+		StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
+		error => ManagementError::Failed(format!("The settings could not be saved: {error}.")),
+	}
+}
+
 /// Bounds for identifiers that come from a transport, before they are looked up.
 fn bounded<'a>(value: &'a str, what: &str, max: usize) -> Result<&'a str, ManagementError> {
 	if value.is_empty() || value.len() > max {
@@ -271,6 +278,22 @@ impl Management {
 		self.store_client_settings(&fingerprint, &settings, actor)
 	}
 
+	/// Whether a paired client is offered Desktop Mode, if it has the Main console. Leaves its other
+	/// settings as they are.
+	pub(crate) fn op_allow_desktop_mode(
+		&self,
+		fingerprint: &str,
+		allowed: bool,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let fingerprint = self::fingerprint(fingerprint)?;
+		self.clients
+			.change_settings(&fingerprint, |settings| settings.desktop_mode = allowed)
+			.map_err(settings_not_saved)?;
+		tracing::info!(actor, %fingerprint, allowed, "Desktop Mode of a client changed");
+		Ok(())
+	}
+
 	/// Store checked settings, also ones that name a console this PC does not have, as a backup
 	/// may. Its first launch makes that one.
 	pub(super) fn store_client_settings(
@@ -281,10 +304,7 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		self.clients
 			.set_settings(fingerprint, settings)
-			.map_err(|error| match error {
-				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
-				error => ManagementError::Failed(format!("The settings could not be saved: {error}.")),
-			})?;
+			.map_err(settings_not_saved)?;
 		tracing::info!(actor, %fingerprint, ?settings, "Client settings changed");
 		Ok(())
 	}

@@ -254,18 +254,15 @@ shows once the stream runs. A `/resume` of a session in a console whose
 the meantime carries the code `shared_game_changed` with their names. No other reply has these
 elements.
 
-The operator can also let a client choose between consoles. This uses only the application list,
+The operator assigns a client to one or more consoles. This uses only the application list,
 so it works with every client:
 
-- `/applist` and the native library differ from client to client. They begin with an entry for each
-  console that the client may open, followed by what it can start in its current one. A client that
-  sorts by title shows them among the others.
-- Launching such an entry opens Steam in that console, and the next list has that console's
-  games. Entries and games keep their IDs, so a client's saved settings stay valid.
+- `/applist` and the native library differ from client to client. They have the games of all its
+  consoles, each once. A game has the same ID in every console, so a client's saved settings stay valid.
 - `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
-  an application that is not in it, when another client started it. The operator can limit a client
-  to its consoles; `/resume` and `/cancel` then answer such a session with the status 400, as
-  `/launch` answers an unknown application.
+  an application that is not in it, when another client started it. For a client that is not assigned to the
+  console of a session, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
+  an unknown application. The same goes for Desktop Mode, which the operator can take from single clients.
 - See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
 
 ## Sound on the PC too

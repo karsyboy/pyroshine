@@ -16,7 +16,6 @@ use super::super::updates::GameUpdates;
 use super::super::watch::fingerprint;
 use super::super::{ApplicationScannerConfig, CatalogEntry, Discovered, ScannerKind, limit_console};
 use super::{Library, Request, UnitState, Worker, differs, merge, unix_millis, updates};
-use crate::session::application::ApplicationConfig;
 
 /// How long a client waits for a console to be read, which a scan of a slow disk can hold up.
 /// It then gets what was found the last time.
@@ -41,11 +40,6 @@ pub(super) struct ConsoleState {
 }
 
 impl Library {
-	/// What starts Steam's Big Picture in a console.
-	pub(crate) fn big_picture(&self) -> &ApplicationConfig {
-		&self.big_picture
-	}
-
 	/// What the console has now.
 	pub(crate) async fn console(&self, folders: ConsoleFolders) -> ConsoleLibrary {
 		let id = folders.id.clone();

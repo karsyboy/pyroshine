@@ -100,6 +100,19 @@ struct SettingsRequest {
 }
 
 #[derive(Deserialize)]
+struct DesktopModeRequest {
+	fingerprint: String,
+	allowed: bool,
+}
+
+#[derive(Deserialize)]
+struct ConsoleClientsRequest {
+	id: String,
+	/// By fingerprint.
+	clients: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct ConsoleRequest {
 	id: String,
 	settings: ConsoleSettings,
@@ -386,6 +399,7 @@ impl SignedIn<'_> {
 			(&Method::POST, "clients/rename") => self.rename_client(request).await,
 			(&Method::POST, "clients/permissions") => self.set_client_permissions(request).await,
 			(&Method::POST, "clients/settings") => self.set_client_settings(request).await,
+			(&Method::POST, "clients/desktop-mode") => self.allow_desktop_mode(request).await,
 			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
 
 			(&Method::GET, "consoles") => Ok(json(&management.op_consoles()?)),
@@ -393,6 +407,7 @@ impl SignedIn<'_> {
 			(&Method::GET, "consoles/played") => Ok(json(&management.op_play_times().await?)),
 			(&Method::POST, "consoles") => self.create_console(request).await,
 			(&Method::POST, "consoles/change") => self.change_console(request).await,
+			(&Method::POST, "consoles/clients") => self.set_console_clients(request).await,
 			(&Method::POST, "consoles/reset") => self.reset_console(request).await,
 			(&Method::POST, "consoles/delete") => self.delete_console(request).await,
 			(&Method::POST, "consoles/copy") => self.copy_console(request).await,
@@ -589,6 +604,14 @@ impl SignedIn<'_> {
 		Ok(no_content())
 	}
 
+	async fn allow_desktop_mode(&self, request: Request<Incoming>) -> Answer {
+		let change: DesktopModeRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "allow_desktop_mode", allowed = change.allowed);
+		self.management
+			.op_allow_desktop_mode(&change.fingerprint, change.allowed, &self.actor)?;
+		Ok(no_content())
+	}
+
 	async fn revoke_client(&self, request: Request<Incoming>) -> Answer {
 		let revoke: ClientRequest = read_json(request, SMALL_BODY).await?;
 		audit!(self, "revoke_client");
@@ -612,6 +635,15 @@ impl SignedIn<'_> {
 			.management
 			.op_change_console(&change.id, change.settings, &self.actor)?;
 		Ok(json(&changed))
+	}
+
+	async fn set_console_clients(&self, request: Request<Incoming>) -> Answer {
+		// A fingerprint for each paired client.
+		let change: ConsoleClientsRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "set_console_clients", console = change.id);
+		self.management
+			.op_set_console_clients(&change.id, &change.clients, &self.actor)?;
+		Ok(no_content())
 	}
 
 	async fn reset_console(&self, request: Request<Incoming>) -> Answer {
@@ -720,6 +752,7 @@ fn is_known(route: &str) -> bool {
 		"pairing/link",
 		"pairing/reject",
 		"clients",
+		"clients/desktop-mode",
 		"clients/permissions",
 		"clients/rename",
 		"clients/revoke",
@@ -729,6 +762,7 @@ fn is_known(route: &str) -> bool {
 		"backup/restore",
 		"consoles",
 		"consoles/change",
+		"consoles/clients",
 		"consoles/copy",
 		"consoles/copy/cancel",
 		"consoles/delete",

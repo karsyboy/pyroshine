@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_CONSOLE};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_CONSOLE, NO_CONSOLE};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
@@ -118,6 +118,7 @@ impl StateData {
 		settings::mark(&mut before, false);
 		let mut settings = settings::read(Some(&before));
 		change(&mut settings);
+		settings.settle();
 		let mut stored = before.clone();
 		settings::write(&mut stored, &settings)?;
 		let changed = stored != before;
@@ -187,11 +188,8 @@ pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)
 	let mut consoles: Vec<_> = data
 		.client_settings
 		.values()
-		.flat_map(|stored| {
-			let settings = settings::read(Some(stored));
-			settings.console.into_iter().chain(settings.console_choices)
-		})
-		.filter(|id| id != HOST_CONSOLE)
+		.flat_map(|stored| settings::read(Some(stored)).console_choices)
+		.filter(|id| id != HOST_CONSOLE && id != NO_CONSOLE)
 		.chain(data.consoles.keys().cloned())
 		.chain(crate::consoles::folders_beside(path))
 		.collect();
@@ -241,6 +239,9 @@ pub enum StateError {
 	Unavailable,
 	#[error("no such paired client")]
 	UnknownClient,
+	/// Settings that no client can have.
+	#[error("{0}")]
+	Settings(String),
 	#[error("an earlier operation on the state panicked")]
 	Poisoned,
 }
@@ -529,6 +530,28 @@ impl PersistentState {
 		self.transaction(|data| data.change_client_settings(fingerprint, change))
 	}
 
+	/// Assign the paired certificates in `clients` to the console `id`, and no others. After an error
+	/// nothing has changed.
+	pub(crate) fn set_console_clients(&self, id: &str, clients: &HashSet<String>) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			if !clients.is_subset(&data.paired_certs) {
+				return Err(StateError::UnknownClient);
+			}
+			let mut changed = false;
+			for client in data.paired_certs.clone() {
+				let assigned = clients.contains(&client);
+				let mut settings = settings::read(data.client_settings.get(&client));
+				if settings.is_assigned_to(id) == assigned {
+					continue;
+				}
+				settings.assign(id, assigned);
+				settings::validate(&settings).map_err(StateError::Settings)?;
+				changed |= data.change_client_settings(&client, |current| *current = settings)?;
+			}
+			Ok(changed)
+		})
+	}
+
 	/// What is recorded of each console, by id.
 	pub(crate) fn consoles(&self) -> Result<BTreeMap<String, toml::Table>, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
@@ -556,7 +579,7 @@ impl PersistentState {
 		})
 	}
 
-	/// Forget the console `id`, also in the settings of the clients that name it.
+	/// Forget the console `id`, also in the settings of the clients that are assigned to it.
 	pub(crate) fn remove_console(&self, id: &str) -> Result<bool, StateError> {
 		self.transaction(|data| {
 			let mut changed = data.consoles.remove(id).is_some();
@@ -564,15 +587,12 @@ impl PersistentState {
 				.client_settings
 				.iter()
 				.filter(|(client, stored)| {
-					data.paired_certs.contains(*client) && settings::names_console(&settings::read(Some(stored)), id)
+					data.paired_certs.contains(*client) && settings::read(Some(stored)).is_assigned_to(id)
 				})
 				.map(|(client, _)| client.clone())
 				.collect();
 			for fingerprint in naming {
-				changed |= data.change_client_settings(&fingerprint, |settings| {
-					settings.console.take_if(|console| console == id);
-					settings.console_choices.retain(|choice| choice != id);
-				})?;
+				changed |= data.change_client_settings(&fingerprint, |settings| settings.assign(id, false))?;
 			}
 			Ok(changed)
 		})
@@ -886,6 +906,7 @@ steam_profile = "alex"
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
 				console: Some("alex".into()),
+				console_choices: vec!["alex".into()],
 				..Default::default()
 			}
 		);

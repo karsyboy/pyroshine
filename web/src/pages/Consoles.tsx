@@ -23,7 +23,7 @@ import type { Console, ConsoleCopy, PairedClient, PlayTimesSnapshot } from "../a
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
 import { ConsoleDialog } from "../components/ConsoleDialog";
-import { consoleLabel, copyName, deviceName, freeColor, list, MAX_NAME, nameProblem, playedTexts, playTime, sizeText, strandedBy } from "../state/consoles";
+import { backToMain, consoleLabel, copyName, deviceName, freeColor, list, MAX_NAME, nameProblem, playedTexts, playTime, sizeText } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
 
@@ -53,23 +53,14 @@ function obstacle(console: Console): string | null {
 }
 
 function Devices({ console, navigate }: { console: Console; navigate: (to: string) => void }) {
-  if (console.clients.length === 0) {
-    return (
-      <Stack sx={{ gap: 0.75, alignItems: "flex-start" }}>
-        <span>None yet</span>
-        <Button size="small" variant="outlined" onClick={() => navigate("clients")}>
-          Choose a device
-        </Button>
-      </Stack>
-    );
-  }
+  if (console.clients.length === 0) return <span>None yet</span>;
   return (
     <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap" }}>
       {console.clients.map((client) => (
         <Chip
           key={client.fingerprint}
           size="small"
-          label={client.current ? deviceName(client) : `${deviceName(client)} (may switch to it)`}
+          label={deviceName(client)}
           onClick={() => navigate(`clients?client=${client.fingerprint}`)}
         />
       ))}
@@ -291,7 +282,7 @@ export function CopyText({
 }
 
 /// How the last copy ended.
-export function CopyResult({ copy, navigate, onClose }: { copy: ConsoleCopy; navigate: (to: string) => void; onClose: () => void }) {
+export function CopyResult({ copy, onClose }: { copy: ConsoleCopy; onClose: () => void }) {
   if (copy.state === "failed") {
     return (
       <Alert severity="error" sx={{ mb: 3, overflowWrap: "anywhere" }} onClose={onClose}>
@@ -303,24 +294,15 @@ export function CopyResult({ copy, navigate, onClose }: { copy: ConsoleCopy; nav
   return (
     <Alert severity="success" sx={{ mb: 3, overflowWrap: "anywhere" }} onClose={onClose}>
       <AlertTitle>“{copy.name}” is ready</AlertTitle>
-      Choose the devices that use it under Clients.
       {copy.left_out > 0 &&
         ` ${copy.left_out === 1 ? "1 file" : `${copy.left_out} files`} could not be copied. ${copy.games_left_out ? "A folder could not be read, so games may be missing." : "That is normal for files that programs use only while they run."}`}
-      <Box sx={{ mt: 1 }}>
-        <Button size="small" color="inherit" variant="outlined" onClick={() => navigate("clients")}>
-          Choose a device
-        </Button>
-      </Box>
     </Alert>
   );
 }
 
 /// What deleting a console means for its files and its devices.
 export function DeleteText({ console, clients }: { console: Console; clients: PairedClient[] }) {
-  const using = console.clients.filter((client) => client.current);
-  const limited = new Set(clients.filter((client) => client.settings.console_only).map((client) => client.fingerprint));
-  const back = using.filter((client) => !limited.has(client.fingerprint));
-  const stranded = strandedBy(console, clients);
+  const back = backToMain(console, clients);
   const total = console.sizes ? console.sizes.home_bytes + console.sizes.games_bytes : undefined;
   return (
     <Stack sx={{ gap: 1.5 }}>
@@ -331,13 +313,8 @@ export function DeleteText({ console, clients }: { console: Console; clients: Pa
       <span>This PC's own games and saves stay.</span>
       {back.length > 0 && (
         <span>
-          {list(back.map(deviceName))} {back.length === 1 ? "goes" : "go"} back to this PC's own Steam.
-        </span>
-      )}
-      {stranded.length > 0 && (
-        <span>
-          {list(stranded.map(deviceName))} may use only {stranded.length === 1 ? "its" : "their"} console, so {stranded.length === 1 ? "it is" : "they are"}{" "}
-          offered nothing until you choose another one under Clients.
+          {list(back.map(deviceName))} {back.length === 1 ? "has" : "have"} no other console, so {back.length === 1 ? "it gets" : "they get"} the Main
+          console: this PC's own Steam, its applications and Desktop Mode.
         </span>
       )}
     </Stack>
@@ -514,7 +491,7 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
           </Typography>
         </Alert>
       )}
-      {copy && !isRunning(copy) && <CopyResult copy={copy} navigate={navigate} onClose={endCopy} />}
+      {copy && !isRunning(copy) && <CopyResult copy={copy} onClose={endCopy} />}
       {consoles.length === 0 ? (
         <Card>
           <CardContent sx={{ p: 3 }}>

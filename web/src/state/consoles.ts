@@ -1,8 +1,8 @@
 import { HOST_CONSOLE, type Console, type ConsolePlayTime, type ConsoleSizes, type PairedClient, type PlayTimesSnapshot, type SessionConsole } from "../api/types";
 import { bytes } from "../util/format";
 
-/// What the interface calls this PC's own account where it lists consoles.
-export const THIS_PC = "This PC";
+/// What the interface calls this PC's own account, with its own Steam, among the consoles.
+export const MAIN_CONSOLE = "Main console";
 
 /// Colors that people can tell apart, on light and on dark pages.
 export const COLORS: { value: string; name: string }[] = [
@@ -42,7 +42,7 @@ export function consoleLabel(console: SessionConsole, consoles: SessionConsole[]
 /// The name for an id in a device's settings. A restored backup may name a console that this PC
 /// does not have.
 export function labelOf(id: string, consoles: Console[]): string {
-  if (id === HOST_CONSOLE) return THIS_PC;
+  if (id === HOST_CONSOLE) return MAIN_CONSOLE;
   const console = consoles.find((candidate) => candidate.id === id);
   return console ? consoleLabel(console, consoles) : `${id} (not on this PC)`;
 }
@@ -54,7 +54,7 @@ export const MAX_NAME = 40;
 export function nameProblem(name: string, others: Pick<Console, "name">[]): string | null {
   const wanted = name.trim().toLowerCase();
   if (wanted === "") return "Enter a name.";
-  return others.some((console) => console.name.toLowerCase() === wanted) ? "Another console has this name." : null;
+  return wanted === MAIN_CONSOLE.toLowerCase() || others.some((console) => console.name.toLowerCase() === wanted) ? "Another console has this name." : null;
 }
 
 /// The name to suggest for a copy: "Alex copy", or "Alex copy 2" when there is one.
@@ -103,20 +103,7 @@ export function list(names: string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-/// `choices` with the console `id` added or taken out, in the order of `all`, which is the order in
-/// which the device lists them. What `all` does not have stays, at the end.
-export function withChoice(choices: string[], id: string, on: boolean, all: string[]): string[] {
-  const wanted = new Set(choices.filter((choice) => choice !== id));
-  if (on) wanted.add(id);
-  return [...all.filter((choice) => wanted.has(choice)), ...[...wanted].filter((choice) => !all.includes(choice))];
-}
-
-/// The devices of a console that will be offered nothing once it is deleted: limited to their
-/// console, with no other one to switch to.
-export function strandedBy(console: Console, clients: PairedClient[]): PairedClient[] {
-  return clients.filter(({ settings }) => {
-    if (!settings.console_only || (settings.console !== console.id && !settings.console_choices.includes(console.id))) return false;
-    const others = settings.console_choices.filter((choice) => choice !== console.id);
-    return others.length === 0 && (settings.console === null || settings.console === console.id);
-  });
+/// The devices of a console that have the Main console again once it is deleted: they are assigned to no other one.
+export function backToMain(console: Console, clients: PairedClient[]): PairedClient[] {
+  return clients.filter(({ settings: { console_choices } }) => console_choices.length === 1 && console_choices[0] === console.id);
 }

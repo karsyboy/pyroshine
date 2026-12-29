@@ -12,15 +12,12 @@ use super::steam::{self, SteamApplicationScannerConfig};
 use super::watch::{Filter, WatchTarget};
 use super::{ApplicationScannerConfig, SourceScan, UnitError, expand_path};
 use crate::consoles::{ConsolesConfig, STEAM_FOLDERS};
-use crate::session::application::ApplicationConfig;
-use crate::session::steam_instance::runs_steam;
 use crate::untrusted::Folder;
 
 /// In the home folder: where Steam installs itself.
 const STEAM: &str = ".local/share/Steam";
 /// Steam's name as a Flatpak, which its folder has too.
 const FLATPAK: &str = "com.valvesoftware.Steam";
-const BIG_PICTURE: &str = "steam://open/bigpicture";
 /// As the kernel, for links that lead in a circle.
 const MAX_LINKS: usize = 40;
 
@@ -444,38 +441,6 @@ fn plain(path: &Path) -> PathBuf {
 		}
 	}
 	plain
-}
-
-/// What starts Steam in a console: the configured application that starts it here, else as the
-/// games of the first Steam scanner are started, else as in the default configuration.
-pub(crate) fn big_picture(manual: &[ApplicationConfig], scanners: &[ApplicationScannerConfig]) -> ApplicationConfig {
-	let configured = manual.iter().find(|application| {
-		application.mode.is_game()
-			&& application.profile.is_none()
-			&& runs_steam(&application.command)
-			&& super::launcher_target(&application.command).is_none()
-	});
-	if let Some(application) = configured {
-		return application.clone();
-	}
-	let scanned = scanners.iter().find_map(|scanner| match scanner {
-		ApplicationScannerConfig::Steam(config) if config.profile.is_none() => Some(config),
-		_ => None,
-	});
-	match scanned {
-		Some(config) => steam::application(config, "Steam".into(), |argument| {
-			if argument.contains("{game_id}") {
-				BIG_PICTURE.into()
-			} else {
-				argument.to_owned()
-			}
-		}),
-		None => ApplicationConfig {
-			title: "Steam".into(),
-			command: ["/usr/bin/steam", "-steamos3", BIG_PICTURE].map(String::from).to_vec(),
-			..Default::default()
-		},
-	}
 }
 
 #[cfg(test)]

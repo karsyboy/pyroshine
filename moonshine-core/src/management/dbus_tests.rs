@@ -712,6 +712,24 @@ async fn consoles_are_managed_and_announced() {
 	assert_eq!(list().await.copy, None);
 	proxy.delete_console("alex-2", false).await.unwrap();
 
+	let tv = "ab".repeat(32);
+	let state = harness.clients.persistent_state();
+	state.pair("0123456789ABCDEF".into(), tv.clone()).unwrap();
+	let clients = [tv.clone()];
+	proxy.set_console_clients("alex", &clients).await.unwrap();
+	assert_eq!(list().await.consoles[0].clients[0].fingerprint, tv);
+	assert_eq!(
+		error_kind(proxy.set_console_clients("nobody", &clients).await.unwrap_err()),
+		"not_found"
+	);
+	proxy.allow_desktop_mode(&tv, false).await.unwrap();
+	let settings = state.client_settings(&tv).unwrap();
+	assert_eq!(
+		(&settings.console_choices[..], settings.desktop_mode),
+		(&["alex".to_string()][..], false)
+	);
+	proxy.set_console_clients("alex", &[]).await.unwrap();
+
 	proxy.reset_console("alex", true).await.unwrap();
 	proxy.delete_console("alex", false).await.unwrap();
 	let gone = async { while !next::<ConsolesSnapshot>(&mut changed).await.consoles.is_empty() {} };

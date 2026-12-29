@@ -7,7 +7,7 @@ which part, and the contracts between them.
 
 | Term | Meaning |
 | --- | --- |
-| Host | The account that runs Pyroshine, with its real home folder. Applications run there unless a console is named |
+| Host | The account that runs Pyroshine, with its real home folder. Applications run there unless a console is named. People read of it as the **Main console**, because to them it is one more place to play in |
 | Console | A home folder of its own with a record: name, color, view, shared games |
 | Shared library | A Steam library folder whose games consoles can play without installing them |
 | Layer | A console's own folder with its changes to a shared library |
@@ -21,8 +21,8 @@ security boundary.
 An install without consoles behaves as if they did not exist. Every change here keeps these rules:
 
 - Applications run in the host unless a console is named by the application, its scanner or the
-  client. A newly paired client names none.
-- Creating a console changes nothing for clients that were not given it.
+  client. A client that is assigned to no console, as every newly paired one, has the Main console.
+- Creating a console changes nothing for clients that were not assigned to it.
 - Without a console, no file, event or list entry about consoles is written or sent. The state file has no
   `[consoles]` table and the management document is empty.
 - Consoles need no additional package, privilege or user account.
@@ -32,7 +32,8 @@ An install without consoles behaves as if they did not exist. Every change here 
 A console's **id** names its folders and never changes. The rules are those of a sandbox profile
 (`sandbox::profiles::validate_name`): at most 64 of the characters `A-Z a-z 0-9 _ - .`, not
 starting with a dot. Pyroshine makes the id from the first name (`Alex` becomes `alex`); renaming a console
-keeps it. `@host` stands for the host where a list of consoles needs it, and can never be an id.
+keeps it. `@host` stands for the host where a list of consoles needs it, and can never be an id. No
+console can be given the name `Main console`.
 
 | Path (in the data directory, default `~/.local/share/moonshine/`) | Content |
 | --- | --- |
@@ -46,8 +47,8 @@ keeps it. `@host` stands for the host where a list of consoles needs it, and can
 `[consoles] layers_dir` moves `consoles/`. It may be a folder that also holds other things, so
 Pyroshine only ever deletes `layers` and `shared.toml` in `<layers_dir>/<id>/`.
 
-A console exists when any of these names its id: a record, a folder in `profiles/`, a client's
-`console` setting, or the `console` of a configured application, scanner or override. The last
+A console exists when any of these names its id: a record, a folder in `profiles/`, the
+settings of a client that is assigned to it, or the `console` of a configured application, scanner or override. The last
 two get their folder with the first launch.
 
 ## The record
@@ -101,26 +102,71 @@ What a console does without:
 
 1. The `console` of the application, its override or its scanner (`ApplicationConfig::profile`,
    read from `console` or its former name `profile`).
-2. For Steam and its games: the client's `console` setting.
+2. For Steam and its games: one of the consoles that the client is assigned to.
 3. Otherwise the host.
 
-`ClientList::console_of` (`webserver/client_list.rs`) decides this at launch, and the session
-keeps the result. Three
-[client settings](MANAGEMENT.md#manage-clients) are about consoles:
+`ClientList::places` (`webserver/client_list.rs`) gives the consoles where a client may start an
+application, and the session keeps the one it was started in. For Steam itself these are all consoles of the
+client, and for a game those that have it. A configured application that starts a game of Steam
+counts as that game, or as Steam if none of the client's consoles has the game. Everything else has
+one place.
+
+If there are several, `Webserver::start_application` takes the one that the client used last, or else
+the first. A launch that works makes its console the one used last
+(`Webserver::remember_console`), but not one of an application that has a single place by its configuration.
+
+## The consoles of a client
+
+A client is assigned to any number of consoles, of which the Main console can be one. What it is
+offered follows from that alone. Three [client settings](MANAGEMENT.md#manage-clients) hold it:
 
 | Setting | Type | Meaning |
 | --- | --- | --- |
-| `console` | optional id | Where Steam runs for the client. `steam_profile`, the former name, is still read from backups and API requests; only `console` is written there. In the state file it is stored as `steam_profile`, which older versions read |
-| `console_choices` | list of ids and `@host` | The consoles the client may switch between from its application list. Empty: the list has no console entries |
-| `console_only` | boolean | The client is offered only what runs in its console: nothing of the host, no Desktop Mode. Without a console it is offered only its `console_choices` |
+| `console_choices` | list of ids and `@host` | The consoles that the client is assigned to, at most 32 |
+| `console` | optional id | The one that it used last, or if it used none yet the first. Absent: the Main console |
+| `desktop_mode` | boolean, `true` | Whether the client is offered [Desktop Mode](DESKTOP_MODE.md). It only matters for a client that has the Main console |
+
+- A client that is assigned to nothing has the Main console. The first console it gets takes the place of that. To have
+  both, it is assigned to the Main console too.
+- One that loses its last console is assigned to nothing, so it has the Main console again, with everything that comes
+  with it. This is also so when the console is deleted. There is one rule for both: a client that is
+  silently offered nothing would look broken, and no list on the page could explain it. The
+  interface names these clients before it does either.
+- `ClientSettings::settle` keeps one form: `console` is always one of `console_choices`, and is absent only if the Main
+  console is one. It is applied to whatever is read or written, so callers may set either.
 
 The settings of a client are not trust, and unreadable ones fall back to the defaults. The
-exception is `console_only`, which stays: a damaged setting must not offer a limited client the
-host. For the same reason it stays when the client's console is deleted.
+consoles are the exception, because they are what keeps a client from the host. Each is read by itself: a damaged
+bitrate does not touch them, and if nothing readable is left of them, the client is assigned to
+`@none`. That stands for no console at all, not even the Main console, and such a client is offered nothing until it
+is assigned to a console. No operation takes a client there. An unreadable `desktop_mode` is `false`.
 
-The state file may name a console that is gone. That is not an error: a launch makes a new, empty
-home for it, as for a profile. Through the management interface a client can only be given a console that
-exists; restoring a backup is exempt, because the console may come later.
+Through the management interface a client can only be given a console that exists; restoring a backup
+is exempt, because the console may come later. A launch in a console that is gone makes a new,
+empty home for it, as for a profile.
+
+### In the state file
+
+The names are those that earlier versions know, so that they still run Steam where it belongs:
+
+| Assigned to | Stored in `[client_settings.<fingerprint>]` |
+| --- | --- |
+| Nothing | Nothing |
+| One console | `steam_profile = "alex"`, and nothing else |
+| Several, or the Main console | `console_choices` with all of them, and the one used last as `steam_profile` unless it is the Main console |
+| `@none` | `console_only = true` |
+
+`steam_profile` is the former name of `console`. It and `console_only` are still read from backups
+and API requests, and never written there. What the versions wrote that had one console with
+choices and a limit is read so that no client gets more than it had there:
+
+| Stored | Assigned to | Compared with before |
+| --- | --- | --- |
+| `steam_profile` alone | That console | The client loses the host's other applications and Desktop Mode, which it had beside the console. To add the Main console instead would have given it the host's Steam |
+| `steam_profile` and `console_choices` | All of them | The host's applications only stay if `@host` is a choice |
+| `console_choices` without `steam_profile` | All of them and the Main console | It was in the host, or an older version put it back there |
+| Any of these with `console_only = true` | The same without the Main console | `@host` was only the entry for the host's Steam, without its other applications |
+| `console_only = true` without a console | `@none` | It was offered nothing, or only that entry |
 
 ## Running an older version
 
@@ -135,19 +181,21 @@ to this version must not show a console more of the PC, or free a limited client
   copy at the next start, with a line in the log.
 - What the older version changed counts: the console that it set for a client, or cleared. To
   tell cleared from dropped, a client with a console has `console_only` in the state file even if it
-  is false; a version that knows `steam_profile` keeps that name.
+  is false; a version that knows `steam_profile` keeps that name. One that clears it for a client with several consoles
+  means the Main console, which that client then has as well.
 - A client that was revoked meanwhile gets nothing back. The copy goes by the certificate's
   fingerprint, and drops the clients that are not paired.
 - The copy is written before the state file, and deleted before the mark goes, so that a deleted
   console does not come back after an interruption.
 - A console that empties itself still does, and one that was to be emptied still is. What an older
   version runs in it is not noted, so that goes only after the next use here.
-- Without a record, a limited client or one with choices there is neither copy nor mark. A console in a
-  client's settings alone is what older versions know.
+- Without a record or a client with several consoles there is neither copy nor mark. A single console in a
+  client's settings is what older versions know. `desktop_mode` is in the copy if there is one; without consoles
+  it is like the client's other settings.
 
 While the older version runs, a client's Steam still uses the console's home folder if that
 version has Steam profiles for clients, but always with the whole view and without the shared
-games. The client is not limited. Bitrate and other settings and the permissions of clients are
+games, and it has everything of the host. Bitrate and other settings and the permissions of clients are
 not in the copy: a version that does not know them drops them for good.
 
 ## What a client is offered
@@ -158,47 +206,35 @@ its two lists have the same entries with the same IDs.
 
 | Client | List |
 | --- | --- |
-| Without settings for consoles | The catalog of this PC, unchanged: the same snapshot, not a copy |
-| With `console` | The catalog with the games of the console's Steam in the place of the host's |
-| With `console_choices` | An entry for each console in it that exists, in that order, then the list above |
-| With `console_only` | Of these, the console entries and what runs in its console |
+| Assigned to nothing, or to the Main console alone | The catalog of this PC, unchanged: the same snapshot, not a copy |
+| Assigned to one other console | What runs in it: the games of its Steam, configured applications that start Steam or a Steam game, and what the configuration runs in this console |
+| Assigned to several | What each of them has, every application once. With the Main console, that is the whole catalog of this PC |
 
-In the place of the host's Steam games means:
-
-- What an unpinned Steam scanner found is replaced by what the same scanner finds in the console.
-  An application that is pinned to a console by its scanner or an override stays, unless a scanner
-  offers a game that the client's own console has too.
-- A desktop shortcut to a game of the host's Steam is left out.
-- Configured applications and the games of other launchers stay. They run where they did before,
-  so a configured application that starts Steam or a Steam game runs in the client's console.
+- Without the Main console the client gets nothing of the host: none of its games, no other applications and no
+  Desktop Mode. With it, `desktop_mode = false` still leaves Desktop Mode out.
+- A console's list (`app_scanner/service/console.rs`) has what the same scanners find in the console in the place of what an
+  unpinned Steam scanner found in the host. An application that is pinned to a console by its scanner or an
+  override stays, unless a scanner offers a game that the console has too. A desktop shortcut to
+  a game of the host's Steam is left out.
 - A game's [ID](APPLICATION_CATALOG.md#identity) and whether the operator hid it are the same in
-  every console.
+  every console, so a client's saved settings for it stay valid wherever it runs.
+- In a list of several consoles, games are sorted by title. If two of them have different things with one title, such
+  as the shortcuts that two people added to their Steam, the console's name is added. The native API shows the
+  play times and downloads of a game from the console used last, if that has any.
 
-A **console entry** has the console's name as its title (`@host` is "This PC"), a generated cover
-in its color, and an ID made from the console's, so renaming keeps it. If two consoles have the
-same name, their ids are added. It starts what the first configured application that starts Steam
-without a game runs, with its hooks and settings; without one, the command of the first Steam
-scanner with `steam://open/bigpicture` in place of the game.
-
-A launch of a console entry is a launch like any other: permissions, the confirmation before it
-replaces another application, and the check for a Steam that is already open apply. Once the
-application runs, the console becomes the client's `console`, if it is still one of its choices. A
-launch that fails changes nothing, and neither does resuming a session of a console entry.
-
-A client with `console_only` also touches no other session (`Webserver::sessions_of`). It may
+A client without the Main console also touches no session outside of its consoles (`Webserver::sessions_of`). It may
 resume or end a session, take it over, pause it, or see what it plays only if it could start that
-application in that console: from its list as it is at that moment, or from the one that it
-would have in another of its `console_choices`. The same game in a console that it may not open is not
-that application, and neither is one of the host, even if `@host` is a choice: that is
-the entry "This PC" only. `/resume` and `/cancel` refuse it like a launch of an application that is
-not in the list; the native API as if another client had the session and this one no permission for it.
+application in that console, from its list as it is at that moment. The same game in a console that it is not
+assigned to is not that application, and neither is one of the host. `/resume` and `/cancel` refuse it like
+a launch of an application that is not in the list; the native API as if another client had the session and this
+one no permission for it. For a client with the Main console the same holds only for a session of Desktop
+Mode, if it may not have that.
 
 A client's own session stays its own when the game is no longer in the list, for example because it
-was uninstalled, as long as the session's console is the client's or one of its choices
-(`@host` for the host; not Desktop Mode). It can end any session that it started itself. The
-permission to use other clients' sessions is needed as before. A launch may still replace any
-session that this permission covers, so that a limited client can play at all when something
-else was left running.
+was uninstalled, as long as the client is assigned to the session's console. It can end any session
+that it started itself. The permission to use other clients' sessions is needed as before. A launch may
+still replace any session that this permission covers, so that a client without the Main console can play at
+all when something else was left running.
 
 The games are read when a client asks for its list or launches (`app_scanner/console.rs`,
 `app_scanner/service/console.rs`): the manifests, shortcuts and art in the console's home folder,
@@ -386,6 +422,7 @@ state and the checked configuration.
 | `get(id)`, `list()` | The consoles that exist |
 | `home(id)`, `layers(id)`, `sync_record(id)` | Its paths |
 | `check_client_settings(new, current)` | Whether every console that the new settings name anew exists |
+| `set_clients(id, clients)` | Assign a console, or with `@host` the Main console, to these clients and no others |
 | `create`, `change`, `restore` | Write a record. Only the management interface changes consoles |
 | `reset`, `remove` | Take files out of the way; see below |
 | `begin_copy`, `copy_space` | [Copy](#copy) a console, and the space that takes |
@@ -414,7 +451,8 @@ client switches, without overwriting another change.
 - A folder is first renamed to `.pyroshine-removed-…` beside itself, which is instant, and then
   deleted in the background. What a restart interrupts is deleted at the next start.
 - Deleting is refused while the configuration names the console, because the next launch would
-  make it again, and while a client names it, unless the caller asks to clear those settings too.
+  make it again, and while a client is assigned to it, unless the caller asks to take it from them. One that
+  had no other [has the Main console](#the-consoles-of-a-client) then.
 - A game stays whether or not a manifest names it, and whether that manifest can be read: Steam may be
   writing it, or it is damaged. `shared.toml` records which folders are shared games' (`folders`),
   also those of games that left the console while saves are in them. The sizes on the page follow
@@ -563,6 +601,8 @@ transports have in common.
 | `GetConsoles` | `GET consoles` | `ConsolesSnapshot` |
 | `CreateConsole(console)` | `POST consoles` with `NewConsole` | returns `Console` |
 | `ChangeConsole(id, settings)` | `POST consoles/change` `{id, settings}` with `ConsoleSettings` | returns `Console` |
+| `SetConsoleClients(id, clients)` | `POST consoles/clients` `{id, clients}` | —; the fingerprints of all clients that are to have it. `@host` is the Main console |
+| `AllowDesktopMode(fingerprint, allowed)` | `POST clients/desktop-mode` `{fingerprint, allowed}` | — |
 | `ResetConsole(id, remove_games)` | `POST consoles/reset` `{id, remove_games}` | — |
 | `DeleteConsole(id, clear_clients)` | `POST consoles/delete` `{id, clear_clients}` | — |
 | `CopyConsole(id, name, reset)` | `POST consoles/copy` `{id, name, reset}` | —; `ConsolesSnapshot::copy` tells how it goes |
@@ -573,9 +613,18 @@ transports have in common.
 
 | Error | When |
 | --- | --- |
-| `invalid` | An unusable name, color or list; a client setting that names an unknown console |
-| `not_found` | No such console |
+| `invalid` | An unusable name, color or list; a client setting that names an unknown console; a client with more than 32 consoles; what is no fingerprint |
+| `not_found` | No such console, or no such paired client. Then nothing has changed |
 | `conflict` | The name is taken; a session, a client, the configuration or a copy uses the console; a console to copy is still to be emptied; its home folder is a link; another copy runs |
+
+`Console::clients` lists the clients that are assigned to a console; `current` marks those that used it last.
+`ConsolesSnapshot::main_console` has the same for the Main console and is absent while there is no other. Its list
+includes the clients that are assigned to nothing, marked `by_default`. They are not part of what
+`SetConsoleClients("@host", …)` sets: leaving one out keeps it as it is, and naming it assigns it for good, so
+that its next console does not take the place of the Main console. The two operations change nothing else of a client, unlike
+`SetClientSettings`, which writes all its settings. Both are followed by `ClientsChanged`, where
+`PairedClient::settings` has `console_choices` and `desktop_mode`, and by `ConsolesChanged` if that is another document
+then. They apply from the client's next request; a session that runs goes on.
 
 Sizes are measured off the request path: asking for the consoles starts it when they are missing
 or older than ten minutes, and `ConsolesChanged` brings them. Reading the attributes of every file
@@ -607,8 +656,10 @@ A support bundle shows ids and names as
   prevent it. The ignored test does it on real layers.
 - `state/console_copy.rs`: a state file as older versions leave it gives back everything; the
   deleted and the revoked stay gone; without consoles there is no copy and no mark.
-- `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and what
-  each setting changes, in `/applist` and the native library alike; who may open which console.
+- `dto.rs` and `clients/settings.rs`: every form in which a client's consoles were ever stored, damaged ones too, and
+  that none gives a client more than it had.
+- `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and those of one and of several
+  consoles, in `/applist` and the native library alike; where a launch may go; who may touch which session.
 - `app_scanner/console_tests.rs`, `app_scanner/service_tests.rs`: which games a console has, links and
   paths in its home, IDs across consoles and restarts.
 - `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,

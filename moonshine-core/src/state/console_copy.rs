@@ -209,18 +209,24 @@ mod tests {
 		folder: tempfile::TempDir,
 	}
 
-	fn client(console: Option<&str>, choices: &[&str], only: bool) -> ClientSettings {
-		ClientSettings {
+	/// Assigned to these consoles, of which it used `console` last.
+	fn client(console: Option<&str>, assigned: &[&str]) -> ClientSettings {
+		let mut settings = ClientSettings {
 			max_bitrate_kbps: Some(20_000),
 			console: console.map(Into::into),
-			console_choices: choices.iter().map(|id| id.to_string()).collect(),
-			console_only: only,
+			console_choices: assigned.iter().map(|id| id.to_string()).collect(),
 			..Default::default()
-		}
+		};
+		settings.settle();
+		settings
 	}
 
+	/// Kept from Desktop Mode too, for when it gets the Main console.
 	fn limited() -> ClientSettings {
-		client(Some("alex"), &["alex", "sam"], true)
+		ClientSettings {
+			desktop_mode: false,
+			..client(Some("alex"), &["alex", "sam"])
+		}
 	}
 
 	impl Fixture {
@@ -244,10 +250,8 @@ mod tests {
 					.unwrap();
 			}
 			state.set_client_settings("tv", &limited()).unwrap();
-			state
-				.set_client_settings("phone", &client(Some("sam"), &[], false))
-				.unwrap();
-			state.set_client_settings("other", &client(None, &[], false)).unwrap();
+			state.set_client_settings("phone", &client(Some("sam"), &[])).unwrap();
+			state.set_client_settings("other", &client(None, &[])).unwrap();
 			fixture
 		}
 
@@ -335,17 +339,21 @@ mod tests {
 				.insert("steam_profile".into(), "alex".into());
 		});
 		let [tv, phone, other] = settings_of(&fixture.load());
-		assert_eq!(tv, client(Some("robin"), &["alex", "sam"], true));
-		assert_eq!(phone, client(None, &[], false), "it was cleared");
-		assert_eq!(other, client(Some("alex"), &[], false));
+		let robin = ClientSettings {
+			desktop_mode: false,
+			..client(Some("robin"), &["alex", "sam"])
+		};
+		assert_eq!(tv, robin);
+		assert_eq!(phone, client(None, &[]), "it was cleared");
+		assert_eq!(other, client(Some("alex"), &[]));
 		// Also if that version drops the names it does not know.
 		let fixture = Fixture::new();
 		fixture.before_consoles(|settings| {
 			settings["tv"] = toml::Value::Table(toml::from_str("steam_profile = 'robin'").unwrap());
 		});
 		let [tv, ..] = settings_of(&fixture.load());
-		assert_eq!((tv.console.as_deref(), tv.console_only), (Some("robin"), true));
-		assert_eq!(tv.console_choices, ["alex", "sam"]);
+		assert_eq!((tv.console.as_deref(), tv.desktop_mode), (Some("robin"), false));
+		assert_eq!(tv.console_choices, ["robin", "alex", "sam"]);
 	}
 
 	#[test]
@@ -369,7 +377,7 @@ mod tests {
 			..settings
 		};
 		assert_eq!(tv, without_bitrate(limited()));
-		assert_eq!(phone, without_bitrate(client(Some("sam"), &[], false)));
+		assert_eq!(phone, without_bitrate(client(Some("sam"), &[])));
 		assert_eq!(other, ClientSettings::default());
 	}
 
@@ -405,20 +413,22 @@ mod tests {
 	fn without_consoles_the_copy_goes_and_the_state_is_as_before() {
 		let fixture = Fixture::new();
 		let state = fixture.load();
+		let nothing: ClientSettings = toml::from_str("console_only = true").unwrap();
+		state.set_client_settings("other", &nothing).unwrap();
 		state.remove_console("alex").unwrap();
 		state.remove_console("sam").unwrap();
-		assert!(fixture.copy().exists(), "a client is limited");
+		assert!(fixture.copy().exists(), "a client has no console at all");
 		state
-			.change_client_settings("tv", |settings| settings.console_only = false)
+			.change_client_settings("other", |settings| *settings = ClientSettings::default())
 			.unwrap();
 		assert!(!fixture.copy().exists());
+		let tv = state.client_settings("tv").unwrap();
+		assert!(tv.has_main_console() && !tv.desktop_mode);
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(!text.contains("console"), "{text}");
 
 		// A device with a profile alone is what older versions know.
-		state
-			.set_client_settings("tv", &client(Some("alex"), &[], false))
-			.unwrap();
+		state.set_client_settings("tv", &client(Some("alex"), &[])).unwrap();
 		assert!(!fixture.copy().exists());
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(text.contains("steam_profile") && !text.contains("console"), "{text}");
@@ -428,6 +438,9 @@ mod tests {
 	#[test]
 	fn an_interrupted_change_brings_nothing_back() {
 		let fixture = Fixture::new();
+		// Without this client there would be no copy any more in the end.
+		let nothing: ClientSettings = toml::from_str("console_only = true").unwrap();
+		fixture.load().set_client_settings("other", &nothing).unwrap();
 		let old = std::fs::read_to_string(fixture.copy()).unwrap();
 		fixture.load().remove_console("alex").unwrap();
 		let new = std::fs::read_to_string(fixture.copy()).unwrap();

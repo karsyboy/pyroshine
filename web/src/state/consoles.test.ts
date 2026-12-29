@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
 import type { Console, ConsolesSnapshot, PairedClient, PlayTimesSnapshot } from "../api/types";
-import { COLORS, consoleLabel, copyName, freeColor, labelOf, list, playedTexts, playTime, sizeText, MAX_NAME, nameProblem, strandedBy, textOn, withChoice } from "./consoles";
+import { backToMain, COLORS, consoleLabel, copyName, freeColor, labelOf, list, playedTexts, playTime, sizeText, MAX_NAME, nameProblem, textOn } from "./consoles";
 
 const { consoles } = fixtureJson as ConsolesSnapshot;
 const [alex, family, sam] = consoles;
@@ -13,8 +13,8 @@ describe("console names", () => {
     expect([alex, restored].map((console) => consoleLabel(console, [...consoles, restored]))).toEqual(["Alex (alex)", "alex (alex-2)"]);
   });
 
-  it("cover this PC and consoles that it does not have", () => {
-    expect(["@host", "sam", "gone"].map((id) => labelOf(id, consoles))).toEqual(["This PC", "Sam", "gone (not on this PC)"]);
+  it("cover the Main console and consoles that it does not have", () => {
+    expect(["@host", "sam", "gone"].map((id) => labelOf(id, consoles))).toEqual(["Main console", "Sam", "gone (not on this PC)"]);
   });
 
   it("of a copy are free and fit", () => {
@@ -24,6 +24,7 @@ describe("console names", () => {
     expect([...long]).toHaveLength(MAX_NAME);
     expect(long.endsWith("🎮 copy")).toBe(true);
     expect(nameProblem(" sam ", consoles)).toBe("Another console has this name.");
+    expect(nameProblem("main console", [])).toBe("Another console has this name.");
     expect(nameProblem("  ", [])).toBe("Enter a name.");
   });
 
@@ -75,18 +76,8 @@ it("says what a console's space is used for", () => {
   expect(sizeText({ ...sam.sizes!, home_bytes: 40_000 })).toContain("Nothing yet");
 });
 
-it("keeps a device's choices in the order that this PC lists them", () => {
-  const all = ["@host", "alex", "sam"];
-  expect(withChoice(["sam"], "alex", true, all)).toEqual(["alex", "sam"]);
-  expect(withChoice(["gone", "sam"], "@host", true, all)).toEqual(["@host", "sam", "gone"]);
-  expect(withChoice(["gone", "sam"], "gone", false, all)).toEqual(["sam"]);
-});
-
-it("knows the devices that deleting a console leaves without anything", () => {
-  const device = (console: string | null, console_choices: string[], console_only: boolean) =>
-    ({ settings: { console, console_choices, console_only } }) as PairedClient;
-  const stranded = [device("alex", [], true), device(null, ["alex"], true), device("alex", ["alex"], true)];
-  const fine = [device("alex", [], false), device("alex", ["alex", "@host"], true), device("sam", ["alex"], true), device("sam", [], true), device(null, [], true)];
-  expect(strandedBy(alex, [...stranded, ...fine])).toEqual(stranded);
-  expect(strandedBy(family, stranded)).toEqual([]);
+it("knows the devices that deleting a console gives the Main console", () => {
+  const device = (...console_choices: string[]) => ({ settings: { console_choices } }) as PairedClient;
+  expect(backToMain(alex, [device("alex"), device("alex", "sam"), device("sam"), device()])).toEqual([device("alex")]);
+  expect(backToMain(family, [device("alex")])).toEqual([]);
 });

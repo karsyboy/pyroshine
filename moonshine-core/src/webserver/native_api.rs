@@ -319,18 +319,16 @@ impl Webserver {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
 		let list = self.client_list(Some(client), Read::Now).await;
-		// A console's Steam only runs in a session of that console.
-		let in_session = match &list.console {
-			Some(console) => {
-				let session = self.session_manager.get_session_context().await;
-				Some(session.is_some_and(|session| session.application.profile.as_ref() == Some(console)))
-			},
-			None => None,
-		};
+		let session = self.session_manager.get_session_context().await;
+		let played_in = session.and_then(|session| session.application.profile);
 		// Reads the time and size of every cover.
 		let library = tokio::task::spawn_blocking(move || {
-			let updates = updates_now(&list.updates, || in_session.unwrap_or_else(steam_runs));
-			library(&list.catalog, &list.play_data.read(), &updates, running)
+			// A console's Steam only runs in a session of that console.
+			let updates = list.updates(|console| match console {
+				Some(console) => played_in.as_deref() == Some(console),
+				None => steam_runs(),
+			});
+			library(&list.catalog, &list.play_records(), &updates, running)
 		})
 		.await
 		.map_err(|error| {
@@ -404,7 +402,7 @@ fn unix_ms(time: SystemTime) -> u64 {
 }
 
 /// The updates of the last scan, of which only a running Steam downloads any.
-fn updates_now(updates: &GameUpdates, steam_runs: impl FnOnce() -> bool) -> GameUpdates {
+pub(super) fn updates_now(updates: &GameUpdates, steam_runs: impl FnOnce() -> bool) -> GameUpdates {
 	let updating = updates.values().any(|update| update.state == UpdateState::Updating);
 	let running = updating && steam_runs();
 	updates
@@ -491,15 +489,11 @@ fn identity(entry: &CatalogEntry) -> Option<String> {
 	match &entry.origin {
 		Origin::Discovered { .. } => Some(entry.key.clone()),
 		Origin::Manual { .. } => crate::app_scanner::launcher_target(&entry.application.command),
-		Origin::Console { .. } => None,
 	}
 }
 
 fn artwork(entry: &CatalogEntry) -> Value {
 	let cover = format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id);
-	if let Origin::Console { cover: generated, .. } = &entry.origin {
-		return json!({ "cover": cover, "version": format!("{:016x}", hash(generated)) });
-	}
 	if entry.artwork.is_empty() {
 		return json!({ "version": "" });
 	}

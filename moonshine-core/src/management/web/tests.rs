@@ -441,6 +441,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	let settings = moonshine_management::dto::ClientSettings {
 		night_mode: Some(true),
 		console: Some("alice".into()),
+		console_choices: vec!["alice".into()],
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();
@@ -676,7 +677,7 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	state
 		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
 		.unwrap();
-	let use_console = |id: &str| json!({ "fingerprint": fingerprint, "settings": { "console": id } });
+	let use_console = |id: &str| json!({ "fingerprint": fingerprint, "settings": { "console_choices": [id] } });
 	let unknown = browser.post("/api/v1/clients/settings", use_console("sam")).await;
 	assert_eq!((unknown.status, unknown.kind().as_str()), (422, "invalid"));
 	let used = browser.post("/api/v1/clients/settings", use_console("alex")).await;
@@ -703,6 +704,90 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	assert_eq!(browser.get("/api/v1/consoles").await.json(), none);
 	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
 	assert_eq!(browser.post("/api/v1/consoles/delete", delete(true)).await.status, 404);
+}
+
+/// The clients of each console, the Main console's and who may have Desktop Mode, by an administrator.
+#[tokio::test]
+async fn consoles_are_assigned_to_clients() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let (tv, tablet) = ("ab".repeat(32), "cd".repeat(32));
+	let state = server.clients.persistent_state();
+	for (client, name) in [(&tv, "TV"), (&tablet, "Tablet")] {
+		state
+			.pair_with_label("client".into(), client.clone(), Some(name.into()))
+			.unwrap();
+	}
+	assert!(
+		browser
+			.get("/api/v1/consoles")
+			.await
+			.json()
+			.get("main_console")
+			.is_none()
+	);
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let one = |fingerprint: &str, label: &str, current: bool| json!({ "fingerprint": fingerprint, "label": label, "current": current });
+	let by_default = |fingerprint: &str, label: &str| json!({ "fingerprint": fingerprint, "label": label, "current": true, "by_default": true });
+	let snapshot = browser.get("/api/v1/consoles").await.json();
+	assert_eq!(
+		snapshot["main_console"],
+		json!({ "clients": [by_default(&tv, "TV"), by_default(&tablet, "Tablet")], "in_session": false })
+	);
+
+	let path = "/api/v1/consoles/clients";
+	let assign = |id: &str, clients: &[&str]| json!({ "id": id, "clients": clients });
+	let forged = browser
+		.send("POST", path, &[], Some(&assign("alex", &[&tablet]).to_string()))
+		.await;
+	assert_eq!(forged.status, 403);
+	let assigned = browser.post(path, assign("alex", &[&tablet])).await;
+	assert_eq!(assigned.status, 204, "{}", assigned.body);
+	let snapshot = browser.get("/api/v1/consoles").await.json();
+	assert_eq!(
+		snapshot["consoles"][0]["clients"],
+		json!([one(&tablet, "Tablet", true)])
+	);
+	assert_eq!(snapshot["main_console"]["clients"], json!([by_default(&tv, "TV")]));
+	let assigned = browser.post(path, assign("@host", &[&tablet.to_uppercase()])).await;
+	assert_eq!(assigned.status, 204, "{}", assigned.body);
+	let snapshot = browser.get("/api/v1/consoles").await.json();
+	assert_eq!(
+		snapshot["main_console"]["clients"],
+		json!([by_default(&tv, "TV"), one(&tablet, "Tablet", false)])
+	);
+	let settings = state.client_settings(&tablet).unwrap();
+	assert_eq!(settings.console_choices, ["alex", "@host"]);
+
+	let stranger = "ef".repeat(32);
+	for (refused, status) in [
+		(assign("nobody", &[&tv]), 404),
+		(assign("alex", &[&stranger]), 404),
+		(assign("alex", &["TV"]), 422),
+	] {
+		assert_eq!(browser.post(path, refused.clone()).await.status, status, "{refused}");
+	}
+	assert_eq!(state.client_settings(&tablet).unwrap(), settings);
+
+	let path = "/api/v1/clients/desktop-mode";
+	let allow = |client: &str, allowed: bool| json!({ "fingerprint": client, "allowed": allowed });
+	let forged = browser
+		.send("POST", path, &[], Some(&allow(&tablet, false).to_string()))
+		.await;
+	assert_eq!(forged.status, 403);
+	assert_eq!(browser.post(path, allow(&tablet, false)).await.status, 204);
+	assert_eq!(browser.post(path, allow(&stranger, false)).await.status, 404);
+	let changed = state.client_settings(&tablet).unwrap();
+	assert!(!changed.desktop_mode && changed.console_choices == settings.console_choices);
+	let clients = browser.get("/api/v1/clients").await.json();
+	assert_eq!(clients["clients"][1]["settings"]["desktop_mode"], json!(false));
+
+	// Deleting its last console gives a client the Main console again.
+	browser.post("/api/v1/consoles/clients", assign("@host", &[])).await;
+	let delete = json!({ "id": "alex", "clear_clients": true });
+	assert_eq!(browser.post("/api/v1/consoles/delete", delete).await.status, 204);
+	assert!(state.client_settings(&tablet).unwrap().has_main_console());
 }
 
 /// The setting comes and goes with a change, and whoever follows the consoles hears of an emptied one.

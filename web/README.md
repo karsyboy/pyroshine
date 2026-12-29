@@ -18,7 +18,7 @@ runtime. The desktop tray (`../src/tray`) only opens these pages.
 | API contract | `src/api/backend.ts` (typed operations and stream events) |
 | Server client | `src/api/http.ts` (JSON with the session cookie and CSRF token; Server-Sent Events) |
 | Sign-in and live state | `src/state/auth.tsx`, `src/state/daemon.tsx` |
-| Consoles | `src/pages/Consoles.tsx`, `src/components/ConsoleDialog.tsx`, `src/components/ClientConsole.tsx` (a client's console), `src/state/consoles.ts` (names, sizes); what a console is: [Consoles](../docs/CONSOLES.md) |
+| Consoles | `src/pages/Consoles.tsx`, `src/components/ConsoleDialog.tsx`, `src/state/consoles.ts` (names, sizes); what a console is: [Consoles](../docs/CONSOLES.md) |
 | Settings page | `src/pages/Settings.tsx`, `src/config/sections.ts` (menu, search and which settings apply), from the server's schema |
 | Routes | `src/state/route.ts` (hash routes the tray and notifications open) |
 
