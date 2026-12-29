@@ -145,7 +145,7 @@ impl ControlStream {
 
 		// One client owns a session at a time, and refused peers are dropped at
 		// once (`disconnect_now`), so 16 slots cover reconnect overlap. ENet
-		// scans every slot on each service call.
+		// scans every slot whenever it is waited for.
 		let host_config = HostConfig {
 			peer_count: 16,
 			channel_limit: 0x30,
@@ -154,7 +154,7 @@ impl ControlStream {
 		};
 
 		let socket = ControlSocket::bind(socket_address).map_err(StreamSetupError::Socket)?;
-		let host = Host::with_socket(host_config, Box::new(socket.clone())).map_err(StreamSetupError::Control)?;
+		let host = Host::from_socket(Arc::new(socket.clone()), host_config).map_err(StreamSetupError::Control)?;
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 

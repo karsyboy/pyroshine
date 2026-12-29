@@ -1,13 +1,12 @@
+/// What can go wrong with a [`Host`](crate::Host) or a [`Peer`](crate::Peer).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
     #[error("protocol error: {0}")]
     Protocol(String),
-
-    #[error("invalid peer ID: {0}")]
-    InvalidPeerId(usize),
 
     #[error("no available peers")]
     NoAvailablePeers,

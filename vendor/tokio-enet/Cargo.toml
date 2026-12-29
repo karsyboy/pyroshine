@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "tokio-enet"
-version = "0.1.1"
+version = "0.3.1"
 build = false
 autolib = false
 autobins = false
@@ -42,6 +42,14 @@ path = "src/lib.rs"
 [[test]]
 name = "connection"
 path = "tests/connection.rs"
+
+[[test]]
+name = "lossy_link"
+path = "tests/lossy_link.rs"
+
+[[test]]
+name = "unreliable_order"
+path = "tests/unreliable_order.rs"
 
 [dependencies.socket2]
 version = "0.6.4"
