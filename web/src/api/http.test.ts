@@ -35,6 +35,16 @@ afterEach(() => {
 });
 
 describe("HTTP backend", () => {
+  it("names the console with all its devices, and the device of Desktop Mode", async () => {
+    const calls = server([]);
+    await http.setConsoleClients("@host", ["ab", "cd"]);
+    await http.allowDesktopMode("ab", false);
+    expect(calls.map(({ url, init }) => [url, init.method, JSON.parse(String(init.body))])).toEqual([
+      ["/api/v1/consoles/clients", "POST", { id: "@host", clients: ["ab", "cd"] }],
+      ["/api/v1/clients/desktop-mode", "POST", { fingerprint: "ab", allowed: false }],
+    ]);
+  });
+
   it("sends the session's CSRF token with changes only", async () => {
     const calls = server([json(signedIn), json({}), new Response(null, { status: 204 })]);
     await http.auth();

@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
 import type { ConsolesSnapshot, PairedClient } from "../api/types";
-import { ClientSettingsPanel, ClientsPage, PermissionsPanel } from "./Clients";
+import { ClientConsoles, ClientSettingsPanel, ClientsPage, PermissionsPanel } from "./Clients";
 
 const daemon = vi.hoisted(() => ({
   notify: () => {},
@@ -52,10 +52,24 @@ describe("a client's console", () => {
     return renderToStaticMarkup(<ClientsPage request={null} opened={opened} />);
   };
 
-  it("is named in the list, and not mentioned without one", () => {
-    expect(page("alex")).toContain("Plays in Alex");
-    expect(page(null)).not.toContain("Plays in");
+  it("is named in the list, and not mentioned on a PC without consoles", () => {
+    expect(page("alex")).toContain("Console: Alex");
+    expect(page("alex")).toContain('href="#/consoles"');
     expect(page(null).toLowerCase()).not.toContain("console");
+  });
+
+  it("is all of them, or the Main console, or none at all", () => {
+    const shown = (console_choices: string[], consoles = (fixtureJson as ConsolesSnapshot).consoles) =>
+      renderToStaticMarkup(<ClientConsoles client={{ ...client, settings: { ...client.settings, console_choices } }} consoles={consoles} />);
+    expect(shown(["sam", "@host", "alex"])).toContain("Consoles: Main console, Alex and Sam");
+    expect(shown([])).toContain("Console: Main console");
+    expect(shown(["@none"], [])).toContain("No console: it is offered nothing");
+    expect(shown([], [])).toBe("");
+  });
+
+  it("is not among the device's settings", () => {
+    const html = renderToStaticMarkup(<ClientSettingsPanel client={client} />);
+    expect(html.toLowerCase()).not.toMatch(/console|desktop mode/);
   });
 
   it("opens with a link to the client", () => {

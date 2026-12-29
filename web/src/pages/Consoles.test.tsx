@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
 import type { ClientsSnapshot, Console, ConsoleCopy, ConsolesSnapshot, PairedClient, PlayTimesSnapshot } from "../api/types";
-import { ConsoleCard, ConsolesPage, CopyText, DeleteText, ResetText } from "./Consoles";
+import { ConsoleCard, ConsolesPage, CopyText, DeleteText, MainConsoleCard, ResetText } from "./Consoles";
 
 const fixture = fixtureJson as ConsolesSnapshot;
 const [alex, family, sam] = fixture.consoles;
@@ -26,8 +26,13 @@ const copy: ConsoleCopy = {
   games_left_out: false,
   error: null,
 };
-const page = (consoles: ConsolesSnapshot | null) => {
+const device = (label: string | null, id: string, console_choices: string[], desktop_mode = true) =>
+  ({ label, fingerprint: id.repeat(32), settings: { console_choices, desktop_mode } }) as unknown as PairedClient;
+/// The devices of the fixture.
+const paired = [device("Handheld", "ab", ["alex"]), device("TV", "cd", ["alex", "@host"]), device("Phone", "ef", [])];
+const page = (consoles: ConsolesSnapshot | null, clients: PairedClient[] = paired) => {
   daemon.consoles = consoles;
+  daemon.clients = { clients, legacy_client_ids: [] } as unknown as ClientsSnapshot;
   return renderToStaticMarkup(<ConsolesPage navigate={() => {}} />);
 };
 beforeEach(() => {
@@ -40,12 +45,33 @@ describe("consoles page", () => {
     expect(text(html)).toContain("A console is a separate Steam on this PC for one person");
     expect(html.match(/New console/g)).toHaveLength(1);
     expect(html).not.toContain("cannot share");
+    // Settings has the devices of Desktop Mode then.
+    expect(html).not.toContain("<section");
+    expect(html).not.toContain("Choose devices");
   });
 
-  it("shows a card for each console", () => {
+  it("offers a device without any console a way out, also when there are no consoles", () => {
+    const lost = device("Tablet", "12", ["@none"]);
+    for (const snapshot of [fixture, { consoles: [], shared_games_unavailable: null }]) {
+      const html = page(snapshot, [...paired, lost]);
+      expect(text(html)).toContain("Tablet is offered nothing");
+      expect(text(html)).toContain("Give it the Main console");
+      expect(text(page(snapshot))).not.toContain("offered nothing");
+    }
+  });
+
+  it("lists who can have Desktop Mode, with a switch for each", () => {
+    const html = page(fixture, [device("Handheld", "ab", ["alex"]), device("TV", "cd", ["alex", "@host"], false), device("Phone", "ef", [])]);
+    const section = html.slice(html.indexOf('aria-label="Devices that see Desktop Mode"'));
+    const switches = section.match(/<input[^>]*type="checkbox"[^>]*>/g) ?? [];
+    expect(switches.map((input) => input.includes("checked"))).toEqual([false, true]);
+    expect(text(section)).toContain("Never for Handheld: it does not have the Main console.");
+  });
+
+  it("shows a card for each console, the Main console first", () => {
     const html = page(fixture);
-    expect(html.match(/<section/g)).toHaveLength(3);
-    for (const { name } of fixture.consoles) expect(html).toContain(`aria-label="${name}"`);
+    const cards = [...html.matchAll(/<section[^>]*aria-label="([^"]*)"/g)].map((match) => match[1]);
+    expect(cards).toEqual(["Main console", "Alex", "family", "Sam", "Devices that see Desktop Mode"]);
   });
 
   it("tells consoles with the same name apart", () => {
@@ -83,16 +109,35 @@ describe("consoles page", () => {
   });
 });
 
+describe("Main console card", () => {
+  const main = fixture.main_console!;
+  const card = (changes: Partial<typeof main> = {}) =>
+    text(renderToStaticMarkup(<MainConsoleCard main={{ ...main, ...changes }} clients={paired} navigate={() => {}} onDevices={() => {}} />));
+
+  it("tells devices that have it by default from those it was given to", () => {
+    expect(card()).toMatch(/Devices\s*TV\s*By default\s*Phone\s*You gave it no console, so it has this one\./);
+    expect(card({ clients: [main.clients[0]] })).not.toContain("By default");
+    expect(card({ clients: [main.clients[1]] })).not.toContain("DevicesNone yet");
+    expect(card({ clients: [] })).toContain("DevicesNone yet");
+  });
+
+  it("can be neither changed, copied, reset nor deleted", () => {
+    for (const button of ["Change", "Copy", "Reset", "Delete"]) expect(card()).not.toContain(button);
+  });
+});
+
 describe("console card", () => {
   const card = (console: Console, streaming = false, copy: ConsoleCopy | null = null, playTimes: PlayTimesSnapshot | null = null) =>
     renderToStaticMarkup(
       <ConsoleCard
         console={console}
         consoles={fixture.consoles}
+        clients={paired}
         copy={copy}
         playTimes={playTimes}
         streaming={streaming}
         navigate={() => {}}
+        onDevices={() => {}}
         onEdit={() => {}}
         onCopy={() => {}}
         onStopCopy={() => {}}
@@ -193,14 +238,15 @@ describe("what an action does", () => {
     expect(shown(family, false, true)).toContain("It is measured when nothing streams.");
   });
 
-  const client = (label: string, ...console_choices: string[]) => ({ label, settings: { console_choices } }) as unknown as PairedClient;
   const remove = (console: Console, clients: PairedClient[]) => text(renderToStaticMarkup(<DeleteText console={console} clients={clients} />));
 
   it("a delete names the devices that get the Main console", () => {
-    const shown = remove(alex, [client("Handheld", "alex"), client("TV", "alex", "sam")]);
+    const shown = remove(alex, [device("Handheld", "ab", ["alex"]), device("TV", "cd", ["alex", "sam"])]);
     expect(shown).toContain("(6.0 GiB)");
     expect(shown).toContain("This PC's own games and saves stay.");
-    expect(shown).toContain("Handheld has no other console, so it gets the Main console");
+    expect(shown).toContain("Handheld has no other console, so it gets the Main console, with this PC's own Steam, its other applications and Desktop Mode.");
+    expect(shown).toContain("first give it another console");
+    expect(remove(alex, [device("Handheld", "ab", ["alex"], false)])).toContain("with this PC's own Steam and its other applications.");
     expect(remove(sam, [])).not.toContain("Main console");
   });
 });

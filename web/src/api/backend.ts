@@ -91,6 +91,8 @@ export interface Backend {
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
   setClientSettings(fingerprint: string, settings: ClientSettings): Promise<void>;
+  /** Whether a device that has the Main console is offered Desktop Mode. */
+  allowDesktopMode(fingerprint: string, allowed: boolean): Promise<void>;
 
   backup(): Promise<SettingsBackup>;
   /** What restoring `backup` would change. Fails for a file that is no backup. */
@@ -107,6 +109,11 @@ export interface Backend {
   resetConsole(id: string, removeGames: boolean): Promise<void>;
   /** Delete it with its files. Fails while devices name it, unless `clearClients`. */
   deleteConsole(id: string, clearClients: boolean): Promise<void>;
+  /**
+   * Assign the devices with these fingerprints to the console, or with `HOST_CONSOLE` to the Main console, and
+   * take it from all others. One that is left without any has the Main console.
+   */
+  setConsoleClients(id: string, clients: string[]): Promise<void>;
   /** Begin to copy it. `consoles.copy` tells how it goes. */
   copyConsole(id: string, copy: NewConsoleCopy): Promise<void>;
   /** Stop the copy that runs. Without one, forget how the last one ended. */

@@ -10,6 +10,7 @@ import Divider from "@mui/material/Divider";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
+import Link from "@mui/material/Link";
 import LinearProgress from "@mui/material/LinearProgress";
 import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
@@ -29,10 +30,9 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, ClientSettings, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientPermissions, ClientSettings, Console, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
-import { ConsoleBadge } from "../components/ConsoleParts";
-import { labelOf } from "../state/consoles";
+import { consolesOf, hasNothing, list, MAIN_CONSOLE } from "../state/consoles";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
 
@@ -380,6 +380,21 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   );
 }
 
+/// Which consoles a device has, with the way to the page that changes that. Nothing on a PC without consoles.
+export function ClientConsoles({ client, consoles }: { client: PairedClient; consoles: Console[] }) {
+  const nothing = hasNothing(client);
+  if (consoles.length === 0 && !nothing) return null;
+  const names = consolesOf(client, consoles);
+  return (
+    <Typography variant="body2" sx={{ mt: 0.75, overflowWrap: "anywhere" }}>
+      {nothing ? "No console: it is offered nothing" : `${names.length === 1 ? "Console" : "Consoles"}: ${list(names)}`} ·{" "}
+      <Link href="#/consoles" aria-label="Change on the Consoles page">
+        Change
+      </Link>
+    </Typography>
+  );
+}
+
 /// `opened`: a link asks for this client's settings.
 function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }) {
   const daemon = useDaemon();
@@ -396,11 +411,11 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
     row.current?.scrollIntoView({ block: "start" });
   }, [opened]);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const { console: uses, console_choices: _consoles, desktop_mode: _desktop, ...streams } = client.settings;
+  const { console: _last, console_choices: _consoles, desktop_mode: _desktop, ...streams } = client.settings;
   const changed = Object.values(streams).filter((value) => value !== null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const consoles = daemon.consoles?.consoles ?? [];
-  const used = consoles.find((console) => console.id === uses);
+  const own = consolesOf(client, consoles).filter((name) => name !== MAIN_CONSOLE);
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
   const rename = async () => {
@@ -476,12 +491,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               ? `Last seen ${relative(client.last_seen_ms, now)} from ${client.last_address}`
               : "Not seen since Pyroshine started"}
           </Typography>
-          {uses !== null && (
-            <Stack direction="row" sx={{ alignItems: "center", gap: 0.75, mt: 0.75 }}>
-              {used && <ConsoleBadge console={used} size={20} />}
-              <Typography variant="body2">Plays in {labelOf(uses, consoles)}</Typography>
-            </Stack>
-          )}
+          <ClientConsoles client={client} consoles={consoles} />
         </Box>
         <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>
           <Button
@@ -524,7 +534,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
         {streaming && " If it owns the running session, that ends too."}
-        {uses !== null && ` The console ${labelOf(uses, consoles)} stays on this PC.`}
+        {own.length > 0 && ` ${own.length === 1 ? `The console ${own[0]} stays` : `The consoles ${list(own)} stay`} on this PC.`}
       </ConfirmDialog>
     </Box>
   );

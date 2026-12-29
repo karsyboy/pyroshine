@@ -22,6 +22,7 @@ import Search from "@mui/icons-material/Search";
 import { api, errorKind, errorMessage } from "../api/client";
 import type { ConfigDocument, ConfigIssue, ConfigSchema, ConfigValues, FieldSpec } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
+import { DesktopDevicesCard } from "../components/DesktopDevices";
 import { RestartButton } from "../components/Restart";
 import { FieldControl, FieldRow } from "../components/fields";
 import { SIDE_TABS, SectionNav } from "../components/SectionNav";
@@ -368,6 +369,7 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
             {current.id === "desktop" && (
               <Box sx={{ mt: 3 }}>
                 <DesktopModeControls />
+                <DesktopDevicesCard />
               </Box>
             )}
             {current.id === "history" && (
