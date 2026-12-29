@@ -102,6 +102,9 @@ impl SessionManager {
 					{
 						return Err(replaced());
 					}
+					if current.record.context.launch_metadata.selection.is_some() {
+						return Err("Another device is choosing a console. Try again in a moment.".to_string());
+					}
 					let presence = *self.presence_tx.borrow();
 					if presence.attached && presence.generation == previous.generation() {
 						return Err("Another device streams now. Stop that stream first.".to_string());

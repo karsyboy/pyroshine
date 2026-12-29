@@ -359,6 +359,7 @@ jobs:
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"
         cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
         cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
+        cp ./moonshine-core/assets/fonts/OFL.txt "$STAGE/NotoSans-OFL.txt"
         cp -R docs "$STAGE/docs"
         tar --zstd -cf "./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst" \
           -C "$RUNNER_TEMP" pyroshine

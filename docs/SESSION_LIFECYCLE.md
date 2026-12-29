@@ -28,6 +28,7 @@ nothing.
 | Step | Owner and contract |
 | --- | --- |
 | HTTP launch | Authenticated GameStream API initializes and launches the application and compositor |
+| Choice of a console | Only if a launch has [several consoles](CONSOLES.md#the-selection-in-the-stream): it launches the compositor alone, and the application starts later in the running session, whatever its streams do meanwhile (`manager/choosing.rs`) |
 | RTSP ANNOUNCE | Validates negotiated formats and numeric domains; for an active session, pauses the live epoch, then publishes pending video/audio contexts |
 | RTSP PLAY | After checking every prerequisite, constructs initial streams or commits a reconnect transition. The first PLAY applies the ANNOUNCE output mode (resolution, refresh rate, HDR) to the running compositor before starting streams, or fails; the session context then reports the negotiated mode, as after a reconnect |
 | Control `StartB` | Opens the persistent audio/video start latches; tools open the same latches through the manager |
@@ -213,7 +214,7 @@ and the session is not stopping. A failed transition never leaves half-applied
 state: it starts a full teardown. Duplicate, premature or stale requests are
 rejected without touching the retained application or streams.
 
-The application's launch environment is created once from its initial context,
+The application's launch environment is created once, from the context that the session has when the application starts,
 including the catalog identity and authenticated client metadata. A browser's
 original HDR preference is kept separately from its selected initial format.
 The manager continues to publish negotiated mode changes after PLAY, but these
@@ -248,7 +249,9 @@ application exit (through a per-session watchdog that only hands over), a failed
 transition, or service shutdown. In order, it stops the application's sandbox
 while the compositor and audio still serve it. An in-flight Game Mode launch
 has its own cancellation boundary: it stops the application owner while retaining
-capture/audio handles, then hands back to teardown. Other in-flight transitions
+capture/audio handles, then hands back to teardown. The start of an application after the
+[choice of its console](CONSOLES.md#the-selection-in-the-stream) is no transition, because streams start and resume
+beside it. It has the same boundary: teardown cancels it and waits for it first. Other in-flight transitions
 retain their worker cancellation boundary. Teardown triggers the session stop,
 drops the owned state, waits for every worker and transition,
 drops state handed back by transitions, then reports `Idle` and returns freed

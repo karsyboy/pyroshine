@@ -82,6 +82,10 @@ pub struct SessionDetails {
 	/// Absent when it runs in the account that runs Pyroshine.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub console: Option<SessionConsole>,
+	/// The player chooses the console in the stream now, or it is being started; the application does
+	/// not run yet. Absent when not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub choosing_console: bool,
 }
 
 /// Steam's own state of the game a session launched, read from Steam's logs.

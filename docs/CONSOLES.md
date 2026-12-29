@@ -111,9 +111,59 @@ client, and for a game those that have it. A configured application that starts 
 counts as that game, or as Steam if none of the client's consoles has the game. Everything else has
 one place.
 
-If there are several, `Webserver::start_application` takes the one that the client used last, or else
-the first. A launch that works makes its console the one used last
-(`Webserver::remember_console`), but not one of an application that has a single place by its configuration.
+If there are several, the player [chooses in the stream](#the-selection-in-the-stream). A launch that works
+makes its console the one used last (`Webserver::remember_console`), but not one of an application that
+has a single place by its configuration. Resuming never asks: the session has its console.
+
+## The selection in the stream
+
+A launch that has several consoles makes the session and its stream like any other, but starts no
+application. The stream shows the consoles, with the one used last first and selected, then the Main
+console, then the others by name. The application starts in the same session after the choice. So this works with
+every client.
+
+| Part | Where |
+| --- | --- |
+| What the web server, the session, the control stream and the window share: `ConsoleSelection` | `session/console_choice.rs` |
+| What an input does, the layout for a size, the time limit | `console_choice/screen.rs` |
+| The picture, drawn with the CPU when something changed; text in any script | `console_choice/picture.rs`, `text.rs` |
+| The window: a Wayland client of the session's own compositor, on a thread | `console_choice/window.rs` |
+| The session without an application, and the start after the choice | `session/manager/choosing.rs` |
+| What may start, and what happens after each answer | `webserver/choosing.rs` |
+
+**Input.** Keyboard, mouse and touch reach the window through the compositor's seat. The control stream shows it
+the client's controllers (`ConsoleSelection::controller`) before their virtual pads get the same, so
+they work where no pad can be made. What is held when a controller is first seen does nothing: it may be the press
+that started the stream.
+
+| Device | Move | Choose | Leave |
+| --- | --- | --- | --- |
+| Controller | D-pad or left stick | A | B |
+| Keyboard | Arrows | Enter or Space | Escape |
+| Mouse, touch | Point | Click or tap | **Leave** |
+
+**After the choice.** The web server decides again, with the authorization gate that every launch takes: it makes the
+client's list, and only what that still offers in this console starts. The operator may have
+changed it, or deleted the console. The session gets its console before anything is started, so from then on nobody can reset
+or delete that. Everything that a launch does in a console (the check for a Steam that is already open, emptying, the
+sync, stopping a copy) comes now, and not before. The screen shows what starts, until the
+application has a window. If it does not start, the screen says why, the session is in no console again and the
+player can choose another one.
+
+**The end.** Leaving ends the session, also while the application is being started, and so does nobody touching anything for 5
+minutes; the last one is counted down on the screen. If the client leaves, the session ends 10
+seconds later. Until then the same client may resume, and the selection goes on. No other client
+may resume it or take it over: the consoles on the screen are not its own. A client that launches something ends its
+own selection without the question whether to close the running application, as nothing runs.
+
+**While it lasts** the session has no console: `SessionDetails::choosing_console` says so, the session history gets the
+console after the choice, and the time counts as nobody's play time. A browser cannot join.
+
+Names are other people's text. They get two lines in their card and nothing outside of it, whatever is in
+them. A subset of Noto Sans (`moonshine-core/assets/fonts`, SIL Open Font License) is built in for Latin,
+Greek and Cyrillic. For other scripts the fonts of the PC are read, which takes some 100 ms; without a font that has them
+the letters are boxes. The subset was made with `pyftsubset --no-hinting --layout-features=kern,mark,mkmk,ccmp,locl
+--name-IDs='*'` for the ranges in `text.rs` (`is_built_in`).
 
 ## The consoles of a client
 
@@ -634,7 +684,8 @@ every 30 seconds while it does not. `shared_games_unavailable` then has the reas
 administrator; the log has the technical one. The health check reports the same as **Shared games**.
 
 The running session (`SessionDetails::console`) and the session history
-(`HistoryEntry::console`) name the console by id and by the name it had then. A settings backup
+(`HistoryEntry::console`) name the console by id and by the name it had then. While the player
+[chooses](#the-selection-in-the-stream), and until the application runs, `SessionDetails::choosing_console` is true. A settings backup
 holds the records but no console's files.
 
 `GET consoles/played` adds up the [play times](MANAGEMENT_ARCHITECTURE.md#play-times) of the
@@ -660,6 +711,11 @@ A support bundle shows ids and names as
   that none gives a client more than it had.
 - `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and those of one and of several
   consoles, in `/applist` and the native library alike; where a launch may go; who may touch which session.
+- `console_choice/`: every size and up to 33 consoles, names of every kind, input, the time limit.
+  `lifecycle_tests::choosing`: the start after the choice, failures, a stop at every moment, a client that leaves.
+  `xwayland_tests::the_selection_of_a_console_…`: the real window in the compositor, with input, another
+  size, HDR and an application's window over it.
+- By hand or in the end-to-end harness: the selection with a real client and a controller.
 - `app_scanner/console_tests.rs`, `app_scanner/service_tests.rs`: which games a console has, links and
   paths in its home, IDs across consoles and restarts.
 - `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,

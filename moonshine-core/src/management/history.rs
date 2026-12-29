@@ -543,7 +543,7 @@ impl Recorder {
 							foreground_application: None,
 							client_address: None,
 							client_label: None,
-							console: details.console.clone(),
+							console: None,
 							started_at_ms: details.started_at_ms,
 							ended_at_ms: None,
 							requested: None,
@@ -560,15 +560,25 @@ impl Recorder {
 						phase: snapshot.phase,
 						stats: Accumulator::default(),
 						timeline: Timeline::new(),
-						play: details.console.as_ref().map(|console| Play::new(&console.id)),
+						play: None,
 						unsaved_windows: 0,
 					});
+				}
+				let mut changed = opened;
+				if let Some(open) = &mut self.open
+					&& let Some(console) = &details.console
+					&& open.entry.console.is_none()
+					// The player may choose it after the session began.
+					&& !details.choosing_console
+				{
+					open.entry.console = Some(console.clone());
+					open.play = Some(Play::new(&console.id));
+					changed = true;
 				}
 				let label = self.record_address.then(|| label(&details.client_address)).flatten();
 				self.update(details, label, now_ms);
 				let open = self.open.as_mut().expect("open session");
 				let previous = std::mem::replace(&mut open.phase, snapshot.phase);
-				let mut changed = opened;
 				match (previous, snapshot.phase) {
 					(SessionPhase::Streaming, SessionPhase::ClientDisconnected) => {
 						open.entry.disconnects += 1;
@@ -1226,6 +1236,7 @@ mod tests {
 
 	fn details(epoch: u64, video: bool) -> SessionDetails {
 		SessionDetails {
+			choosing_console: false,
 			epoch,
 			application: ApplicationSummary {
 				id: 7,
@@ -1433,6 +1444,30 @@ mod tests {
 		let entry = &writes.last().unwrap().entry;
 		assert_eq!((entry.epoch, &entry.console), (2, &None));
 		assert!(!serde_json::to_string(entry).unwrap().contains("console"));
+	}
+
+	/// The player chooses the console in the stream, and maybe another one after a failure.
+	#[test]
+	fn a_record_gets_the_console_once_it_is_chosen() {
+		let mut recorder = Recorder::new(true);
+		let at = |console: Option<&str>, choosing_console: bool| {
+			let details = SessionDetails {
+				choosing_console,
+				console: console.and_then(|console| in_console(1, console).console),
+				..details(1, false)
+			};
+			snapshot(SessionPhase::Streaming, Some(details), None)
+		};
+		assert_eq!(
+			recorder.observe(&at(None, true), 1_000, no_label)[0].entry.console,
+			None
+		);
+		assert!(recorder.observe(&at(Some("sam"), true), 2_000, no_label).is_empty());
+		assert!(recorder.observe(&at(None, true), 3_000, no_label).is_empty());
+		let writes = recorder.observe(&at(Some("alex"), false), 4_000, no_label);
+		assert_eq!(writes[0].entry.console.as_ref().unwrap().id, "alex");
+		assert!(recorder.open.as_ref().unwrap().play.as_ref().unwrap().is_in("alex"));
+		assert!(recorder.observe(&at(Some("alex"), false), 5_000, no_label).is_empty());
 	}
 
 	#[test]

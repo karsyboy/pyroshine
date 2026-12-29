@@ -121,6 +121,9 @@ impl KeyboardTarget<MoonshineCompositor> for KeyboardFocusTarget {
 /// Mirrors the relevant fields from `steamcompmgr_win_t` in gamescope.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WindowMetadata {
+	/// A window of Pyroshine's own (`session::console_choice`), which any other one is in front of.
+	pub gives_way: bool,
+
 	/// Application/game ID (0 = not a game). Mirrors `steamcompmgr_win_t::appID`.
 	/// Gamescope detects this via _NET_WM_PID + walking `/proc/<pid>/cmdline`
 	/// for "SteamLaunch AppId=N" in the parent process chain.
@@ -471,8 +474,9 @@ bitflags! {
 /// Gamescope: `is_focus_priority_greater()` — cascading decision tree.
 pub(crate) fn get_window_priority_key(
 	w: &WindowMetadata,
-) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, u64, u64) {
+) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, u64, u64) {
 	(
+		!w.gives_way,                 // Applications over Pyroshine's own window
 		w.has_game_id(),              // 1. Game windows over non-game
 		!w.is_override_redirect(),    // 2. Non-override-redirect over override-redirect
 		!w.is_useless(),              // 3. Non-1x1 over 1x1 (useless deprioritized)
@@ -1196,6 +1200,7 @@ mod tests {
 		let mut m = WindowMetadata::default();
 		for &(key, val) in fields {
 			match key {
+				"gives_way" => m.gives_way = val.parse().unwrap(),
 				"app_id" => m.app_id = val.parse().unwrap(),
 				"steam_app_id" => m.steam_app_id = val.parse().unwrap(),
 				"steam_legacy_big_picture" => m.steam_legacy_big_picture = val.parse().unwrap(),
@@ -1256,6 +1261,26 @@ mod tests {
 	}
 
 	// ---- Priority key tests (T2) ----
+
+	#[test]
+	fn test_pyroshines_own_window_gives_way_to_every_other() {
+		let own = make_meta(&[("gives_way", "true"), ("fullscreen", "true"), ("map_sequence", "9")]);
+		for other in [
+			&[
+				("is_x11", "true"),
+				("is_dialog", "true"),
+				("width", "1"),
+				("height", "1"),
+			][..],
+			&[("override_redirect", "true"), ("is_x11", "true")],
+			&[("map_sequence", "10")],
+		] {
+			assert!(
+				get_window_priority_key(&make_meta(other)) > get_window_priority_key(&own),
+				"{other:?}"
+			);
+		}
+	}
 
 	#[test]
 	fn test_game_wins_over_non_game() {

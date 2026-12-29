@@ -263,6 +263,10 @@ so it works with every client:
   an application that is not in it, when another client started it. For a client that is not assigned to the
   console of a session, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
   an unknown application. The same goes for Desktop Mode, which the operator can take from single clients.
+- `/launch` of something that several of its consoles have answers as always, and the stream then begins with
+  [the selection of a console](CONSOLES.md#the-selection-in-the-stream). A client needs nothing for that but to send its
+  input. `currentgame` is the launched application meanwhile, and the stream ends like any other
+  if the player leaves. `/resume` by another client is refused with the status 403.
 - See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
 
 ## Sound on the PC too
@@ -844,9 +848,9 @@ screen**.
 | Starting | Nothing else applies. Repeated every 2 s: a client lifts the curtain when it hears nothing for 10 s. |
 | Attention needed, "update" | Steam's logs say that it updates the game. |
 | Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
-| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front. |
+| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front, and while the player [chooses a console](CONSOLES.md#the-selection-in-the-stream). |
 | Dismissed | The player lifted the screen through the native API. |
-| Timed out | 45 s after the stream started. |
+| Timed out | 45 s after the stream started, or after the choice of a console. |
 
 Steam's own window counts as the application when Steam itself was launched, or
 once the game has ended. Nothing more is sent after ready, dismissed or timed out.

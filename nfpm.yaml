@@ -102,6 +102,16 @@ contents:
   - src: ./LICENSE
     dst: /usr/share/licenses/pyroshine/LICENSE
     packager: archlinux
+  # Of the font that is built into the server.
+  - src: ./moonshine-core/assets/fonts/OFL.txt
+    dst: /usr/share/licenses/pyroshine/NotoSans-OFL.txt
+    packager: rpm
+  - src: ./moonshine-core/assets/fonts/OFL.txt
+    dst: /usr/share/doc/pyroshine/NotoSans-OFL.txt
+    packager: deb
+  - src: ./moonshine-core/assets/fonts/OFL.txt
+    dst: /usr/share/licenses/pyroshine/NotoSans-OFL.txt
+    packager: archlinux
 
 scripts:
   postinstall: ./dist/nfpm/pyroshine-postinstall.sh

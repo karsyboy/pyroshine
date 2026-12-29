@@ -638,3 +638,80 @@ async fn a_client_without_the_main_console_joins_only_sessions_of_its_consoles()
 	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 	assert!(!host.runs().await);
 }
+
+/// The selection that a client with these consoles gets for Steam: the names in their order.
+#[tokio::test]
+async fn the_selection_begins_with_the_console_used_last() {
+	let (host, _folder) = host_with_consoles().await;
+	let steam = host.id("Steam").await as i32;
+	let offered = async |consoles: &[&str]| {
+		host.set(assigned(consoles));
+		let list = host.server.client_list(Some("tv"), Read::Now).await;
+		let selection = host
+			.server
+			.console_selection("Steam".into(), list.places(steam))
+			.unwrap();
+		let choices = selection.choices.iter();
+		choices
+			.map(|choice| (choice.name.clone(), choice.console.clone(), choice.color.clone()))
+			.collect::<Vec<_>>()
+	};
+	let names = async |consoles: &[&str]| {
+		let offered = offered(consoles).await.into_iter();
+		offered.map(|(name, ..)| name).collect::<Vec<_>>()
+	};
+	assert_eq!(names(&["sam", "alex", "@host"]).await, ["Sam", "Main console", "Alex"]);
+	assert_eq!(names(&["@host", "sam", "alex"]).await, ["Main console", "Alex", "Sam"]);
+	let first = offered(&["alex", "sam"]).await.remove(0);
+	assert_eq!(first, ("Alex".into(), Some("alex".into()), Some("#3f7fd0".into())));
+
+	// A restored backup may bring a name twice.
+	let registry = &host.server.consoles.registry;
+	let twice = registry.get("sam").unwrap().unwrap().settings;
+	registry.restore("alex", &twice, None).unwrap();
+	assert_eq!(names(&["alex", "sam"]).await, ["Sam (alex)", "Sam (sam)"]);
+}
+
+/// Nothing runs yet. The device that started it may go on or start something else, and nobody can take
+/// it over.
+#[tokio::test]
+async fn a_selection_is_only_for_the_client_that_makes_it() {
+	let (host, _folder) = host_with_consoles().await;
+	let server = &host.server;
+	let sessions = &server.session_manager;
+	let steam = host.id("Steam").await as i32;
+	let _ = server.client_manager.persistent_state().add_paired_cert("phone".into());
+	let choosing = async |owner: &str| {
+		let list = server.client_list(Some(owner), Read::Now).await;
+		let selection = server.console_selection("Steam".into(), list.places(steam)).unwrap();
+		let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+		context.application_id = steam;
+		context.client_identity = Some(owner.into());
+		context.launch_metadata.selection = Some(selection);
+		sessions.reporting_session_for_test(context).await
+	};
+	let both = assigned(&["alex", "sam"]);
+	server.client_manager.set_settings("phone", &both).unwrap();
+	for settings in [both.clone(), assigned(&[])] {
+		host.set(settings);
+		let _foreground = choosing("phone").await;
+		let resumed = host.resume().await;
+		assert!(resumed.contains("status_code=\"403\""), "{resumed}");
+		let moved = host.native(Some("tv"), "POST", "session/continue-here", "", "").await;
+		assert_eq!(moved.status, 403);
+		assert_eq!(host.get("tv", "session").await["owner"], "other_device");
+		// Some clients end what runs before they start something themselves.
+		assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
+		assert!(!host.runs().await);
+	}
+	host.set(both);
+	let _foreground = choosing("tv").await;
+	let resumed = host.resume().await;
+	assert!(!resumed.contains("status_code=\"403\""), "{resumed}");
+	assert_eq!(host.get("tv", "session").await["owner"], "you");
+	assert_eq!(
+		server.sessions_of("tv").await.unwrap(),
+		SessionScope::OwnedBy("tv".into())
+	);
+	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
+}

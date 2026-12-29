@@ -231,12 +231,13 @@ impl Management {
 			return Ok(ConsolesSnapshot::default());
 		}
 		let (clients, _) = self.clients.persistent_state().paired_credentials()?;
-		let running = self
-			.session
-			.borrow()
-			.session
-			.as_ref()
-			.map(|session| session.console.clone());
+		let running = {
+			let snapshot = self.session.borrow();
+			// While its player chooses, a session is in no console, unless one is being started.
+			let session = snapshot.session.as_ref();
+			let session = session.filter(|session| !session.choosing_console || session.console.is_some());
+			session.map(|session| session.console.clone())
+		};
 		let main_console = MainConsole {
 			clients: clients
 				.iter()

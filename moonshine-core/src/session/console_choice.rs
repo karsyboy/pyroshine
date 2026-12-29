@@ -1,0 +1,304 @@
+//! The selection of a console in the stream, when a client starts something that several of its
+//! consoles have.
+//!
+//! The session exists by then, with its streams, but runs no application. A window of Pyroshine's
+//! own in the session's compositor (`window.rs`) shows the consoles, and the player chooses with a
+//! controller, keyboard, mouse or finger. The web server waits for the [`Answer`] and has the
+//! session manager start the application in that console (`SessionManager::launch_chosen`); the
+//! window then says so until the application's first window is there, or why it did not start.
+//!
+//! [`ConsoleSelection`] is what they share. `screen.rs` decides what an input does, `picture.rs`
+//! draws it.
+
+use std::collections::HashMap;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use tokio::sync::{mpsc, watch};
+
+use crate::session::failure::SessionFailure;
+use crate::session::stream::control::input::gamepad::GamepadUpdate;
+
+mod picture;
+mod screen;
+mod text;
+mod window;
+
+pub(crate) use self::window::{APP_ID, open};
+
+/// A console that the player can choose.
+#[derive(Clone, Debug)]
+pub(crate) struct Choice {
+	/// Its id, or `None` for the Main console.
+	pub console: Option<String>,
+	pub name: String,
+	/// `#rrggbb`.
+	pub color: Option<String>,
+}
+
+/// What the player wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+	/// The application in this one of the [`ConsoleSelection::choices`].
+	Console(usize),
+	/// Nothing.
+	Leave,
+	/// Nobody was there for [`screen::PATIENCE`].
+	Nobody,
+}
+
+/// How far a selection is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+	/// The player has the choice.
+	Choosing,
+	/// The application is started, since then.
+	Starting(Instant),
+}
+
+/// What one press on any controller does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+	Left,
+	Right,
+	Up,
+	Down,
+	Confirm,
+	Back,
+}
+
+/// What the window is told.
+#[derive(Debug)]
+enum Message {
+	Action(Action),
+	/// The chosen console starts the application.
+	Starting,
+	/// It did not start: the reason, and what may help.
+	Failed(String, Option<String>),
+}
+
+/// One selection, from the launch until the application runs or the session ends.
+pub(crate) struct ConsoleSelection {
+	/// What is to be started.
+	pub title: String,
+	/// At least two, the one to begin with first.
+	pub choices: Vec<Choice>,
+	stage: watch::Sender<Stage>,
+	messages: Mutex<Vec<Message>>,
+	/// Readable while there are messages.
+	wake: OwnedFd,
+	pads: Mutex<HashMap<u16, Held>>,
+	answers: (
+		mpsc::UnboundedSender<Answer>,
+		tokio::sync::Mutex<mpsc::UnboundedReceiver<Answer>>,
+	),
+}
+
+impl std::fmt::Debug for ConsoleSelection {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let consoles = self.choices.iter().map(|choice| &choice.console);
+		f.debug_list().entries(consoles).finish()
+	}
+}
+
+impl PartialEq for ConsoleSelection {
+	/// Each selection is only itself.
+	fn eq(&self, other: &Self) -> bool {
+		std::ptr::eq(self, other)
+	}
+}
+
+impl Eq for ConsoleSelection {}
+
+impl ConsoleSelection {
+	pub(crate) fn new(title: String, choices: Vec<Choice>) -> std::io::Result<Arc<Self>> {
+		use rustix::event::{EventfdFlags, eventfd};
+		let (sender, answers) = mpsc::unbounded_channel();
+		Ok(Arc::new(Self {
+			title,
+			choices,
+			stage: watch::Sender::new(Stage::Choosing),
+			messages: Default::default(),
+			wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
+			pads: Default::default(),
+			answers: (sender, tokio::sync::Mutex::new(answers)),
+		}))
+	}
+
+	pub(crate) fn stage(&self) -> watch::Receiver<Stage> {
+		self.stage.subscribe()
+	}
+
+	/// The next thing that the player wants.
+	pub(crate) async fn answer(&self) -> Answer {
+		let mut answers = self.answers.1.lock().await;
+		answers.recv().await.unwrap_or(Answer::Leave)
+	}
+
+	fn reply(&self, answer: Answer) {
+		let _ = self.answers.0.send(answer);
+	}
+
+	/// The application is started in the chosen console.
+	pub(crate) fn starting(&self) {
+		self.stage.send_replace(Stage::Starting(Instant::now()));
+		self.tell(Message::Starting);
+	}
+
+	/// It did not start. The player sees why, and can choose again.
+	pub(crate) fn failed(&self, failure: &SessionFailure) {
+		self.stage.send_replace(Stage::Choosing);
+		self.tell(Message::Failed(failure.message.clone(), failure.hint.clone()));
+	}
+
+	/// What a controller does, from the client. Its virtual pad gets the same.
+	pub(crate) fn controller(&self, update: &GamepadUpdate) {
+		let now = Held::by(update.button_flags(), update.left_stick());
+		let mut pads = self.pads.lock().unwrap_or_else(PoisonError::into_inner);
+		// What is held when the controller is first seen was pressed for something else, such as
+		// the start of this stream.
+		let before = pads.insert(update.index, now).unwrap_or(now);
+		drop(pads);
+		for action in now.pressed_since(before) {
+			self.tell(Message::Action(action));
+		}
+	}
+
+	/// Another client: whatever its controllers hold is not for the selection.
+	pub(crate) fn forget_controllers(&self) {
+		self.pads.lock().unwrap_or_else(PoisonError::into_inner).clear();
+	}
+
+	fn tell(&self, message: Message) {
+		self.messages
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.push(message);
+		let _ = rustix::io::write(&self.wake, &1_u64.to_ne_bytes());
+	}
+
+	fn messages(&self) -> Vec<Message> {
+		let _ = rustix::io::read(&self.wake, &mut [0_u8; 8]);
+		std::mem::take(&mut *self.messages.lock().unwrap_or_else(PoisonError::into_inner))
+	}
+
+	fn wake(&self) -> BorrowedFd<'_> {
+		self.wake.as_fd()
+	}
+}
+
+/// The buttons and directions of one controller that the selection knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held(u8);
+
+impl Held {
+	const ACTIONS: [(u32, Action); 6] = [
+		(0x0001, Action::Up),
+		(0x0002, Action::Down),
+		(0x0004, Action::Left),
+		(0x0008, Action::Right),
+		(0x1000, Action::Confirm),
+		(0x2000, Action::Back),
+	];
+	/// How far a stick has to go to count as a direction.
+	const DEFLECTION: i16 = 18_000;
+
+	/// `stick` is to the right and up.
+	fn by(buttons: u32, stick: (i16, i16)) -> Self {
+		let (x, y) = stick;
+		let leans = |action| match action {
+			Action::Up => y > Self::DEFLECTION && y.unsigned_abs() >= x.unsigned_abs(),
+			Action::Down => y < -Self::DEFLECTION && y.unsigned_abs() >= x.unsigned_abs(),
+			Action::Left => x < -Self::DEFLECTION && x.unsigned_abs() > y.unsigned_abs(),
+			Action::Right => x > Self::DEFLECTION && x.unsigned_abs() > y.unsigned_abs(),
+			Action::Confirm | Action::Back => false,
+		};
+		let held = Self::ACTIONS.iter().enumerate();
+		let held = held.filter(|(_, (flag, action))| buttons & flag != 0 || leans(*action));
+		Self(held.fold(0, |held, (index, _)| held | 1 << index))
+	}
+
+	fn pressed_since(self, before: Self) -> impl Iterator<Item = Action> {
+		let new = self.0 & !before.0;
+		let actions = Self::ACTIONS.into_iter().enumerate();
+		actions.filter_map(move |(index, (_, action))| (new & 1 << index != 0).then_some(action))
+	}
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+	use super::*;
+
+	pub(crate) fn choice(name: &str, color: Option<&str>) -> Choice {
+		Choice {
+			console: (name != "Main console").then(|| name.to_lowercase()),
+			name: name.into(),
+			color: color.map(Into::into),
+		}
+	}
+
+	pub(crate) fn selection(names: &[&str]) -> Arc<ConsoleSelection> {
+		let choices = names.iter().map(|name| choice(name, None)).collect();
+		ConsoleSelection::new("Lantern & Tide".into(), choices).unwrap()
+	}
+
+	fn pad(index: u16, buttons: u32, stick: (i16, i16)) -> GamepadUpdate {
+		GamepadUpdate::for_test(index, buttons, stick)
+	}
+
+	fn actions(selection: &ConsoleSelection) -> Vec<Action> {
+		let messages = selection.messages().into_iter();
+		messages
+			.map(|message| match message {
+				Message::Action(action) => action,
+				other => panic!("{other:?}"),
+			})
+			.collect()
+	}
+
+	#[test]
+	fn a_controller_acts_once_for_each_press() {
+		let selection = selection(&["Alex", "Sam"]);
+		// A was held when the stream began.
+		selection.controller(&pad(0, 0x1000, (0, 0)));
+		selection.controller(&pad(0, 0x1000, (0, 0)));
+		assert_eq!(actions(&selection), []);
+		selection.controller(&pad(0, 0, (0, 0)));
+		selection.controller(&pad(0, 0x1008, (0, 0)));
+		selection.controller(&pad(0, 0x1008, (0, 0)));
+		assert_eq!(actions(&selection), [Action::Right, Action::Confirm]);
+
+		selection.controller(&pad(0, 0, (30_000, 1000)));
+		selection.controller(&pad(0, 0, (31_000, 5000)));
+		selection.controller(&pad(0, 0, (0, -30_000)));
+		selection.controller(&pad(0, 0, (0, -5000)));
+		assert_eq!(actions(&selection), [Action::Down], "right went on from the button");
+		selection.controller(&pad(1, 0, (0, 0)));
+		selection.controller(&pad(1, 0x2000, (-30_000, 0)));
+		assert_eq!(actions(&selection), [Action::Left, Action::Back], "another controller");
+
+		selection.forget_controllers();
+		selection.controller(&pad(1, 0x1000, (0, 0)));
+		assert_eq!(actions(&selection), []);
+	}
+
+	#[tokio::test]
+	async fn the_stage_and_the_answers_are_told() {
+		let selection = selection(&["Alex", "Sam"]);
+		let stage = selection.stage();
+		assert_eq!(*stage.borrow(), Stage::Choosing);
+		selection.reply(Answer::Console(1));
+		selection.reply(Answer::Leave);
+		assert_eq!(selection.answer().await, Answer::Console(1));
+		assert_eq!(selection.answer().await, Answer::Leave);
+		selection.starting();
+		assert!(matches!(*stage.borrow(), Stage::Starting(_)));
+		selection.failed(&SessionFailure::new("test", "It is busy.").with_hint("Wait."));
+		assert_eq!(*stage.borrow(), Stage::Choosing);
+		assert!(matches!(
+			&selection.messages()[..],
+			[Message::Starting, Message::Failed(reason, Some(hint))] if reason == "It is busy." && hint == "Wait."
+		));
+	}
+}

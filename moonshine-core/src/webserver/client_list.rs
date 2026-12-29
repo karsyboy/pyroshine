@@ -12,7 +12,7 @@ use moonshine_management::dto::{ClientSettings, HOST_CONSOLE, NO_CONSOLE};
 
 use super::Webserver;
 use super::responses::Rejection;
-use super::session::unknown_application;
+use super::session::{other_owner, unknown_application};
 use crate::app_scanner::console::ConsoleFolders;
 use crate::app_scanner::identity::title_key;
 use crate::app_scanner::play_data::{PlayDataReader, PlayRecords};
@@ -92,13 +92,18 @@ impl ClientConsoles {
 	}
 
 	/// What people call the console, or the Main console.
-	fn name(&self, console: Option<&str>) -> String {
+	pub(super) fn name(&self, console: Option<&str>) -> String {
 		let Some(id) = console else {
 			return MAIN_CONSOLE.into();
 		};
 		self.registry
 			.record(id)
 			.map_or_else(|_| id.to_owned(), |record| record.settings.name)
+	}
+
+	/// `#rrggbb`, if the console has a color.
+	pub(super) fn color(&self, id: &str) -> Option<String> {
+		self.registry.record(id).ok()?.settings.color
 	}
 }
 
@@ -303,14 +308,25 @@ impl Webserver {
 	/// Desktop Mode, that is besides its permissions only a session of an application that it could
 	/// start in that console. The same game in another console is not that application. Its own
 	/// session in one of its consoles needs no entry: its game may have been uninstalled or hidden
-	/// meanwhile. The error is the refusal; the client may then still end a session of its own.
+	/// meanwhile. While its player still chooses the console, a session is only for the client that started
+	/// it. The error is the refusal; the client may then still end a session of its own.
 	pub(super) async fn sessions_of(&self, client: &str) -> Result<SessionScope, Rejection> {
 		let scope = self.session_scope(Some(client));
 		let settings = self.client_manager.settings(client);
+		let session = self.session_manager.session_view().await;
+		if session.as_ref().is_some_and(|session| session.choosing) {
+			// Its consoles are those of the client that started it, and nothing runs that another one
+			// could go on with.
+			let own = SessionScope::OwnedBy(client.to_owned());
+			return match self.session_manager.admits_scope(&own).await {
+				true => Ok(own),
+				false => Err(other_owner()),
+			};
+		}
 		if settings.has_main_console() && settings.desktop_mode {
 			return Ok(scope);
 		}
-		let Some(session) = self.session_manager.session_view().await else {
+		let Some(session) = session else {
 			return Ok(scope);
 		};
 		let (_, running) = self.session_manager.client_session(client).await;

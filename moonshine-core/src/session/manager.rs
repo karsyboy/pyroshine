@@ -55,6 +55,7 @@ mod away;
 mod backend;
 mod bitrate;
 mod browser;
+mod choosing;
 mod client_view;
 mod desktop;
 mod launch;

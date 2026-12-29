@@ -18,6 +18,7 @@ use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
+use crate::session::console_choice::ConsoleSelection;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::live_mode::NewestRequest;
@@ -108,6 +109,8 @@ pub(crate) struct ClientControls {
 	/// Pause the application this long after its client left.
 	pub pause_after_disconnect: Option<Duration>,
 	pub clipboard: Option<Clipboard>,
+	/// The player chooses a console in the stream first. Controllers steer that.
+	pub selection: Option<Arc<ConsoleSelection>>,
 }
 
 pub(crate) struct ControlStream {
@@ -130,13 +133,14 @@ impl ControlStream {
 		controllers: Vec<GamepadInfo>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
-		let input_handler = InputHandler::new(
+		let mut input_handler = InputHandler::new(
 			input_tx,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
 			device_tag,
 			controllers,
 		)?;
+		input_handler.selection = controls.selection.clone();
 
 		let socket_address = SocketAddr::new(
 			address.parse().map_err(|_| StreamSetupError::Address(address))?,

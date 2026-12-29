@@ -81,6 +81,10 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 	type Initialized: Send + 'static;
 	type Launched: Send + 'static;
 	type Active: Send + 'static;
+	/// Where an application starts in a launched session.
+	type Place: Send + Sync + 'static;
+	/// One that was started there. Dropping it only lets go of it.
+	type Application: Send + 'static;
 
 	/// `cause` is the session's [`StopCauseSlot`]: workers that end the
 	/// session record why there.
@@ -98,6 +102,18 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		session: Self::Initialized,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> impl Future<Output = Result<Self::Launched, SessionFailure>> + Send;
+
+	/// For a session whose player is to choose the console: where its application starts then.
+	/// [`Self::launch`] started none.
+	fn place(launched: &Self::Launched) -> Option<Self::Place>;
+
+	/// Start the application of `context` in such a session. Cancellation is as for [`Self::launch`].
+	fn launch_application(
+		&self,
+		place: &Self::Place,
+		context: &SessionContext,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> impl Future<Output = Result<Self::Application, SessionFailure>> + Send;
 
 	fn start(
 		&self,

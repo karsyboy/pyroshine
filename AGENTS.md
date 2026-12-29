@@ -64,6 +64,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
 | `session/x11_display.rs`, `session/runtime_folder.rs` | What keeps a session's sockets its own: the X display name that it holds, and its runtime folder |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
+| `session/console_choice.rs`, `session/console_choice/` | The selection of a console in the stream, before the application starts: its window (a Wayland client of the session's compositor), picture, text and input; the start after it is in `session/manager/choosing.rs`, and what may start in `webserver/choosing.rs` |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/application/`, `session/inhibit.rs` | Application launch in its sandbox, its configuration, environment and exit reports; sleep inhibition |
 | `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, pausing (`freezer.rs`), host pre/post commands, profiles, how much of the disk an application sees (`view.rs`), layered folders (`layers.rs`) |

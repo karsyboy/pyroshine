@@ -396,6 +396,16 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::the_selection_of_a_console_is_seen_steered_and_gives_way"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::the_selection_of_a_console_is_sdr_in_an_hdr_stream"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::big_picture_created_above_the_stream_size_fills_the_stream"
 requires = ["render-node", "xwayland"]
 timeout = 120

@@ -655,6 +655,25 @@ pub(crate) struct GamepadUpdate {
 }
 
 impl GamepadUpdate {
+	/// The left stick, to the right and up.
+	pub(crate) fn left_stick(&self) -> (i16, i16) {
+		self.left_stick
+	}
+
+	#[cfg(test)]
+	pub(crate) fn for_test(index: u16, button_flags: u32, left_stick: (i16, i16)) -> Self {
+		Self {
+			recover_share: false,
+			index,
+			active_gamepad_mask: 1 << index,
+			button_flags,
+			left_trigger: 0,
+			right_trigger: 0,
+			left_stick,
+			right_stick: (0, 0),
+		}
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
 		let buffer: &[u8; 26] = payload("a gamepad update", buffer)?;
 

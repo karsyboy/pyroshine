@@ -521,6 +521,9 @@ refreshes the fallback name. Window retirement/destruction reuses normal focus
 selection. A client disconnect does not clear the channel; only compositor
 focus/lifetime events change its contents.
 
+The window in which the player [chooses a console](CONSOLES.md#the-selection-in-the-stream) is Pyroshine's own, known by its app ID
+and process. It has the lowest rank of all windows (`WindowMetadata::gives_way`) and is never reported.
+
 ## Limits for applications
 
 The compositor serves every application of the session on one thread of the server's process. A

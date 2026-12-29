@@ -722,6 +722,7 @@ mod enet {
 					cursor: Some(CursorEndpoint { separate, view }),
 					pause_after_disconnect,
 					clipboard: None,
+					selection: None,
 				},
 			}
 			.start(
@@ -733,6 +734,7 @@ mod enet {
 					encryption_policy: Default::default(),
 					presence: presence_tx,
 					launch: LaunchProgress {
+						selection: None,
 						started: std::time::Instant::now(),
 						foreground,
 						steam_game: None,

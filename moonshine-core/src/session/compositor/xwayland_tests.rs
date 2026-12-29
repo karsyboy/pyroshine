@@ -50,6 +50,10 @@ fn launch_with_foreground(width: u32, height: u32) -> Launched {
 }
 
 fn launch_configured(width: u32, height: u32, config: CompositorConfig) -> Launched {
+	launch_in(width, height, false, config)
+}
+
+fn launch_in(width: u32, height: u32, hdr: bool, config: CompositorConfig) -> Launched {
 	let stop = async_shutdown::ShutdownManager::new();
 	let (foreground_tx, foreground) = tokio::sync::watch::channel(None);
 	let (compositor, handles) = Compositor::new(
@@ -58,7 +62,7 @@ fn launch_configured(width: u32, height: u32, config: CompositorConfig) -> Launc
 			width,
 			height,
 			refresh_rate: 60,
-			hdr: false,
+			hdr,
 			display_luminance: None,
 			output_scale: 1.0,
 			log_stats: false,
@@ -212,6 +216,13 @@ impl FrameReader {
 			builder.add_plane(plane.fd.try_clone_to_owned().unwrap(), plane.offset, plane.stride);
 		}
 		let mut dmabuf = builder.build().unwrap();
+		let read_as = match Fourcc::try_from(frame.format).unwrap() {
+			Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f => Fourcc::Abgr16161616f,
+			Fourcc::Abgr2101010 | Fourcc::Xbgr2101010 | Fourcc::Argb2101010 | Fourcc::Xrgb2101010 => {
+				Fourcc::Abgr2101010
+			},
+			_ => Fourcc::Abgr8888,
+		};
 		let colors = {
 			let fb = self.renderer.bind(&mut dmabuf).unwrap();
 			points
@@ -221,12 +232,29 @@ impl FrameReader {
 						.renderer
 						.copy_framebuffer(
 							&fb,
-							smithay::utils::Rectangle::new((x, y).into(), (1, 1).into()),
-							Fourcc::Abgr8888,
+							// Smithay's mapping has four bytes for each pixel, whatever the format.
+							smithay::utils::Rectangle::new((x, y).into(), (2, 1).into()),
+							read_as,
 						)
 						.unwrap();
 					let bytes = self.renderer.map_texture(&mapping).unwrap();
-					[bytes[0], bytes[1], bytes[2]]
+					match read_as {
+						Fourcc::Abgr16161616f => std::array::from_fn(|channel| {
+							let half = u16::from_le_bytes([bytes[channel * 2], bytes[channel * 2 + 1]]);
+							let (exponent, fraction) = (i32::from(half >> 10 & 31), f32::from(half & 1023) / 1024.0);
+							let value = match exponent {
+								0 => fraction * 2_f32.powi(-14),
+								_ => (1.0 + fraction) * 2_f32.powi(exponent - 15),
+							};
+							(value * 255.0).round() as u8
+						}),
+						Fourcc::Abgr2101010 => {
+							let pixel = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+							// The upper eight bits of each.
+							[2, 12, 22].map(|shift| (pixel >> shift) as u8)
+						},
+						_ => [bytes[0], bytes[1], bytes[2]],
+					}
 				})
 				.collect()
 		};
@@ -2502,6 +2530,152 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 	FrameReader::new()
 		.shows(&handles.frames, &[((642, 360), [255, 0, 0])])
 		.unwrap_or_else(|colors| panic!("the frames show the pointer again: {colors:?}"));
+	drop(conn);
+	shut_down(stop);
+}
+
+/// The window in which the player chooses a console (`session::console_choice`): what it shows, that the
+/// client's input reaches it, that it follows the stream's size, and that every other window is in
+/// front of it.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn the_selection_of_a_console_is_seen_steered_and_gives_way() {
+	use crate::session::capture::input::CaptureInputEvent;
+	use crate::session::console_choice::tests::selection;
+	use crate::session::console_choice::{Answer, open};
+	const SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
+	const OTHER: [u8; 3] = [0x22, 0x29, 0x38];
+	let (stop, handles, mut launched, foreground) = launch_with_foreground(WIDTH.into(), HEIGHT.into());
+	let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+	let selection = selection(&["Alex", "Sam"]);
+	open(
+		selection.clone(),
+		runtime.join(&launched.ready().display.wayland_display),
+	)
+	.unwrap();
+	let mut reader = FrameReader::new();
+	let send = |event| handles.input.send(event).unwrap();
+	let answer = || {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		let wait = async { tokio::time::timeout(std::time::Duration::from_secs(5), selection.answer()).await };
+		runtime.block_on(wait).expect("an answer")
+	};
+	// In the lower corner of each card, beside its text.
+	let (alex, sam) = ((390, 505), (680, 505));
+	assert_eq!(reader.shows(&handles.frames, &[(alex, SELECTED), (sam, OTHER)]), Ok(()));
+	assert!(foreground.borrow().is_none(), "it is no application");
+
+	for keycode in [106, 28] {
+		send(CaptureInputEvent::KeyDown { keycode });
+		send(CaptureInputEvent::KeyUp { keycode });
+	}
+	assert_eq!(answer(), Answer::Console(1));
+	selection.failed(&crate::session::failure::SessionFailure::new(
+		"test",
+		"It did not start.",
+	));
+	let color = |reader: &mut FrameReader| reader.next(&handles.frames, &[alex]).map(|colors| colors[0]);
+	assert!(
+		wait_until(|| color(&mut reader).is_some_and(|color| color != OTHER && color != SELECTED)),
+		"the reason takes the place of the cards"
+	);
+	send(CaptureInputEvent::KeyDown { keycode: 28 });
+	send(CaptureInputEvent::KeyUp { keycode: 28 });
+	assert_eq!(reader.shows(&handles.frames, &[(alex, OTHER), (sam, SELECTED)]), Ok(()));
+
+	// The client's picture gets another size.
+	tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap()
+		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+			width: 1920,
+			height: 1080,
+			refresh_rate: 60,
+			hdr: false,
+			capture_pacing: crate::session::capture::CapturePacing::Fixed,
+		}))
+		.unwrap();
+	let larger = |(x, y): (i32, i32)| (x * 3 / 2, y * 3 / 2);
+	assert_eq!(
+		reader.shows(&handles.frames, &[(larger(alex), OTHER), (larger(sam), SELECTED)]),
+		Ok(())
+	);
+
+	// A window of something else is in front, whatever it is, and the selection waits behind it.
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	let window = map_fullscreen(&conn, root, &[]);
+	assert_eq!(reader.shows(&handles.frames, &[((660, 300), [0; 3])]), Ok(()));
+	conn.destroy_window(window).unwrap();
+	conn.flush().unwrap();
+	assert_eq!(reader.shows(&handles.frames, &[(larger(sam), SELECTED)]), Ok(()));
+
+	// The left half is Alex's side of the picture.
+	send(CaptureInputEvent::TouchDown {
+		slot: 0,
+		x: 0.4,
+		y: 0.6,
+	});
+	send(CaptureInputEvent::TouchUp { slot: 0 });
+	assert_eq!(answer(), Answer::Console(0));
+	selection.starting();
+	let steam = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 769)]);
+	assert!(
+		wait_until(|| std::sync::Arc::strong_count(&selection) == 1),
+		"it closes once the application has a window"
+	);
+	conn.destroy_window(steam).unwrap();
+	drop(conn);
+	shut_down(stop);
+}
+
+/// In an HDR stream the selection looks as any other window without HDR does.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn the_selection_of_a_console_is_sdr_in_an_hdr_stream() {
+	use crate::session::console_choice::open;
+	use crate::session::console_choice::tests::selection;
+	const SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
+	let config = CompositorConfig {
+		steam_mode: true,
+		hdr: true,
+		..Default::default()
+	};
+	let (stop, handles, launched, _) = launch_in(WIDTH.into(), HEIGHT.into(), true, config);
+	assert!(launched.ready().capabilities.hdr(), "this GPU has no HDR to test");
+	let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+	let socket = runtime.join(&launched.ready().display.wayland_display);
+	open(selection(&["Alex", "Sam"]), socket).unwrap();
+	let mut reader = FrameReader::new();
+	let card = (390, 505);
+	let mut color = || reader.next(&handles.frames, &[card]).map(|colors| colors[0]);
+	let mut own = [0; 3];
+	assert!(wait_until(|| {
+		own = color().unwrap_or_default();
+		own != [0; 3]
+	}));
+
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	let window = map_fullscreen(&conn, root, &[]);
+	let [red, green, blue] = SELECTED.map(u32::from);
+	let pixel =
+		x11rb::protocol::xproto::ChangeWindowAttributesAux::new().background_pixel(red << 16 | green << 8 | blue);
+	conn.change_window_attributes(window, &pixel).unwrap();
+	let mut other = own;
+	// Black first, until it is drawn again in its color.
+	assert!(wait_until(|| color().is_some_and(|color| color == [0; 3])));
+	conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
+	conn.flush().unwrap();
+	let same = wait_until(|| {
+		other = color().unwrap_or(other);
+		other.iter().zip(own).all(|(other, own)| other.abs_diff(own) <= 3)
+	});
+	assert!(same, "{other:?} and {own:?}");
 	drop(conn);
 	shut_down(stop);
 }

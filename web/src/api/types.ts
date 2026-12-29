@@ -39,6 +39,8 @@ export interface SessionDetails {
   capture?: CaptureDetails | null;
   /** The console it runs in; absent when it runs in this PC's own account. */
   console?: SessionConsole | null;
+  /** The player still chooses the console in the stream, or it is being started. Absent when not. */
+  choosing_console?: boolean;
 }
 
 export interface SessionConsole {

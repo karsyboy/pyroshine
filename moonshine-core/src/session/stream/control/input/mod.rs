@@ -19,6 +19,7 @@ use self::ownership::FeedbackRoute;
 use self::touch::PointerEventKind;
 use self::touchpad::TouchpadMouse;
 use crate::session::capture::input::CaptureInputEvent;
+use crate::session::console_choice::ConsoleSelection;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
@@ -57,6 +58,8 @@ pub(super) fn parse_input_event(buffer: &[u8]) -> Result<(), impl std::error::Er
 }
 
 pub(crate) struct InputHandler {
+	/// Controllers steer it as long as it is there.
+	pub(super) selection: Option<Arc<ConsoleSelection>>,
 	keys: BTreeSet<u32>,
 	mouse: MouseButtons,
 	touchpad: Option<Box<TouchpadMouse>>,
@@ -153,6 +156,7 @@ impl InputHandler {
 			permissions: ClientPermissions::ALL,
 			paused: false,
 			trouble,
+			selection: None,
 		})
 	}
 
@@ -296,6 +300,9 @@ impl InputHandler {
 					InputEvent::GamepadUpdate(update) => {
 						let now = Instant::now();
 						let raw = update.button_flags();
+						if let Some(selection) = &self.selection {
+							selection.controller(update);
+						}
 						if let Some(buttons) = &mut self.buttons {
 							buttons.update(update, now);
 						}
@@ -331,6 +338,9 @@ impl InputHandler {
 	/// state, Home timer or feedback route of the old owner survives. Virtual
 	/// controllers themselves stay plugged in for the next owner.
 	pub async fn reset(&mut self) -> Result<(), InputStopped> {
+		if let Some(selection) = &self.selection {
+			selection.forget_controllers();
+		}
 		if let Some(buttons) = &mut self.buttons {
 			*buttons = GamepadButtons::default();
 		}
