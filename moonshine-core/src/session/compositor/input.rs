@@ -396,16 +396,17 @@ fn move_to(state: &mut MoonshineCompositor, (x, y): (i16, i16), screen: (i16, i1
 	};
 	let position = Point::from((scale(x, screen.0, output.w), scale(y, screen.1, output.h)));
 	// Input is in output coordinates; the scene may be scaled.
-	state.cursor_position = state.output_to_scene(position);
-	clamp_cursor(state);
+	let mapping = state.pointer_scene_mapping();
+	state.cursor_position = mapping.position(position);
+	clamp_cursor(state, |point| mapping.position(point));
 	let under = find_surface_under(state);
 	pointer_motion(state, under, time);
 }
 
 fn move_by(state: &mut MoonshineCompositor, dx: i16, dy: i16, time: InputTime) {
 	tracing::trace!(target: "input", "Mouse relative: ({dx}, {dy})");
-	let (rx, ry) = state.scene_input_ratio();
-	let delta = Point::from((f64::from(dx) * rx, f64::from(dy) * ry));
+	let mapping = state.pointer_scene_mapping();
+	let delta = mapping.relative_delta(dx, dy);
 	let pointer = state.seat.get_pointer().expect("pointer should exist");
 	let under = find_surface_under(state);
 	let locked = under.as_ref().is_some_and(|(surface, _)| {
@@ -422,7 +423,7 @@ fn move_by(state: &mut MoonshineCompositor, dx: i16, dy: i16, time: InputTime) {
 	};
 	pointer.relative_motion(state, under.clone(), &motion);
 	state.cursor_position += delta;
-	clamp_cursor(state);
+	clamp_cursor(state, |point| mapping.position(point));
 	if locked {
 		pointer.frame(state);
 	} else {
@@ -828,20 +829,15 @@ fn normalized_pointer_location(state: &MoonshineCompositor, x: f32, y: f32) -> P
 	Point::from((x.clamp(0.0, 1.0) as f64 * max_x, y.clamp(0.0, 1.0) as f64 * max_y))
 }
 
-/// Clamp the cursor position to the output bounds, expanded to include
+/// Clamp the scene-space pointer to the visible output, expanded to include
 /// the override window's geometry if one is active.
-///
-/// Gamescope: expands cursor bounds when a dropdown/override window is active
-/// so the cursor can move within the dropdown area without being clamped
-/// to the output bounds.
-fn clamp_cursor(state: &mut MoonshineCompositor) {
-	let output_size = state.output_rect().size;
-
-	// Start with output bounds.
-	let mut min_x: f64 = 0.0;
-	let mut min_y: f64 = 0.0;
-	let mut max_x: f64 = (output_size.w - 1) as f64;
-	let mut max_y: f64 = (output_size.h - 1) as f64;
+fn clamp_cursor(state: &mut MoonshineCompositor, to_scene: impl Fn(Point<f64, Logical>) -> Point<f64, Logical>) {
+	let output = state.output_rect().size;
+	// Both the pointer and the bounds must use scene coordinates. The
+	// output can cover an entire game buffer larger than the current mode.
+	let first = to_scene(Point::from((0.0, 0.0)));
+	let last = to_scene(Point::from((f64::from(output.w - 1), f64::from(output.h - 1))));
+	let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, last.x, last.y);
 
 	// Expand bounds to include the override window's geometry if active.
 	// This allows the cursor to move within the dropdown area.
@@ -910,15 +906,23 @@ fn find_surface_at(state: &MoonshineCompositor, position: Point<f64, Logical>) -
 		{
 			continue;
 		}
-		let Some(geometry) = state.space.element_geometry(window) else {
+		let Some(location) = state.space.element_location(window) else {
 			continue;
 		};
-		if !geometry.to_f64().contains(position) {
+		let geometry = window.geometry();
+		let native = window.toplevel().is_some();
+		let bounds = smithay::utils::Rectangle::new(location, geometry.size);
+		// A scaled native game can draw and accept input outside its XDG
+		// window geometry while retaining a larger buffer. Let Smithay
+		// check the committed surface tree and its actual input regions.
+		if !(bounds.to_f64().contains(position)
+			|| native && state.focus.window.as_ref() == Some(window) && state.input_output_scale().is_some())
+		{
 			continue;
 		}
-		let location = geometry.loc.to_f64();
-		if let Some((surface, offset)) = window.surface_under(position - location, WindowSurfaceType::ALL) {
-			return Some((surface, offset.to_f64() + location));
+		let origin = if native { location - geometry.loc } else { location }.to_f64();
+		if let Some((surface, offset)) = window.surface_under(position - origin, WindowSurfaceType::ALL) {
+			return Some((surface, offset.to_f64() + origin));
 		}
 	}
 	None

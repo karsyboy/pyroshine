@@ -250,6 +250,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::native_toplevel_resize_preserves_the_edges_of_a_retained_buffer"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::x11_errors_on_destroyed_focus_windows_are_not_fatal"
 requires = ["render-node", "xwayland"]
 timeout = 120

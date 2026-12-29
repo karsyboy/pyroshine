@@ -144,6 +144,14 @@ and independently visible subsurfaces require composition. An opaque fullscreen
 source can cover mapped background windows without making them independently
 visible.
 
+When a native toplevel has a shell buffer larger than the output
+and a topmost opaque subsurface fills its configured window at the output
+origin, scene scaling and pointer mapping use the subsurface's logical size.
+The subsurface covers the output even if the shell declares an opaque region.
+During a mode change the compositor keeps fitting the previous fullscreen
+subsurface until the application updates its geometry and picture. A viewport
+on the swapchain can make its logical size differ from the buffer dimensions.
+
 The exported surface is the topmost buffered surface of the top window's tree,
 which need not be the shell surface. Wine's Wayland driver gives each toplevel a
 transparent ARGB placeholder buffer, without an opaque region, and presents the
@@ -160,6 +168,11 @@ diagnostics. Buffer dimensions, lifetime, crop, scale, rotation, position, and t
 existing DMA-BUF checks still apply. Eligibility performs no X11 queries and
 allocates no window list. Current color management passes through pixel data and
 metadata; no new color conversion or SDR intermediate is introduced.
+
+Pointer movement uses the inverse of the scene transform. Its bounds use
+the same inverse transform, so an application that continues presenting a
+larger buffer after a mode change can still receive input across the
+visible picture.
 
 ### Cursor drawn by the client
 
@@ -609,6 +622,11 @@ own place,
 fullscreen game larger than the stream to keep its size, XWayland's screen to
 cover it, pointer input to reach its far corner, and a smaller request to restore
 the output size,
+`native_toplevel_resize_preserves_the_edges_of_a_retained_buffer` reads back
+the four corners during 16:9 and 16:10 live resizes, with a retained full
+buffer and with an opaque subsurface over transparent and opaque shells. It
+checks capture before and after the application applies the configure, where
+absolute pointer input lands, and how relative movement is bounded,
 `big_picture_created_above_the_stream_size_fills_the_stream` requires Steam's
 window, created at 1280x800, to fill half-screen and 720p streams from the start,
 after asking for that size again, and across a resume at another size,

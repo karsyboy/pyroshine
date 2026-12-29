@@ -120,6 +120,8 @@ pub(crate) struct MoonshineCompositor {
 	/// Cached logical output rectangle (`space.output_geometry(&output)`),
 	/// refreshed whenever the output mode or scale changes.
 	pub(super) cached_output_rect: Rectangle<i32, Logical>,
+	/// The previous fullscreen swapchain while its toplevel's configure is in flight.
+	retained_fullscreen_subsurface: Option<output_scale::RetainedFullscreenSubsurface>,
 	/// The application's configured output scale. The current scale drops
 	/// below it while a focused game is larger than the stream (see
 	/// `fit_output_to_game`), and returns to it afterwards.
@@ -286,10 +288,15 @@ impl MoonshineCompositor {
 		if width == 0 || height == 0 || refresh_rate == 0 {
 			return Err("output dimensions and refresh rate must be non-zero".to_string());
 		}
+		let resizing = (width, height) != (self.width, self.height);
+		let retained = resizing.then(|| self.retain_fullscreen_subsurface()).flatten();
 		if self.buffers.reconfigure((width, height), hdr)? {
 			self.width = width;
 			self.height = height;
 			self.scanout.indices.clear();
+		}
+		if resizing {
+			self.retained_fullscreen_subsurface = retained;
 		}
 		self.hdr = hdr;
 		let mode = output_mode(width, height, refresh_rate);
@@ -401,6 +408,7 @@ impl MoonshineCompositor {
 			height,
 			hdr,
 			cached_output_rect,
+			retained_fullscreen_subsurface: None,
 			base_output_scale: output.current_scale().fractional_scale(),
 			capabilities,
 
