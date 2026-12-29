@@ -172,7 +172,8 @@ metadata; no new color conversion or SDR intermediate is introduced.
 Pointer movement uses the inverse of the scene transform. Its bounds use
 the same inverse transform, so an application that continues presenting a
 larger buffer after a mode change can still receive input across the
-visible picture.
+visible picture. They end at the picture, not at the output: the bars beside
+a letterboxed picture belong to no application.
 
 ### Cursor drawn by the client
 

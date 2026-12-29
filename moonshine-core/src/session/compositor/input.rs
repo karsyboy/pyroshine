@@ -24,7 +24,7 @@ use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_cons
 use smithay::wayland::seat::WaylandFocus;
 
 use crate::session::capture::input::{CaptureInputEvent, SandboxInputEvent, SandboxInputMessage};
-use crate::session::compositor::state::MoonshineCompositor;
+use crate::session::compositor::state::{MoonshineCompositor, PointerSceneMapping};
 
 /// The seat combines multiple input sources. A key/button is released only
 /// after its last owner releases it, including on device removal or client reset.
@@ -398,7 +398,7 @@ fn move_to(state: &mut MoonshineCompositor, (x, y): (i16, i16), screen: (i16, i1
 	// Input is in output coordinates; the scene may be scaled.
 	let mapping = state.pointer_scene_mapping();
 	state.cursor_position = mapping.position(position);
-	clamp_cursor(state, |point| mapping.position(point));
+	clamp_cursor(state, &mapping);
 	let under = find_surface_under(state);
 	pointer_motion(state, under, time);
 }
@@ -423,7 +423,7 @@ fn move_by(state: &mut MoonshineCompositor, dx: i16, dy: i16, time: InputTime) {
 	};
 	pointer.relative_motion(state, under.clone(), &motion);
 	state.cursor_position += delta;
-	clamp_cursor(state, |point| mapping.position(point));
+	clamp_cursor(state, &mapping);
 	if locked {
 		pointer.frame(state);
 	} else {
@@ -831,12 +831,10 @@ fn normalized_pointer_location(state: &MoonshineCompositor, x: f32, y: f32) -> P
 
 /// Clamp the scene-space pointer to the visible output, expanded to include
 /// the override window's geometry if one is active.
-fn clamp_cursor(state: &mut MoonshineCompositor, to_scene: impl Fn(Point<f64, Logical>) -> Point<f64, Logical>) {
-	let output = state.output_rect().size;
+fn clamp_cursor(state: &mut MoonshineCompositor, mapping: &PointerSceneMapping) {
 	// Both the pointer and the bounds must use scene coordinates. The
 	// output can cover an entire game buffer larger than the current mode.
-	let first = to_scene(Point::from((0.0, 0.0)));
-	let last = to_scene(Point::from((f64::from(output.w - 1), f64::from(output.h - 1))));
+	let (first, last) = mapping.bounds(state.output_rect().size);
 	let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, last.x, last.y);
 
 	// Expand bounds to include the override window's geometry if active.

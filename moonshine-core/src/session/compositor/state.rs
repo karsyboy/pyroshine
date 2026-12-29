@@ -60,6 +60,7 @@ mod direct;
 mod elements;
 mod export;
 mod output_scale;
+pub(super) use output_scale::PointerSceneMapping;
 mod overlays;
 mod pacing;
 mod presentation;

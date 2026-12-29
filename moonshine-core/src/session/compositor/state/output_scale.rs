@@ -24,9 +24,22 @@ pub(in crate::session::compositor) struct PointerSceneMapping {
 	origin: Point<f64, Logical>,
 	scene_per_output: (f64, f64),
 	output_scale: f64,
+	/// Bars beside a letterboxed picture, in output pixels.
+	bars: Point<f64, Logical>,
 }
 
 impl PointerSceneMapping {
+	/// The first and last position of the pointer: the part of the picture
+	/// the output shows. The bars beside it belong to no application, so
+	/// the pointer stops at the picture as it does at a monitor's edge.
+	pub(in crate::session::compositor) fn bounds(
+		&self,
+		output: Size<i32, Logical>,
+	) -> (Point<f64, Logical>, Point<f64, Logical>) {
+		let last = Point::from((f64::from(output.w - 1), f64::from(output.h - 1)));
+		(self.position(self.bars), self.position(last - self.bars))
+	}
+
 	pub(in crate::session::compositor) fn position(&self, point: Point<f64, Logical>) -> Point<f64, Logical> {
 		self.origin + Point::from((point.x * self.scene_per_output.0, point.y * self.scene_per_output.1))
 	}
@@ -175,19 +188,21 @@ impl MoonshineCompositor {
 	/// Use the same inverse transform for pointer motion and the visible bounds.
 	pub(in crate::session::compositor) fn pointer_scene_mapping(&self) -> PointerSceneMapping {
 		let output_scale = self.output.current_scale().fractional_scale();
-		let (origin, scene_per_output) = match self.input_output_scale() {
+		let (origin, scene_per_output, bars) = match self.input_output_scale() {
 			Some((scale, origin)) => {
 				let origin = origin.to_f64().to_logical(output_scale);
 				let scene_per_output = (1.0 / scale.scale_x, 1.0 / scale.scale_y);
 				let offset = Point::from((scale.offset_x * scene_per_output.0, scale.offset_y * scene_per_output.1));
-				(origin - offset, scene_per_output)
+				let bars = Point::from((scale.offset_x.max(0.0), scale.offset_y.max(0.0)));
+				(origin - offset, scene_per_output, bars)
 			},
-			None => (Point::from((0.0, 0.0)), (1.0, 1.0)),
+			None => (Point::from((0.0, 0.0)), (1.0, 1.0), Point::default()),
 		};
 		PointerSceneMapping {
 			origin,
 			scene_per_output,
 			output_scale,
+			bars,
 		}
 	}
 

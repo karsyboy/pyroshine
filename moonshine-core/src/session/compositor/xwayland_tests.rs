@@ -2154,6 +2154,16 @@ fn check_native_live_resize(modes: &[(i32, i32)]) {
 					client.pointer_position
 				);
 			};
+			// Also where rounding leaves a bar beside a retained picture.
+			check_pointer(
+				&|| CaptureInputEvent::MouseMoveAbsolute {
+					x: 0,
+					y: 0,
+					screen_width: width as i16,
+					screen_height: height as i16,
+				},
+				(0.0, 0.0),
+			);
 			let (x, y) = (width * 9 / 10, height * 9 / 10);
 			check_pointer(
 				&|| CaptureInputEvent::MouseMoveAbsolute {
