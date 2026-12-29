@@ -133,8 +133,9 @@ export function consolesOf(client: PairedClient, consoles: Console[]): string[] 
 /// What these devices get or lose with the Main console.
 export function comesWithMain(clients: PairedClient[]): string {
   const allowed = clients.filter(({ settings }) => settings.desktop_mode).length;
-  if (allowed === 0) return "this PC's own Steam and its other applications";
-  return `this PC's own Steam, its other applications and ${allowed < clients.length ? "Desktop Mode where it is on" : "Desktop Mode"}`;
+  const always = "this PC's own Steam and other applications";
+  if (allowed === 0) return always;
+  return `${always}, and Desktop Mode${allowed < clients.length ? " where it is on" : ""}`;
 }
 
 /// The devices of a console that have the Main console again once it is deleted: they are assigned to no other one.

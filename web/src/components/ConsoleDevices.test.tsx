@@ -32,7 +32,7 @@ describe("the devices of a console", () => {
 
   it("warn before a first console takes the Main console's place, and offer to keep it", () => {
     const html = choices("alex", [tablet, tv], { aa: true });
-    expect(text(html)).toContain("Alex takes the place of the Main console. Tablet loses this PC's own Steam, its other applications and Desktop Mode.");
+    expect(text(html)).toContain("Alex takes the place of the Main console. Tablet loses this PC's own Steam and other applications, and Desktop Mode.");
     expect(ticks(html)).toEqual(["on", "off", "on"]);
     const kept = choices("alex", [tablet, tv], { aa: true }, ["aa"]);
     expect(text(kept)).toContain("Tablet keeps the Main console, too");
@@ -42,9 +42,9 @@ describe("the devices of a console", () => {
 
   it("warn before a last console is taken, which brings the Main console", () => {
     const shown = text(choices("alex", [phone, tv], { cc: false, bb: false }));
-    expect(shown).toContain("Phone has no other console, so it gets the Main console, with this PC's own Steam, its other applications and Desktop Mode.");
+    expect(shown).toContain("Phone has no other console, so it gets the Main console, with this PC's own Steam and other applications, and Desktop Mode.");
     expect(shown).not.toContain("TV has no other console");
-    expect(text(choices("alex", [device("Phone", "cc", ["alex"], false)], { cc: false }))).toContain("with this PC's own Steam and its other applications.");
+    expect(text(choices("alex", [device("Phone", "cc", ["alex"], false)], { cc: false }))).toContain("with this PC's own Steam and other applications.");
   });
 });
 
@@ -57,8 +57,8 @@ describe("the devices of the Main console", () => {
 
   it("warn what a device gets and loses with it", () => {
     const shown = text(choices("@host", [tv, phone], { bb: false, cc: true }));
-    expect(shown).toContain("TV loses this PC's own Steam, its other applications and Desktop Mode. It keeps Alex.");
-    expect(shown).toContain("Phone gets this PC's own Steam, its other applications and Desktop Mode.");
+    expect(shown).toContain("TV loses this PC's own Steam and other applications, and Desktop Mode. It keeps Alex.");
+    expect(shown).toContain("Phone gets this PC's own Steam and other applications, and Desktop Mode.");
   });
 });
 

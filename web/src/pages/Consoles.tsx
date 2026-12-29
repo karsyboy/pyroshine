@@ -29,7 +29,6 @@ import { DesktopDevicesCard } from "../components/DesktopDevices";
 import { assignments, backToMain, comesWithMain, consoleLabel, copyName, deviceName, freeColor, hasNothing, list, MAIN_CONSOLE, MAX_NAME, nameProblem, playedTexts, playTime, sizeText } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
-import { useDesktopStatus } from "./DesktopMode";
 
 const EXPLANATION =
   "A console is a separate Steam on this PC for one person, with its own sign-in and saves. It can play the games that are installed on this PC, without storing them again.";
@@ -529,8 +528,21 @@ function usePlayTimes(consoles: Console[]): PlayTimesSnapshot | null {
 
 /// Not on a page without consoles: there Settings, Desktop Mode has it.
 function DesktopSection() {
-  const [desktop] = useDesktopStatus();
-  return <DesktopDevicesCard off={desktop?.phase === "disabled"} />;
+  const { connected } = useDaemon();
+  const [off, setOff] = useState(false);
+  // Its entry in the list of applications tells: asking for its status would start its helper program.
+  useEffect(() => {
+    if (!connected) return;
+    let current = true;
+    api.library().then(
+      ({ applications }) => current && setOff(!applications.some((application) => application.mode === "desktop")),
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [connected]);
+  return <DesktopDevicesCard off={off} />;
 }
 
 export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {

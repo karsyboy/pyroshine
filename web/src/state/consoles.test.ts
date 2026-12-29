@@ -103,8 +103,8 @@ describe("a device's consoles", () => {
   });
 
   it("say what comes with the Main console", () => {
-    expect(comesWithMain([device([])])).toBe("this PC's own Steam, its other applications and Desktop Mode");
-    expect(comesWithMain([device([], "ab", false)])).toBe("this PC's own Steam and its other applications");
+    expect(comesWithMain([device([])])).toBe("this PC's own Steam and other applications, and Desktop Mode");
+    expect(comesWithMain([device([], "ab", false)])).toBe("this PC's own Steam and other applications");
     expect(comesWithMain([device([]), device([], "cd", false)])).toContain("Desktop Mode where it is on");
   });
 

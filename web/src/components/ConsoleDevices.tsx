@@ -14,7 +14,7 @@ import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
 import { api, errorMessage } from "../api/client";
 import { HOST_CONSOLE, type Console, type PairedClient } from "../api/types";
-import { assignments, comesWithMain, consolesOf, deviceName, hasNothing, isAssigned, labelOf, list, mainChange, needsMain } from "../state/consoles";
+import { assignments, comesWithMain, consolesOf, deviceName, hasNothing, isAssigned, labelOf, list, MAIN_CONSOLE, mainChange, needsMain } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 
 /// What the operator changed and did not save yet, by the devices' fingerprints.
@@ -159,7 +159,7 @@ export function DevicesDialog({ id, clients, consoles, onClose }: { id: string; 
   const [draft, setDraft] = useState<DeviceDraft>({ wanted: new Map(), keepMain: new Set() });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const label = labelOf(id, consoles);
+  const label = id === HOST_CONSOLE ? `the ${MAIN_CONSOLE}` : labelOf(id, consoles);
   const requests = assignments(id, clients, draft.wanted, draft.keepMain);
   const has = clients.filter((client) => isAssigned(client, id)).map((client) => client.fingerprint);
   const changed = requests.length > 1 || requests[0].clients.join() !== has.join();

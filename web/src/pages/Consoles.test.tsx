@@ -244,9 +244,9 @@ describe("what an action does", () => {
     const shown = remove(alex, [device("Handheld", "ab", ["alex"]), device("TV", "cd", ["alex", "sam"])]);
     expect(shown).toContain("(6.0 GiB)");
     expect(shown).toContain("This PC's own games and saves stay.");
-    expect(shown).toContain("Handheld has no other console, so it gets the Main console, with this PC's own Steam, its other applications and Desktop Mode.");
+    expect(shown).toContain("Handheld has no other console, so it gets the Main console, with this PC's own Steam and other applications, and Desktop Mode.");
     expect(shown).toContain("first give it another console");
-    expect(remove(alex, [device("Handheld", "ab", ["alex"], false)])).toContain("with this PC's own Steam and its other applications.");
+    expect(remove(alex, [device("Handheld", "ab", ["alex"], false)])).toContain("with this PC's own Steam and other applications.");
     expect(remove(sam, [])).not.toContain("Main console");
   });
 });
