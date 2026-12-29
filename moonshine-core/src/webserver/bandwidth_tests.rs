@@ -153,6 +153,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.unwrap();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		foundation_probe_last: Default::default(),
 		video: Default::default(),
 		listening_choices: Default::default(),
 		name: "ProbeTest".into(),

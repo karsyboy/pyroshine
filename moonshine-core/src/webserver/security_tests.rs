@@ -63,6 +63,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let shutdown = ShutdownManager::new();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		foundation_probe_last: Default::default(),
 		video: Default::default(),
 		listening_choices: Default::default(),
 		name: "SecurityTest".into(),
@@ -2926,4 +2927,109 @@ async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
 	assert!(public.contains("<PairStatus>0</PairStatus>"));
 	assert!(!public.contains("FsCapabilityVersion") && !public.contains("VddCapabilityVersion"));
 	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+}
+
+/// Only the GameStream HTTPS listener serves the two Foundation contracts.
+#[tokio::test]
+async fn foundation_abr_and_probe_use_paired_https_and_bound_the_download() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let address = serve_https(&server).await;
+	let client = PairingClient::new("probe", "1234");
+	let connector = tls_client_with_identity(Some(&client));
+	let exchange = |request: String| {
+		let connector = connector.clone();
+		async move {
+			let mut stream = connect_tls(address, &connector).await.unwrap();
+			stream.write_all(request.as_bytes()).await.unwrap();
+			let mut response = Vec::new();
+			stream.read_to_end(&mut response).await.unwrap();
+			response
+		}
+	};
+	let status = |response: &[u8]| std::str::from_utf8(&response[9..12]).unwrap().parse::<u16>().unwrap();
+	let download = "/api/network/probe?bytes=65537&nonce=abcd-1234";
+	for (path, refusal) in [
+		(abr::CAPABILITIES, 401),
+		(foundation_probe::CAPABILITIES, 403),
+		(download, 403),
+	] {
+		assert_eq!(http(&server, REMOTE, get(path, "localhost")).await.0, 404);
+		assert_eq!(status(&exchange(get(path, "localhost")).await), refusal);
+	}
+	client_manager
+		.persistent_state()
+		.pair(client.unique_id.clone(), client.fingerprint())
+		.unwrap();
+	let (_, reply) = tls_request(address, &connector, abr::CAPABILITIES).await;
+	assert!(reply.contains(r#""supported":false"#));
+	assert_eq!(status(&exchange(get(abr::CONFIGURE, "localhost")).await), 405);
+	assert_eq!(status(&exchange(get(abr::FEEDBACK, "localhost")).await), 405);
+	assert_eq!(
+		status(&exchange(post(abr::CAPABILITIES, "localhost", "", "{}")).await),
+		405
+	);
+	assert_eq!(
+		status(&exchange(post(abr::CONFIGURE, "localhost", "", r#"{"enabled":true}"#)).await),
+		400
+	);
+	assert_eq!(status(&exchange(post(abr::FEEDBACK, "localhost", "", "{}")).await), 400);
+
+	let (_, caps) = tls_request(address, &connector, foundation_probe::CAPABILITIES).await;
+	assert!(caps.contains(r#""endpoint":"/api/network/probe""#));
+	assert!(caps.contains(r#""maxBytes":4194304"#));
+	assert_eq!(
+		status(&exchange(post(foundation_probe::PROBE, "localhost", "", "")).await),
+		405
+	);
+	for args in [
+		"bytes=65535&nonce=abc",
+		"bytes=4194305&nonce=abc",
+		"bytes=65536&nonce=",
+		"bytes=65536&nonce=a%20b",
+	] {
+		assert_eq!(
+			status(&exchange(get(&format!("/api/network/probe?{args}"), "localhost")).await),
+			400,
+			"{args}"
+		);
+	}
+	let range = get(download, "localhost").replace("Connection: close", "Range: bytes=0-31\r\nConnection: close");
+	assert_eq!(status(&exchange(range).await), 400);
+	let turn = server.session_manager.start_network_test().unwrap();
+	assert_eq!(
+		status(&exchange(get(download, "localhost")).await),
+		429,
+		"shares admission with UDP calibration"
+	);
+	drop(turn);
+	let permit = server.probe_slots.clone().try_acquire_owned().unwrap();
+	assert_eq!(
+		status(&exchange(get(download, "localhost")).await),
+		429,
+		"shares the HTTPS calibration slot"
+	);
+	drop(permit);
+	let result = exchange(get(download, "localhost")).await;
+	let offset = result.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+	let head = std::str::from_utf8(&result[..offset]).unwrap().to_ascii_lowercase();
+	assert_eq!(status(&result), 200);
+	assert!(head.contains("content-length: 65537"));
+	assert!(head.contains("x-bandwidth-probe-version: 1"));
+	assert!(head.contains("x-bandwidth-probe-nonce: abcd-1234"));
+	assert_eq!(result.len() - offset, 65537);
+	let (_, cooldown) = tls_request(address, &connector, download).await;
+	assert_eq!(status(cooldown.as_bytes()), 429);
+	assert!(cooldown.contains("retryAfterMs") && cooldown.contains("retry-after:"));
+
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(session_context([127, 0, 0, 1].into()))
+		.await;
+	assert_eq!(status(&exchange(get(download, "localhost")).await), 409);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }

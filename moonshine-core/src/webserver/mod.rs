@@ -24,6 +24,7 @@ use crate::{
 
 use self::pairing::Pairing;
 
+mod abr;
 mod bandwidth;
 pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
 #[cfg(test)]
@@ -49,6 +50,7 @@ pub(crate) mod clipboard;
 mod config;
 mod device_approval;
 mod foundation;
+mod foundation_probe;
 mod listening;
 mod native_api;
 mod network_path;
@@ -103,6 +105,7 @@ struct Caller {
 #[derive(Clone)]
 pub struct Webserver {
 	probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
+	foundation_probe_last: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 	name: String,
 	rtsp_port: u16,
 	encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
@@ -164,6 +167,7 @@ impl Webserver {
 		let address = &settings.address;
 		let server = Self {
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+			foundation_probe_last: Default::default(),
 			name: settings.name.clone(),
 			rtsp_port: settings.stream.port,
 			encryption_policy: settings.stream.encryption_policy(),
@@ -257,6 +261,12 @@ impl Webserver {
 			},
 			(_, pake::START | pake::FINISH) if caller.https => self.pair_with_pake(request, &caller).await,
 			(_, clipboard::PATH) if caller.https => self.clipboard(request, params, &caller).await,
+			(_, abr::CAPABILITIES | abr::CONFIGURE | abr::FEEDBACK) if caller.https => {
+				self.foundation_abr(request, &caller).await
+			},
+			(_, foundation_probe::CAPABILITIES | foundation_probe::PROBE) if caller.https => {
+				return Ok(self.foundation_probe(request, &params, &caller));
+			},
 			(_, foundation::DISPLAYS | foundation::SCALE | foundation::SCALE_OPTIONS) if caller.https => {
 				self.foundation_display(request, params, &caller).await
 			},

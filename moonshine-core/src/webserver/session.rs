@@ -675,7 +675,7 @@ pub(super) enum LiveBitrate {
 const MAX_LIVE_BITRATE_KBPS: u32 = u32::MAX / 1000;
 
 /// How long `/bitrate` waits for the encoder to apply a rate before answering.
-const LIVE_BITRATE_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const LIVE_BITRATE_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A `/bitrate` reply. Errors keep the `<bitrate>0</bitrate>` element the
 /// reference hosts send, which the clients read before the status.

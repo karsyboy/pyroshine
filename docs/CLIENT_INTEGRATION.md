@@ -337,6 +337,47 @@ reconnect starts again at its negotiated bitrate.
 When the PC's own network interface is the bottleneck, sending waits instead of a queue
 growing, and the frame rate falls rather than the bitrate.
 
+## Foundation ABR and bandwidth probe
+
+Moonlight Enhanced and Moonlight Qt V+ can opt into host bitrate adaptation over
+the GameStream HTTPS listener with their paired TLS certificate. The ABR offer
+applies to the caller's active H.264, HEVC or AV1 Game Mode stream. The paired
+Standard compatibility profile keeps this offer off. An ABR write also requires
+an attached control peer for that authorization generation.
+
+| Method and path | Contract |
+| --- | --- |
+| `GET /api/abr/capabilities` | `supported`, `version` 1 and `hostMaxBitrate` in kbit/s. |
+| `POST /api/abr` | `enabled`, optional `minBitrate` and `maxBitrate` in kbit/s, optional `mode` set to `balanced`. Zero selects the default. Success reports `initialBitrate`, the effective range and `bitrateApplied`. |
+| `POST /api/abr/feedback` | `packetLoss` as a percentage (0–100), `rttMs` in milliseconds (0 when unavailable), `decodeFps`, `droppedFrames` and `currentBitrate` in kbit/s. Reports `reason`, `bitrateApplied` and, when needed, the encoder's applied `newBitrate` in kbit/s. |
+| `GET /api/network/capabilities` | Version 1 with the `bandwidth-probe-v1` download limits and cooldown. |
+| `GET /api/network/probe?bytes=4194304&nonce=...` | Exact requested length when complete. Returns `X-Bandwidth-Probe-Version` and echoes the nonce in `X-Bandwidth-Probe-Nonce`. |
+
+Foundation ABR caps the rate at the negotiated video budget, which already
+honors the paired device's limit. The automatic floor is 1 Mbit/s, or the ceiling
+when it is lower. The host reduces the bitrate on high loss or a rise in
+RTT and increases it in small steps after a clean interval. Decode FPS
+and drop counts are diagnostic because the two clients count drops differently.
+Sample spacing, the currently acknowledged bitrate and the pending encoder
+command bound how fast feedback can change the rate. Both clients' version 1
+requests omit a sequence number and a sender timestamp. A late report received
+after reconnect at the same rate can be indistinguishable from a fresh report
+once that certificate has opted into the new stream.
+
+An accepted ABR configuration takes ownership from packet-arrival adaptation.
+Disabling it holds the current rate. A manual HTTPS or Foundation control rate
+request takes priority for the rest of the authorization. Resume starts at the
+newly negotiated rate and requires fresh ABR configuration. A request still
+reading its body across that boundary cannot change the new stream.
+
+The download runs while the server is idle. It accepts 64 KiB to 4 MiB, at most
+one transfer at a time, with a five-second global cooldown and a three-second
+limit. It shares admission with the PyroWave calibration probes. Starting a
+session ends the download, and a busy host returns 409. A competing probe or
+cooldown returns 429 with `retryAfterMs`. The client measures TCP throughput
+from the received bytes. This API leaves the UDP pace and MTU calibration
+results untouched.
+
 ## Clipboard
 
 Game Mode shares the clipboard of its applications with a client that has the

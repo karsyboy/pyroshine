@@ -16,6 +16,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Adaptive bitrate for Enhanced and Moonlight Qt V+ in Game Mode.** Paired clients can send network feedback for conventional video streams and switch to a manual rate. Enhanced can also measure download throughput before streaming. [Client integration](CLIENT_INTEGRATION.md#foundation-abr-and-bandwidth-probe)
+
 - **The web interface works like an app on a phone.** Added to the home screen, it has Pyroshine's icon and opens without the browser's bars (on Android, only with a certificate the phone trusts). The pages have a navigation bar at the bottom and keep clear of the notch. See [add it to a phone's home screen](MANAGEMENT.md#add-it-to-a-phones-home-screen).
 - **Touch controls for playing in the browser.** A **⋯** button opens a menu with large buttons. You can type with the phone's own keyboard, with Esc, Ctrl, arrows and function keys above it, and set the size and visibility of the on-screen controller, which now also shows on bright pictures. Back opens the menu instead of leaving the page. After you lock the phone or switch apps, the stream connects again. See [play in the browser](MANAGEMENT.md#play-in-the-browser).
 - **HLG output in Game Mode.** A verified 10-bit HEVC encoder can stream BT.2020 HLG in 4:2:0 or 4:4:4 from native PQ and scRGB content. [Native presentation](NATIVE_PRESENTATION.md#hlg-output)
