@@ -472,20 +472,24 @@ one game at a time.
 
 1. In the web interface, open **Consoles** and [create a console](MANAGEMENT.md#create-a-console),
    for example `Alex`.
-2. Open **Clients → Stream settings** of the device and choose it under **Console**.
+2. Select **Choose devices** on its card, tick the device and select **Save**.
    Devices with the same console share one Steam.
 3. Start Steam or a Steam game from the device, and sign in within the stream, as above.
 
 Good to know:
 
+- The console takes the place of the **Main console**, which is the PC's own Steam with the PC's
+  other applications and Desktop Mode. To let the device have both, tick **Keep the Main console, too**. See
+  [what a device sees](MANAGEMENT.md#choose-the-devices-of-a-console).
 - Only Steam and its games run in the device's console. An application with a `console` in
   the configuration keeps that one, and the web interface's **Play** page always uses the
-  PC's Steam.
-- The device lists the games of its console's Steam, not those of the PC's Steam. A console
-  that does not use the PC's installed games has none at first, so start **Steam** in it
-  first. Everything that is not a Steam game is listed as before.
+  Main console.
+- A console that does not use the PC's installed games has none at first, so start **Steam** in it
+  first.
+- A device with several consoles [asks which one to use](MANAGEMENT.md#choose-a-console-when-a-game-starts)
+  when a game starts that more than one of them has.
 - Non-Steam games added to the PC's Steam are not in the console.
-- A running game keeps its account. When a device with another console, or with none,
+- A running game keeps its account. When a device that does not have the game's console
   continues it, Nightjar says so. Quit the game and start it again to change the account.
 - A `pre_command` that closes the desktop's Steam still runs. You do not need it for a
   console.
@@ -494,8 +498,8 @@ Good to know:
 
 #### Delete a console
 
-When you choose another console for a device or revoke the device, the console stays on
-this PC with its sign-in and saves; choose it again to go on using it. To delete it with
+When you take a console from a device or revoke the device, the console stays on
+this PC with its sign-in and saves; choose the device again to go on using it. To delete it with
 everything in it, use **Delete** on its card under **Consoles**. See [change, reset or
 delete a console](MANAGEMENT.md#change-copy-reset-or-delete-a-console).
 
