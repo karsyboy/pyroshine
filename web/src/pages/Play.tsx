@@ -22,6 +22,7 @@ import type { LibraryApplication } from "../api/types";
 import { PageHeader } from "../components/common";
 import { useGamepadActions } from "../components/gamepad";
 import { DISPLAY_FONT, MONO_FONT, NIGHT, PIXEL_CORNERS_SMALL } from "../theme";
+import { CHOOSING } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { useLibrary } from "../state/library";
 import { loadEngine, type BrowserCodec, type StreamEngine } from "../stream/engine";
@@ -354,7 +355,9 @@ export function PlayPage() {
     });
   };
 
-  const resumable = session !== null && (phase === "client_disconnected" || phase === "reconnecting");
+  // It belongs to the device that chooses. Without that it ends by itself.
+  const choosing = session?.choosing_console ?? false;
+  const resumable = session !== null && !choosing && (phase === "client_disconnected" || phase === "reconnecting");
   // While a session runs, the stage shows it: resume it here, or see that another device has it.
   const running = session ? (applications.find((application) => application.id === session.application.id) ?? null) : null;
   const featured = session ? running : selected;
@@ -366,9 +369,11 @@ export function PlayPage() {
   const stageStatus = streaming
     ? "Streaming in this browser"
     : session
-      ? resumable
-        ? "Running · its client left"
-        : "Running on another device"
+      ? choosing
+        ? `${CHOOSING} on another device`
+        : resumable
+          ? "Running · its client left"
+          : "Running on another device"
       : (featured?.source_label ?? null);
 
   const launch = () => {

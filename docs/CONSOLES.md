@@ -126,7 +126,7 @@ every client.
 | --- | --- |
 | What the web server, the session, the control stream and the window share: `ConsoleSelection` | `session/console_choice.rs` |
 | What an input does, the layout for a size, the time limit | `console_choice/screen.rs` |
-| The picture, drawn with the CPU when something changed; text in any script | `console_choice/picture.rs`, `text.rs` |
+| The picture, drawn with the CPU when something changed; text in any script; the consoles' icons | `console_choice/picture.rs`, `text.rs`, `icons.rs` |
 | The window: a Wayland client of the session's own compositor, on a thread | `console_choice/window.rs` |
 | The session without an application, and the start after the choice | `session/manager/choosing.rs` |
 | What may start, and what happens after each answer | `webserver/choosing.rs` |
@@ -160,6 +160,11 @@ own selection without the question whether to close the running application, as 
 
 **While it lasts** the session has no console: `SessionDetails::choosing_console` says so, the session history gets the
 console after the choice, and the time counts as nobody's play time. A browser cannot join.
+
+Each console has the badge of the web pages: its [icon](#icons), or its letter on its color, with the same stepped
+corners. The window's thread reads and decodes the icons once when it opens, which neither the launch nor the
+stream waits for. It takes only a PNG of the size that the registry makes, and shows the letter for anything else.
+An icon that changes meanwhile is seen the next time.
 
 Names are other people's text. They get two lines in their card and nothing outside of it, whatever is in
 them. A subset of Noto Sans (`moonshine-core/assets/fonts`, SIL Open Font License) is built in for Latin,
@@ -746,7 +751,7 @@ A support bundle shows ids and names as
   that none gives a client more than it had.
 - `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and those of one and of several
   consoles, in `/applist` and the native library alike; where a launch may go; who may touch which session.
-- `console_choice/`: every size and up to 33 consoles, names of every kind, input, the time limit.
+- `console_choice/`: every size and up to 33 consoles, names of every kind, icons, input, the time limit.
   `lifecycle_tests::choosing`: the start after the choice, failures, a stop at every moment, a client that leaves.
   `xwayland_tests::the_selection_of_a_console_…`: the real window in the compositor, with input, another
   size, HDR and an application's window over it.

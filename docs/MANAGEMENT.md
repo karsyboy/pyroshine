@@ -284,20 +284,26 @@ What a device sees follows from its consoles alone:
 ### Choose a console when a game starts
 
 A device that several people use, such as a TV, can have a console for each of them. When a game starts,
-the stream opens and may first show the device's consoles:
+the stream opens and may first show the device's consoles, each with its [icon](#give-a-console-an-icon):
 
 - If several of its consoles have the game, choose one, and the game starts in it. **Steam** itself
   is in all of them.
 - If only one of them has the game, it starts there at once.
 - If you leave the selection, the stream ends and nothing starts.
+- If the game cannot start in that console, the screen says so. Select **Choose again** to go back to the consoles. The
+  reason is in Pyroshine's log.
 
 | | Move | Choose | Leave |
 | --- | --- | --- | --- |
-| Controller | D-pad or stick | **A** | **B** |
-| Keyboard | Arrow keys | **Enter** | **Escape** |
-| Mouse or touch | | Click or tap the console | |
+| Controller | D-pad or left stick | **A** | **B** |
+| Keyboard | Arrow keys | **Enter** or **Space** | **Escape** |
+| Mouse or touch | | Click or tap the console | Click or tap **Leave** |
 
-The console used last comes first. Applications of the PC, Desktop Mode, and applications that the settings always run
+The console used last comes first. If nobody touches anything for 5 minutes, the stream ends; the screen counts
+down the last minute. If the device disconnects, you have 10 seconds to come back to the selection. **Home** in
+the web interface says **Choosing a console** meanwhile.
+
+Applications of the PC, Desktop Mode, and applications that the settings always run
 in one console start without a selection. So does a game that you continue.
 
 ### Choose who sees Desktop Mode

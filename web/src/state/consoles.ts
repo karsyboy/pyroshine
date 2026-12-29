@@ -129,6 +129,9 @@ export function hasNothing(client: PairedClient): boolean {
   return isAssigned(client, NO_CONSOLE);
 }
 
+/// Of a session whose application does not run yet, because its player chooses the console in the stream.
+export const CHOOSING = "Choosing a console";
+
 /// The ids and names of a device's consoles, the Main console first.
 export function namedConsolesOf(client: PairedClient, consoles: Console[]): { id: string; label: string }[] {
   const others = client.settings.console_choices.filter((id) => id !== HOST_CONSOLE && id !== NO_CONSOLE);

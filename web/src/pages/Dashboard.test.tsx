@@ -65,6 +65,24 @@ describe("console of the session", () => {
   it.each([null, undefined])("is not mentioned without one (%s)", (console) => {
     expect(render({ ...snapshot, session: { ...snapshot.session!, console } })).not.toMatch(/console/i);
   });
+
+  it("is being chosen, and no game runs yet", () => {
+    const session = { ...snapshot.session!, foreground_application: null, choosing_console: true };
+    const text = (html: string) => html.replace(/<style.*?<\/style>|<[^>]+>/g, "");
+    const html = render({ ...snapshot, session });
+    expect(html).toMatch(/<h5[^>]*>Choosing a console<\/h5>/);
+    expect(text(html)).toContain("For Steam · Streaming to");
+    expect(html).toContain("Choosing a console</dd>");
+    // The chosen one starts it.
+    const starting = render({ ...snapshot, session: { ...session, console: { id: "alex", name: "Alex" } } });
+    expect(starting).toMatch(/<h5[^>]*>Choosing a console<\/h5>/);
+    expect(starting).not.toContain("In the console");
+    // Nothing keeps running for a client that left.
+    const left = text(render({ ...snapshot, phase: "client_disconnected", session }));
+    expect(left).toContain("The session ends in a moment");
+    expect(left).not.toContain("keeps running");
+    expect(render({ ...snapshot, session: { ...session, choosing_console: undefined } })).toMatch(/<h5[^>]*>Steam<\/h5>/);
+  });
 });
 
 describe("Steam game state", () => {

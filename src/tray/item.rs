@@ -86,14 +86,12 @@ impl View {
 		let Some(session) = &self.session else {
 			return Vec::new();
 		};
-		let mut lines = vec![
-			session
-				.foreground_application
-				.as_ref()
-				.map(|app| &app.title)
-				.unwrap_or(&session.application.title)
-				.clone(),
-		];
+		let title = &session.application.title;
+		let mut lines = vec![match &session.foreground_application {
+			_ if session.choosing_console => format!("Choosing a console for {title}"),
+			Some(application) => application.title.clone(),
+			None => title.clone(),
+		}];
 		match &session.video {
 			Some(video) => lines.push(format!(
 				"{}×{} @ {} Hz · {}{}",
@@ -249,16 +247,16 @@ impl Tray for PyroTray {
 		};
 		items.push(pairing.into());
 		if self.view.connected && self.view.phase.can_end() {
-			let application = self
-				.view
-				.session
-				.as_ref()
-				.map(|session| session.application.title.replace('_', "__"))
-				.unwrap_or_else(|| "the application".into());
+			let closes = match &self.view.session {
+				// Nothing runs yet.
+				Some(session) if session.choosing_console => String::new(),
+				Some(session) => format!(" (closes {})", session.application.title.replace('_', "__")),
+				None => " (closes the application)".into(),
+			};
 			items.push(MenuItem::Separator);
 			items.push(
 				StandardItem {
-					label: format!("_End Session (closes {application})"),
+					label: format!("_End Session{closes}"),
 					icon_data: self.icon(MenuIcon::EndSession),
 					activate: Box::new(|tray: &mut Self| {
 						let service = tray.service.clone();
@@ -462,5 +460,7 @@ mod tests {
 		assert_eq!(session.application.id, 42);
 		session.foreground_application = None;
 		assert_eq!(view.session_lines()[0], "Steam");
+		view.session.as_mut().unwrap().choosing_console = true;
+		assert_eq!(view.session_lines()[0], "Choosing a console for Steam");
 	}
 }
