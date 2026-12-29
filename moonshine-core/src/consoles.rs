@@ -43,7 +43,7 @@ pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::copy::{Copied, Copy, Copying, LeftOut, NotCopied};
 pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
-pub(crate) use self::icons::{IconError, MAX_UPLOAD, builtin as builtin_icons, is_icon};
+pub(crate) use self::icons::{IconError, MAX_UPLOAD, SIZE as ICON_SIZE, builtin as builtin_icons, is_icon};
 pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
 pub(crate) use self::upkeep::Emptied;

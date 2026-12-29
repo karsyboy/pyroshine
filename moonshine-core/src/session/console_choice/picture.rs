@@ -1,8 +1,7 @@
 //! The picture of the selection.
 
-use sha2::{Digest, Sha256};
-
 use super::Choice;
+use super::icons::Icons;
 use super::screen::{Area, Layout, Screen, Target, View};
 use super::text::{Style, Text};
 
@@ -12,8 +11,8 @@ const CARD: [u8; 3] = [0x22, 0x29, 0x38];
 const CARD_SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
 const TEXT: [u8; 3] = [0xf4, 0xf6, 0xfa];
 const TEXT_QUIET: [u8; 3] = [0xaa, 0xb3, 0xc4];
-/// For the Main console.
-const MAIN_COLOR: [u8; 3] = [0x55, 0x60, 0x6e];
+/// For a console without a color, also behind its built-in icon (`consoles::icons`).
+const NO_COLOR: [u8; 3] = [0x7a, 0x7f, 0x8c];
 
 /// Pixels as `wl_shm`'s `Xrgb8888` has them.
 pub(super) struct Canvas {
@@ -40,6 +39,18 @@ impl Canvas {
 		let at = (y * self.width + x) * 4;
 		for (pixel, channel) in self.pixels[at..at + 3].iter_mut().zip([color[2], color[1], color[0]]) {
 			*pixel = mix(*pixel, channel, alpha);
+		}
+	}
+
+	/// Put a color that is multiplied with its alpha over what is there.
+	fn cover(&mut self, (x, y): (usize, usize), [red, green, blue, alpha]: [u8; 4]) {
+		if x >= self.width || y >= self.height {
+			return;
+		}
+		let at = (y * self.width + x) * 4;
+		for (pixel, channel) in self.pixels[at..at + 3].iter_mut().zip([blue, green, red]) {
+			let behind = (u16::from(*pixel) * u16::from(255 - alpha) + 127) / 255;
+			*pixel = channel.saturating_add(behind as u8);
 		}
 	}
 
@@ -92,24 +103,14 @@ fn rounded(area: Area, radius: f32, x: f32, y: f32) -> f32 {
 	x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius
 }
 
-/// A console's color. One without gets always the same, in a hue made from its id.
+/// A console's color.
 fn color_of(choice: &Choice) -> [u8; 3] {
 	let set = choice.color.as_deref().and_then(|color| {
 		let mut rgb = [0; 3];
 		hex::decode_to_slice(color.strip_prefix('#')?, &mut rgb).ok()?;
 		Some(rgb)
 	});
-	set.unwrap_or_else(|| {
-		let Some(id) = &choice.console else {
-			return MAIN_COLOR;
-		};
-		let hue = f32::from(Sha256::digest(id.as_bytes())[0]) / 256.0 * 6.0;
-		[5.0, 3.0, 1.0].map(|offset| {
-			let k = (offset + hue) % 6.0;
-			let channel = 0.75 - 0.75 * 0.55 * k.min(4.0 - k).clamp(0.0, 1.0);
-			(channel * 255.0).round() as u8
-		})
-	})
+	set.unwrap_or(NO_COLOR)
 }
 
 /// Black or white, whichever is easier to read on `color`.
@@ -129,44 +130,57 @@ fn text_on(color: [u8; 3]) -> [u8; 3] {
 	}
 }
 
-/// The console's sign: a disc in its color with the first letter of its name, or a screen for the Main console.
-fn draw_sign(canvas: &mut Canvas, text: &mut Text, choice: &Choice, area: Area) {
+/// Whether the badge of a console leaves out the pixel at `(x, y)` of its `size`: its corners have two steps, as
+/// those on the pages (`PIXEL_CORNERS` in `web/src/theme.ts`).
+fn is_cut(x: u32, y: u32, size: u32) -> bool {
+	let step = (size as f32 / 20.0).round().max(1.0) as u32;
+	let from_edge = |at: u32| at.min(size - 1 - at) / step;
+	from_edge(x) + from_edge(y) < 2
+}
+
+/// The badge of the console at `index`: its icon, or the first letter of its name on its color.
+fn draw_badge(canvas: &mut Canvas, (text, icons): (&mut Text, &mut Icons), choice: &Choice, index: usize, area: Area) {
+	// Whole pixels, so that the edges are sharp.
+	let (left, top) = (area.x.round() as usize, area.y.round() as usize);
+	let size = area.width.round().max(1.0) as u32;
 	let color = color_of(choice);
-	canvas.round(area, area.width / 2.0, color);
-	let on = text_on(color);
-	let unit = area.width / 100.0;
-	let part = |x: f32, y: f32, width: f32, height: f32| Area {
-		x: area.x + x * unit,
-		y: area.y + y * unit,
-		width: width * unit,
-		height: height * unit,
-	};
-	if choice.console.is_none() {
-		canvas.outline(part(27.0, 30.0, 46.0, 28.0), 2.0 * unit, 4.0 * unit, on);
-		canvas.round(part(46.0, 62.0, 8.0, 8.0), 0.0, on);
-		canvas.round(part(36.0, 70.0, 28.0, 4.0), 2.0 * unit, on);
-		return;
+	let icon = icons.scaled(index, size);
+	for y in 0..size {
+		for x in (0..size).filter(|x| !is_cut(*x, y, size)) {
+			let at = (left + x as usize, top + y as usize);
+			match icon {
+				Some(icon) => canvas.cover(at, icon.get_pixel(x, y).0),
+				None => canvas.blend(at.0, at.1, color, 1.0),
+			}
+		}
 	}
-	let Some(letter) = choice.name.chars().find(|c| c.is_alphanumeric()) else {
+	let letter = choice.name.chars().find(|c| c.is_alphanumeric());
+	let Some(letter) = letter.filter(|_| icon.is_none()) else {
 		return;
 	};
+	let unit = area.width / 100.0;
 	let style = Style {
 		size: 50.0 * unit,
 		bold: true,
-		color: on,
+		color: text_on(color),
 		lines: 1,
 	};
+	let line = Area {
+		y: area.y + 18.0 * unit,
+		height: 70.0 * unit,
+		..area
+	};
 	let letter: String = letter.to_uppercase().collect();
-	text.draw(canvas, part(0.0, 18.0, 100.0, 70.0), &letter, style);
+	text.draw(canvas, line, &letter, style);
 }
 
 /// Everything on the screen, for the size of its layout.
-pub(super) fn draw(screen: &Screen, text: &mut Text) -> Canvas {
+pub(super) fn draw(screen: &Screen, text: &mut Text, icons: &mut Icons) -> Canvas {
 	let layout = &screen.layout;
 	let mut canvas = Canvas::new(layout.width as usize, layout.height as usize);
 	match &screen.view {
-		View::Choices => draw_choices(&mut canvas, text, screen),
-		View::Starting => draw_start(&mut canvas, text, screen),
+		View::Choices => draw_choices(&mut canvas, text, icons, screen),
+		View::Starting => draw_start(&mut canvas, text, icons, screen),
 		View::Failed(words) => draw_failure(&mut canvas, text, screen, words),
 	}
 	draw_buttons(&mut canvas, text, screen);
@@ -193,7 +207,7 @@ fn style(size: f32, bold: bool, color: [u8; 3], lines: usize) -> Style {
 	}
 }
 
-fn draw_choices(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
+fn draw_choices(canvas: &mut Canvas, text: &mut Text, icons: &mut Icons, screen: &Screen) {
 	let layout = &screen.layout;
 	let unit = layout.unit;
 	let title = style(44.0 * unit, true, TEXT, 1);
@@ -217,13 +231,13 @@ fn draw_choices(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
 			canvas.outline(card, 18.0 * unit, 5.0 * unit, TEXT);
 		}
 		let size = 120.0 * unit;
-		let sign = Area {
+		let badge = Area {
 			x: card.x + (card.width - size) / 2.0,
 			y: card.y + 28.0 * unit,
 			width: size,
 			height: size,
 		};
-		draw_sign(canvas, text, choice, sign);
+		draw_badge(canvas, (text, icons), choice, index, badge);
 		let name = Area {
 			x: card.x + 12.0 * unit,
 			y: card.y + 164.0 * unit,
@@ -261,18 +275,18 @@ fn draw_more(canvas: &mut Canvas, screen: &Screen) {
 	}
 }
 
-fn draw_start(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
+fn draw_start(canvas: &mut Canvas, text: &mut Text, icons: &mut Icons, screen: &Screen) {
 	let layout = &screen.layout;
 	let unit = layout.unit;
 	let choice = &screen.choices()[screen.selected];
 	let top = layout.height / unit / 2.0 - 200.0;
-	let sign = Area {
+	let badge = Area {
 		x: layout.width / 2.0 - 80.0 * unit,
 		y: top * unit,
 		width: 160.0 * unit,
 		height: 160.0 * unit,
 	};
-	draw_sign(canvas, text, choice, sign);
+	draw_badge(canvas, (text, icons), choice, screen.selected, badge);
 	let starting = format!("Starting {}…", screen.title());
 	text.draw(
 		canvas,
@@ -323,14 +337,25 @@ fn draw_buttons(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
 
 #[cfg(test)]
 mod tests {
+	use std::io::Cursor;
 	use std::time::Instant;
 
+	use image::{ImageFormat, Rgba, RgbaImage};
+
 	use super::super::tests::{choice, selection};
-	use super::super::{Action, ConsoleSelection, Message};
+	use super::super::{Action, ConsoleSelection, Message, registry_icons};
 	use super::*;
+	use crate::config::Config;
+	use crate::consoles::Consoles;
+	use crate::state::PersistentState;
 
 	fn text_for(screen: &Screen) -> Text {
 		Text::new(screen.choices().iter().map(|choice| choice.name.as_str()))
+	}
+
+	/// The picture without icons.
+	fn drawn(screen: &Screen) -> Canvas {
+		draw(screen, &mut text_for(screen), &mut Icons::default())
 	}
 
 	fn screen(names: &[&str], size: (u32, u32)) -> Screen {
@@ -355,20 +380,19 @@ mod tests {
 	#[test]
 	fn the_selected_card_and_the_consoles_colors_are_seen() {
 		let choices = vec![choice("Alex", Some("#3f7fd0")), choice("Main console", None)];
-		let selection = ConsoleSelection::new("Lantern & Tide".into(), choices).unwrap();
+		let selection = ConsoleSelection::new("Lantern & Tide".into(), choices, Box::new(|_| None)).unwrap();
 		let mut screen = Screen::new(selection, Instant::now());
 		screen.resize(1280, 720);
-		let mut text = text_for(&screen);
 		let card = |screen: &Screen, index| screen.layout.card(index, 0, 2).unwrap();
-		let first = draw(&screen, &mut text);
+		let first = drawn(&screen);
 		assert_eq!(first.pixels.len(), 1280 * 720 * 4);
 		let alex = colors(&first, card(&screen, 0));
 		assert!(alex[&[0x3f, 0x7f, 0xd0]] > 5000 && alex[&CARD_SELECTED] > 5000);
 		let main = colors(&first, card(&screen, 1));
-		assert!(main[&MAIN_COLOR] > 5000 && main[&CARD] > 5000 && !main.contains_key(&CARD_SELECTED));
+		assert!(main[&NO_COLOR] > 5000 && main[&CARD] > 5000 && !main.contains_key(&CARD_SELECTED));
 		assert!(main[&TEXT] > 100, "its name");
 		screen.act(Action::Right, Instant::now());
-		let second = draw(&screen, &mut text);
+		let second = drawn(&screen);
 		assert!(!colors(&second, card(&screen, 0)).contains_key(&CARD_SELECTED));
 	}
 
@@ -392,11 +416,10 @@ mod tests {
 			for name in &names {
 				let mut plain = screen(&["-", "Sam"], size);
 				let mut named = screen(&[name, "Sam"], size);
-				// Its own color comes from its name, so its card is not compared.
 				named.selected = 1;
 				plain.selected = 1;
 				let card = plain.layout.card(0, 0, 2).unwrap();
-				let (plain, named) = (draw(&plain, &mut text_for(&plain)), draw(&named, &mut text_for(&named)));
+				let (plain, named) = (drawn(&plain), drawn(&named));
 				for (index, (a, b)) in plain.pixels.chunks(4).zip(named.pixels.chunks(4)).enumerate() {
 					let at = ((index % plain.width) as f32, (index / plain.width) as f32);
 					assert!(a == b || grown(card, 1.0).contains(at), "{name:?} at {size:?}: {at:?}");
@@ -410,7 +433,6 @@ mod tests {
 		let long: &'static str = Box::leak("This is a long sentence about what to do now, ".repeat(20).into());
 		for size in [(1920, 1080), (1080, 2400), (320, 180), (200, 2000), (2000, 200), (1, 1)] {
 			let mut screen = screen(&["Alex", "Sam", "Robin"], size);
-			let mut text = text_for(&screen);
 			let now = Instant::now();
 			for view in [
 				View::Choices,
@@ -419,7 +441,7 @@ mod tests {
 				View::Failed(long),
 			] {
 				screen.view = view;
-				let canvas = draw(&screen, &mut text);
+				let canvas = drawn(&screen);
 				assert_eq!((canvas.width, canvas.height), (size.0 as usize, size.1 as usize));
 			}
 			screen.hear(Message::Starting, now);
@@ -428,11 +450,119 @@ mod tests {
 	}
 
 	#[test]
-	fn a_console_without_a_color_always_has_the_same() {
-		let (alex, sam) = (choice("Alex", None), choice("Sam", None));
-		assert_eq!(color_of(&alex), color_of(&choice("Alex", Some("blue"))));
-		assert_ne!(color_of(&alex), color_of(&sam));
+	fn a_letter_can_be_read_on_every_color() {
+		assert_eq!(color_of(&choice("Alex", Some("#3f7fd0"))), [0x3f, 0x7f, 0xd0]);
+		assert_eq!(color_of(&choice("Alex", Some("blue"))), NO_COLOR);
 		assert_eq!(text_on([0xff; 3]), [0; 3]);
 		assert_eq!(text_on([0x20; 3]), [0xff; 3]);
+	}
+
+	/// The badges as the pages have them: what the operator chose, on a phone and on a TV, in both views.
+	#[test]
+	fn the_icons_of_the_registry_are_seen() {
+		const COLOR: [u8; 3] = [0x3f, 0x7f, 0xd0];
+		const RED: [u8; 4] = [200, 10, 10, 255];
+		let folder = tempfile::tempdir().unwrap();
+		let state = folder.path().join("state.toml");
+		std::fs::write(&state, "unique_id = 'u'\n").unwrap();
+		let state = PersistentState::load(state).unwrap();
+		let consoles = Consoles::open(&state, &Config::default());
+		let upload = |picture: RgbaImage| {
+			let mut file = Cursor::new(Vec::new());
+			picture.write_to(&mut file, ImageFormat::Png).unwrap();
+			consoles.add_picture(file.get_ref()).unwrap()
+		};
+		// A disc with nothing around it, and white in the color of that nothing.
+		let disc = upload(RgbaImage::from_fn(300, 300, |x, y| {
+			let from_middle = (x as f32 - 149.5).hypot(y as f32 - 149.5);
+			Rgba(if from_middle < 120.0 { RED } else { [255, 255, 255, 0] })
+		}));
+		let lost = upload(RgbaImage::from_pixel(9, 9, Rgba([1, 2, 3, 255])));
+		let console = |name: &str, icon: Option<&str>| {
+			let new = serde_json::json!({ "name": name, "color": "#3f7fd0", "icon": icon });
+			let new = serde_json::from_value(new).unwrap();
+			Choice {
+				console: Some(consoles.create(new).unwrap().id),
+				..choice(name, Some("#3f7fd0"))
+			}
+		};
+		consoles.set_main_icon(Some("house".into())).unwrap();
+		let choices = vec![
+			console("Alex", Some("rocket")),
+			console("Sam", Some(&disc)),
+			console("Robin", Some(&lost)),
+			console("Kim", None),
+			choice("Main console", None),
+		];
+		let file = lost.replace("picture:", "console-icons/") + ".png";
+		std::fs::remove_file(folder.path().join(file)).unwrap();
+
+		let selection = ConsoleSelection::new("Lantern & Tide".into(), choices, registry_icons(consoles)).unwrap();
+		let mut icons = Icons::read(&selection.choices, &selection.icons);
+		for size in [(2400, 1080), (1080, 2400), (3840, 2160)] {
+			let mut screen = Screen::new(selection.clone(), Instant::now());
+			screen.resize(size.0, size.1);
+			let mut text = text_for(&screen);
+			let picture = draw(&screen, &mut text, &mut icons);
+			let layout = &screen.layout;
+			let badge = |index| {
+				let card = layout.card(index, 0, 5).unwrap();
+				let size = (120.0 * layout.card_unit).round();
+				Area {
+					x: (card.x + (card.width - 120.0 * layout.card_unit) / 2.0).round(),
+					y: (card.y + 28.0 * layout.card_unit).round(),
+					width: size,
+					height: size,
+				}
+			};
+			let count = |index, color: [u8; 3]| {
+				let count = colors(&picture, badge(index)).get(&color).copied().unwrap_or_default();
+				count as f32 / (badge(index).width * badge(index).height)
+			};
+			let near = |index, part: f32| {
+				let badge = badge(index);
+				let at = |from: f32| (from + badge.width * part) as usize;
+				let at = (at(badge.y) * picture.width + at(badge.x)) * 4;
+				[picture.pixels[at + 2], picture.pixels[at + 1], picture.pixels[at]]
+			};
+			let card = |index| if index == 0 { CARD_SELECTED } else { CARD };
+
+			assert!(count(0, COLOR) > 0.4 && count(0, [0; 3]) > 0.05, "{size:?}: the rocket");
+			assert!(
+				count(4, NO_COLOR) > 0.4 && count(4, [0; 3]) > 0.05,
+				"{size:?}: the house"
+			);
+			assert!((count(1, [200, 10, 10]) - 0.5).abs() < 0.03, "{size:?}: the disc");
+			assert_eq!(near(1, 0.12), CARD, "{size:?}: nothing is around the disc");
+			// Its edge is between both colors and never lighter.
+			let edge = colors(&picture, badge(1));
+			assert!(
+				edge.keys()
+					.all(|[_, green, blue]| *green <= CARD[1] && *blue <= CARD[2]),
+				"{size:?}"
+			);
+			for letter in [2, 3] {
+				assert!(
+					count(letter, COLOR) > 0.6 && count(letter, [0; 3]) > 0.02,
+					"{size:?}: a letter"
+				);
+			}
+			for index in 0..5 {
+				assert_eq!(near(index, 0.01), card(index), "{size:?}: the corner of {index}");
+			}
+
+			screen.view = View::Starting;
+			let picture = draw(&screen, &mut text, &mut icons);
+			let all = Area {
+				width: picture.width as f32,
+				height: picture.height as f32,
+				..Default::default()
+			};
+			let side = 160.0 * screen.layout.unit;
+			assert!(
+				colors(&picture, all)[&COLOR] as f32 > 0.4 * side * side,
+				"{size:?}: the large one"
+			);
+		}
 	}
 }

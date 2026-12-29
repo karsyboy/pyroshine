@@ -8,7 +8,7 @@
 //! window then says so until the application's first window is there, or why it did not start.
 //!
 //! [`ConsoleSelection`] is what they share. `screen.rs` decides what an input does, `picture.rs`
-//! draws it.
+//! draws it, with the consoles' `icons.rs`.
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -20,11 +20,13 @@ use tokio::sync::{mpsc, watch};
 use crate::session::failure::SessionFailure;
 use crate::session::stream::control::input::gamepad::GamepadUpdate;
 
+mod icons;
 mod picture;
 mod screen;
 mod text;
 mod window;
 
+pub(crate) use self::icons::{IconSource, from_registry as registry_icons};
 pub(crate) use self::window::{APP_ID, open};
 
 /// A console that the player can choose.
@@ -84,6 +86,7 @@ pub(crate) struct ConsoleSelection {
 	pub title: String,
 	/// At least two, the one to begin with first.
 	pub choices: Vec<Choice>,
+	icons: IconSource,
 	stage: watch::Sender<Stage>,
 	messages: Mutex<Vec<Message>>,
 	/// Readable while there are messages.
@@ -112,12 +115,13 @@ impl PartialEq for ConsoleSelection {
 impl Eq for ConsoleSelection {}
 
 impl ConsoleSelection {
-	pub(crate) fn new(title: String, choices: Vec<Choice>) -> std::io::Result<Arc<Self>> {
+	pub(crate) fn new(title: String, choices: Vec<Choice>, icons: IconSource) -> std::io::Result<Arc<Self>> {
 		use rustix::event::{EventfdFlags, eventfd};
 		let (sender, answers) = mpsc::unbounded_channel();
 		Ok(Arc::new(Self {
 			title,
 			choices,
+			icons,
 			stage: watch::Sender::new(Stage::Choosing),
 			messages: Default::default(),
 			wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
@@ -256,7 +260,7 @@ pub(crate) mod tests {
 
 	pub(crate) fn selection(names: &[&str]) -> Arc<ConsoleSelection> {
 		let choices = names.iter().map(|name| choice(name, None)).collect();
-		ConsoleSelection::new("Lantern & Tide".into(), choices).unwrap()
+		ConsoleSelection::new("Lantern & Tide".into(), choices, Box::new(|_| None)).unwrap()
 	}
 
 	fn pad(index: u16, buttons: u32, stick: (i16, i16)) -> GamepadUpdate {

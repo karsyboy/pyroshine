@@ -231,10 +231,6 @@ impl Consoles {
 	/// if it is an uploaded one. `None` for a console that shows the first letter of its name on its color.
 	///
 	/// It reads the state and at most one short file.
-	#[allow(
-		dead_code,
-		reason = "for the selection of a console in the stream; the pages ask for picture_of"
-	)]
 	pub(crate) fn icon(&self, id: &str) -> Option<Vec<u8>> {
 		if id == HOST_CONSOLE {
 			return self.picture_of(&self.state.main_console_icon().ok()??, None);

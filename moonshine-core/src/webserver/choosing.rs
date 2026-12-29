@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::Webserver;
 use super::client_list::{Place, Read};
-use crate::session::console_choice::{Answer, Choice, ConsoleSelection};
+use crate::session::console_choice::{Answer, Choice, ConsoleSelection, registry_icons};
 use crate::session::failure::{Problem, SessionFailure};
 
 impl Webserver {
@@ -42,7 +42,7 @@ impl Webserver {
 				choice.name = format!("{} ({id})", choice.name);
 			}
 		}
-		ConsoleSelection::new(title, choices)
+		ConsoleSelection::new(title, choices, registry_icons(self.consoles.registry.clone()))
 	}
 
 	/// Do what the player of `client` wants, until the application `id` runs or there is no session

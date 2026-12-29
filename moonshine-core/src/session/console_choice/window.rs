@@ -23,6 +23,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+use super::icons::Icons;
 use super::picture;
 use super::screen::{Screen, View};
 use super::text::Text;
@@ -101,6 +102,7 @@ fn show(selection: Arc<ConsoleSelection>, socket: &std::path::Path) -> Result<()
 
 	let names = selection.choices.iter().map(|choice| choice.name.as_str());
 	let mut text = Text::new(names.chain([selection.title.as_str()]));
+	let mut icons = Icons::read(&selection.choices, &selection.icons);
 	let mut shown = Shown {
 		surface,
 		viewport,
@@ -132,7 +134,7 @@ fn show(selection: Arc<ConsoleSelection>, socket: &std::path::Path) -> Result<()
 			tracing::debug!("The application has a window; the selection of a console closes");
 			return Ok(());
 		}
-		shown.draw(&shm, &handle, &mut text)?;
+		shown.draw(&shm, &handle, &mut text, &mut icons)?;
 		if !wait(&connection, &queue, &selection, shown.screen.next_tick(now))? {
 			return Ok(());
 		}
@@ -175,7 +177,13 @@ fn wait(
 }
 
 impl Shown {
-	fn draw(&mut self, shm: &wl_shm::WlShm, handle: &QueueHandle<Self>, text: &mut Text) -> std::io::Result<()> {
+	fn draw(
+		&mut self,
+		shm: &wl_shm::WlShm,
+		handle: &QueueHandle<Self>,
+		text: &mut Text,
+		icons: &mut Icons,
+	) -> std::io::Result<()> {
 		if !self.configured || self.size.0 == 0 || self.size.1 == 0 {
 			return Ok(());
 		}
@@ -207,7 +215,7 @@ impl Shown {
 		let picture = &mut self.pictures[index];
 		picture
 			.file
-			.write_all_at(&picture::draw(&self.screen, text).pixels, 0)?;
+			.write_all_at(&picture::draw(&self.screen, text, icons).pixels, 0)?;
 		picture.busy = true;
 		self.screen.changed = false;
 		self.surface.attach(Some(&picture.buffer), 0, 0);
