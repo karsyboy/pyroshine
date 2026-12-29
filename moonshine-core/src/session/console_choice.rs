@@ -74,8 +74,8 @@ enum Message {
 	Action(Action),
 	/// The chosen console starts the application.
 	Starting,
-	/// It did not start: the reason, and what may help.
-	Failed(String, Option<String>),
+	/// It did not start: a sentence for the player.
+	Failed(&'static str),
 }
 
 /// One selection, from the launch until the application runs or the session ends.
@@ -146,10 +146,11 @@ impl ConsoleSelection {
 		self.tell(Message::Starting);
 	}
 
-	/// It did not start. The player sees why, and can choose again.
+	/// It did not start. The player can choose again, and is told what a player can do about it.
+	/// The caller reports `failure` itself to the operator.
 	pub(crate) fn failed(&self, failure: &SessionFailure) {
 		self.stage.send_replace(Stage::Choosing);
-		self.tell(Message::Failed(failure.message.clone(), failure.hint.clone()));
+		self.tell(Message::Failed(for_player(failure.code)));
 	}
 
 	/// What a controller does, from the client. Its virtual pad gets the same.
@@ -185,6 +186,21 @@ impl ConsoleSelection {
 
 	fn wake(&self) -> BorrowedFd<'_> {
 		self.wake.as_fd()
+	}
+}
+
+/// What the screen says about a failure with this code. Its message is for the operator: it may name
+/// files, users and commands of the PC, or have the output of the application. A child or a visitor
+/// may be who reads the screen, so nothing of a failure but a fixed sentence gets there.
+fn for_player(code: &str) -> &'static str {
+	match code {
+		"steam_already_running" => "Steam is open on the PC itself. Close it there, or choose another console.",
+		"console_not_offered" => "This device may not use this console any more. Choose another one.",
+		"session_busy" | "previous_application_running" => "The PC is still busy. Try again in a moment.",
+		"application_exited" => {
+			"It closed right after its start. Try again, or ask the owner of this PC: Pyroshine's log says more."
+		},
+		_ => "The owner of this PC can see why in Pyroshine's log.",
 	}
 }
 
@@ -298,7 +314,38 @@ pub(crate) mod tests {
 		assert_eq!(*stage.borrow(), Stage::Choosing);
 		assert!(matches!(
 			&selection.messages()[..],
-			[Message::Starting, Message::Failed(reason, Some(hint))] if reason == "It is busy." && hint == "Wait."
+			[Message::Starting, Message::Failed(_)]
 		));
+	}
+
+	/// The device may be a child's or a visitor's.
+	#[test]
+	fn nothing_of_a_failure_but_a_fixed_sentence_is_shown() {
+		let secrets = ["/home/", "robin", "TOKEN", "journalctl", "status 3"];
+		let message = "Cannot run /home/robin/games/start --key TOKEN=abc: exited with status 3.";
+		let hint = "Its output is in /home/robin/log. See journalctl -u pyroshine@robin.";
+		for code in [
+			"steam_already_running",
+			"console_not_offered",
+			"console_not_emptied",
+			"console_unavailable",
+			"console_games_failed",
+			"session_busy",
+			"previous_application_running",
+			"application_exited",
+			"application_layers_failed",
+			"application_working_directory_invalid",
+			"a_code_of_later",
+		] {
+			let selection = selection(&["Alex", "Sam"]);
+			selection.failed(&SessionFailure::new(code, message).with_hint(hint));
+			let [Message::Failed(shown)] = selection.messages()[..] else {
+				panic!("{code}")
+			};
+			assert!(
+				shown.ends_with('.') && !secrets.iter().any(|secret| shown.contains(secret)),
+				"{code}: {shown}"
+			);
+		}
 	}
 }

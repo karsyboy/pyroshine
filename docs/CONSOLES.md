@@ -147,8 +147,10 @@ client's list, and only what that still offers in this console starts. The opera
 changed it, or deleted the console. The session gets its console before anything is started, so from then on nobody can reset
 or delete that. Everything that a launch does in a console (the check for a Steam that is already open, emptying, the
 sync, stopping a copy) comes now, and not before. The screen shows what starts, until the
-application has a window. If it does not start, the screen says why, the session is in no console again and the
-player can choose another one.
+application has a window. If it does not start, the session is in no console again and the player can
+choose another one. The screen then has only a fixed sentence for the kind of failure (`for_player`): the
+player may be a child or a visitor, and the message for the operator can name files, users and commands
+of the PC. That goes to the log and the management interface.
 
 **The end.** Leaving ends the session, also while the application is being started, and so does nobody touching anything for 5
 minutes; the last one is counted down on the screen. If the client leaves, the session ends 10

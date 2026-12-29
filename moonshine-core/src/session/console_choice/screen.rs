@@ -16,8 +16,8 @@ pub(super) enum View {
 	Choices,
 	/// The chosen console starts the application.
 	Starting,
-	/// Why it did not, and what may help.
-	Failed(String, Option<String>),
+	/// It did not, and what a player can do about it.
+	Failed(&'static str),
 }
 
 /// What can be pressed with a mouse or a finger.
@@ -173,7 +173,7 @@ impl Screen {
 		match message {
 			Message::Action(action) => return self.act(action, now),
 			Message::Starting => self.show(View::Starting, now),
-			Message::Failed(reason, hint) => self.show(View::Failed(reason, hint), now),
+			Message::Failed(words) => self.show(View::Failed(words), now),
 		}
 		None
 	}
@@ -443,7 +443,7 @@ mod tests {
 		assert_eq!(screen.act(Action::Confirm, now), Some(Answer::Console(1)));
 		screen.hear(Message::Starting, now);
 		assert_eq!(screen.view, View::Starting);
-		screen.hear(Message::Failed("Steam runs already.".into(), None), now);
+		screen.hear(Message::Failed("Steam runs already."), now);
 		assert_eq!(screen.act(Action::Left, now), None);
 		assert_eq!(screen.selected, 1, "there is nothing to move through");
 		let again = middle(screen.layout.button(0, 2));

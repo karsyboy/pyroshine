@@ -167,10 +167,7 @@ pub(super) fn draw(screen: &Screen, text: &mut Text) -> Canvas {
 	match &screen.view {
 		View::Choices => draw_choices(&mut canvas, text, screen),
 		View::Starting => draw_start(&mut canvas, text, screen),
-		View::Failed(reason, hint) => {
-			let lines = [Some(reason.as_str()), hint.as_deref()];
-			draw_failure(&mut canvas, text, screen, lines);
-		},
+		View::Failed(words) => draw_failure(&mut canvas, text, screen, words),
 	}
 	draw_buttons(&mut canvas, text, screen);
 	canvas
@@ -287,7 +284,7 @@ fn draw_start(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
 	text.draw(canvas, line(layout, top + 248.0, 40.0), &choice.name, quiet);
 }
 
-fn draw_failure(canvas: &mut Canvas, text: &mut Text, screen: &Screen, lines: [Option<&str>; 2]) {
+fn draw_failure(canvas: &mut Canvas, text: &mut Text, screen: &Screen, words: &str) {
 	let layout = &screen.layout;
 	let unit = layout.unit;
 	let choice = &screen.choices()[screen.selected];
@@ -297,16 +294,11 @@ fn draw_failure(canvas: &mut Canvas, text: &mut Text, screen: &Screen, lines: [O
 	let width = area.width.min(1000.0 * unit);
 	(area.x, area.width) = ((layout.width - width) / 2.0, width);
 	area.y += text.draw(canvas, area, &title, style(38.0 * unit, true, TEXT, 2)) + 28.0 * unit;
-	for (words, color) in lines.into_iter().zip([TEXT, TEXT_QUIET]) {
-		let Some(words) = words else {
-			continue;
-		};
-		// Up to the buttons.
-		area.height = layout.button(0, 1).y - 12.0 * unit - area.y;
-		let size = 27.0 * unit;
-		let fitting = ((area.height / (size * 1.25)) as usize).clamp(1, 6);
-		area.y += text.draw(canvas, area, words, style(size, false, color, fitting)) + 20.0 * unit;
-	}
+	// Up to the buttons.
+	area.height = layout.button(0, 1).y - 12.0 * unit - area.y;
+	let size = 30.0 * unit;
+	let fitting = ((area.height / (size * 1.25)) as usize).clamp(1, 8);
+	text.draw(canvas, area, words, style(size, false, TEXT_QUIET, fitting));
 }
 
 fn draw_buttons(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
@@ -415,7 +407,7 @@ mod tests {
 
 	#[test]
 	fn every_view_is_drawn_at_every_size() {
-		let long = "This is a long sentence about what went wrong and why, ".repeat(20);
+		let long: &'static str = Box::leak("This is a long sentence about what to do now, ".repeat(20).into());
 		for size in [(1920, 1080), (1080, 2400), (320, 180), (200, 2000), (2000, 200), (1, 1)] {
 			let mut screen = screen(&["Alex", "Sam", "Robin"], size);
 			let mut text = text_for(&screen);
@@ -423,8 +415,8 @@ mod tests {
 			for view in [
 				View::Choices,
 				View::Starting,
-				View::Failed("Short.".into(), None),
-				View::Failed(long.clone(), Some(long.clone())),
+				View::Failed("Short."),
+				View::Failed(long),
 			] {
 				screen.view = view;
 				let canvas = draw(&screen, &mut text);
