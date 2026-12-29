@@ -366,6 +366,12 @@ impl Webserver {
 			.await
 			.map_err(failed)?;
 		self.apply_permissions().await;
+		// Before the launch: that goes on if the client does not wait for it, and then somebody still has to
+		// hear the player. If the launch fails, there is no selection any more.
+		let chooses = selection.is_some();
+		if let Some(selection) = selection {
+			tokio::spawn(self.clone().follow_selection(selection, client.clone(), application_id));
+		}
 
 		let launched = tokio::time::timeout(
 			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
@@ -387,12 +393,8 @@ impl Webserver {
 			let _ = self.session_manager.stop_session().await;
 			return Err(failed(failure));
 		}
-		match (selection, used) {
-			(Some(selection), _) => {
-				tokio::spawn(self.clone().follow_selection(selection, client, application_id));
-			},
-			(None, Some(console)) => self.remember_console(&client, console),
-			(None, None) => {},
+		if let Some(console) = used.filter(|_| !chooses) {
+			self.remember_console(&client, console);
 		}
 		Ok(())
 	}
