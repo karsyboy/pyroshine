@@ -196,6 +196,11 @@ fn has_registration(ebsp: &[u8]) -> bool {
 mod tests {
 	use super::*;
 
+	// CUVA statistics-only syntax. The four 12-bit fields encode 1, 2, 3, 4.
+	const VIVID_T35: [u8; 13] = [
+		0x26, 0x00, 0x04, 0x00, 0x05, 0x01, 0x00, 0x10, 0x02, 0x00, 0x30, 0x04, 0x00,
+	];
+
 	#[test]
 	fn av1_hdr10_plus_follows_delimiter_sequence_header_and_static_metadata() {
 		let sample = LuminanceSample::test_sample(1000.0);
@@ -260,8 +265,9 @@ mod tests {
 		let vps = [0, 0, 0, 1, 0x40, 1, 0x80];
 		let static_sei = super::super::build_sei_nal(137, &[0; 24], true);
 		let clli = super::super::build_sei_nal(144, &[0; 4], true);
+		let vivid = super::super::build_sei_nal(USER_DATA_REGISTERED, &VIVID_T35, true);
 		let idr_and_second_slice = [0, 0, 1, 0x26, 1, 0x80, 0, 0, 1, 0x26, 1, 0x81];
-		let prefix = [vps.as_slice(), &static_sei, &clli].concat();
+		let prefix = [vps.as_slice(), &static_sei, &clli, &vivid].concat();
 		let mut accessory_only = prefix.clone();
 		assert!(!inject_hdr10_plus(&mut accessory_only, &sample));
 		assert_eq!(accessory_only, prefix);
@@ -287,13 +293,15 @@ mod tests {
 		let rbsp = [255, 1, 255, 0]
 			.into_iter()
 			.chain(std::iter::repeat_n(0, 255))
+			.chain([USER_DATA_REGISTERED, VIVID_T35.len() as u8])
+			.chain(VIVID_T35)
 			.chain([USER_DATA_REGISTERED, PAYLOAD_LEN as u8])
 			.chain(payload(&sample))
 			.chain([0x80]);
 		escape_rbsp(rbsp, |byte| data.push(byte));
 		data.extend([0, 0, 1, 2, 1, 0x80]);
 		let original = data.clone();
-		inject_hdr10_plus(&mut data, &sample);
+		assert!(!inject_hdr10_plus(&mut data, &sample));
 		assert_eq!(data, original);
 	}
 }

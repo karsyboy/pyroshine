@@ -1118,6 +1118,62 @@ mod observation_tests {
 mod dynamic_hdr_tests {
 	use super::*;
 
+	#[tokio::test]
+	async fn vivid_wire_ids_require_both_an_offer_and_a_verified_backend() {
+		use crate::ShutdownReason;
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG};
+		use crate::session::manager::SessionManager;
+		use crate::session::stream::video::{EncoderBackend, EncoderTable};
+
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let mut server = RtspServer::for_test(manager, crate::rtsp::RtspLimits::default());
+		let mut encoders = EncoderTable::default();
+		encoders.insert(CODEC_HEVC_MAIN10, EncoderBackend::Nvenc);
+		encoders.insert(CODEC_HEVC_MAIN10_HLG, EncoderBackend::Nvenc);
+		server.dynamic_hdr_profiles = crate::rtsp::dynamic_hdr_profiles(&encoders);
+
+		let (codec, chroma, range) = (VideoCodec::Hevc, VideoChromaSampling::Yuv420, ColorRange::Limited);
+		let pq = NegotiatedVideoFormat::hdr10(codec, chroma, range);
+		let hlg = NegotiatedVideoFormat::hlg(codec, chroma, range);
+		let response = |selection| {
+			String::from_utf8(
+				announce_response(7, rtsp_types::Version::V1_0, selection)
+					.serialize()
+					.unwrap(),
+			)
+			.unwrap()
+		};
+		for (format, vivid_bit, wire_id) in [(pq, 2, 2), (hlg, 4, 3)] {
+			let offer = dynamic_hdr_offer(parse(&format!("a=x-ss-video[0].dynamicHdrCaps:{vivid_bit}\r\n")))
+				.unwrap()
+				.unwrap();
+			// Exercise the reserved wire value with a synthetic backend capability.
+			let synthetic = response(Some(offer.select(format.into(), Caps::from_wire(vivid_bit))));
+			assert!(synthetic.contains(&format!("\r\nX-SS-Dynamic-HDR: {wire_id}\r\n")));
+			assert!(!synthetic.contains("X-SS-Dynamic-HDR-Fallback"));
+
+			let actual_caps = server.dynamic_hdr_caps(format);
+			let actual = response(Some(offer.select(format.into(), actual_caps)));
+			assert!(actual.contains("\r\nX-SS-Dynamic-HDR: 0\r\n"));
+			assert!(actual.contains("\r\nX-SS-Dynamic-HDR-Fallback: encoder_unsupported\r\n"));
+
+			let legacy = dynamic_hdr_offer(parse("")).unwrap();
+			assert!(legacy.is_none());
+			assert!(
+				!response(legacy.map(|offer| offer.select(format.into(), actual_caps))).contains("X-SS-Dynamic-HDR")
+			);
+		}
+
+		let offer = dynamic_hdr_offer(parse("a=x-ss-video[0].dynamicHdrCaps:3\r\n"))
+			.unwrap()
+			.unwrap();
+		let actual = response(Some(offer.select(pq.into(), server.dynamic_hdr_caps(pq))));
+		assert!(actual.contains("\r\nX-SS-Dynamic-HDR: 1\r\n"));
+		assert!(!actual.contains("X-SS-Dynamic-HDR-Fallback"));
+		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	}
+
 	#[test]
 	fn hlg_uses_sdp_and_requires_a_separate_probe() {
 		use crate::healthcheck::{

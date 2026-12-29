@@ -566,6 +566,7 @@ A successful ANNOUNCE with any of these fields includes `X-SS-Dynamic-HDR`.
 | --- | --- |
 | `0` | Ordinary base, including a base-only preference or a profile selected on another backend. |
 | `1` | HDR10+ on 10-bit HEVC PQ with 4:2:0 or 4:4:4 probed through NVENC, or AV1 Main10 4:2:0 PQ when the selected Game Mode encoder passed its probe. |
+| `2`, `3` | Reserved for HDR Vivid on HEVC PQ and HLG respectively. Pyroshine does not select or emit either profile. |
 | `4` | Dolby Vision 8.1 on limited-range HEVC Main10 4:2:0 PQ, with NVENC, the [host Dolby Vision setting](CONFIGURATION.md#compositor), a matching offer and Direct Surface. |
 | `5` | Dolby Vision 8.4 on limited-range HEVC Main10 4:2:0 HLG, with NVENC probed for HLG, the same host setting, capability mask `16` and Direct Surface. |
 
@@ -576,6 +577,10 @@ When applicable, `X-SS-Dynamic-HDR-Fallback` explains the choice using
 `codec_unsupported`, `colorspace_unsupported`, `client_caps_missing`,
 `direct_surface_missing`, `encoder_unsupported` or `preference`.
 The base uses the negotiated transfer, bit depth, chroma and sample range.
+With automatic selection, an offer containing only the matching Vivid
+capability keeps the PQ or HLG base and reports `encoder_unsupported`.
+Pyroshine selects at most one dynamic metadata format per negotiation.
+Static mastering and content light metadata can accompany that format on PQ.
 Without a verified AV1 Main10 encoder the host omits that profile from
 `ServerCodecModeSupport`, and an explicit AV1 Main10 request receives RTSP
 415. A client can negotiate a verified HEVC profile on the same host.
