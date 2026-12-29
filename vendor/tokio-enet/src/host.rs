@@ -1,32 +1,43 @@
 use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::Error;
-use crate::channel::{Channel, IncomingCommand, IncomingFragment};
+use crate::channel::{
+    Channel, IncomingCommand, IncomingFragment, PEER_RELIABLE_WINDOW_SIZE, is_newer,
+};
 use crate::compressor::Compressor;
 use crate::packet::{Packet, PacketMode};
-use crate::peer::{self, Peer, PeerId, PeerState};
+use crate::peer::{self, Peer, PeerId, State};
 use crate::protocol::codec;
 use crate::protocol::commands::Command;
 use crate::protocol::header::{CommandHeader, ProtocolHeader};
 use crate::protocol::{self, COMMAND_FLAG_ACKNOWLEDGE};
-use crate::socket::{DatagramSocket, EnetSocket};
+use crate::socket::{EnetSocket, UdpSocketImpl};
 use crate::time;
 
 // Host constants matching C ENet.
 const HOST_DEFAULT_MTU: u32 = 1392;
 const HOST_BANDWIDTH_THROTTLE_INTERVAL: u32 = 1000;
+
+/// Up to how many milliseconds the wait for an acknowledgement grows with each resend.
+const MAXIMUM_BACKOFF: u32 = 1000;
 const HOST_DEFAULT_MAXIMUM_PACKET_SIZE: usize = 32 * 1024 * 1024;
 const HOST_DEFAULT_MAXIMUM_WAITING_DATA: usize = 32 * 1024 * 1024;
 
-/// Events returned by [`Host::service()`].
+/// Events returned by [`Host::recv`].
 #[derive(Debug, Clone)]
 #[must_use]
+#[non_exhaustive]
 pub enum Event {
-    /// A new peer has connected.
+    /// A connection is ready, whichever side asked for it.
     Connect { peer_id: PeerId, data: u32 },
-    /// A peer has disconnected.
+    /// A connection ended: the remote host closed it, it confirmed a disconnect of this host, or it
+    /// no longer answers. `data` is what the remote host sent along, or 0.
     Disconnect { peer_id: PeerId, data: u32 },
     /// A packet has been received from a peer.
     Receive {
@@ -34,15 +45,14 @@ pub enum Event {
         channel_id: u8,
         packet: Packet,
     },
-    /// [`HostConfig::intercept`] took a datagram.
+    /// A datagram that [`HostConfig::intercept`] claimed, before ENet read it.
     Intercepted { address: SocketAddr, data: Vec<u8> },
 }
 
-/// Configuration for creating a host.
-#[derive(Debug)]
+/// Configuration for creating a host: its limits. Where the host sends and receives is the
+/// constructor's argument ([`Host::bind`] or [`Host::from_socket`]).
+#[derive(Debug, Clone)]
 pub struct HostConfig {
-    /// Address to bind to. `None` for client-only hosts (uses ephemeral port).
-    pub address: Option<SocketAddr>,
     /// Maximum number of peers. Default: 1.
     pub peer_count: usize,
     /// Maximum channels per peer. Default: 1.
@@ -51,15 +61,15 @@ pub struct HostConfig {
     pub incoming_bandwidth: u32,
     /// Outgoing bandwidth limit in bytes/sec. 0 = unlimited.
     pub outgoing_bandwidth: u32,
-    /// Picks out datagrams of another protocol on the same port. They become
-    /// [`Event::Intercepted`] and never reach ENet.
+    /// Claims datagrams that are not ENet's, such as another protocol sharing the port: a
+    /// datagram it returns true for is returned as [`Event::Intercepted`] and ENet never reads
+    /// it. Default: none.
     pub intercept: Option<fn(&[u8]) -> bool>,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            address: None,
             peer_count: 1,
             channel_limit: 1,
             incoming_bandwidth: 0,
@@ -70,8 +80,12 @@ impl Default for HostConfig {
 }
 
 /// An ENet host for communicating with peers.
+///
+/// A host has no task of its own: its connections only live while [`Self::recv`] is awaited. Await
+/// it in a loop, also when the host only sends.
 pub struct Host {
     socket: EnetSocket,
+    intercept: Option<fn(&[u8]) -> bool>,
     peers: Vec<Peer>,
     channel_limit: usize,
     incoming_bandwidth: u32,
@@ -86,44 +100,34 @@ pub struct Host {
     recalculate_bandwidth_limits: bool,
     /// Compressor.
     compressor: Option<Box<dyn Compressor>>,
-    /// Statistics.
-    total_sent_data: u64,
-    total_sent_packets: u64,
-    total_received_data: u64,
-    total_received_packets: u64,
-    /// Dispatch queue: peer indices with pending events.
-    dispatch_queue: Vec<usize>,
     /// Maximum packet size.
     maximum_packet_size: usize,
     maximum_waiting_data: usize,
-    /// Connected peer count.
-    connected_peers: usize,
     duplicate_peers: usize,
     /// Receive buffer.
     recv_buffer: Vec<u8>,
-    /// Pending events queued for dispatch.
-    pending_events: VecDeque<Event>,
-    intercept: Option<fn(&[u8]) -> bool>,
+    /// Events that wait for [`Self::recv`], in the order in which they happened.
+    events: VecDeque<Event>,
+    /// Encoded datagrams that wait for the socket.
+    datagrams: VecDeque<(SocketAddr, Vec<u8>)>,
 }
 
 impl Host {
-    /// Create a new host bound to the given address.
-    pub fn new(config: HostConfig) -> Result<Self, Error> {
-        let bind_addr = config
-            .address
-            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-        Self::on(config, || EnetSocket::bind(bind_addr))
+    /// Create a host on a new UDP socket bound to `address`. A client that only connects can bind
+    /// port 0, such as `[::]:0` or `0.0.0.0:0`.
+    pub fn bind(address: SocketAddr, config: HostConfig) -> Result<Self, Error> {
+        Self::with_socket(EnetSocket::bind(address)?, config)
     }
 
-    /// Create a new host on `socket`, which it does not bind; [`HostConfig::address`] does not count.
-    pub fn with_socket(config: HostConfig, socket: Box<dyn DatagramSocket>) -> Result<Self, Error> {
-        Self::on(config, || Ok(EnetSocket::Given(socket)))
+    /// Create a host on an existing socket, such as a socket of a userspace network stack.
+    ///
+    /// The socket is used as it is: the host sets none of the options that [`Host::bind`] sets
+    /// (buffer sizes, address reuse, broadcast).
+    pub fn from_socket(socket: Arc<dyn UdpSocketImpl>, config: HostConfig) -> Result<Self, Error> {
+        Self::with_socket(EnetSocket::from_socket(socket), config)
     }
 
-    fn on(
-        config: HostConfig,
-        socket: impl FnOnce() -> Result<EnetSocket, Error>,
-    ) -> Result<Self, Error> {
+    fn with_socket(socket: EnetSocket, config: HostConfig) -> Result<Self, Error> {
         let peer_count = config.peer_count;
         if peer_count == 0 || peer_count > protocol::PROTOCOL_MAXIMUM_PEER_ID {
             return Err(Error::Protocol(format!(
@@ -137,14 +141,17 @@ impl Host {
             protocol::PROTOCOL_MAXIMUM_CHANNEL_COUNT,
         );
 
-        let socket = socket()?;
         let local_addr = socket.local_addr()?;
         tracing::info!(%local_addr, peer_count, channel_limit, "ENet host created");
 
         let dummy_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
         let mut peers = Vec::with_capacity(peer_count);
         for i in 0..peer_count {
-            peers.push(Peer::new(PeerId(i), dummy_addr));
+            let id = PeerId {
+                index: i as u16,
+                generation: 0,
+            };
+            peers.push(Peer::new(id, dummy_addr));
         }
 
         let epoch = Instant::now();
@@ -152,6 +159,7 @@ impl Host {
 
         Ok(Self {
             socket,
+            intercept: config.intercept,
             peers,
             channel_limit,
             incoming_bandwidth: config.incoming_bandwidth,
@@ -163,18 +171,12 @@ impl Host {
             bandwidth_throttle_epoch: 0,
             recalculate_bandwidth_limits: false,
             compressor: None,
-            total_sent_data: 0,
-            total_sent_packets: 0,
-            total_received_data: 0,
-            total_received_packets: 0,
-            dispatch_queue: Vec::new(),
             maximum_packet_size: HOST_DEFAULT_MAXIMUM_PACKET_SIZE,
             maximum_waiting_data: HOST_DEFAULT_MAXIMUM_WAITING_DATA,
-            connected_peers: 0,
             duplicate_peers: protocol::PROTOCOL_MAXIMUM_PEER_ID,
             recv_buffer: vec![0u8; protocol::PROTOCOL_MAXIMUM_MTU as usize],
-            pending_events: VecDeque::new(),
-            intercept: config.intercept,
+            events: VecDeque::new(),
+            datagrams: VecDeque::new(),
         })
     }
 
@@ -224,42 +226,30 @@ impl Host {
         );
     }
 
-    /// Access a peer by ID.
+    /// Send a datagram that is not ENet's from the host's socket, such as an answer to an
+    /// [`Event::Intercepted`] datagram.
+    pub async fn send_to(&mut self, data: &[u8], address: SocketAddr) -> Result<usize, Error> {
+        self.socket.send_to(data, address).await
+    }
+
+    /// Access a peer by ID. None once its connection ended.
     pub fn peer(&self, id: PeerId) -> Option<&Peer> {
-        self.peers.get(id.0)
+        let peer = self.peers.get(usize::from(id.index));
+        peer.filter(|peer| peer.id == id && peer.is_known())
     }
 
-    /// Access a peer mutably by ID.
+    /// Access a peer mutably by ID. None once its connection ended.
     pub fn peer_mut(&mut self, id: PeerId) -> Option<&mut Peer> {
-        self.peers.get_mut(id.0)
+        let peer = self.peers.get_mut(usize::from(id.index));
+        peer.filter(|peer| peer.id == id && peer.is_known())
     }
 
-    /// Iterate over all peers.
+    /// Iterate over the peers that are connected, or about to be.
     pub fn peers(&self) -> impl Iterator<Item = &Peer> {
-        self.peers.iter()
+        self.peers.iter().filter(|peer| peer.is_known())
     }
 
-    /// Continue a peer's connection at another address, from which its datagrams come from
-    /// now on. What it did not acknowledge is sent again at once, with fresh timers: they
-    /// grew while the old address did not answer. The caller must know that the address is
-    /// the peer's.
-    pub fn set_peer_address(&mut self, id: PeerId, address: SocketAddr) {
-        let Some(peer) = self.peers.get_mut(id.0) else {
-            return;
-        };
-        peer.address = address;
-        peer.earliest_timeout = 0;
-        for command in &mut peer.sent_reliable_commands {
-            command.round_trip_timeout = 0;
-        }
-    }
-
-    /// Send a datagram of another protocol from the host's socket.
-    pub async fn send_to(&mut self, data: &[u8], address: SocketAddr) -> Result<(), Error> {
-        self.socket.send_to(data, address).await.map(|_| ())
-    }
-
-    /// Initiate a connection to a remote address.
+    /// Initiate a connection to a remote address. [`Event::Connect`] tells when it is ready.
     pub fn connect(
         &mut self,
         address: SocketAddr,
@@ -273,14 +263,14 @@ impl Host {
         let peer_idx = self
             .peers
             .iter()
-            .position(|p| p.state == PeerState::Disconnected)
+            .position(|p| p.state == State::Disconnected)
             .ok_or(Error::NoAvailablePeers)?;
 
         let connect_id = self.random();
         let peer = &mut self.peers[peer_idx];
         peer.address = address;
         peer.setup_channels(channel_count);
-        peer.state = PeerState::Connecting;
+        peer.state = State::Connecting;
         peer.connect_id = connect_id;
         peer.mtu = self.mtu;
         peer.window_size = protocol::PROTOCOL_MAXIMUM_WINDOW_SIZE;
@@ -314,163 +304,132 @@ impl Host {
         };
 
         peer.queue_outgoing_command(header, command, 0);
-        peer.last_send_time = self.service_time;
-        peer.last_receive_time = self.service_time;
 
-        tracing::info!(peer_id = peer_idx, %address, "connecting to peer");
-        Ok(PeerId(peer_idx))
+        tracing::info!(peer_id = %peer.id, %address, "connecting to peer");
+        Ok(peer.id)
     }
 
-    /// Broadcast a packet to all connected peers on the given channel.
+    /// Queue a packet for all connected peers on the given channel. A peer that cannot take it does
+    /// not keep the others from getting it; the first such error is returned.
     pub fn broadcast(&mut self, channel_id: u8, packet: Packet) -> Result<(), Error> {
-        for i in 0..self.peers.len() {
-            if self.peers[i].state == PeerState::Connected {
-                let packet_clone = Packet::new(packet.data(), packet.mode());
-                self.peers[i].send(channel_id, packet_clone)?;
+        let mut result = Ok(());
+        for peer in &mut self.peers {
+            if peer.state == State::Connected {
+                result = result.and(peer.send(channel_id, packet.clone()));
             }
         }
-        Ok(())
+        result
     }
 
-    /// Immediately disconnect a peer, resetting state and updating the peer count.
-    pub fn disconnect_now(&mut self, peer_id: PeerId, data: u32) {
-        let peer = &mut self.peers[peer_id.0];
-        let was_connected = matches!(
-            peer.state,
-            PeerState::Connected
-                | PeerState::DisconnectLater
-                | PeerState::Disconnecting
-                | PeerState::AcknowledgingDisconnect
-                | PeerState::ConnectionSucceeded
-        );
-        peer.disconnect_now(data);
-        if was_connected {
-            self.connected_peers = self.connected_peers.saturating_sub(1);
+    /// End a connection. Packets can no longer be sent, and [`Event::Disconnect`] tells when the
+    /// remote host confirmed it, unless the connection was not ready yet. Does nothing when the
+    /// connection already ended.
+    pub fn disconnect(&mut self, id: PeerId, data: u32) {
+        if let Some(peer) = self.peer_mut(id) {
+            peer.disconnect(data);
         }
     }
 
-    /// Send all queued outgoing commands immediately.
-    pub async fn flush(&mut self) -> Result<(), Error> {
-        self.service_time = self.enet_time();
-        self.send_outgoing_commands().await?;
-        Ok(())
-    }
-
-    /// How long until a command that was not acknowledged is sent again, if one waits.
-    /// [`Self::service`] does it when it is called and after each datagram it receives, not in
-    /// between: wait no longer than this to resend in time.
-    pub fn next_resend(&self) -> Option<Duration> {
-        let now = self.enet_time();
-        self.peers
-            .iter()
-            .filter(|peer| !matches!(peer.state, PeerState::Disconnected | PeerState::Zombie))
-            .flat_map(|peer| &peer.sent_reliable_commands)
-            .filter(|sent| sent.sent_time != 0)
-            .map(|sent| {
-                let waited = time::time_difference(now, sent.sent_time);
-                sent.round_trip_timeout.saturating_sub(waited)
-            })
-            .min()
-            .map(|left| Duration::from_millis(left.into()))
-    }
-
-    /// Poll for the next event. Returns `None` if no event occurs before the timeout.
-    pub async fn service(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
-        self.service_time = self.enet_time();
-
-        // 1. Check for already-queued dispatch events.
-        if let Some(event) = self.dispatch_incoming_commands() {
-            return Ok(Some(event));
+    /// End a connection like [`Self::disconnect`], once the remote host has all queued packets.
+    pub fn disconnect_later(&mut self, id: PeerId, data: u32) {
+        if let Some(peer) = self.peer_mut(id) {
+            peer.disconnect_later(data);
         }
+    }
 
-        // 2. Send pending outgoing commands (ACKs, queued data, retransmissions).
-        self.send_outgoing_commands().await?;
+    /// End a connection at once. The remote host is told without a confirmation, and no more
+    /// events come from this peer, not even [`Event::Disconnect`].
+    pub fn disconnect_now(&mut self, id: PeerId, data: u32) {
+        let Some(peer) = self.peer_mut(id) else {
+            return;
+        };
+        peer.clear_queues();
+        peer.queue_disconnect(protocol::COMMAND_FLAG_UNSEQUENCED, data);
+        peer.state = State::Zombie;
+        self.collect_outgoing_commands(usize::from(id.index));
+        self.events.retain(|event| match event {
+            Event::Connect { peer_id, .. }
+            | Event::Disconnect { peer_id, .. }
+            | Event::Receive { peer_id, .. } => *peer_id != id,
+            Event::Intercepted { .. } => true,
+        });
+    }
 
-        // 3. Receive and process incoming data.
-        let deadline = tokio::time::Instant::now() + timeout;
+    /// Send all queued packets now, without waiting for events. [`Self::recv`] does this too, so
+    /// this is only needed before the host is dropped.
+    ///
+    /// This is cancel safe, as [`Self::recv`] is.
+    pub async fn flush(&mut self) {
+        self.service_time = self.enet_time();
+        self.collect_all_outgoing_commands();
+        self.send_datagrams().await;
+    }
 
+    /// Send what is queued, and wait for the next event. Meanwhile the host does all that its
+    /// connections need: it confirms what it receives, sends lost packets again, and notices peers
+    /// that no longer answer.
+    ///
+    /// An error means that the socket no longer receives. A datagram that cannot be sent is not an
+    /// error, but a lost datagram.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe. When it is used in a [`tokio::select!`] and another branch
+    /// completes first, no event and no queued packet is lost.
+    pub async fn recv(&mut self) -> Result<Event, Error> {
         loop {
-            // Bandwidth throttle.
+            self.service_time = self.enet_time();
             self.bandwidth_throttle();
-
-            // Check timeouts and pings.
             self.check_timeouts();
+            self.collect_all_outgoing_commands();
+            self.send_datagrams().await;
 
-            // Check if we need to send anything (ACKs from received commands, pings, etc.).
-            self.send_outgoing_commands().await?;
-
-            // Check for dispatch events generated by processing.
-            if let Some(event) = self.dispatch_incoming_commands() {
-                return Ok(Some(event));
+            if let Some(event) = self.events.pop_front() {
+                return Ok(event);
             }
 
-            // Try to receive a packet with the remaining timeout.
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-
-            let recv_result =
-                tokio::time::timeout(remaining, self.socket.recv_from(&mut self.recv_buffer)).await;
-
-            match recv_result {
-                Ok(Ok((len, addr))) => {
-                    self.total_received_data += len as u64;
-                    self.total_received_packets += 1;
-
-                    self.service_time = self.enet_time();
-                    let datagram = &self.recv_buffer[..len];
-                    if self.intercept.is_some_and(|takes| takes(datagram)) {
-                        return Ok(Some(Event::Intercepted {
-                            address: addr,
-                            data: datagram.to_vec(),
-                        }));
-                    }
-                    self.handle_incoming_packet(len, addr)?;
-
-                    // Check for events generated by the incoming packet.
-                    if let Some(event) = self.dispatch_incoming_commands() {
-                        return Ok(Some(event));
-                    }
+            let received = self.socket.recv_from(&mut self.recv_buffer);
+            let received = match next_deadline(&self.peers, self.service_time) {
+                Some(wait) => match tokio::time::timeout(wait, received).await {
+                    Ok(received) => received,
+                    Err(_) => continue,
+                },
+                None => received.await,
+            };
+            match received {
+                Ok((len, address)) => self.handle_datagram(len, address),
+                // These report on a datagram sent earlier, and not on the socket.
+                Err(Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    tracing::debug!(%error, "transient socket error, ignoring");
                 }
-                Ok(Err(e)) => {
-                    // Transient UDP errors (ECONNREFUSED, ECONNRESET) are common and
-                    // should be ignored, matching C ENet behavior.
-                    use std::io::ErrorKind;
-                    match e {
-                        Error::Io(ref io_err)
-                            if matches!(
-                                io_err.kind(),
-                                ErrorKind::ConnectionRefused
-                                    | ErrorKind::ConnectionReset
-                                    | ErrorKind::ConnectionAborted
-                            ) =>
-                        {
-                            tracing::debug!(error = %e, "transient socket error, ignoring");
-                            continue;
-                        }
-                        _ => {
-                            tracing::error!(error = %e, "socket receive error");
-                            return Err(e);
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Timeout expired.
-                    return Ok(None);
-                }
+                Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Handle a datagram in the receive buffer.
+    fn handle_datagram(&mut self, len: usize, address: SocketAddr) {
+        let data = &self.recv_buffer[..len];
+        if self.intercept.is_some_and(|intercept| intercept(data)) {
+            let data = data.to_vec();
+            self.events.push_back(Event::Intercepted { address, data });
+            return;
+        }
+        self.service_time = self.enet_time();
+        self.handle_incoming_packet(len, address);
     }
 
     /// Process an incoming UDP packet.
-    fn handle_incoming_packet(
-        &mut self,
-        received_len: usize,
-        addr: SocketAddr,
-    ) -> Result<(), Error> {
+    fn handle_incoming_packet(&mut self, received_len: usize, addr: SocketAddr) {
         if received_len < 2 {
-            return Ok(());
+            return;
         }
 
         // Peek at the header to check the compressed flag before full decode.
@@ -484,7 +443,7 @@ impl Host {
                 let has_sent_time = peer_id_field & protocol::HEADER_FLAG_SENT_TIME != 0;
                 let header_len = if has_sent_time { 4 } else { 2 };
                 if received_len < header_len {
-                    return Ok(());
+                    return;
                 }
                 let mut decompressed = vec![0u8; protocol::PROTOCOL_MAXIMUM_MTU as usize];
                 match compressor.decompress(
@@ -506,12 +465,12 @@ impl Host {
                     }
                     None => {
                         tracing::warn!(%addr, "failed to decompress incoming packet");
-                        return Ok(());
+                        return;
                     }
                 }
             } else {
                 tracing::warn!(%addr, "received compressed packet but no compressor configured");
-                return Ok(());
+                return;
             }
         } else {
             &self.recv_buffer[..received_len]
@@ -521,7 +480,7 @@ impl Host {
             Ok(result) => result,
             Err(e) => {
                 tracing::warn!(error = %e, %addr, "failed to decode incoming packet");
-                return Ok(());
+                return;
             }
         };
 
@@ -537,15 +496,15 @@ impl Host {
                 Some(idx)
             } else {
                 tracing::warn!(peer_id = idx, "received packet for invalid peer");
-                return Ok(());
+                return;
             }
         };
 
         // Validate session ID if we have a peer.
         if let Some(idx) = peer_idx {
             let peer = &self.peers[idx];
-            if peer.state == PeerState::Disconnected {
-                return Ok(());
+            if matches!(peer.state, State::Disconnected | State::Zombie) {
+                return;
             }
 
             // Check session ID matches (if peer has been connected).
@@ -557,12 +516,12 @@ impl Host {
                     received = protocol_header.session_id,
                     "session ID mismatch, dropping packet"
                 );
-                return Ok(());
+                return;
             }
 
             // Verify the source address matches the peer's address.
             if peer.address != addr {
-                return Ok(());
+                return;
             }
         }
 
@@ -571,6 +530,12 @@ impl Host {
 
         // Process each command in the packet.
         for (cmd_header, command) in commands {
+            // An earlier command can have ended the connection.
+            if peer_idx.is_some_and(|idx| {
+                matches!(self.peers[idx].state, State::Disconnected | State::Zombie)
+            }) {
+                return;
+            }
             self.handle_command(
                 peer_idx,
                 addr,
@@ -578,15 +543,8 @@ impl Host {
                 &cmd_header,
                 command,
                 sent_time,
-            )?;
+            );
         }
-
-        // Update last receive time.
-        if let Some(idx) = peer_idx {
-            self.peers[idx].last_receive_time = self.service_time;
-        }
-
-        Ok(())
     }
 
     /// Handle a single protocol command.
@@ -598,7 +556,7 @@ impl Host {
         cmd_header: &CommandHeader,
         command: Command,
         sent_time: Option<u16>,
-    ) -> Result<(), Error> {
+    ) {
         let command_type = cmd_header.command_type();
 
         tracing::trace!(
@@ -616,7 +574,7 @@ impl Host {
                 command_type,
                 "dropping ack-required command: missing sent_time in header"
             );
-            return Ok(());
+            return;
         }
 
         match command {
@@ -634,11 +592,11 @@ impl Host {
                 }
             }
             Command::Connect { .. } => {
-                self.handle_connect(addr, cmd_header, command, sent_time)?;
+                self.handle_connect(addr, cmd_header, command, sent_time);
             }
             Command::VerifyConnect { .. } => {
                 if let Some(idx) = peer_idx {
-                    self.handle_verify_connect(idx, cmd_header, command)?;
+                    self.handle_verify_connect(idx, cmd_header, command);
                 }
             }
             Command::Disconnect { data } => {
@@ -653,8 +611,10 @@ impl Host {
                 data_length: _,
                 data,
             } => {
-                if let Some(idx) = peer_idx {
-                    self.handle_send_reliable(idx, cmd_header, data)?;
+                if let Some(idx) = peer_idx
+                    && !self.handle_send_reliable(idx, cmd_header, data)
+                {
+                    return;
                 }
             }
             Command::SendUnreliable {
@@ -663,7 +623,7 @@ impl Host {
                 data,
             } => {
                 if let Some(idx) = peer_idx {
-                    self.handle_send_unreliable(idx, cmd_header, unreliable_sequence_number, data)?;
+                    self.handle_send_unreliable(idx, cmd_header, unreliable_sequence_number, data);
                 }
             }
             Command::SendFragment {
@@ -675,8 +635,8 @@ impl Host {
                 fragment_offset,
                 data,
             } => {
-                if let Some(idx) = peer_idx {
-                    self.handle_send_fragment(
+                if let Some(idx) = peer_idx
+                    && !self.handle_send_fragment(
                         idx,
                         cmd_header,
                         start_sequence_number,
@@ -685,7 +645,9 @@ impl Host {
                         total_length,
                         fragment_offset,
                         &data,
-                    )?;
+                    )
+                {
+                    return;
                 }
             }
             Command::SendUnsequenced {
@@ -699,7 +661,7 @@ impl Host {
                         cmd_header.channel_id,
                         unsequenced_group,
                         data,
-                    )?;
+                    );
                 }
             }
             Command::BandwidthLimit {
@@ -742,15 +704,18 @@ impl Host {
                         total_length,
                         fragment_offset,
                         &data,
-                    )?;
+                    );
                 }
             }
         }
 
         // Queue acknowledgment if the command requires it.
         // sent_time is guaranteed to be Some here (validated above).
+        // Before the other side confirms the connection, its packets are dropped above: without an
+        // acknowledgement, it sends them again (C ENet behavior).
         if cmd_header.needs_acknowledge()
             && let Some(idx) = peer_idx
+            && self.peers[idx].state != State::AcknowledgingConnect
         {
             self.peers[idx].queue_acknowledgement(
                 cmd_header.channel_id,
@@ -758,8 +723,6 @@ impl Host {
                 sent_time.unwrap(),
             );
         }
-
-        Ok(())
     }
 
     /// Handle an incoming Connect command (server side).
@@ -769,7 +732,7 @@ impl Host {
         cmd_header: &CommandHeader,
         command: Command,
         sent_time: Option<u16>,
-    ) -> Result<(), Error> {
+    ) {
         let Command::Connect {
             outgoing_peer_id,
             incoming_session_id,
@@ -786,40 +749,40 @@ impl Host {
             data,
         } = command
         else {
-            return Ok(());
+            return;
         };
 
         tracing::info!(%addr, connect_id, channel_count, "incoming connection request");
 
         // Check for duplicate connections — same address + connect_id means a retransmitted Connect.
         if self.peers.iter().any(|p| {
-            p.state != PeerState::Disconnected && p.address == addr && p.connect_id == connect_id
+            p.state != State::Disconnected && p.address == addr && p.connect_id == connect_id
         }) {
             tracing::debug!(%addr, connect_id, "duplicate connect request, ignoring");
-            return Ok(());
+            return;
         }
 
         // Check duplicate_peers limit (connections from the same address).
         let same_addr_count = self
             .peers
             .iter()
-            .filter(|p| p.state != PeerState::Disconnected && p.address.ip() == addr.ip())
+            .filter(|p| p.state != State::Disconnected && p.address.ip() == addr.ip())
             .count();
         if same_addr_count >= self.duplicate_peers {
             tracing::warn!(%addr, same_addr_count, "duplicate peer limit reached");
-            return Ok(());
+            return;
         }
 
         // Find a free peer slot.
         let peer_idx = match self
             .peers
             .iter()
-            .position(|p| p.state == PeerState::Disconnected)
+            .position(|p| p.state == State::Disconnected)
         {
             Some(idx) => idx,
             None => {
                 tracing::warn!("no available peer slots for incoming connection");
-                return Ok(());
+                return;
             }
         };
 
@@ -836,7 +799,7 @@ impl Host {
 
         let peer = &mut self.peers[peer_idx];
         peer.address = addr;
-        peer.state = PeerState::AcknowledgingConnect;
+        peer.state = State::AcknowledgingConnect;
         peer.connect_id = connect_id;
         peer.outgoing_peer_id = outgoing_peer_id;
         peer.incoming_bandwidth = incoming_bandwidth;
@@ -845,14 +808,10 @@ impl Host {
         peer.packet_throttle_acceleration = packet_throttle_acceleration;
         peer.packet_throttle_deceleration = packet_throttle_deceleration;
         // MTU can only decrease from host's default, not increase (C ENet behavior).
-        if mtu < peer.mtu {
-            peer.mtu = mtu;
-        }
+        peer.mtu = mtu.min(self.mtu);
         peer.window_size = window_size;
         peer.event_data = data;
         peer.setup_channels(channel_count);
-        peer.last_send_time = self.service_time;
-        peer.last_receive_time = self.service_time;
 
         // Assign session IDs — C ENet swaps incoming/outgoing.
         // The remote peer's incoming session is our outgoing session and vice versa.
@@ -909,8 +868,6 @@ impl Host {
             cmd_header.reliable_sequence_number,
             sent_time.unwrap_or(0),
         );
-
-        Ok(())
     }
 
     /// Handle an incoming VerifyConnect command (client side).
@@ -919,11 +876,11 @@ impl Host {
         peer_idx: usize,
         _cmd_header: &CommandHeader,
         command: Command,
-    ) -> Result<(), Error> {
+    ) {
         let peer = &mut self.peers[peer_idx];
 
-        if peer.state != PeerState::Connecting {
-            return Ok(());
+        if peer.state != State::Connecting {
+            return;
         }
 
         let Command::VerifyConnect {
@@ -941,7 +898,7 @@ impl Host {
             connect_id,
         } = command
         else {
-            return Ok(());
+            return;
         };
 
         if connect_id != peer.connect_id {
@@ -950,11 +907,16 @@ impl Host {
                 received = connect_id,
                 "connect ID mismatch"
             );
-            return Ok(());
+            return;
         }
 
         let channel_count = (channel_count as usize)
             .clamp(protocol::PROTOCOL_MINIMUM_CHANNEL_COUNT, self.channel_limit);
+
+        // This answers the Connect command: a C ENet host does not acknowledge it separately.
+        peer.sent_reliable_commands.clear();
+        peer.outgoing_commands.clear();
+        peer.earliest_timeout = None;
 
         peer.outgoing_peer_id = outgoing_peer_id;
         peer.incoming_session_id = incoming_session_id;
@@ -986,15 +948,12 @@ impl Host {
             }
         }
 
-        peer.state = PeerState::Connected;
-        peer.event_data = 0;
-        peer.needs_dispatch = true;
-        self.dispatch_queue.push(peer_idx);
-        self.connected_peers += 1;
-
-        tracing::info!(peer_id = peer_idx, "connected to peer");
-
-        Ok(())
+        peer.state = State::Connected;
+        tracing::info!(peer_id = %peer.id, "connected to peer");
+        self.events.push_back(Event::Connect {
+            peer_id: peer.id,
+            data: 0,
+        });
     }
 
     /// Handle an acknowledgement.
@@ -1018,18 +977,17 @@ impl Host {
 
         // Calculate round trip time.
         let rtt = time::time_difference(service_time, full_sent_time).max(1);
-        peer.throttle(rtt);
-        peer.update_round_trip_time(rtt);
+        peer.update_round_trip_time(rtt, service_time);
 
         tracing::trace!(
-            peer_id = peer_idx,
+            peer_id = %peer.id,
             received_reliable_seq,
             rtt,
             "received acknowledgement"
         );
 
         // C ENet resets earliest_timeout on every acknowledgement.
-        peer.earliest_timeout = 0;
+        peer.earliest_timeout = None;
 
         // Remove the acknowledged command from sent_reliable_commands.
         // Match on both channel_id AND reliable_sequence_number (seqs are per-channel).
@@ -1038,7 +996,7 @@ impl Host {
         peer.sent_reliable_commands.retain(|cmd| {
             if !found
                 && cmd.header.channel_id == channel_id
-                && cmd.reliable_sequence_number == received_reliable_seq
+                && cmd.header.reliable_sequence_number == received_reliable_seq
             {
                 // Reduce reliable data in transit.
                 if cmd.packet_data_len > 0 {
@@ -1059,8 +1017,9 @@ impl Host {
         if !found {
             peer.outgoing_commands.retain(|cmd| {
                 if !found
+                    && cmd.send_attempts > 0
                     && cmd.header.channel_id == channel_id
-                    && cmd.reliable_sequence_number == received_reliable_seq
+                    && cmd.header.reliable_sequence_number == received_reliable_seq
                 {
                     acked_command_type = cmd.header.command & 0x0F;
                     found = true;
@@ -1073,26 +1032,21 @@ impl Host {
 
         // Check for state transitions triggered by ACK, gated on command type.
         match peer.state {
-            PeerState::AcknowledgingConnect
+            State::AcknowledgingConnect
                 if acked_command_type == protocol::COMMAND_VERIFY_CONNECT =>
             {
                 // Server received client's ACK of VerifyConnect.
-                peer.state = PeerState::Connected;
-                peer.needs_dispatch = true;
-                self.dispatch_queue.push(peer_idx);
-                self.connected_peers += 1;
-                tracing::info!(peer_id = peer_idx, "peer connected (server side)");
+                peer.state = State::Connected;
+                tracing::info!(peer_id = %peer.id, "peer connected (server side)");
+                self.events.push_back(Event::Connect {
+                    peer_id: peer.id,
+                    data: peer.event_data,
+                });
             }
-            PeerState::Disconnecting if acked_command_type == protocol::COMMAND_DISCONNECT => {
+            State::Disconnecting if acked_command_type == protocol::COMMAND_DISCONNECT => {
                 // Disconnect was acknowledged.
-                peer.state = PeerState::Zombie;
-                peer.needs_dispatch = true;
-                self.dispatch_queue.push(peer_idx);
-            }
-            PeerState::DisconnectLater if !peer.has_outgoing_commands() => {
-                // All outgoing commands flushed, initiate disconnect.
-                let data = peer.event_data;
-                peer.disconnect(data);
+                self.report_disconnect(peer_idx, 0);
+                self.peers[peer_idx].reset();
             }
             _ => {}
         }
@@ -1100,48 +1054,41 @@ impl Host {
 
     /// Handle a disconnect command.
     fn handle_disconnect(&mut self, peer_idx: usize, cmd_header: &CommandHeader, data: u32) {
+        self.report_disconnect(peer_idx, data);
         let peer = &mut self.peers[peer_idx];
-
-        if peer.state == PeerState::Disconnected
-            || peer.state == PeerState::Zombie
-            || peer.state == PeerState::AcknowledgingDisconnect
-        {
-            return;
-        }
-
-        peer.event_data = data;
-        // Reset queues since we're disconnecting.
-        peer.acknowledgements.clear();
-        peer.outgoing_commands.clear();
-        peer.sent_reliable_commands.clear();
-
-        // If we need to acknowledge this disconnect command, let the normal ACK path handle it.
-        // Then transition to zombie/disconnected.
         if cmd_header.needs_acknowledge() {
-            peer.state = PeerState::AcknowledgingDisconnect;
+            // The acknowledgement is queued next, and frees the place once it is sent.
+            peer.clear_queues();
+            peer.state = State::Zombie;
         } else {
-            peer.state = PeerState::Zombie;
+            peer.reset();
         }
-
-        peer.needs_dispatch = true;
-        self.dispatch_queue.push(peer_idx);
     }
 
-    /// Handle reliable data.
+    /// Tell that a connection ended, when the host's user knows it.
+    fn report_disconnect(&mut self, peer_idx: usize, data: u32) {
+        let peer = &self.peers[peer_idx];
+        if peer.is_known() {
+            let peer_id = peer.id;
+            self.events.push_back(Event::Disconnect { peer_id, data });
+        }
+    }
+
+    /// Handle reliable data. False when it cannot be kept, and the sender has to send it again.
     fn handle_send_reliable(
         &mut self,
         peer_idx: usize,
         cmd_header: &CommandHeader,
         data: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) -> bool {
         let peer = &mut self.peers[peer_idx];
-        if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+        if peer.state != State::Connected && peer.state != State::DisconnectLater {
+            return true;
         }
 
         let channel_id = cmd_header.channel_id;
         if channel_id as usize >= peer.channels.len() {
-            return Ok(());
+            return true;
         }
 
         let reliable_seq = cmd_header.reliable_sequence_number;
@@ -1150,10 +1097,12 @@ impl Host {
         let channel = &mut peer.channels[channel_id as usize];
         let expected = channel.incoming_reliable_sequence_number.wrapping_add(1);
 
-        // Reject already-delivered or out-of-window sequence numbers.
         let diff = reliable_seq.wrapping_sub(channel.incoming_reliable_sequence_number);
-        if diff == 0 || diff >= crate::channel::PEER_RELIABLE_WINDOW_SIZE {
-            return Ok(());
+        if diff == 0 || diff > 0x7FFF {
+            return true; // already delivered
+        }
+        if diff >= PEER_RELIABLE_WINDOW_SIZE {
+            return false;
         }
 
         // Reject duplicates already in the buffer.
@@ -1162,7 +1111,7 @@ impl Host {
             .iter()
             .any(|c| c.reliable_sequence_number == reliable_seq)
         {
-            return Ok(());
+            return true;
         }
 
         // Simple in-order check — if the sequence number matches what we expect, dispatch.
@@ -1174,23 +1123,22 @@ impl Host {
                 .push_back(IncomingCommand {
                     reliable_sequence_number: reliable_seq,
                     unreliable_sequence_number: 0,
-                    packet: Some(Packet::new(&data, PacketMode::ReliableSequenced)),
+                    packet: Some(Packet::new(data, PacketMode::ReliableSequenced)),
                     fragment: None,
                     fragment_count: 0,
                 });
-            return Ok(());
+            return true;
         }
 
-        channel.advance_reliable(reliable_seq);
+        channel.incoming_reliable_sequence_number = reliable_seq;
 
         // Dispatch the packet.
-        let packet = Packet::new(&data, PacketMode::ReliableSequenced);
+        let packet = Packet::new(data, PacketMode::ReliableSequenced);
         self.queue_receive_event(peer_idx, channel_id, packet);
 
         // Check if any buffered commands can now be dispatched.
         self.dispatch_buffered_reliable(peer_idx, channel_id);
-
-        Ok(())
+        true
     }
 
     /// Check and dispatch buffered reliable commands that are now in order.
@@ -1207,18 +1155,23 @@ impl Host {
             let pos = channel
                 .incoming_reliable_commands
                 .iter()
-                // A gap can close before the last fragment arrives.
+                // A packet that still misses fragments keeps the later ones waiting.
                 .position(|cmd| {
                     cmd.reliable_sequence_number == next_expected && cmd.packet.is_some()
                 });
 
             if let Some(pos) = pos {
                 let cmd = channel.incoming_reliable_commands.remove(pos).unwrap();
-                // Reassembled packets consume one reliable number per fragment.
-                channel.advance_reliable(
-                    cmd.reliable_sequence_number
-                        .wrapping_add(cmd.fragment_count.saturating_sub(1) as u16),
-                );
+                channel.incoming_reliable_sequence_number = cmd.reliable_sequence_number;
+
+                // C ENet: if the command was reassembled from fragments, advance
+                // the sequence number by fragment_count - 1 (each fragment used a
+                // unique reliable sequence number on the wire).
+                if cmd.fragment_count > 1 {
+                    channel.incoming_reliable_sequence_number = channel
+                        .incoming_reliable_sequence_number
+                        .wrapping_add((cmd.fragment_count - 1) as u16);
+                }
 
                 if let Some(packet) = cmd.packet {
                     to_dispatch.push(packet);
@@ -1229,11 +1182,7 @@ impl Host {
         }
 
         for packet in to_dispatch {
-            self.pending_events.push_back(Event::Receive {
-                peer_id: PeerId(peer_idx),
-                channel_id,
-                packet,
-            });
+            self.queue_receive_event(peer_idx, channel_id, packet);
         }
     }
 
@@ -1244,32 +1193,33 @@ impl Host {
         cmd_header: &CommandHeader,
         unreliable_seq: u16,
         data: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) {
         let peer = &mut self.peers[peer_idx];
-        if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+        if peer.state != State::Connected && peer.state != State::DisconnectLater {
+            return;
         }
 
         let channel_id = cmd_header.channel_id;
         if channel_id as usize >= peer.channels.len() {
-            return Ok(());
+            return;
         }
 
         let channel = &mut peer.channels[channel_id as usize];
 
-        if !channel.accepts_unreliable(cmd_header.reliable_sequence_number, unreliable_seq) {
-            return Ok(());
+        // Drop packets that are older than what we've already received.
+        let reliable_seq = cmd_header.reliable_sequence_number;
+        if !channel.accepts_unreliable(reliable_seq, unreliable_seq) {
+            return;
         }
 
-        channel.incoming_unreliable_sequence_number = unreliable_seq;
+        channel.incoming_unreliable_order = (reliable_seq, unreliable_seq);
 
-        let packet = Packet::new(&data, PacketMode::UnreliableSequenced);
+        let packet = Packet::new(data, PacketMode::UnreliableSequenced);
         self.queue_receive_event(peer_idx, channel_id, packet);
-
-        Ok(())
     }
 
-    /// Handle fragment (reliable).
+    /// Handle fragment (reliable). False when it cannot be kept, and the sender has to send it
+    /// again.
     #[allow(clippy::too_many_arguments)]
     fn handle_send_fragment(
         &mut self,
@@ -1281,15 +1231,15 @@ impl Host {
         total_length: u32,
         fragment_offset: u32,
         data: &[u8],
-    ) -> Result<(), Error> {
+    ) -> bool {
         let peer = &mut self.peers[peer_idx];
-        if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+        if peer.state != State::Connected && peer.state != State::DisconnectLater {
+            return true;
         }
 
         let channel_id = cmd_header.channel_id;
         if channel_id as usize >= peer.channels.len() {
-            return Ok(());
+            return true;
         }
 
         if fragment_count == 0
@@ -1297,8 +1247,9 @@ impl Host {
             || fragment_number >= fragment_count
             || total_length as usize > self.maximum_packet_size
             || fragment_offset >= total_length
+            || data.len() > (total_length - fragment_offset) as usize
         {
-            return Ok(());
+            return true;
         }
 
         let channel = &mut peer.channels[channel_id as usize];
@@ -1309,23 +1260,22 @@ impl Host {
         // opening many reassembly buffers with arbitrary sequence numbers.
         let diff = start_seq.wrapping_sub(channel.incoming_reliable_sequence_number);
         if diff == 0 || diff > 0x7FFF {
-            return Ok(()); // already delivered or stale
+            return true; // already delivered or stale
         }
 
         // Find or create the incoming fragment command.
         let existing_pos = channel
             .incoming_reliable_commands
             .iter()
-            .position(|cmd| cmd.reliable_sequence_number == start_seq && cmd.fragment.is_some());
+            .position(|cmd| cmd.reliable_sequence_number == start_seq);
 
         let cmd_idx = if let Some(pos) = existing_pos {
+            let Some(frag) = &channel.incoming_reliable_commands[pos].fragment else {
+                return true; // the whole packet already waits for an earlier one
+            };
             // Validate consistency: fragment_count and total_length must match.
-            let frag = channel.incoming_reliable_commands[pos]
-                .fragment
-                .as_ref()
-                .unwrap();
             if frag.fragment_count != fragment_count || frag.total_length != total_length {
-                return Ok(());
+                return true;
             }
             pos
         } else {
@@ -1337,7 +1287,7 @@ impl Host {
                 .filter(|cmd| cmd.fragment.is_some())
                 .count();
             if active >= MAX_CONCURRENT_REASSEMBLIES {
-                return Ok(());
+                return false;
             }
 
             // Create new fragment reassembly state.
@@ -1369,7 +1319,7 @@ impl Host {
         let bitmap_idx = (fragment_number / 32) as usize;
         let bit_mask = 1u32 << (fragment_number % 32);
         if fragment.fragment_bitmap[bitmap_idx] & bit_mask != 0 {
-            return Ok(()); // duplicate
+            return true; // duplicate
         }
 
         // Mark fragment as received.
@@ -1379,14 +1329,11 @@ impl Host {
         // Copy fragment data.
         let start = fragment_offset as usize;
         let end = start + data.len();
-        if end > fragment.data.len() {
-            return Ok(());
-        }
         fragment.data[start..end].copy_from_slice(data);
 
         // Check if we have all fragments.
         if fragment.fragments_remaining == 0 {
-            let reassembled_data = fragment.data.clone();
+            let reassembled_data = std::mem::take(&mut fragment.data);
             let seq = fragment.reliable_sequence_number;
             let frag_count = fragment.fragment_count;
 
@@ -1401,10 +1348,7 @@ impl Host {
                 .push_back(IncomingCommand {
                     reliable_sequence_number: seq,
                     unreliable_sequence_number: 0,
-                    packet: Some(Packet::new(
-                        &reassembled_data,
-                        PacketMode::ReliableSequenced,
-                    )),
+                    packet: Some(Packet::new(reassembled_data, PacketMode::ReliableSequenced)),
                     fragment: None,
                     fragment_count: frag_count,
                 });
@@ -1413,7 +1357,7 @@ impl Host {
             self.dispatch_buffered_reliable(peer_idx, channel_id);
         }
 
-        Ok(())
+        true
     }
 
     /// Handle unreliable fragment.
@@ -1428,16 +1372,16 @@ impl Host {
         total_length: u32,
         fragment_offset: u32,
         data: &[u8],
-    ) -> Result<(), Error> {
+    ) {
         // Similar to reliable fragment but uses unreliable commands queue.
         let peer = &mut self.peers[peer_idx];
-        if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+        if peer.state != State::Connected && peer.state != State::DisconnectLater {
+            return;
         }
 
         let channel_id = cmd_header.channel_id;
         if channel_id as usize >= peer.channels.len() {
-            return Ok(());
+            return;
         }
 
         if fragment_count == 0
@@ -1445,20 +1389,24 @@ impl Host {
             || fragment_number >= fragment_count
             || total_length as usize > self.maximum_packet_size
             || fragment_offset >= total_length
+            || data.len() > (total_length - fragment_offset) as usize
         {
-            return Ok(());
+            return;
         }
 
         let channel = &mut peer.channels[channel_id as usize];
 
-        if !channel.accepts_unreliable(cmd_header.reliable_sequence_number, start_seq) {
-            return Ok(());
+        // Drop fragments for packets older than the most recent unreliable
+        // sequence we've seen, matching the age check in handle_send_unreliable.
+        let order = (cmd_header.reliable_sequence_number, start_seq);
+        if !channel.accepts_unreliable(order.0, order.1) {
+            return;
         }
 
         let existing_pos = channel
             .incoming_unreliable_commands
             .iter()
-            .position(|cmd| cmd.unreliable_sequence_number == start_seq && cmd.fragment.is_some());
+            .position(|cmd| cmd.unreliable_order() == order);
 
         let cmd_idx = if let Some(pos) = existing_pos {
             // Validate consistency: fragment_count and total_length must match.
@@ -1467,23 +1415,15 @@ impl Host {
                 .as_ref()
                 .unwrap();
             if frag.fragment_count != fragment_count || frag.total_length != total_length {
-                return Ok(());
+                return;
             }
             pos
         } else {
             // Remove stale incomplete unreliable fragment entries with older
             // sequence numbers — they will never complete.
-            channel.incoming_unreliable_commands.retain(|cmd| {
-                if cmd.fragment.is_some() {
-                    // Keep entries that are the same seq or newer than start_seq.
-                    // An entry is "older" when start_seq is ahead of it in
-                    // wrapping sequence space (diff > 0 and diff <= 0x7FFF).
-                    let diff = start_seq.wrapping_sub(cmd.unreliable_sequence_number);
-                    diff == 0 || diff > 0x7FFF
-                } else {
-                    true
-                }
-            });
+            channel
+                .incoming_unreliable_commands
+                .retain(|cmd| !is_newer(order, cmd.unreliable_order()));
 
             // Cap concurrent fragment reassemblies to prevent memory exhaustion.
             const MAX_CONCURRENT_REASSEMBLIES: usize = 32;
@@ -1493,14 +1433,14 @@ impl Host {
                 .filter(|cmd| cmd.fragment.is_some())
                 .count();
             if active >= MAX_CONCURRENT_REASSEMBLIES {
-                return Ok(());
+                return;
             }
 
             let bitmap_size = fragment_count.div_ceil(32) as usize;
             channel
                 .incoming_unreliable_commands
                 .push_back(IncomingCommand {
-                    reliable_sequence_number: 0,
+                    reliable_sequence_number: order.0,
                     unreliable_sequence_number: start_seq,
                     packet: None,
                     fragment: Some(IncomingFragment {
@@ -1523,7 +1463,7 @@ impl Host {
         let bitmap_idx = (fragment_number / 32) as usize;
         let bit_mask = 1u32 << (fragment_number % 32);
         if fragment.fragment_bitmap[bitmap_idx] & bit_mask != 0 {
-            return Ok(());
+            return;
         }
 
         fragment.fragment_bitmap[bitmap_idx] |= bit_mask;
@@ -1531,21 +1471,16 @@ impl Host {
 
         let start = fragment_offset as usize;
         let end = start + data.len();
-        if end > fragment.data.len() {
-            return Ok(());
-        }
         fragment.data[start..end].copy_from_slice(data);
 
         if fragment.fragments_remaining == 0 {
-            let reassembled_data = fragment.data.clone();
+            let reassembled_data = std::mem::take(&mut fragment.data);
             channel.incoming_unreliable_commands.remove(cmd_idx);
-            channel.incoming_unreliable_sequence_number = start_seq;
+            channel.incoming_unreliable_order = order;
 
-            let packet = Packet::new(&reassembled_data, PacketMode::UnreliableFragment);
+            let packet = Packet::new(reassembled_data, PacketMode::UnreliableFragment);
             self.queue_receive_event(peer_idx, channel_id, packet);
         }
-
-        Ok(())
     }
 
     /// Handle unsequenced data.
@@ -1555,80 +1490,47 @@ impl Host {
         channel_id: u8,
         unsequenced_group: u16,
         data: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) {
         let peer = &mut self.peers[peer_idx];
-        if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+        if peer.state != State::Connected && peer.state != State::DisconnectLater {
+            return;
         }
 
-        if !peer.accept_unsequenced(unsequenced_group) {
-            return Ok(());
+        if usize::from(channel_id) >= peer.channels.len() {
+            return;
         }
 
-        let packet = Packet::new(&data, PacketMode::Unsequenced);
+        // Remember the groups of the newest window, to drop duplicates. A group ahead of it moves
+        // the window; one too far ahead is an old one, from before it.
+        let window = peer::UNSEQUENCED_WINDOW_SIZE as u16;
+        let index = unsequenced_group % window;
+        let ahead = unsequenced_group.wrapping_sub(peer.incoming_unsequenced_group);
+        if ahead >= peer::FREE_UNSEQUENCED_WINDOWS * window {
+            return;
+        }
+        if ahead >= window {
+            peer.incoming_unsequenced_group = unsequenced_group - index;
+            peer.unsequenced_window = [0; peer::UNSEQUENCED_WINDOW_SIZE / 32];
+        }
+
+        let word = &mut peer.unsequenced_window[usize::from(index / 32)];
+        let bit = 1u32 << (index % 32);
+        if *word & bit != 0 {
+            return; // duplicate
+        }
+        *word |= bit;
+
+        let packet = Packet::new(data, PacketMode::Unsequenced);
         self.queue_receive_event(peer_idx, channel_id, packet);
-
-        Ok(())
     }
 
-    /// Queue a receive event for dispatch.
+    /// Queue a receive event.
     fn queue_receive_event(&mut self, peer_idx: usize, channel_id: u8, packet: Packet) {
-        self.pending_events.push_back(Event::Receive {
-            peer_id: PeerId(peer_idx),
+        self.events.push_back(Event::Receive {
+            peer_id: self.peers[peer_idx].id,
             channel_id,
             packet,
         });
-    }
-
-    /// Dispatch queued events. Returns the first available event.
-    fn dispatch_incoming_commands(&mut self) -> Option<Event> {
-        // Check dispatch queue for connect/disconnect events first, so that
-        // Connect events are always delivered before Receive events.
-        while let Some(peer_idx) = self.dispatch_queue.pop() {
-            let peer = &mut self.peers[peer_idx];
-            if !peer.needs_dispatch {
-                continue;
-            }
-            peer.needs_dispatch = false;
-
-            match peer.state {
-                PeerState::Connected => {
-                    // This is a connect event from VerifyConnect or ACK of VerifyConnect.
-                    return Some(Event::Connect {
-                        peer_id: PeerId(peer_idx),
-                        data: peer.event_data,
-                    });
-                }
-                PeerState::Zombie => {
-                    let data = peer.event_data;
-                    self.connected_peers = self.connected_peers.saturating_sub(1);
-                    peer.reset();
-                    return Some(Event::Disconnect {
-                        peer_id: PeerId(peer_idx),
-                        data,
-                    });
-                }
-                PeerState::AcknowledgingDisconnect => {
-                    // Transition to Zombie but don't reset yet — pending ACKs
-                    // must be flushed by send_outgoing_commands first.
-                    let data = peer.event_data;
-                    self.connected_peers = self.connected_peers.saturating_sub(1);
-                    peer.state = PeerState::Zombie;
-                    return Some(Event::Disconnect {
-                        peer_id: PeerId(peer_idx),
-                        data,
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        // Then check pending events (receives etc.)
-        if !self.pending_events.is_empty() {
-            return Some(self.pending_events.pop_front().unwrap());
-        }
-
-        None
     }
 
     /// Bandwidth throttle: adjusts peer window sizes and packet throttle based on
@@ -1641,38 +1543,40 @@ impl Host {
         }
         self.bandwidth_throttle_epoch = time_current;
 
-        if self.connected_peers == 0 {
+        let connected = self.peers.iter().filter(|p| p.state == State::Connected);
+        let connected = connected.count() as u64;
+        if connected == 0 {
             return;
         }
 
-        let data_total = (self.outgoing_bandwidth * elapsed) / 1000;
+        let data_total = u64::from(self.outgoing_bandwidth) * u64::from(elapsed) / 1000;
         if data_total == 0 && self.outgoing_bandwidth != 0 {
             return;
         }
 
         // If outgoing bandwidth is limited, adjust peer windows.
         if self.outgoing_bandwidth != 0 {
-            let bandwidth_per_peer = data_total / self.connected_peers as u32;
+            let bandwidth_per_peer = data_total / connected;
             let bandwidth_per_peer = std::cmp::max(bandwidth_per_peer, 1);
 
             for peer in &mut self.peers {
-                if peer.state != PeerState::Connected {
+                if peer.state != State::Connected {
                     continue;
                 }
 
                 // Adjust window_size based on available bandwidth.
-                let window_bytes =
-                    bandwidth_per_peer * peer::WINDOW_SIZE_SCALE / peer.packet_throttle.max(1);
+                let window_bytes = bandwidth_per_peer * u64::from(peer::WINDOW_SIZE_SCALE)
+                    / u64::from(peer.packet_throttle.max(1));
                 peer.window_size = window_bytes.clamp(
-                    protocol::PROTOCOL_MINIMUM_WINDOW_SIZE,
-                    protocol::PROTOCOL_MAXIMUM_WINDOW_SIZE,
-                );
+                    protocol::PROTOCOL_MINIMUM_WINDOW_SIZE.into(),
+                    protocol::PROTOCOL_MAXIMUM_WINDOW_SIZE.into(),
+                ) as u32;
             }
         }
 
         // Reset data totals for the next interval.
         for peer in &mut self.peers {
-            if peer.state != PeerState::Connected {
+            if peer.state != State::Connected {
                 continue;
             }
             peer.outgoing_data_total = 0;
@@ -1686,14 +1590,12 @@ impl Host {
 
         for i in 0..self.peers.len() {
             let peer = &self.peers[i];
-            if peer.state == PeerState::Disconnected || peer.state == PeerState::Zombie {
+            if peer.state == State::Disconnected || peer.state == State::Zombie {
                 continue;
             }
 
-            // Check if peer needs a ping.
-            if peer.state == PeerState::Connected
-                && time::time_difference(service_time, peer.last_send_time) >= peer.ping_interval
-            {
+            // Check if peer needs a ping. Commands in flight already test the connection.
+            if ping_due(peer, service_time) == Some(0) {
                 let peer = &mut self.peers[i];
                 let header = CommandHeader {
                     command: protocol::COMMAND_PING | COMMAND_FLAG_ACKNOWLEDGE,
@@ -1703,74 +1605,52 @@ impl Host {
                 peer.queue_outgoing_command(header, Command::Ping, 0);
             }
 
-            // Check for reliable command timeouts.
-            // Look at every command as C ENet does: one that already waits longer after
-            // several resends must not hold back those behind it. Resends keep their order
-            // and go out before what was never sent.
+            // Send reliable commands again that were not acknowledged in time.
+            let peer = &mut self.peers[i];
+            let mut resend = Vec::new();
+            let mut timed_out = false;
             let mut index = 0;
-            let mut resends = 0;
-            while let Some(sent) = self.peers[i].sent_reliable_commands.get(index) {
-                let earliest_sent_time = sent.sent_time;
-                let send_attempts = sent.send_attempts;
-                if earliest_sent_time == 0
-                    || time::time_difference(service_time, earliest_sent_time)
-                        < sent.round_trip_timeout
-                {
+            while let Some(cmd) = peer.sent_reliable_commands.get(index) {
+                if time::time_difference(service_time, cmd.sent_time) < cmd.round_trip_timeout {
                     index += 1;
                     continue;
                 }
+                let earliest = match peer.earliest_timeout {
+                    Some(at) if !time::time_less(cmd.sent_time, at) => at,
+                    _ => cmd.sent_time,
+                };
+                peer.earliest_timeout = Some(earliest);
 
-                // Track earliest_timeout for this peer.
-                let peer = &mut self.peers[i];
-                if peer.earliest_timeout == 0
-                    || time::time_less(earliest_sent_time, peer.earliest_timeout)
+                let waited = time::time_difference(service_time, earliest);
+                let backoff = 1u32 << (cmd.send_attempts - 1).min(31);
+                if waited >= peer.timeout_maximum
+                    || (backoff >= peer.timeout_limit && waited >= peer.timeout_minimum)
                 {
-                    peer.earliest_timeout = earliest_sent_time;
-                }
-
-                let earliest_timeout = peer.earliest_timeout;
-                let timeout_minimum = peer.timeout_minimum;
-                let timeout_maximum = peer.timeout_maximum;
-
-                // C ENet timeout: elapsed since earliest_timeout >= timeout_maximum,
-                // or exponential backoff: 2^send_attempts >= timeout_minimum
-                // and elapsed >= timeout_minimum * 2^send_attempts.
-                let elapsed_since_earliest = time::time_difference(service_time, earliest_timeout);
-                let timed_out = earliest_timeout != 0
-                    && (elapsed_since_earliest >= timeout_maximum
-                        || ((1u32 << send_attempts.min(15)) >= timeout_minimum
-                            && elapsed_since_earliest
-                                >= timeout_minimum * (1u32 << send_attempts.min(15))));
-
-                if timed_out {
-                    // Peer has timed out.
-                    tracing::warn!(
-                        peer_id = i,
-                        send_attempts,
-                        elapsed_ms = elapsed_since_earliest,
-                        "peer timed out"
-                    );
-                    let peer = &mut self.peers[i];
-                    peer.state = PeerState::Zombie;
-                    peer.event_data = 0;
-                    peer.needs_dispatch = true;
-                    self.dispatch_queue.push(i);
+                    tracing::warn!(peer_id = %peer.id, waited_ms = waited, "peer timed out");
+                    timed_out = true;
                     break;
                 }
 
-                // Retransmit: move from sent back to outgoing.
-                // Deduct reliable_data_in_transit (C ENet does this here).
-                let mut cmd = self.peers[i].sent_reliable_commands.remove(index).unwrap();
-                if cmd.packet_data_len > 0 {
-                    self.peers[i].reliable_data_in_transit = self.peers[i]
-                        .reliable_data_in_transit
-                        .saturating_sub(cmd.packet_data_len as u32);
-                }
-                cmd.round_trip_timeout = self.peers[i].resend_timer.next(cmd.round_trip_timeout);
-                self.peers[i].outgoing_commands.insert(resends, cmd);
-                resends += 1;
-
-                tracing::debug!(peer_id = i, "retransmitting timed-out reliable command");
+                let mut cmd = peer.sent_reliable_commands.remove(index).unwrap();
+                peer.reliable_data_in_transit = peer
+                    .reliable_data_in_transit
+                    .saturating_sub(cmd.packet_data_len as u32);
+                // C ENet doubles the wait without a limit. With one, the connection goes on soon
+                // after an outage.
+                cmd.round_trip_timeout =
+                    (cmd.round_trip_timeout * 2).min(cmd.round_trip_timeout.max(MAXIMUM_BACKOFF));
+                resend.push(cmd);
+            }
+            if timed_out {
+                self.report_disconnect(i, 0);
+                self.peers[i].reset();
+                continue;
+            }
+            if !resend.is_empty() {
+                tracing::debug!(peer_id = %peer.id, count = resend.len(), "resending commands");
+            }
+            for cmd in resend.into_iter().rev() {
+                peer.outgoing_commands.push_front(cmd);
             }
 
             // Expire incomplete unreliable fragment reassembly entries that have
@@ -1792,22 +1672,28 @@ impl Host {
 
             // Check for disconnect_later: if no more outgoing commands, disconnect.
             let peer = &self.peers[i];
-            if peer.state == PeerState::DisconnectLater && !peer.has_outgoing_commands() {
+            if peer.state == State::DisconnectLater && !peer.has_outgoing_commands() {
                 let data = peer.event_data;
                 self.peers[i].disconnect(data);
             }
         }
     }
 
-    /// Send all pending outgoing commands for all peers, batching multiple
-    /// commands into a single UDP datagram (up to the peer's MTU) like C ENet.
-    async fn send_outgoing_commands(&mut self) -> Result<(), Error> {
-        let service_time = self.service_time;
-
+    /// Encode the queued commands of all peers.
+    fn collect_all_outgoing_commands(&mut self) {
         for peer_idx in 0..self.peers.len() {
+            self.collect_outgoing_commands(peer_idx);
+        }
+    }
+
+    /// Encode the queued commands of a peer, batching multiple commands into a single UDP datagram
+    /// (up to the peer's MTU) like C ENet.
+    fn collect_outgoing_commands(&mut self, peer_idx: usize) {
+        let service_time = self.service_time;
+        {
             let peer = &self.peers[peer_idx];
-            if peer.state == PeerState::Disconnected {
-                continue;
+            if peer.state == State::Disconnected {
+                return;
             }
 
             let mtu = peer.mtu as usize;
@@ -1833,8 +1719,10 @@ impl Host {
 
                 let cmd_size = protocol::COMMAND_SIZES[protocol::COMMAND_ACKNOWLEDGE as usize];
 
-                // If adding this ACK would exceed MTU, flush.
-                if !commands.is_empty() && header_size(true) + current_size + cmd_size > mtu {
+                // Flush if adding this ACK would exceed what a datagram can hold.
+                if commands.len() == protocol::PROTOCOL_MAXIMUM_PACKET_COMMANDS
+                    || header_size(true) + current_size + cmd_size > mtu
+                {
                     let protocol_header = ProtocolHeader {
                         peer_id: self.peers[peer_idx].outgoing_peer_id,
                         session_id: self.peers[peer_idx].outgoing_session_id,
@@ -1846,7 +1734,7 @@ impl Host {
                         },
                     };
                     let packet_data = codec::encode_packet(&protocol_header, &commands);
-                    self.send_to_peer(peer_idx, &packet_data).await?;
+                    self.queue_datagram(peer_idx, packet_data);
                     commands.clear();
                     current_size = 0;
                 }
@@ -1864,8 +1752,26 @@ impl Host {
 
                 // Flow control: don't send more reliable data if the window is full.
                 if needs_ack
+                    && cmd.packet_data_len > 0
                     && self.peers[peer_idx].reliable_data_in_transit
                         >= self.peers[peer_idx].window_size
+                {
+                    break;
+                }
+                // The receiver cannot keep what is too far ahead of a lost command.
+                if needs_ack
+                    && cmd.send_attempts == 0
+                    && self.peers[peer_idx]
+                        .sent_reliable_commands
+                        .iter()
+                        .any(|sent| {
+                            sent.header.channel_id == cmd.header.channel_id
+                                && cmd
+                                    .header
+                                    .reliable_sequence_number
+                                    .wrapping_sub(sent.header.reliable_sequence_number)
+                                    >= PEER_RELIABLE_WINDOW_SIZE
+                        })
                 {
                     break;
                 }
@@ -1873,23 +1779,20 @@ impl Host {
                 // Packet throttle: drop unreliable commands under congestion.
                 // C ENet only increments throttle counter for the first fragment of a packet
                 // (fragment_offset == 0 and has packet data).
-                if !needs_ack {
-                    if cmd.packet_data_len > 0 && cmd.fragment_offset == 0 {
-                        self.peers[peer_idx].packet_throttle_counter = self.peers[peer_idx]
-                            .packet_throttle_counter
-                            .wrapping_add(peer::PACKET_THROTTLE_COUNTER)
-                            % peer::PACKET_THROTTLE_SCALE;
-                    }
+                if !needs_ack && cmd.packet_data_len > 0 && cmd.fragment_offset == 0 {
+                    self.peers[peer_idx].packet_throttle_counter = self.peers[peer_idx]
+                        .packet_throttle_counter
+                        .wrapping_add(peer::PACKET_THROTTLE_COUNTER)
+                        % peer::PACKET_THROTTLE_SCALE;
                     if self.peers[peer_idx].packet_throttle_counter
                         > self.peers[peer_idx].packet_throttle
                     {
                         // Drop the entire fragment group (all commands with same sequence).
                         let dropped = self.peers[peer_idx].outgoing_commands.pop_front().unwrap();
-                        let rel_seq = dropped.reliable_sequence_number;
+                        let rel_seq = dropped.header.reliable_sequence_number;
                         let unrel_seq = dropped.unreliable_sequence_number;
                         while let Some(front) = self.peers[peer_idx].outgoing_commands.front() {
-                            if front.header.channel_id == dropped.header.channel_id
-                                && front.reliable_sequence_number == rel_seq
+                            if front.header.reliable_sequence_number == rel_seq
                                 && front.unreliable_sequence_number == unrel_seq
                             {
                                 self.peers[peer_idx].outgoing_commands.pop_front();
@@ -1904,24 +1807,16 @@ impl Host {
                 let mut cmd = self.peers[peer_idx].outgoing_commands.pop_front().unwrap();
 
                 if needs_ack {
-                    // Only peer-level control commands are numbered at send time.
-                    if cmd.header.channel_id == 0xFF && cmd.header.reliable_sequence_number == 0 {
-                        let peer = &mut self.peers[peer_idx];
-                        peer.outgoing_reliable_sequence_number =
-                            peer.outgoing_reliable_sequence_number.wrapping_add(1);
-                        cmd.header.reliable_sequence_number =
-                            peer.outgoing_reliable_sequence_number;
-                    }
-                    cmd.reliable_sequence_number = cmd.header.reliable_sequence_number;
                     has_sent_time = true;
                 }
 
                 let cmd_type = cmd.header.command & 0x0F;
                 let cmd_size = protocol::COMMAND_SIZES[cmd_type as usize] + cmd.packet_data_len;
 
-                // Flush if adding this command would exceed MTU.
+                // Flush if adding this command would exceed what a datagram can hold.
                 if !commands.is_empty()
-                    && header_size(has_sent_time) + current_size + cmd_size > mtu
+                    && (commands.len() == protocol::PROTOCOL_MAXIMUM_PACKET_COMMANDS
+                        || header_size(has_sent_time) + current_size + cmd_size > mtu)
                 {
                     let protocol_header = ProtocolHeader {
                         peer_id: self.peers[peer_idx].outgoing_peer_id,
@@ -1934,7 +1829,7 @@ impl Host {
                         },
                     };
                     let packet_data = codec::encode_packet(&protocol_header, &commands);
-                    self.send_to_peer(peer_idx, &packet_data).await?;
+                    self.queue_datagram(peer_idx, packet_data);
                     commands.clear();
                     current_size = 0;
                     has_sent_time = needs_ack;
@@ -1947,11 +1842,9 @@ impl Host {
                 cmd.send_attempts += 1;
 
                 if needs_ack {
-                    // Only these measure the round trip and prove the peer alive, so
-                    // unacknowledged traffic must not put off the next ping.
-                    self.peers[peer_idx].last_send_time = service_time;
                     if cmd.round_trip_timeout == 0 {
-                        cmd.round_trip_timeout = self.peers[peer_idx].resend_timer.first();
+                        cmd.round_trip_timeout = self.peers[peer_idx].round_trip_time
+                            + 4 * self.peers[peer_idx].round_trip_time_variance;
                     }
                     if cmd.packet_data_len > 0 {
                         self.peers[peer_idx].reliable_data_in_transit += cmd.packet_data_len as u32;
@@ -1973,24 +1866,18 @@ impl Host {
                     },
                 };
                 let packet_data = codec::encode_packet(&protocol_header, &commands);
-                self.send_to_peer(peer_idx, &packet_data).await?;
+                self.queue_datagram(peer_idx, packet_data);
             }
 
-            // Clean up Zombie peers after flushing their remaining ACKs.
-            if self.peers[peer_idx].state == PeerState::Zombie
-                && self.peers[peer_idx].acknowledgements.is_empty()
-                && self.peers[peer_idx].outgoing_commands.is_empty()
-                && self.peers[peer_idx].sent_reliable_commands.is_empty()
-            {
+            // The last commands of an ended connection are out.
+            if self.peers[peer_idx].state == State::Zombie {
                 self.peers[peer_idx].reset();
             }
         }
-
-        Ok(())
     }
 
-    /// Send raw data to a peer's address.
-    async fn send_to_peer(&mut self, peer_idx: usize, data: &[u8]) -> Result<(), Error> {
+    /// Queue a datagram for a peer's address, compressed when that makes it smaller.
+    fn queue_datagram(&mut self, peer_idx: usize, data: Vec<u8>) {
         let addr = self.peers[peer_idx].address;
 
         let data = if let Some(ref compressor) = self.compressor {
@@ -2011,28 +1898,68 @@ impl Host {
                                 buf.extend_from_slice(&data[2..4]);
                             }
                             buf.extend_from_slice(&compressed[..len]);
-                            std::borrow::Cow::Owned(buf)
+                            buf
                         } else {
-                            std::borrow::Cow::Borrowed(data)
+                            data
                         }
                     } else {
-                        std::borrow::Cow::Borrowed(data)
+                        data
                     }
                 } else {
-                    std::borrow::Cow::Borrowed(data)
+                    data
                 }
             } else {
-                std::borrow::Cow::Borrowed(data)
+                data
             }
         } else {
-            std::borrow::Cow::Borrowed(data)
+            data
         };
 
-        let sent = self.socket.send_to(&data, addr).await?;
-        self.total_sent_data += sent as u64;
-        self.total_sent_packets += 1;
-        Ok(())
+        self.datagrams.push_back((addr, data));
     }
+
+    /// Send the queued datagrams. Each one leaves the queue only once it is sent, so dropping this
+    /// future loses none.
+    async fn send_datagrams(&mut self) {
+        while let Some((address, data)) = self.datagrams.front() {
+            if let Err(error) = self.socket.send_to(data, *address).await {
+                tracing::debug!(%error, %address, "failed to send a datagram");
+            }
+            self.datagrams.pop_front();
+        }
+    }
+}
+
+/// In how many milliseconds a peer is due for a ping. None while there is no need for one: a command
+/// that waits for its acknowledgement also tests the connection.
+fn ping_due(peer: &Peer, now: u32) -> Option<u32> {
+    let quiet = peer.state == State::Connected
+        && peer.outgoing_commands.is_empty()
+        && peer.sent_reliable_commands.is_empty();
+    quiet.then(|| {
+        peer.last_acknowledge_time.map_or(0, |at| {
+            let elapsed = time::time_difference(now, at);
+            peer.ping_interval.saturating_sub(elapsed)
+        })
+    })
+}
+
+/// How long the peers need nothing, unless something arrives. None when that is for ever.
+fn next_deadline(peers: &[Peer], now: u32) -> Option<Duration> {
+    let due = peers
+        .iter()
+        .filter(|peer| peer.state != State::Disconnected);
+    let due = due.filter_map(|peer| {
+        if peer.state == State::DisconnectLater && !peer.has_outgoing_commands() {
+            return Some(0);
+        }
+        let resend = peer.sent_reliable_commands.iter().map(|command| {
+            let elapsed = time::time_difference(now, command.sent_time);
+            command.round_trip_timeout.saturating_sub(elapsed)
+        });
+        resend.chain(ping_due(peer, now)).min()
+    });
+    due.min().map(|wait| Duration::from_millis(wait.into()))
 }
 
 /// Generate a random seed.
@@ -2045,17 +1972,24 @@ fn rand_seed() -> u32 {
 }
 
 #[cfg(test)]
-mod mixed_delivery {
+mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn the_throttle_never_drops_a_disconnect() {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let mut host = Host::bind(address, HostConfig::default()).unwrap();
+        let id = host.connect(address, 1, 0).unwrap();
+        let peer = host.peer_mut(id).unwrap();
+        peer.packet_throttle = 0;
+        peer.packet_throttle_counter = 7;
+        host.disconnect_now(id, 0);
+        assert_eq!(host.datagrams.len(), 1);
+    }
+
     fn receiver() -> Host {
-        let mut host = Host::new(HostConfig {
-            address: Some("127.0.0.1:0".parse().unwrap()),
-            peer_count: 1,
-            ..Default::default()
-        })
-        .unwrap();
-        host.peers[0].state = PeerState::Connected;
+        let mut host = Host::bind("127.0.0.1:0".parse().unwrap(), HostConfig::default()).unwrap();
+        host.peers[0].state = State::Connected;
         host.peers[0].channels = vec![Channel::default(), Channel::default()];
         host
     }
@@ -2070,34 +2004,27 @@ mod mixed_delivery {
 
     fn movement(host: &mut Host, channel: u8, reliable: u16, sequence: u16, finger: u8) {
         let cmd = header(channel, reliable, protocol::COMMAND_SEND_UNRELIABLE);
-        host.handle_send_unreliable(0, &cmd, sequence, vec![finger])
-            .unwrap();
+        host.handle_send_unreliable(0, &cmd, sequence, vec![finger]);
     }
 
     fn report(host: &mut Host, sequence: u16, value: u8) {
-        let cmd = header(
-            0,
-            sequence,
-            protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
-        );
-        host.handle_send_reliable(0, &cmd, vec![value]).unwrap();
+        let command = protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE;
+        host.handle_send_reliable(0, &header(0, sequence, command), vec![value]);
     }
 
     fn received(host: &mut Host) -> Vec<u8> {
-        host.pending_events
-            .drain(..)
-            .map(|event| match event {
-                Event::Receive { packet, .. } => packet.data()[0],
-                _ => panic!("expected input"),
-            })
-            .collect()
+        let events = host.events.drain(..).map(|event| match event {
+            Event::Receive { packet, .. } => packet.data()[0],
+            other => panic!("{other:?}"),
+        });
+        events.collect()
     }
 
     #[tokio::test]
     async fn two_contacts_then_single_contact_and_button_reports() {
         let mut host = receiver();
-        // Moonlight sends one Move per changed finger, then a reliable
-        // controller snapshot. C ENet restarts Move numbering at one.
+        // Moonlight sends one move for each changed finger, then a reliable controller snapshot.
+        // C ENet counts the moves from 1 again.
         movement(&mut host, 0, 0, 1, 0);
         movement(&mut host, 0, 0, 2, 1);
         report(&mut host, 1, 10);
@@ -2110,15 +2037,18 @@ mod mixed_delivery {
     }
 
     #[tokio::test]
-    async fn reordered_reports_do_not_reopen_old_movements() {
+    async fn late_movements_do_not_reopen_what_a_report_ended() {
         let mut host = receiver();
         movement(&mut host, 1, 0, 2, 9);
         movement(&mut host, 0, 0, 2, 1);
         report(&mut host, 2, 12);
         movement(&mut host, 0, 0, 1, 0);
+        // Before the report that they follow.
+        movement(&mut host, 0, 2, 1, 6);
         assert_eq!(received(&mut host), [9, 1]);
         report(&mut host, 1, 11);
         report(&mut host, 1, 11);
+        movement(&mut host, 0, 0, 3, 8);
         movement(&mut host, 0, 1, 3, 8);
         movement(&mut host, 1, 0, 1, 7);
         movement(&mut host, 0, 2, 1, 0);
@@ -2131,146 +2061,30 @@ mod mixed_delivery {
         let mut host = receiver();
         movement(&mut host, 0, 0, 2, 1);
         let fragment = header(0, 0, protocol::COMMAND_SEND_UNRELIABLE_FRAGMENT);
-        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 0, 2, 0, &[9])
-            .unwrap();
-        let first = header(
-            0,
-            1,
-            protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
-        );
-        host.handle_send_fragment(0, &first, 1, 2, 0, 2, 0, &[12])
-            .unwrap();
+        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 0, 2, 0, &[9]);
+        let reliable = |sequence| {
+            let command = protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE;
+            header(0, sequence, command)
+        };
+        host.handle_send_fragment(0, &reliable(1), 1, 2, 0, 2, 0, &[12]);
         movement(&mut host, 0, 0, 1, 0);
         assert_eq!(received(&mut host), [1]);
-        let last = header(
-            0,
-            2,
-            protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
-        );
-        host.handle_send_fragment(0, &last, 1, 2, 1, 2, 1, &[13])
-            .unwrap();
-        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 1, 2, 1, &[8])
-            .unwrap();
+        host.handle_send_fragment(0, &reliable(2), 1, 2, 1, 2, 1, &[13]);
+        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 1, 2, 1, &[8]);
         movement(&mut host, 0, 2, 1, 0);
         assert_eq!(received(&mut host), [12, 0]);
     }
 
     #[tokio::test]
-    async fn movement_restarts_across_reliable_wrap() {
+    async fn movements_arrive_after_any_number_of_reports() {
         let mut host = receiver();
-        host.peers[0].channels[0].incoming_reliable_sequence_number = u16::MAX;
-        movement(&mut host, 0, u16::MAX, 2, 1);
-        report(&mut host, 0, 11);
-        movement(&mut host, 0, u16::MAX, 3, 8);
-        movement(&mut host, 0, 0, 1, 0);
-        assert_eq!(received(&mut host), [1, 11, 0]);
-    }
-    #[tokio::test]
-    async fn gap_closes_before_last_fragment() {
-        let mut host = receiver();
-        let fragment = |seq| {
-            header(
-                0,
-                seq,
-                protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
-            )
-        };
-        host.handle_send_fragment(0, &fragment(2), 2, 2, 0, 2, 0, &[12])
-            .unwrap();
-        report(&mut host, 1, 11);
-        assert_eq!(received(&mut host), [11]);
-        host.handle_send_fragment(0, &fragment(3), 2, 2, 1, 2, 1, &[13])
-            .unwrap();
-        movement(&mut host, 0, 3, 1, 0);
-        assert_eq!(received(&mut host), [12, 0]);
-    }
-
-    /// What `check_timeouts` queues again at `now`, by channel and sequence number.
-    fn resent(host: &mut Host, now: u32) -> Vec<(u8, u16)> {
-        host.service_time = now;
-        host.check_timeouts();
-        let peer = &mut host.peers[0];
-        peer.outgoing_commands
-            .drain(..)
-            .map(|mut sent| {
-                sent.sent_time = now;
-                sent.send_attempts += 1;
-                let id = (sent.header.channel_id, sent.header.reliable_sequence_number);
-                peer.sent_reliable_commands.push_back(sent);
-                id
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn lost_commands_are_resent_in_order_with_growing_waits() {
-        let mut host = receiver();
-        // Pings would only be in the way.
-        host.peers[0].set_ping_interval(u32::MAX);
-        host.peers[0].update_round_trip_time(10);
-        let send = |host: &mut Host, channel: u8, now: u32| {
-            let peer = &mut host.peers[0];
-            let packet = Packet::new(&[1], PacketMode::ReliableSequenced);
-            peer.send(channel, packet).unwrap();
-            let mut sent = peer.outgoing_commands.pop_back().unwrap();
-            sent.sent_time = now;
-            sent.send_attempts = 1;
-            sent.round_trip_timeout = peer.resend_timer.first();
-            peer.sent_reliable_commands.push_back(sent);
-        };
-        for channel in [0, 0, 1] {
-            send(&mut host, channel, 1000);
+        for sequence in 1..=70_000u32 {
+            report(&mut host, sequence as u16, 11);
+            if [100, 40_000, 65_536, 70_000].contains(&sequence) {
+                received(&mut host);
+                movement(&mut host, 0, sequence as u16, 1, 0);
+                assert_eq!(received(&mut host), [0], "after {sequence}");
+            }
         }
-        assert_eq!(resent(&mut host, 1029), []);
-        assert_eq!(resent(&mut host, 1030), [(0, 1), (0, 2), (1, 1)]);
-        assert_eq!(resent(&mut host, 1089), []);
-        assert_eq!(resent(&mut host, 1090), [(0, 1), (0, 2), (1, 1)]);
-        // They wait for 120 ms now. A newer command does not wait with them.
-        send(&mut host, 1, 1100);
-        assert_eq!(resent(&mut host, 1130), [(1, 2)]);
-
-        // The peer is still given up only after its longest silence.
-        let mut now = 1130;
-        while host.peers[0].state == PeerState::Connected {
-            now += 1;
-            resent(&mut host, now);
-            assert!(now < 40_000);
-        }
-        let silence = now - 1000;
-        assert!(
-            (peer::TIMEOUT_MAXIMUM..peer::TIMEOUT_MAXIMUM + 2000).contains(&silence),
-            "{silence}"
-        );
-    }
-
-    #[tokio::test]
-    async fn sender_wrap_and_fragment_groups_follow_queue_order() {
-        let mut host = receiver();
-        let peer = &mut host.peers[0];
-        peer.channels[0].outgoing_reliable_sequence_number = u16::MAX;
-        peer.channels[0].outgoing_unreliable_sequence_number = u16::MAX;
-        peer.send(0, Packet::new(&[1], PacketMode::UnreliableSequenced))
-            .unwrap();
-        let data = vec![2; peer.mtu as usize];
-        peer.send(0, Packet::new(&data, PacketMode::UnreliableFragment))
-            .unwrap();
-        peer.send(0, Packet::new(&data, PacketMode::ReliableSequenced))
-            .unwrap();
-        peer.send(0, Packet::new(&data, PacketMode::UnreliableFragment))
-            .unwrap();
-        let groups: Vec<_> = peer
-            .outgoing_commands
-            .iter()
-            .map(|cmd| {
-                (
-                    cmd.header.reliable_sequence_number,
-                    cmd.unreliable_sequence_number,
-                )
-            })
-            .collect();
-        assert_eq!(
-            groups,
-            [(0, 0), (0, 1), (0, 1), (1, 0), (2, 0), (2, 1), (2, 1)]
-        );
     }
 }

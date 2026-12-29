@@ -1,40 +1,51 @@
-use std::future::poll_fn;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::task::{Context, Poll};
-
-use tokio::io::ReadBuf;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::Error;
 
-/// What a host sends and receives with instead of a socket that it binds itself
-/// ([`crate::Host::with_socket`]). It may be more than a socket: the first datagrams may come from
-/// somewhere else, for example.
-pub trait DatagramSocket: Send + Sync {
-    /// Receive a datagram into `buf`, and its sender. An error ends the host's service, apart
-    /// from those by which a socket reports that its peer is gone.
-    fn poll_recv_from(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<SocketAddr>>;
+type SendToFuture<'a> = Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>>;
+type RecvFromFuture<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<(usize, SocketAddr)>> + Send + 'a>>;
 
-    /// Send a datagram to `address`.
-    fn poll_send_to(
-        &mut self,
-        cx: &mut Context<'_>,
-        data: &[u8],
-        address: SocketAddr,
-    ) -> Poll<std::io::Result<usize>>;
+/// A UDP socket usable by an ENet [`Host`](crate::Host).
+///
+/// Implemented for [`tokio::net::UdpSocket`]. Implement this trait to run ENet
+/// over a custom transport, such as a userspace network stack, and pass it to
+/// [`Host::from_socket`](crate::Host::from_socket).
+///
+/// The futures must be cancel safe, as tokio's are, because the host drops them. A dropped
+/// [`recv_from`](Self::recv_from) must not lose a datagram. After a dropped
+/// [`send_to`](Self::send_to), the host sends the same datagram again.
+pub trait UdpSocketImpl: Send + Sync + 'static {
+    /// Send data to the given address.
+    fn send_to<'a>(&'a self, buf: &'a [u8], addr: SocketAddr) -> SendToFuture<'a>;
 
-    /// Where it receives.
+    /// Receive data and the sender's address.
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> RecvFromFuture<'a>;
+
+    /// Get the local address this socket is bound to.
     fn local_addr(&self) -> std::io::Result<SocketAddr>;
 }
 
-/// The host's own UDP socket, created with SOCK_CLOEXEC and appropriate buffer sizes, or the one it
-/// was given.
-pub enum EnetSocket {
-    Own(tokio::net::UdpSocket),
-    Given(Box<dyn DatagramSocket>),
+impl UdpSocketImpl for tokio::net::UdpSocket {
+    fn send_to<'a>(&'a self, buf: &'a [u8], addr: SocketAddr) -> SendToFuture<'a> {
+        Box::pin(tokio::net::UdpSocket::send_to(self, buf, addr))
+    }
+
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> RecvFromFuture<'a> {
+        Box::pin(tokio::net::UdpSocket::recv_from(self, buf))
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        tokio::net::UdpSocket::local_addr(self)
+    }
+}
+
+/// Wrapper around a UDP socket, created with SOCK_CLOEXEC and appropriate buffer sizes.
+pub struct EnetSocket {
+    inner: Arc<dyn UdpSocketImpl>,
 }
 
 const RECEIVE_BUFFER_SIZE: usize = 256 * 1024;
@@ -56,39 +67,39 @@ impl EnetSocket {
         socket.set_send_buffer_size(SEND_BUFFER_SIZE)?;
         if addr.is_ipv4() {
             socket.set_broadcast(true)?;
+        } else {
+            // Accept IPv4-mapped peers on a wildcard IPv6 bind. Without this the
+            // socket inherits the system default, which is dual-stack on Linux
+            // (net.ipv6.bindv6only=0) but IPv6-only on FreeBSD and Windows
+            // (net.inet6.ip6.v6only=1), silently dropping IPv4 clients.
+            socket.set_only_v6(false)?;
         }
         socket.bind(&addr.into())?;
 
         let std_socket: std::net::UdpSocket = socket.into();
         let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)?;
-        Ok(Self::Own(tokio_socket))
+        Ok(Self {
+            inner: Arc::new(tokio_socket),
+        })
+    }
+
+    /// Wrap an existing socket implementation instead of binding a new OS socket.
+    pub fn from_socket(socket: Arc<dyn UdpSocketImpl>) -> Self {
+        Self { inner: socket }
     }
 
     /// Send data to the given address.
-    pub async fn send_to(&mut self, buf: &[u8], addr: SocketAddr) -> Result<usize, Error> {
-        Ok(match self {
-            Self::Own(socket) => socket.send_to(buf, addr).await?,
-            Self::Given(socket) => poll_fn(|cx| socket.poll_send_to(cx, buf, addr)).await?,
-        })
+    pub async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, Error> {
+        Ok(self.inner.send_to(buf, addr).await?)
     }
 
     /// Receive data and the sender's address.
-    pub async fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Error> {
-        Ok(match self {
-            Self::Own(socket) => socket.recv_from(buf).await?,
-            Self::Given(socket) => {
-                let mut buf = ReadBuf::new(buf);
-                let from = poll_fn(|cx| socket.poll_recv_from(cx, &mut buf)).await?;
-                (buf.filled().len(), from)
-            }
-        })
+    pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Error> {
+        Ok(self.inner.recv_from(buf).await?)
     }
 
     /// Get the local address this socket is bound to.
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        Ok(match self {
-            Self::Own(socket) => socket.local_addr()?,
-            Self::Given(socket) => socket.local_addr()?,
-        })
+        Ok(self.inner.local_addr()?)
     }
 }

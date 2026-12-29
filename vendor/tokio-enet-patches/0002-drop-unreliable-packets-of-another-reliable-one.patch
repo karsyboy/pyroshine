@@ -1,0 +1,147 @@
+diff --color '--color=never' -ruN a/src/channel.rs b/src/channel.rs
+--- a/src/channel.rs
++++ b/src/channel.rs
+@@ -72,6 +72,16 @@
+         )
+     }
+ 
++    /// Whether an unreliable command is to be delivered: it belongs to the reliable command that was
++    /// delivered last, and is newer than the newest one of those. C ENet does not deliver others
++    /// either: a late one must not undo what the reliable command said. One that is early is lost.
++    pub(crate) fn accepts_unreliable(&self, reliable_seq: u16, unreliable_seq: u16) -> bool {
++        reliable_seq == self.incoming_reliable_sequence_number
++            // The order says nothing about a distance of half the numbers or more.
++            && (reliable_seq != self.incoming_unreliable_order.0
++                || self.is_newer_unreliable(reliable_seq, unreliable_seq))
++    }
++
+     pub(crate) fn reset(&mut self) {
+         *self = Self::default();
+     }
+diff --color '--color=never' -ruN a/src/host.rs b/src/host.rs
+--- a/src/host.rs
++++ b/src/host.rs
+@@ -1208,7 +1208,7 @@
+ 
+         // Drop packets that are older than what we've already received.
+         let reliable_seq = cmd_header.reliable_sequence_number;
+-        if !channel.is_newer_unreliable(reliable_seq, unreliable_seq) {
++        if !channel.accepts_unreliable(reliable_seq, unreliable_seq) {
+             return;
+         }
+ 
+@@ -1399,7 +1399,7 @@
+         // Drop fragments for packets older than the most recent unreliable
+         // sequence we've seen, matching the age check in handle_send_unreliable.
+         let order = (cmd_header.reliable_sequence_number, start_seq);
+-        if !channel.is_newer_unreliable(order.0, order.1) {
++        if !channel.accepts_unreliable(order.0, order.1) {
+             return;
+         }
+ 
+@@ -1986,4 +1986,105 @@
+         host.disconnect_now(id, 0);
+         assert_eq!(host.datagrams.len(), 1);
+     }
++
++    fn receiver() -> Host {
++        let mut host = Host::bind("127.0.0.1:0".parse().unwrap(), HostConfig::default()).unwrap();
++        host.peers[0].state = State::Connected;
++        host.peers[0].channels = vec![Channel::default(), Channel::default()];
++        host
++    }
++
++    fn header(channel_id: u8, reliable_sequence_number: u16, command: u8) -> CommandHeader {
++        CommandHeader {
++            command,
++            channel_id,
++            reliable_sequence_number,
++        }
++    }
++
++    fn movement(host: &mut Host, channel: u8, reliable: u16, sequence: u16, finger: u8) {
++        let cmd = header(channel, reliable, protocol::COMMAND_SEND_UNRELIABLE);
++        host.handle_send_unreliable(0, &cmd, sequence, vec![finger]);
++    }
++
++    fn report(host: &mut Host, sequence: u16, value: u8) {
++        let command = protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE;
++        host.handle_send_reliable(0, &header(0, sequence, command), vec![value]);
++    }
++
++    fn received(host: &mut Host) -> Vec<u8> {
++        let events = host.events.drain(..).map(|event| match event {
++            Event::Receive { packet, .. } => packet.data()[0],
++            other => panic!("{other:?}"),
++        });
++        events.collect()
++    }
++
++    #[tokio::test]
++    async fn two_contacts_then_single_contact_and_button_reports() {
++        let mut host = receiver();
++        // Moonlight sends one move for each changed finger, then a reliable controller snapshot.
++        // C ENet counts the moves from 1 again.
++        movement(&mut host, 0, 0, 1, 0);
++        movement(&mut host, 0, 0, 2, 1);
++        report(&mut host, 1, 10);
++        assert_eq!(received(&mut host), [0, 1, 10]);
++        for sequence in 1..=128 {
++            movement(&mut host, 0, sequence, 1, 0);
++            report(&mut host, sequence + 1, 11);
++            assert_eq!(received(&mut host), [0, 11]);
++        }
++    }
++
++    #[tokio::test]
++    async fn late_movements_do_not_reopen_what_a_report_ended() {
++        let mut host = receiver();
++        movement(&mut host, 1, 0, 2, 9);
++        movement(&mut host, 0, 0, 2, 1);
++        report(&mut host, 2, 12);
++        movement(&mut host, 0, 0, 1, 0);
++        // Before the report that they follow.
++        movement(&mut host, 0, 2, 1, 6);
++        assert_eq!(received(&mut host), [9, 1]);
++        report(&mut host, 1, 11);
++        report(&mut host, 1, 11);
++        movement(&mut host, 0, 0, 3, 8);
++        movement(&mut host, 0, 1, 3, 8);
++        movement(&mut host, 1, 0, 1, 7);
++        movement(&mut host, 0, 2, 1, 0);
++        movement(&mut host, 0, 2, 1, 0);
++        assert_eq!(received(&mut host), [11, 12, 0]);
++    }
++
++    #[tokio::test]
++    async fn reliable_fragments_start_a_new_group_only_after_reassembly() {
++        let mut host = receiver();
++        movement(&mut host, 0, 0, 2, 1);
++        let fragment = header(0, 0, protocol::COMMAND_SEND_UNRELIABLE_FRAGMENT);
++        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 0, 2, 0, &[9]);
++        let reliable = |sequence| {
++            let command = protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE;
++            header(0, sequence, command)
++        };
++        host.handle_send_fragment(0, &reliable(1), 1, 2, 0, 2, 0, &[12]);
++        movement(&mut host, 0, 0, 1, 0);
++        assert_eq!(received(&mut host), [1]);
++        host.handle_send_fragment(0, &reliable(2), 1, 2, 1, 2, 1, &[13]);
++        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 1, 2, 1, &[8]);
++        movement(&mut host, 0, 2, 1, 0);
++        assert_eq!(received(&mut host), [12, 0]);
++    }
++
++    #[tokio::test]
++    async fn movements_arrive_after_any_number_of_reports() {
++        let mut host = receiver();
++        for sequence in 1..=70_000u32 {
++            report(&mut host, sequence as u16, 11);
++            if [100, 40_000, 65_536, 70_000].contains(&sequence) {
++                received(&mut host);
++                movement(&mut host, 0, sequence as u16, 1, 0);
++                assert_eq!(received(&mut host), [0], "after {sequence}");
++            }
++        }
++    }
+ }

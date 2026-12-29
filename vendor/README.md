@@ -12,8 +12,8 @@ Dependency-specific behavior and hardware acceptance checks live in each
 
 ## ENet crate
 
-The [tokio-enet notes](tokio-enet/LOCAL_CHANGES.md) describe the controller
-input patch. The core crate uses an exact path dependency. Normal builds
+The [tokio-enet notes](tokio-enet/LOCAL_CHANGES.md) describe the two
+patches. The core crate uses an exact path dependency. Normal builds
 use the checked-in source. To regenerate it, run
 `scripts/vendor-tokio-enet.sh` with the published crate archive in Cargo's
 registry cache or set `TOKIO_ENET_ARCHIVE` to the archive path as CI does.

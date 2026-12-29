@@ -20,9 +20,10 @@ pub struct Packet {
 }
 
 impl Packet {
-    pub fn new(data: &[u8], mode: PacketMode) -> Self {
+    /// Create a packet. A `Vec<u8>` is taken as it is, a slice is copied.
+    pub fn new(data: impl Into<Vec<u8>>, mode: PacketMode) -> Self {
         Self {
-            data: data.to_vec(),
+            data: data.into(),
             mode,
         }
     }
