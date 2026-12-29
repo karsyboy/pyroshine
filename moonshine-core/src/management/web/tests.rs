@@ -915,14 +915,30 @@ async fn history_and_updates_are_served_to_the_signed_in_operator() {
 /// address: both listeners must open anyway.
 #[test]
 fn listens_on_an_address_the_host_does_not_have_yet() {
+	use socket2::{Domain, Protocol, Socket, Type};
+
 	// TEST-NET-1 and the IPv6 documentation prefix: never on a host.
 	for ip in ["192.0.2.1", "2001:db8::1"] {
 		let address = SocketAddr::new(ip.parse().unwrap(), 0);
 		if address.is_ipv6() && std::net::TcpListener::bind("[::1]:0").is_err() {
 			continue;
 		}
-		let plain = std::net::TcpListener::bind(address).unwrap_err();
-		assert_eq!(plain.kind(), std::io::ErrorKind::AddrNotAvailable);
+		// A host with ip_nonlocal_bind already permits an ordinary bind.
+		let requires_freebind = match std::net::TcpListener::bind(address) {
+			Ok(_) => false,
+			Err(error) => {
+				assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
+				true
+			},
+		};
+		let tcp = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP)).unwrap();
+		assert_eq!(super::bind_early(&tcp, address).unwrap(), requires_freebind);
+		let freebind = if address.is_ipv6() {
+			tcp.freebind_v6()
+		} else {
+			tcp.freebind_v4()
+		};
+		assert_eq!(freebind.unwrap(), requires_freebind);
 		let listener = super::bind(address).unwrap();
 		assert_eq!(listener.local_addr().unwrap().ip(), address.ip());
 		let socket = super::stream::bind(address).unwrap();
