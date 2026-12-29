@@ -111,6 +111,16 @@ name = "session::compositor::xwayland_process::tests::child_process_helper"
 kind = "helper"
 
 [[test]]
+name = "session::compositor::clipboard_tests::copies_reach_the_other_kind_of_program_whole"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::clipboard_tests::pastes_that_nobody_answers_do_not_use_up_the_descriptors"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::gl_context::tests::the_context_is_told_about_a_reset_and_goes_with_its_renderer"
 requires = ["render-node"]
 timeout = 60

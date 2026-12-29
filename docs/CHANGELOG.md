@@ -156,6 +156,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A program with a huge number of surfaces no longer freezes Pyroshine.** One that opens more than 8,192 at once is disconnected, and a surface's outline is ignored if it has more than 1,024 pieces.
 - **A pointer image of absurd size no longer takes gigabytes of memory, or hours.** Pyroshine copied and scaled it, whatever size a program gave it. Images above 4 million pixels are now drawn by the GPU. When Nightjar draws the pointer, it shows its usual arrow for an image with a side above 2,048 pixels.
 - **What a program can make Pyroshine hold for its sound is limited.** Nothing limited its connections and streams, and what Pyroshine kept for them added up to many gigabytes. There may now be 128 connections and 256 streams at once. PulseAudio itself takes 64 connections.
+- **A program can no longer use up Pyroshine's memory and open files so easily** (Game Mode). All programs together can now make it keep at most 256 MiB of sound, and a sandbox can have `/dev/uinput` open 128 times. At most 16 pastes wait for an X11 program that does not answer. X11 programs get up to 64 MiB of one copy from a Wayland program, and 2 GiB in all from other programs and your device during a session. A program that makes the same window twice is disconnected.
 
 ## [v0.26.0] - 2026-12-22
 

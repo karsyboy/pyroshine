@@ -535,7 +535,9 @@ end of the session's teardown. So what an application can ask for is bounded:
 | 1,024 rectangles of an opaque region | The region is ignored; it is only a hint | `handlers/limits.rs` |
 | 4 million pixels of a pointer or notification that is copied for the encoder or the client | GLES draws it into the frame; the client shows its own arrow | `cursor.rs` |
 | 2,048 pixels on a side of a pointer that the client draws, before and after scaling | The client shows its own arrow | `client_cursor.rs` |
-| 16 clipboard transfers at once in each direction | The next paste gets nothing | `clipboard.rs` |
+| 16 clipboard transfers at once in each direction, and 16 requests to X11 applications for what they copied, until those answer | The next paste gets nothing | `clipboard.rs` |
+| 64 MiB, and five seconds, for what an X11 application pastes from a Wayland one | It gets nothing | `clipboard.rs` |
+| 2 GiB for all that X11 applications paste from Wayland ones and from the client during a session | They get nothing more | `clipboard.rs` |
 
 For subsurfaces it does not matter in which order a program builds the tree: the depth is counted upwards and downwards.
 For popups only the parents count. A program that makes the lowest surface a popup last can have a longer chain, which
