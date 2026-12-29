@@ -18,7 +18,7 @@ use super::{BitDepth, ChromaFormat, NegotiatedVideoFormat, PyroWaveEncoder, Pyro
 use crate::session::capture::frame::{
 	ExportedFrame, FrameColorSpace, FrameOverlay, OverlayContent, OverlayFormat, OverlayImage,
 };
-use crate::session::stream::video::format::{ColorRange, VideoCodec};
+use crate::session::stream::video::format::{ColorRange, TransferFunction, VideoCodec};
 
 const SIZE: (u32, u32) = (1280, 720);
 const FRAMES: u32 = 12;
@@ -510,7 +510,7 @@ fn an_encode_waits_for_its_fence_on_gpu() {
 		let frame = frame(&source);
 		let device = encoder.codec.device().clone();
 		let (image, view) = device.import(&DmabufDesc::from_frame(&frame).unwrap()).unwrap();
-		let scaling = encoder.scaling(view, FrameColorSpace::Srgb, false);
+		let scaling = encoder.scaling(view, FrameColorSpace::Srgb, TransferFunction::Srgb);
 		let fence = renderer.draw(&other, &pixels, 200);
 		let render = device.import_fence(fence.as_fd()).unwrap();
 		let acquire = waits.then(|| RenderFence::acquire(&render));

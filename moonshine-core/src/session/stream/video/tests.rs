@@ -233,6 +233,7 @@ async fn lost_frames_slow_down_the_sends_that_follow() {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval,
+			receive_window: None,
 			link_bps: 0,
 			burst_bps: 400_000_000,
 		};
@@ -274,6 +275,7 @@ async fn pyrowave_credits_overlap_paced_sends_within_their_bound() {
 	let pacing = FramePacing {
 		bitrate_bps: 100_000_000,
 		frame_interval: Duration::from_millis(12),
+		receive_window: None,
 		link_bps: 0,
 		burst_bps: 0,
 	};
@@ -382,6 +384,7 @@ async fn pyrowave_credits_bound_a_stalled_link_and_pause_returns_them() {
 	let pacing = FramePacing {
 		bitrate_bps: 100_000_000,
 		frame_interval: Duration::from_millis(12),
+		receive_window: None,
 		link_bps: 0,
 		burst_bps: 0,
 	};
@@ -633,6 +636,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		pacing: Some(FramePacing {
 			bitrate_bps: 650_000_000,
 			frame_interval: Duration::from_secs(1) / 120,
+			receive_window: None,
 			link_bps: 0,
 			burst_bps: 0,
 		}),

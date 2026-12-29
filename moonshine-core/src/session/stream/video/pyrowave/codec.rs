@@ -77,7 +77,11 @@ impl Codec {
 	pub fn set_color_metadata(&mut self, format: &NegotiatedVideoFormat) -> Result<(), String> {
 		let metadata = ColorMetadata {
 			color_primaries: u32::from(format.primaries == ColorPrimaries::Bt2020),
-			transfer_function: u32::from(format.transfer == TransferFunction::Pq),
+			transfer_function: match format.transfer {
+				TransferFunction::Srgb | TransferFunction::Bt709 => 0,
+				TransferFunction::Pq => 1,
+				TransferFunction::Hlg => 2,
+			},
 			ycbcr_transform: u32::from(format.matrix == MatrixCoefficients::Bt2020Ncl),
 			ycbcr_range: u32::from(format.range == ColorRange::Limited),
 			chroma_siting: 0,

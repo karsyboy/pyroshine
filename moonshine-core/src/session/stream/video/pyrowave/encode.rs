@@ -12,7 +12,7 @@ use super::device::{DmabufDesc, ImportedImage, RenderFence};
 use super::ffi::{ImageView, Overlay, OverlayLayer, ScaledEncodeInfo};
 use super::mapped::{EncodeTimes, FrameShape, MappedPyroWaveFrame};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayContent, OverlayFormat};
-use crate::session::stream::video::format::{BitDepth, ColorRange};
+use crate::session::stream::video::format::{BitDepth, ColorRange, TransferFunction};
 use crate::session::stream::video::pipeline::failure::{EncodeFailure, EncodeStage, Recovery, SourceAccess};
 
 /// The last completed frame, while the encoder's readback buffers still hold it.
@@ -157,10 +157,19 @@ impl PyroWaveEncoder {
 			width: self.visible_width,
 			height: self.visible_height,
 			chroma: self.format.chroma,
-			hdr: self.encodes_as_hdr(frame.color_space),
+			transfer: if self.format.hdr && !self.encodes_as_hdr(frame.color_space) {
+				TransferFunction::Srgb
+			} else {
+				self.format.transfer
+			},
 			narrow_range: self.format.range == ColorRange::Limited && !is_ycbcr(&view),
 		};
-		let scaling = self.scaling(view, frame.color_space, shape.hdr);
+		if matches!(shape.transfer, TransferFunction::Bt709 | TransferFunction::Hlg) && is_ycbcr(&view) {
+			return Err(not_imported(
+				"Foundation output transfer conversion requires an RGB capture",
+			));
+		}
+		let scaling = self.scaling(view, frame.color_space, shape.transfer);
 		let pixels = overlay_pixels(frame);
 		let (layers, layer_count) = self.overlay_layers(frame, &pixels, &mut imports)?;
 		imports.render = self.import_render_fence(frame);
@@ -294,14 +303,20 @@ impl PyroWaveEncoder {
 	}
 
 	/// How the GPU turns the source into the negotiated planes.
-	pub(super) fn scaling(&mut self, view: ImageView, color_space: FrameColorSpace, hdr: bool) -> ScaledEncodeInfo {
+	pub(super) fn scaling(
+		&mut self,
+		view: ImageView,
+		color_space: FrameColorSpace,
+		transfer: TransferFunction,
+	) -> ScaledEncodeInfo {
 		ScaledEncodeInfo {
 			view,
 			input_color_space: self.input_color_space(color_space),
-			output_color_space: if hdr {
-				vk::ColorSpaceKHR::HDR10_ST2084_EXT
-			} else {
-				vk::ColorSpaceKHR::SRGB_NONLINEAR
+			output_color_space: match transfer {
+				TransferFunction::Srgb => vk::ColorSpaceKHR::SRGB_NONLINEAR,
+				TransferFunction::Bt709 => vk::ColorSpaceKHR::BT709_NONLINEAR_EXT,
+				TransferFunction::Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+				TransferFunction::Hlg => vk::ColorSpaceKHR::HDR10_HLG_EXT,
 			},
 			intermediate_plane_format: match self.format.bit_depth {
 				BitDepth::Eight => vk::Format::R8_UNORM,
@@ -425,7 +440,7 @@ mod tests {
 				width: 1920,
 				height: 1080,
 				chroma: crate::session::stream::video::format::ChromaFormat::Yuv420,
-				hdr: false,
+				transfer: TransferFunction::Srgb,
 				narrow_range: false,
 			},
 			buffers,
@@ -464,7 +479,7 @@ mod tests {
 				width: 1920,
 				height: 1080,
 				chroma: crate::session::stream::video::format::ChromaFormat::Yuv420,
-				hdr: true,
+				transfer: TransferFunction::Pq,
 				narrow_range: false,
 			},
 			buffers: original_buffers,

@@ -789,7 +789,9 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	{
 		RGB_TRANSFER_IDENTITY = 0,
 		RGB_TRANSFER_SRGB = 1,
-		RGB_TRANSFER_PQ = 2
+		RGB_TRANSFER_PQ = 2,
+	RGB_TRANSFER_BT709 = 3,
+	RGB_TRANSFER_HLG = 4
 	};
 
 	struct DWTQuantRGBUBO
@@ -832,6 +834,12 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 
 	switch (rgb.output_color_space)
 	{
+	case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
+		oetf = RGB_TRANSFER_BT709;
+		break;
+	case VK_COLOR_SPACE_HDR10_HLG_EXT:
+		oetf = RGB_TRANSFER_HLG;
+		break;
 	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
 		oetf = RGB_TRANSFER_SRGB;
 		break;
@@ -907,7 +915,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	*ubo = {};
 
 	vec3 cr_row, y_row, cb_row;
-	if (rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+	if ((rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT || rgb.output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT))
 	{
 		cr_row = vec3(0.5f, -0.459786f, -0.0402143f);
 		y_row = vec3(0.2627f, 0.678f, 0.0593f);
@@ -949,7 +957,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 			{ 0.3127f, 0.3290f },
 		};
 
-		auto &output_primaries = rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
+		auto &output_primaries = (rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT || rgb.output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT) ? bt2020 : bt709;
 		auto &input_primaries = rgb.input_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
 		mat3 conv = inverse(compute_xyz_matrix(output_primaries)) * compute_xyz_matrix(input_primaries);
 
@@ -961,7 +969,8 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 
 		if (rgb.output_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
 			sdr_scale /= 80.0f;
-		else if (rgb.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+		else if (rgb.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+		         rgb.output_color_space == VK_COLOR_SPACE_BT709_NONLINEAR_EXT)
 			sdr_scale /= 203.0f;
 
 		ubo->primary_transform[0] = vec4(sdr_scale * conv[0], 0.0f);

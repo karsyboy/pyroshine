@@ -252,13 +252,14 @@ fn session_details(
 				},
 				bit_depth: format.bit_depth.bits(),
 				dynamic_range: match format.transfer {
-					TransferFunction::Srgb => "SDR",
+					TransferFunction::Srgb | TransferFunction::Bt709 => "SDR",
 					TransferFunction::Pq => "HDR10",
 					TransferFunction::Hlg => "HLG",
 				}
 				.into(),
 				transfer: match format.transfer {
 					TransferFunction::Srgb => "sRGB",
+					TransferFunction::Bt709 => "BT.709",
 					TransferFunction::Pq => "PQ",
 					TransferFunction::Hlg => "HLG",
 				}
@@ -290,6 +291,15 @@ fn session_details(
 					desktop_video,
 					video.packed_chroma,
 				),
+				pyrowave_dialect: video.pyrowave_dialect.map(|dialect| {
+					match dialect {
+						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed => {
+							"record_framed"
+						},
+						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::Foundation => "foundation",
+					}
+					.into()
+				}),
 				transport: Some(transport_details(&video, video_config)),
 			}
 		}),

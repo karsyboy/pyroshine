@@ -12,8 +12,8 @@ use std::time::Instant;
 use super::codecs::{
 	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_H264_HIGH_8444,
 	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444,
-	CODEC_HEVC_REXT_10444_HLG, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR,
-	codec_profile_labels, hlg_base_bit,
+	CODEC_HEVC_REXT_10444_HLG, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_EXTENDED_COLOR,
+	CODEC_PYROWAVE_HDR, codec_profile_labels, hlg_base_bit,
 };
 use super::report::{HealthReport, ProfileProbe};
 
@@ -153,6 +153,9 @@ fn probe_pyrowave(report: &mut HealthReport, offer: &mut Offer, context: &VideoC
 			offer.profiles |= bit;
 		}
 		report.record_profile(bit, result.err());
+	}
+	if offer.profiles & CODEC_PYROWAVE != 0 && PyroWaveEncoder::extended_color_available() {
+		offer.profiles |= CODEC_PYROWAVE_EXTENDED_COLOR;
 	}
 	let source = format!("{SOURCE_URL} @ {SOURCE_REVISION} + {SOURCE_PATCHES}");
 	let elapsed = start.elapsed().as_millis() as u64;

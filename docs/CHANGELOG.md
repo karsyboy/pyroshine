@@ -16,6 +16,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Experimental Foundation PyroWave in Game Mode.** Qt V+ builds with the AlkaidLab decoder can request 8-bit BT.709 SDR, 10-bit PQ or 10-bit HLG in full-range 4:2:0 via Foundation's PYRF transport. Pyroshine also accepts explicit 4:4:4 and limited-range requests from clients equipped to render them. [Setup and compatibility](PYROWAVE_COMPATIBILITY.md#foundation-pyrf-for-moonlight-qt-v)
+
 - **Local cursor for Moonlight Qt V+ in Game Mode.** Paired devices using the Qt V+ / Foundation profile can draw the game's cursor locally in SDR. HDR keeps the cursor in the video at the compositor's SDR reference white. [Client integration](CLIENT_INTEGRATION.md#moonlight-qt-v-local-cursor-in-game-mode)
 
 - **Adaptive bitrate for Enhanced and Moonlight Qt V+ in Game Mode.** Paired clients can send network feedback for conventional video streams and switch to a manual rate. Enhanced can also measure download throughput before streaming. [Client integration](CLIENT_INTEGRATION.md#foundation-abr-and-bandwidth-probe)

@@ -16,7 +16,7 @@ use crate::session::stream::video::pipeline::io::ConsumerOutputs;
 use crate::session::stream::video::pyrowave::EncodeTimes;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
-use crate::session::stream::video::transport::packetizer::{Packetizer, PreparedFrame};
+use crate::session::stream::video::transport::packetizer::{Packetizer, PreparedFrame, foundation::PreparedFoundation};
 use crate::session::stream::video::transport::shard_batch::{
 	BatchObserver, FrameCredits, NetworkCredit, PyroWaveCompletion, QueueDepth,
 };
@@ -28,6 +28,7 @@ pub(super) enum PyroWavePayload {
 	/// with the next frame's GPU capture and encode without copying through an
 	/// intermediate `Vec<u8>`.
 	Packets(PreparedFrame),
+	Foundation(PreparedFoundation),
 	/// A contiguous frame for browser WebTransport clients, which frame
 	/// and protect packets themselves.
 	Browser(Vec<u8>),
@@ -149,17 +150,14 @@ impl PacketConsumer {
 			capture_origin: source.capture_origin,
 			..FrameStats::default()
 		};
-		let prepared = match frame.payload {
-			PyroWavePayload::Packets(prepared) => prepared,
+		let mut shards = match frame.payload {
+			PyroWavePayload::Packets(prepared) => self.packetizer.finish_prepared(prepared),
+			PyroWavePayload::Foundation(prepared) => self.packetizer.finish_foundation(prepared),
 			PyroWavePayload::Browser(data) => {
 				return self.send_to_browser(data, frame.frame_number, source, stats).await;
 			},
-		};
-
-		let mut shards = self
-			.packetizer
-			.finish_prepared(prepared)
-			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?;
+		}
+		.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?;
 		shards.set_pacing_origin(source.pacing_origin);
 		let packet_count = shards.shard_count();
 		let packetized = Instant::now();

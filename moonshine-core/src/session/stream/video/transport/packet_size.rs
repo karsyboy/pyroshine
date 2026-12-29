@@ -92,6 +92,15 @@ fn admit_on(mtu: usize, requested: usize, encrypted: bool, ipv4: bool) -> usize 
 	}
 }
 
+/// Smallest packet size this sender may use after negotiating the given size.
+pub(in crate::session::stream::video) fn fallback_size(packet_size: usize) -> usize {
+	if packet_size > FITS_ETHERNET {
+		NORMAL
+	} else {
+		packet_size
+	}
+}
+
 /// Whether the way to the client takes jumbo packets. The stream's sender finds out, and
 /// its packetizers follow.
 #[derive(Debug, Default)]

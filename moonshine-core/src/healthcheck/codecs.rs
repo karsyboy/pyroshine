@@ -48,6 +48,8 @@ pub const CODEC_AV1_HIGH_10444: u32 = 0x00400000;
 /// attributes, so they never offer MPEG-2 or H.263+ (which also needs an
 /// `MPV`/`H263` rtpmap Pyroshine never sends).
 pub const CODEC_PYROWAVE: u32 = 0x00800000;
+/// Internal support for the BT.709 and HLG outputs added by PyroWave 1.1.1.
+pub(crate) const CODEC_PYROWAVE_EXTENDED_COLOR: u32 = 0x00000002;
 
 pub const CODEC_PYROWAVE_444: u32 = 0x01000000;
 
@@ -82,7 +84,7 @@ pub const CODEC_PROFILES: &[(u32, &str, &str)] = &[
 
 /// The `ServerCodecModeSupport` value for `capabilities`.
 pub fn server_codec_mode_support(capabilities: u32) -> u32 {
-	let capabilities = capabilities & !CODEC_HEVC_HLG_MASK;
+	let capabilities = capabilities & !(CODEC_HEVC_HLG_MASK | CODEC_PYROWAVE_EXTENDED_COLOR);
 	const HDR_AND_444: u32 = CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
 	if capabilities & HDR_AND_444 == HDR_AND_444 {
 		capabilities | CODEC_PYROWAVE_HDR_444
@@ -101,7 +103,7 @@ pub fn codec_profile_labels(capabilities: u32) -> Vec<&'static str> {
 }
 
 pub fn supports_video_format(capabilities: u32, format: NegotiatedVideoFormat) -> bool {
-	if format.transfer == TransferFunction::Hlg {
+	if format.transfer == TransferFunction::Hlg && format.codec != VideoCodec::PyroWave {
 		return profile_bit(format).is_some_and(|bit| {
 			let required = bit | hlg_base_bit(bit).expect("HLG profile has an advertised base");
 			capabilities & required == required
@@ -118,7 +120,9 @@ pub fn supports_video_format(capabilities: u32, format: NegotiatedVideoFormat) -
 			(BitDepth::Ten, true) => capabilities & CODEC_PYROWAVE_HDR != 0,
 			_ => false,
 		};
-		return chroma_supported && dynamic_range_supported;
+		let transfer_supported = !matches!(format.transfer, TransferFunction::Bt709 | TransferFunction::Hlg)
+			|| (capabilities & CODEC_PYROWAVE_EXTENDED_COLOR != 0 && format.validate().is_ok());
+		return chroma_supported && dynamic_range_supported && transfer_supported;
 	}
 
 	profile_bit(format).is_some_and(|bit| capabilities & bit != 0)
@@ -127,7 +131,7 @@ pub fn supports_video_format(capabilities: u32, format: NegotiatedVideoFormat) -
 /// The [`CODEC_PROFILES`] bit of a conventional format, or `None` for
 /// PyroWave and unsupported combinations (H.264 10-bit).
 pub fn profile_bit(format: NegotiatedVideoFormat) -> Option<u32> {
-	if format.transfer == TransferFunction::Hlg {
+	if format.transfer == TransferFunction::Hlg && format.codec == VideoCodec::Hevc {
 		return format.validate().ok().map(|()| match format.chroma {
 			ChromaFormat::Yuv420 => CODEC_HEVC_MAIN10_HLG,
 			ChromaFormat::Yuv444 => CODEC_HEVC_REXT_10444_HLG,

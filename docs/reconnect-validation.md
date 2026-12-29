@@ -20,6 +20,9 @@ and reconnect to the still-running session.
 | HEVC 4:4:4 10-bit PQ | HEVC 4:2:0 10-bit PQ |
 | 3840x2160 HDR HEVC | 3840x2160 HDR AV1 |
 | PyroWave 4:2:0 8-bit SDR | PyroWave 4:4:4 10-bit HDR |
+| Qt V+ Foundation PyroWave 4:2:0 full-range SDR | Qt V+ Foundation PyroWave full-range PQ or HLG |
+| Qt V+ Foundation PyroWave 4:2:0 full-range PQ or HLG | Nightjar record-framed PyroWave or HEVC Main10 PQ |
+| Foundation PyroWave 4:2:0 full-range PQ | Foundation PyroWave 4:4:4 limited-range PQ with a client that requests it |
 | Any supported mode | The identical mode |
 | Any supported mode | Same codec/resolution/HDR with a different bitrate |
 | Any supported mode | Same resolution with a different FPS |

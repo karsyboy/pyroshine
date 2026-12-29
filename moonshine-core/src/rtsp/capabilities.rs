@@ -5,7 +5,10 @@ use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR,
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714, SurroundParams};
 use crate::session::stream::encryption::EncryptionMode;
-use crate::session::stream::video::{packed_chroma, pyrowave_protocol::BITSTREAM_ID};
+use crate::session::stream::video::{
+	packed_chroma,
+	pyrowave_protocol::{BITSTREAM_ID, foundation},
+};
 use std::net::IpAddr;
 
 use super::RtspServer;
@@ -112,6 +115,10 @@ impl RtspServer {
 				"a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.profiles:{}\r\n",
 				pyrowave_profiles(supported_codecs)
 			));
+		}
+
+		if offers.game_mode {
+			result.push_str(&foundation::describe(supported_codecs));
 		}
 
 		// Emit surround-params for each Opus configuration.

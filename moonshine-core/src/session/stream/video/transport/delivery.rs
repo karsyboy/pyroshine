@@ -688,6 +688,7 @@ mod tests {
 		FramePacing {
 			bitrate_bps: 200_000_000,
 			frame_interval: Duration::from_secs(1) / 60,
+			receive_window: None,
 			link_bps,
 			burst_bps: PACE,
 		}

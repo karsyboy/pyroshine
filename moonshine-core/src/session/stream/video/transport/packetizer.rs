@@ -2,6 +2,7 @@
 //! and encryption.
 
 mod encryption;
+pub(crate) mod foundation;
 #[cfg(test)]
 pub(crate) mod measurement_allocator;
 mod plan;
@@ -15,11 +16,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use self::encryption::VideoEncryption;
+use self::foundation::PreparedFoundation;
 pub(in crate::session::stream::video) use self::plan::FecBlock;
 use self::plan::FramePlan;
 pub(super) use self::plan::MAX_DATA_SHARDS_WITHOUT_FEC;
 pub(crate) use self::plan::{FecWarnings, FrameInfo, MAX_SHARDS};
-pub(crate) use self::pyrowave::prepare_pyrowave_mapped;
+pub(crate) use self::pyrowave::{prepare_foundation_mapped, prepare_pyrowave_mapped};
 pub(in crate::session::stream::video) use self::wire::ENC_PREFIX_SIZE;
 pub(super) use self::wire::MAX_FEC_BLOCKS;
 pub(crate) use self::wire::{FrameType, MIN_TIMED_VIDEO_PACKET_SIZE, MIN_VIDEO_PACKET_SIZE, wire_shard_size};
@@ -39,6 +41,8 @@ pub(crate) enum PacketizeError {
 	FrameTooLarge { data_shards: usize, max_blocks: usize },
 	#[error("the PyroWave bitstream does not consist of complete records")]
 	Records,
+	#[error("Foundation PyroWave frame size {0} does not fit the negotiated envelope")]
+	FoundationFrameSize(usize),
 	/// Nothing more may be encrypted with the session's key.
 	#[error("the encryption key's nonces are exhausted")]
 	NoncesExhausted,
@@ -143,6 +147,33 @@ impl Packetizer {
 			Ok(())
 		})?;
 		self.finish_prepared(prepared)
+	}
+
+	/// Finalize the inner XOR blocks and encrypt each outer datagram if negotiated.
+	pub(crate) fn finish_foundation(&mut self, mut frame: PreparedFoundation) -> Result<ShardBatch, PacketizeError> {
+		self.encryption.refresh()?;
+		if frame.encrypt != self.encryption.is_enabled() {
+			return Err(PacketizeError::EncryptionMode);
+		}
+		frame.write_parity();
+		self.encryption.seal(
+			&mut frame.shards,
+			1 + frame.data + frame.parity,
+			frame.frame_number,
+			self.fec_pool.as_deref(),
+		)?;
+		let mut batch = frame.shards.into_batch();
+		batch.set_buffer_pool(self.shard_pool.clone());
+		batch.set_frame_metadata(
+			frame.frame_number,
+			frame.codec_bytes,
+			1 + frame.data,
+			frame.parity,
+			frame.parity,
+		);
+		let percentage = (100 * frame.parity).div_ceil(frame.data) as u8;
+		batch.set_fec_percentages(if frame.parity > 0 { foundation::XOR_PERCENT } else { 0 }, percentage);
+		Ok(batch)
 	}
 
 	/// Complete FEC parity calculation, parity headers, and optional AES-GCM

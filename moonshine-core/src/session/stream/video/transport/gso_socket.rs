@@ -151,6 +151,8 @@ pub(crate) struct FramePacing {
 	/// one is sent, and waits for it: a send that runs past the next slot
 	/// delays that frame.
 	pub frame_interval: Duration,
+	/// Maximum receive interval for a codec whose reassembler expires frames.
+	pub receive_window: Option<Duration>,
 	/// Usable share of the host's physical link to the client in bits per
 	/// second ([`super::link_budget::usable_link_bps`]); 0 when unknown. No
 	/// chunk is scheduled faster than this, also when a late frame catches
@@ -758,6 +760,15 @@ impl UdpGsoSocket {
 		let (window, link_floor, frame_interval) = match pacing {
 			Some(pacing) => {
 				let window = frame_pacing_duration(batch.encoded_size(), pacing.bitrate_bps);
+				let (window, interval) =
+					pacing
+						.receive_window
+						.map_or((window, pacing.frame_interval), |receive_window| {
+							(
+								window.min(receive_window * LATE_FRAME_SLOT_TENTHS / 10),
+								pacing.frame_interval.min(receive_window),
+							)
+						});
 				// Under link pacing, a frame is done in the time it takes at its burst
 				// rate when that is shorter than its bitrate window: its last datagram,
 				// which the decoder waits for, arrives that much sooner.
@@ -766,7 +777,7 @@ impl UdpGsoSocket {
 				} else {
 					window
 				};
-				(window, floor(pacing.link_bps), pacing.frame_interval)
+				(window, floor(pacing.link_bps), interval)
 			},
 			None => Default::default(),
 		};
@@ -978,6 +989,7 @@ mod tests {
 		FramePacing {
 			bitrate_bps,
 			frame_interval: Duration::from_secs(1) / 60,
+			receive_window: None,
 			link_bps: 0,
 			burst_bps: 0,
 		}
@@ -1207,6 +1219,7 @@ mod tests {
 			let pacing = FramePacing {
 				burst_bps,
 				frame_interval: Duration::ZERO,
+				receive_window: None,
 				..test_pacing(100_000_000)
 			};
 			socket.send_batch(&mut batch, destination, Some(pacing))
@@ -1548,6 +1561,7 @@ mod tests {
 		let link_paced = FramePacing {
 			bitrate_bps: 200_000_000,
 			frame_interval: Duration::from_millis(16),
+			receive_window: None,
 			link_bps: 2_000_000_000,
 			burst_bps: 800_000_000,
 		};
@@ -1561,6 +1575,7 @@ mod tests {
 		let conventional = |bitrate_bps| FramePacing {
 			bitrate_bps,
 			frame_interval: Duration::ZERO,
+			receive_window: None,
 			..link_paced
 		};
 		// Four times the bitrate is already as much as the link's share, or less than that.

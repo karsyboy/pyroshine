@@ -21,6 +21,24 @@ pub(crate) fn prepare_pyrowave_mapped(
 	prepare_records(mapped, plan, critical_bytes, encrypt, shard_pool, sequence_number)
 }
 
+/// Copy the native blocks straight into Foundation's inner data shards.
+pub(crate) fn prepare_foundation_mapped(
+	mapped: &MappedPyroWaveFrame<'_>,
+	encrypt: bool,
+	frame: FrameInfo,
+	shard_pool: &ShardBufferPool,
+	sequence_number: &mut u32,
+) -> Result<super::foundation::PreparedFoundation, PacketizeError> {
+	super::foundation::PreparedFoundation::write(
+		frame,
+		encrypt,
+		mapped.total_bytes(),
+		std::iter::once(mapped.header().as_slice()).chain(active_blocks(mapped)),
+		shard_pool,
+		sequence_number,
+	)
+}
+
 /// The bytes of a record frame's critical prefix: the sequence header and the
 /// coarse-band records. PyroWave's metadata is indexed by block number
 /// (`Encoder::Impl::validate_bitstream` checks it), and the coarse bands are

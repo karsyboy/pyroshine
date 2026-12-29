@@ -25,6 +25,8 @@ static_assert(sizeof(BitstreamHeader) == 8, "BitstreamHeader is not 8 bytes.");
 enum
 {
 	BITSTREAM_EXTENDED_CODE_START_OF_FRAME = 0,
+	// Foundation's color extension uses the same layout for BT.2100 HLG.
+	BITSTREAM_EXTENDED_CODE_HLG = 1,
 };
 
 enum

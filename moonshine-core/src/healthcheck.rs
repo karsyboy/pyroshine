@@ -17,6 +17,7 @@ pub(crate) use self::codecs::CODEC_AV1_MAIN8;
 pub(crate) use self::codecs::CODEC_HEVC_MAIN10_HLG;
 #[cfg(test)]
 pub(crate) use self::codecs::CODEC_HEVC_REXT_10444_HLG;
+pub(crate) use self::codecs::CODEC_PYROWAVE_EXTENDED_COLOR;
 pub use self::codecs::{
 	CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444,
 	CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, codec_profile_labels, profile_bit, server_codec_mode_support,

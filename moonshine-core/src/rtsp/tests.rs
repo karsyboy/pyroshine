@@ -550,6 +550,137 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
+	async fn foundation_pyrowave_offer_and_refusals_are_independent_of_records() {
+		use crate::extensions::SessionOffers;
+		use crate::healthcheck::{
+			CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_EXTENDED_COLOR, CODEC_PYROWAVE_HDR,
+		};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_PYROWAVE | CODEC_PYROWAVE_HDR;
+		let game = SessionOffers {
+			game_mode: true,
+			..Default::default()
+		};
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		for attribute in [
+			"protocolVersion:2",
+			"bitstreamVersion:2",
+			"payloadVersion:3",
+			"capabilityFlags:875",
+			"maxPacketSize:65536",
+		] {
+			assert!(
+				describe.contains(&format!("a=x-ss-pyrowave.{attribute}\r\n")),
+				"{attribute}"
+			);
+		}
+		assert!(describe.contains("a=x-ss-pyrowave.bitstream:186f0393\r\n"));
+		assert!(!describe.contains("a=x-ss-pyrowave.chroma444:"));
+		assert!(!server.description().contains("x-ss-pyrowave.protocolVersion"));
+		assert!(
+			!server
+				.description_for_codecs(peer, CODEC_PYROWAVE, None, game)
+				.contains("x-ss-pyrowave.protocolVersion")
+		);
+
+		let offer = [
+			("x-nv-vqos[0].bitStreamFormat", "65536"),
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-nv-video[0].encoderCscMode", "5"),
+			("x-ml-pyrowave.protocolVersion", "2"),
+			("x-ml-pyrowave.bitstreamVersion", "2"),
+			("x-ml-pyrowave.payloadVersion", "3"),
+			("x-ml-pyrowave.capabilityFlags", "635"),
+			("x-ml-pyrowave.maxPacketSize", "1200"),
+		];
+		// 500 is the bare test manager, reached only after RTSP negotiation.
+		assert_eq!(announce(&server, &grant, sdp(&offer)).await.0, 500);
+		for (attribute, value, status) in [
+			("x-nv-vqos[0].bitStreamFormat", "3", 400),
+			("x-nv-video[0].dynamicRangeMode", "0", 415),
+			("x-nv-video[0].dynamicRangeMode", "2", 400),
+			("x-nv-video[0].encoderCscMode", "4", 400),
+			("x-ss-video[0].chromaSamplingType", "1", 415),
+			("x-ss-video[0].chromaSamplingType", "2", 400),
+			("x-ml-pyrowave.capabilityFlags", "859", 400),
+			("x-ml-pyrowave.protocolVersion", "65538", 400),
+			("x-ml-pyrowave.bitstreamVersion", "1", 400),
+			("x-ml-pyrowave.payloadVersion", "2", 400),
+			("x-ml-pyrowave.capabilityFlags", "587", 400),
+			("x-ml-pyrowave.maxPacketSize", "64", 400),
+			("x-ml-pyrowave.maxPacketSize", "65537", 400),
+		] {
+			let mut invalid = offer.to_vec();
+			invalid.push((attribute, value));
+			assert_eq!(
+				announce(&server, &grant, sdp(&invalid)).await.0,
+				status,
+				"{attribute}:{value}"
+			);
+		}
+		let mut hlg = offer;
+		hlg[1].1 = "2";
+		hlg[6].1 = "699";
+		assert_eq!(announce(&server, &grant, sdp(&hlg)).await.0, 415);
+		server.supported_codecs |= CODEC_PYROWAVE_EXTENDED_COLOR;
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		assert!(describe.contains("a=x-ss-pyrowave.capabilityFlags:1019\r\n"));
+		let sdr_mask = CODEC_PYROWAVE | CODEC_PYROWAVE_EXTENDED_COLOR;
+		assert!(
+			server
+				.description_for_codecs(peer, sdr_mask, None, game)
+				.contains("a=x-ss-pyrowave.capabilityFlags:827\r\n")
+		);
+		assert_eq!(announce(&server, &grant, sdp(&hlg)).await.0, 500);
+		let mut sdr = offer;
+		sdr[1].1 = "0";
+		sdr[2].1 = "3";
+		sdr[6].1 = "571";
+		assert_eq!(announce(&server, &grant, sdp(&sdr)).await.0, 500);
+		assert_eq!(announce(&server, &grant, sdp(&offer)).await.0, 500);
+
+		server.supported_codecs |= CODEC_PYROWAVE_444;
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		assert!(describe.contains("a=x-ss-pyrowave.chroma444:1\r\n"));
+		assert!(!server.description().contains("a=x-ss-pyrowave.chroma444:"));
+		for (mut profile, limited_csc, limited_flags) in [(sdr, "2", "795"), (offer, "4", "843"), (hlg, "4", "923")] {
+			for chroma in ["0", "1"] {
+				let mut attributes = profile.to_vec();
+				attributes.push(("x-ss-video[0].chromaSamplingType", chroma));
+				assert_eq!(announce(&server, &grant, sdp(&attributes)).await.0, 500);
+			}
+			profile[2].1 = limited_csc;
+			profile[6].1 = limited_flags;
+			for chroma in ["0", "1"] {
+				let mut attributes = profile.to_vec();
+				attributes.push(("x-ss-video[0].chromaSamplingType", chroma));
+				assert_eq!(announce(&server, &grant, sdp(&attributes)).await.0, 500);
+			}
+			profile[2].1 = if limited_csc == "2" { "3" } else { "5" };
+			assert_eq!(announce(&server, &grant, sdp(&profile)).await.0, 400);
+			let without_csc = profile
+				.into_iter()
+				.filter(|(key, _)| *key != "x-nv-video[0].encoderCscMode")
+				.collect::<Vec<_>>();
+			assert_eq!(announce(&server, &grant, sdp(&without_csc)).await.0, 400);
+		}
+
+		let duplicate = sdp(&offer) + "a=x-ml-pyrowave.protocolVersion:2\r\n";
+		assert_eq!(announce(&server, &grant, duplicate).await.0, 400);
+		assert_eq!(announce(&server, &grant, sdp(&offer[..3])).await.0, 400);
+		// Qt can keep its capabilities in a conventional codec ANNOUNCE.
+		let mut hevc = offer;
+		hevc[0].1 = "1";
+		assert_eq!(announce(&server, &grant, sdp(&hevc)).await.0, 500);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
 	async fn foundation_announce_refuses_an_unsupported_audio_codec_before_streaming() {
 		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
 		let shutdown = ShutdownManager::new();
@@ -1302,7 +1433,7 @@ fn profile_axes_follow_dynamic_range_and_chroma() {
 			);
 			let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
 			assert_eq!(
-				negotiated_video_axes(&session, VideoCodec::Hevc, None).unwrap(),
+				negotiated_video_axes(&session, VideoCodec::Hevc, None, false).unwrap(),
 				(
 					VideoDynamicRange::try_from(hdr).unwrap(),
 					VideoChromaSampling::try_from(chroma).unwrap(),
@@ -1318,7 +1449,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
 	let session = sdp_types::Session::parse(base.as_bytes()).unwrap();
 	assert_eq!(
-		negotiated_video_axes(&session, VideoCodec::Hevc, None).unwrap(),
+		negotiated_video_axes(&session, VideoCodec::Hevc, None, false).unwrap(),
 		(VideoDynamicRange::Sdr, VideoChromaSampling::Yuv420, BitDepth::Eight)
 	);
 	for (attribute, value) in [
@@ -1329,7 +1460,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 	] {
 		let data = format!("{base}a={attribute}:{value}\r\n");
 		let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-		assert!(negotiated_video_axes(&session, VideoCodec::Hevc, None).is_err());
+		assert!(negotiated_video_axes(&session, VideoCodec::Hevc, None, false).is_err());
 	}
 }
 
@@ -1340,7 +1471,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 fn explicit_sdr_launch_turns_ten_bit_dynamic_range_into_sdr() {
 	let data = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=x-nv-video[0].dynamicRangeMode:1\r\n";
 	let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-	let axes = |codec, hdr_mode| negotiated_video_axes(&session, codec, hdr_mode).unwrap();
+	let axes = |codec, hdr_mode| negotiated_video_axes(&session, codec, hdr_mode, false).unwrap();
 	for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
 		assert_eq!(
 			axes(codec, Some(false)),

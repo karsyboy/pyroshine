@@ -1,3 +1,4 @@
+use crate::session::stream::video::TransferFunction;
 use crate::session::stream::video::pyrowave::EncodeTimes;
 use crate::session::stream::video::pyrowave::FrameShape;
 use aes_gcm::{
@@ -415,6 +416,31 @@ fn decrypt_shards(batch: &ShardBatch, key: &[u8; 16]) -> Result<Vec<DecryptedSha
 			Ok((iv, data))
 		})
 		.collect()
+}
+
+#[test]
+fn foundation_encrypts_complete_pyrf_datagrams_after_inner_parity() {
+	let (_keys, keys_rx) = tokio::sync::watch::channel(ActiveKeys::for_test([0x42; 16], 0));
+	let data = [0x55; 1443];
+	let info = info(FrameType::Key, 192, 0, foundation::XOR_PERCENT, 9, 900, 2);
+	let mut sequence = 23;
+	let pool = ShardBufferPool::default();
+	let write = |encrypt, sequence: &mut u32| {
+		PreparedFoundation::write(info, encrypt, data.len(), data.chunks(19), &pool, sequence).unwrap()
+	};
+	let clear = Packetizer::new(false, keys_rx.clone())
+		.finish_foundation(write(false, &mut sequence))
+		.unwrap();
+	sequence = 23;
+	let encrypted = Packetizer::new(true, keys_rx)
+		.finish_foundation(write(true, &mut sequence))
+		.unwrap();
+	let decrypted = decrypt_shards(&encrypted, &[0x42; 16]).unwrap();
+	assert_eq!(clear.shard_count(), decrypted.len());
+	for ((_, datagram), clear) in decrypted.iter().zip(clear.as_bytes().chunks_exact(clear.shard_size())) {
+		assert_eq!(datagram, clear);
+		assert_eq!(&datagram[PAYLOAD_OFFSET..PAYLOAD_OFFSET + 4], b"PYRF");
+	}
 }
 
 fn frame(byte: u8, len: usize) -> Vec<u8> {
@@ -1151,7 +1177,7 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 			width: 3840,
 			height: 2160,
 			chroma: ChromaFormat::Yuv420,
-			hdr: true,
+			transfer: TransferFunction::Pq,
 			narrow_range: false,
 		},
 		&meta,
@@ -1210,7 +1236,7 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 			width: 1920,
 			height: 1080,
 			chroma: ChromaFormat::Yuv420,
-			hdr: false,
+			transfer: TransferFunction::Srgb,
 			narrow_range: false,
 		},
 		&blank_meta,
@@ -1281,7 +1307,7 @@ fn mapped_record_frames_find_the_critical_prefix_from_metadata() {
 			width: 128,
 			height: 128,
 			chroma: ChromaFormat::Yuv420,
-			hdr: false,
+			transfer: TransferFunction::Srgb,
 			narrow_range: false,
 		},
 		&meta,
@@ -1384,7 +1410,7 @@ fn capture_times_move_pyrowave_records() {
 		width: 3840,
 		height: 2160,
 		chroma: ChromaFormat::Yuv420,
-		hdr: false,
+		transfer: TransferFunction::Srgb,
 		narrow_range: false,
 	};
 	let mapped = MappedPyroWaveFrame::from_raw(shape, &meta, &bitstream, EncodeTimes::default()).unwrap();

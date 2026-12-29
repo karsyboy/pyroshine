@@ -116,6 +116,8 @@ pub enum TransferFunction {
 	/// YCbCr without a transfer change and signaled as such (H.273 code 13).
 	#[default]
 	Srgb,
+	/// BT.709 OETF used by Foundation PyroWave SDR.
+	Bt709,
 	Pq,
 	Hlg,
 }
@@ -256,16 +258,24 @@ impl NegotiatedVideoFormat {
 		if self.hdr
 			&& (self.bit_depth != BitDepth::Ten
 				|| self.primaries != ColorPrimaries::Bt2020
-				|| self.transfer == TransferFunction::Srgb
+				|| !matches!(self.transfer, TransferFunction::Pq | TransferFunction::Hlg)
 				|| self.matrix != MatrixCoefficients::Bt2020Ncl)
 		{
 			return Err("HDR requires 10-bit BT.2020 primaries, PQ or HLG transfer, and BT.2020 NCL matrix");
 		}
-		if !self.hdr && self.transfer != TransferFunction::Srgb {
+		if !self.hdr && matches!(self.transfer, TransferFunction::Pq | TransferFunction::Hlg) {
 			return Err("PQ and HLG transfers must be marked as HDR");
 		}
-		if self.transfer == TransferFunction::Hlg && self.codec != VideoCodec::Hevc {
-			return Err("HLG requires 10-bit HEVC");
+		if self.transfer == TransferFunction::Hlg && !matches!(self.codec, VideoCodec::Hevc | VideoCodec::PyroWave) {
+			return Err("HLG requires 10-bit HEVC or Foundation PyroWave");
+		}
+		if self.transfer == TransferFunction::Bt709
+			&& (self.codec != VideoCodec::PyroWave
+				|| self.bit_depth != BitDepth::Eight
+				|| self.primaries != ColorPrimaries::Bt709
+				|| self.matrix != MatrixCoefficients::Bt709)
+		{
+			return Err("BT.709 output requires Foundation PyroWave SDR8");
 		}
 		if self.sdr_matrix == MatrixCoefficients::Bt2020Ncl || (!self.hdr && self.matrix != self.sdr_matrix) {
 			return Err("SDR frames need the stream's BT.709 or BT.601 matrix");

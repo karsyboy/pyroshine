@@ -40,6 +40,8 @@ impl DolbyVisionProfile {
 pub struct VideoStreamContext {
 	/// Nightjar packs full chroma into an ordinary 4:2:0 coded picture.
 	pub packed_chroma: bool,
+	/// Selected frame envelope for PyroWave.
+	pub pyrowave_dialect: Option<pyrowave_protocol::PyroWaveDialect>,
 	/// A record-framed client that presents by the control stream's HDR mode
 	/// (see [`super::pyrowave_protocol::record_client_follows_hdr_mode`]): SDR frames
 	/// of an HDR10 PyroWave stream are encoded as SDR with HDR mode off.
@@ -151,6 +153,8 @@ impl VideoStreamContext {
 			Some(FramePacing {
 				bitrate_bps,
 				frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
+				receive_window: (self.pyrowave_dialect == Some(pyrowave_protocol::PyroWaveDialect::Foundation))
+					.then_some(pyrowave_protocol::foundation::WINDOW),
 				link_bps: link_budget::usable_link_bps(self.path_link_mbps()),
 				burst_bps: self.pyrowave_burst_bps(),
 			})
@@ -162,6 +166,7 @@ impl VideoStreamContext {
 				// `frame_interval` zero keeps `pacing_schedule` from compressing
 				// a large unprotected IDR back into a line-rate burst.
 				frame_interval: std::time::Duration::ZERO,
+				receive_window: None,
 				link_bps: link_budget::usable_link_bps(match self.pacing_link_mbps {
 					0 => self.link_mbps,
 					link => link,
@@ -262,6 +267,23 @@ impl VideoStreamContext {
 				));
 			},
 		}
+		if self.format.codec == VideoCodec::PyroWave
+			&& matches!(self.format.transfer, TransferFunction::Bt709 | TransferFunction::Hlg)
+			&& self.pyrowave_dialect != Some(pyrowave_protocol::PyroWaveDialect::Foundation)
+		{
+			return Err("PyroWave BT.709 and HLG require the Foundation dialect".into());
+		}
+		if self.pyrowave_dialect == Some(pyrowave_protocol::PyroWaveDialect::Foundation) {
+			if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+				return Err("Foundation PyroWave requires even 4:2:0 dimensions".into());
+			}
+			let bytes =
+				packetizer::foundation::max_codec_bytes(super::transport::packet_size::fallback_size(self.packet_size));
+			let budget = super::pyrowave::frame_budget(self.bitrate, self.fps);
+			if !matches!((bytes, budget), (Some(maximum), Some(codec)) if codec + 8 <= maximum) {
+				return Err("Foundation PyroWave frame budget does not fit the packet size or encoder".into());
+			}
+		}
 		if self.bitrate == 0 {
 			return Err("video bitrate must be non-zero".to_string());
 		}
@@ -348,6 +370,7 @@ impl VideoStreamContext {
 			};
 		}
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
+		changed!(pyrowave_dialect, "PyroWave dialect");
 		changed!(packed_chroma, "packed full chroma");
 		changed!(width, "width");
 		changed!(hdr10_plus, "HDR10+");

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::transport::fec::{FecChoice, FecMode, FecPolicy};
 
 use super::context::VideoStreamContext;
-use super::transport::{link_budget, packetizer};
+use super::pyrowave_protocol::PyroWaveDialect;
+use super::transport::{link_budget, packet_size, packetizer};
 use super::{pipeline, pyrowave};
 
 /// Configuration for the video stream.
@@ -119,6 +120,17 @@ impl VideoStreamConfig {
 	/// PyroWave keeps the host's. A browser gets the host's with every codec.
 	pub(crate) fn fec(&self, ctx: &VideoStreamContext) -> FecPolicy {
 		let host = self.host_fec();
+		if ctx.pyrowave_dialect == Some(PyroWaveDialect::Foundation) {
+			return match host.mode {
+				FecMode::Off => host,
+				FecMode::Fixed if host.percentage == 0 => host,
+				FecMode::Fixed | FecMode::Auto => FecPolicy {
+					mode: FecMode::Fixed,
+					percentage: packetizer::foundation::XOR_PERCENT,
+					..host
+				},
+			};
+		}
 		if ctx.format.codec == VideoCodec::PyroWave && ctx.fec_choice != FecChoice::Unreported {
 			host
 		} else {
@@ -140,11 +152,35 @@ impl VideoStreamConfig {
 		self.host_fec().reserved()
 	}
 
-	/// Highest PyroWave bitrate the host link to the client carries with this
-	/// stream's least FEC (automatic FEC then only uses the headroom left, see
-	/// [`link_budget::fec_ceiling`]). `None` when the link is unknown.
+	/// Highest PyroWave bitrate allowed by the link and wire framing.
+	/// Record streams use their least FEC to leave room for automatic parity
+	/// and have no link cap when the path speed is unknown.
 	pub(crate) fn pyrowave_link_bitrate(&self, ctx: &VideoStreamContext) -> Option<usize> {
-		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, self.fec(ctx).least())
+		let parity = self.fec(ctx).least();
+		if ctx.pyrowave_dialect == Some(PyroWaveDialect::Foundation) {
+			let packet = packet_size::fallback_size(ctx.packet_size);
+			let body = packetizer::foundation::body_size(packet)?;
+			let max_frame = packetizer::foundation::max_codec_bytes(packet)?;
+			let frame_limit = max_frame.saturating_sub(8).saturating_mul(8 * ctx.fps as usize);
+			let wire_packet = packetizer::wire_shard_size(packet, ctx.encrypt_video)?;
+			let link_limit =
+				link_budget::max_video_bitrate_for_payload(ctx.path_link_mbps(), wire_packet, body, parity).map_or(
+					usize::MAX,
+					|bps| {
+						// Leave room for the separate frame header, the last data shard's
+						// padding and the parity of the final partial group.
+						let framing = (2 + usize::from(parity != 0)) * body + packetizer::foundation::LATENCY_TLV_BYTES;
+						let window_ms = super::pyrowave_protocol::foundation::WINDOW.as_millis();
+						let duty = (u128::from(ctx.fps) * window_ms).min(1000);
+						let bps = u128::from(bps) * duty / 1000;
+						usize::try_from(bps)
+							.unwrap_or(usize::MAX)
+							.saturating_sub(framing * 8 * ctx.fps as usize)
+					},
+				);
+			return Some(frame_limit.min(link_limit));
+		}
+		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, parity)
 			.map(|bps| usize::try_from(bps).unwrap_or(usize::MAX))
 	}
 }

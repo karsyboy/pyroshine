@@ -30,13 +30,14 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::pyrowave::{
 	MappedPyroWaveFrame, PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL, quality_reference_frame_bytes,
 };
+use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::link_budget::fec_ceiling;
 use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::transport::packetizer::{
-	FecWarnings, FrameInfo, FrameType, Packetizer, prepare_pyrowave_mapped,
+	FecWarnings, FrameInfo, FrameType, Packetizer, PyroWaveFraming, prepare_foundation_mapped, prepare_pyrowave_mapped,
 };
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{
@@ -97,7 +98,11 @@ impl FramePreparer<'_> {
 		waits: CreditWaits,
 	) -> Result<PyroWaveFrame, LoopError> {
 		let started = Instant::now();
+		let foundation = self.ctx.pyrowave_dialect == Some(PyroWaveDialect::Foundation);
 		self.frame_number = self.frame_number.wrapping_add(1);
+		if self.frame_number == 0 && foundation {
+			self.frame_number = 1;
+		}
 		let frame_number = self.frame_number;
 		let rtp_timestamp = self.rtp_clock.timestamp(times.source_time);
 		let source_interval = if times.new_content {
@@ -118,7 +123,7 @@ impl FramePreparer<'_> {
 				frame_type: FrameType::Key,
 				frame_number,
 				rtp_timestamp,
-				processing_latency: latency,
+				processing_latency: if foundation && !times.new_content { 0 } else { latency },
 				capture_time: ctx
 					.capture_timing
 					.then(|| self.rtp_clock.capture_time(times.source_time)),
@@ -281,9 +286,12 @@ impl VideoPipelineInner {
 		// Until a frame says otherwise, assume the SDR desktop or launcher a
 		// session starts on: announcing HDR first would switch a client that
 		// presents by HDR mode into HDR and straight back at every start.
-		let _ = io
-			.hdr_metadata
-			.send(HdrModeState::new(encoder.encodes_as_hdr(FrameColorSpace::Srgb)));
+		let state = if ctx.format.transfer == super::super::TransferFunction::Hlg {
+			HdrModeState::hlg()
+		} else {
+			HdrModeState::new(encoder.encodes_as_hdr(FrameColorSpace::Srgb))
+		};
+		let _ = io.hdr_metadata.send(state);
 		self.activate_reconfigured_epoch(io, applied)?;
 		// Start the 60s attach window once the encoder is ready and the epoch
 		// is active, so slow encoder setup cannot consume the client's grace.
@@ -761,10 +769,14 @@ impl<'a> PyroWaveEpoch<'a> {
 			return;
 		}
 		let enabled = self.encoder.encodes_as_hdr(color_space);
-		let state = HdrModeState {
-			hlg: false,
-			enabled,
-			metadata: metadata.filter(|_| enabled),
+		let state = if self.ctx.format.transfer == super::super::TransferFunction::Hlg {
+			HdrModeState::hlg()
+		} else {
+			HdrModeState {
+				hlg: false,
+				enabled,
+				metadata: metadata.filter(|_| enabled),
+			}
 		};
 		let _ = self.hdr_metadata.send_if_modified(|current| {
 			if *current == state {

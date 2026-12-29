@@ -19,7 +19,7 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::pyrowave_protocol::{
 	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, RECEIVE_BUFFER_ATTRIBUTE,
-	check_record_client, record_client_follows_hdr_mode,
+	PyroWaveDialect, check_record_client, foundation, record_client_follows_hdr_mode,
 };
 use crate::session::stream::video::transport::link_budget::{self, PyroWavePacing};
 use crate::session::stream::video::transport::packet_size;
@@ -82,7 +82,7 @@ impl Refusal {
 			.with_problem(
 				"pyrowave_negotiation_failed",
 				format!("The client's PyroWave stream request was rejected: {reason}."),
-				"Use a client that sends record-framed PyroWave, such as Nightjar, and update it and Pyroshine.",
+				"Select a compatible PyroWave profile or use a conventional codec.",
 			)
 	}
 
@@ -143,6 +143,7 @@ struct Encryption {
 
 /// What PyroWave clients negotiate beyond the GameStream attributes.
 struct PyroWaveOptions {
+	dialect: Option<PyroWaveDialect>,
 	sdr_as_sdr: bool,
 	measured_pace_mbps: u64,
 }
@@ -151,6 +152,7 @@ impl PyroWaveOptions {
 	fn parse(codec: VideoCodec, sdp: &Session, nightjar: bool) -> Result<Self, Refusal> {
 		check_pyrowave_client(codec, sdp).map_err(Refusal::pyrowave)?;
 		Ok(Self {
+			dialect: (codec == VideoCodec::PyroWave).then_some(PyroWaveDialect::RecordFramed),
 			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(codec, sdp, nightjar),
 			measured_pace_mbps: negotiated_pace_mbps(codec == VideoCodec::PyroWave, sdp),
 		})
@@ -471,20 +473,46 @@ impl RtspServer {
 		// PyroWave is 3 (`PYROWAVE_BITSTREAM_FORMAT`). The values that other forks
 		// sent for it, 16 and 100, are refused like any unknown one.
 		let bit_stream_format: u32 = required(sdp, "x-nv-vqos[0].bitStreamFormat")?;
-		let codec = VideoFormat::try_from(bit_stream_format).map_err(|()| {
-			tracing::warn!("Invalid video format: {bit_stream_format}");
-			Refusal::malformed()
-		})?;
-		let nightjar = grant.options().settings.stream_profile.is_some_and(|profile| {
-			profile.family == moonshine_management::dto::ClientFamilyPreference::Nightjar
-		});
-		let pyrowave = PyroWaveOptions::parse(codec, sdp, nightjar)?;
+		let foundation = bit_stream_format == foundation::FORMAT;
+		let codec = if foundation {
+			VideoCodec::PyroWave
+		} else {
+			VideoFormat::try_from(bit_stream_format).map_err(|()| {
+				tracing::warn!("Invalid video format: {bit_stream_format}");
+				Refusal::malformed()
+			})?
+		};
+		let (pyrowave, packet_size, foundation_offer) = if foundation {
+			let mut offer = [None; 5];
+			for (field, name) in offer.iter_mut().zip(foundation::CLIENT_FIELDS) {
+				*field = unique_sdp_attribute(sdp, name).map_err(Refusal::pyrowave)?;
+			}
+			let offer = foundation::negotiate(offer).map_err(Refusal::pyrowave)?;
+			(
+				PyroWaveOptions {
+					dialect: Some(PyroWaveDialect::Foundation),
+					sdr_as_sdr: false,
+					measured_pace_mbps: 0,
+				},
+				crate::session::stream::video::transport::limit_foundation_packet_size(
+					packet_size,
+					offer.max_packet_size,
+				),
+				Some(offer),
+			)
+		} else {
+			let nightjar =
+				grant.options().settings.stream_profile.is_some_and(|profile| {
+					profile.family == moonshine_management::dto::ClientFamilyPreference::Nightjar
+				});
+			(PyroWaveOptions::parse(codec, sdp, nightjar)?, packet_size, None)
+		};
 		let hdr_request = self
 			.session_manager
 			.requested_hdr(grant)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		let axes = negotiated_video_axes(sdp, codec, hdr_request.hdr).map_err(|error| match error {
+		let axes = negotiated_video_axes(sdp, codec, hdr_request.hdr, foundation).map_err(|error| match error {
 			VideoAxesError::HlgUnavailable => hlg_unavailable(),
 			VideoAxesError::Invalid => {
 				tracing::warn!("Client requested malformed or unsupported video profile attributes");
@@ -505,8 +533,20 @@ impl RtspServer {
 			.codec_mask_for(grant, self.supported_codecs)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		let color = requested_color(sdp)?;
-		let format = if packed_chroma {
+		let color = requested_color(sdp, axes.0, foundation)?;
+		if let Some(offer) = foundation_offer {
+			if !hdr_request.game_mode || (axes.0 != VideoDynamicRange::Sdr && hdr_request.hdr == Some(false)) {
+				return Err(Refusal::pyrowave(
+					"Foundation PyroWave requires Game Mode and matching HDR settings",
+				));
+			}
+			if !offer.supports(axes.0, color.range) {
+				return Err(Refusal::pyrowave(
+					"Missing Foundation PyroWave capability for the selected signal or range",
+				));
+			}
+		}
+		let mut format = if packed_chroma {
 			let result = Self::supported_format(supported_codecs, codec, axes, color);
 			let Ok(format) = result else {
 				return Err(Refusal::packed_chroma("Packed full-chroma carrier is unavailable"));
@@ -527,6 +567,14 @@ impl RtspServer {
 			}
 			Self::supported_format(supported_codecs, codec, axes, color)?
 		};
+
+		if foundation && axes.0 == VideoDynamicRange::Sdr {
+			format.transfer = crate::session::stream::video::TransferFunction::Bt709;
+			if !supports_video_format(supported_codecs, format) {
+				return Err(Refusal::status(StatusCode::UnsupportedMediaType)
+					.with_body("Foundation SDR requires the BT.709 output of PyroWave 1.1.1"));
+			}
+		}
 
 		tracing::info!(
 			codec = %format.codec,
@@ -554,12 +602,13 @@ impl RtspServer {
 			hdr10_plus: false,
 			dolby_vision: None,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
+			pyrowave_dialect: pyrowave.dialect,
 			width: output.width,
 			height: output.height,
 			fps: output.fps,
 			packet_size,
 			bitrate,
-			minimum_fec_packets,
+			minimum_fec_packets: if foundation { 0 } else { minimum_fec_packets },
 			fec_choice: grant.options().fec,
 			qos: qos_type != "0",
 			format,
@@ -569,7 +618,7 @@ impl RtspServer {
 			acknowledged_references: grant.options().acknowledges_frames,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.video_config.adaptive_bitrate),
 			encrypt_video: encryption.video,
-			capture_timing: negotiated_capture_timing(sdp),
+			capture_timing: !foundation && negotiated_capture_timing(sdp),
 			link_mbps: route.link_mbps,
 			client_link_mbps: negotiated_client_link_mbps(sdp),
 			pacing_link_mbps: 0,
@@ -696,7 +745,7 @@ impl RtspServer {
 				bitrate_bps = link_bitrate,
 				link_mbps = video.link_mbps,
 				fec_percentage = self.video_config.fec(video).least(),
-				"Lowering the PyroWave bitrate to what the host's network link can send"
+				"Lowering the PyroWave bitrate to the transport limit"
 			);
 			video.bitrate = link_bitrate;
 		}
@@ -811,7 +860,7 @@ struct RequestedColor {
 /// A client that sends no mode gets Rec.709 in limited range. Colorspace 0 is
 /// Rec.601, which Moonlight on Apple TV asks for and then decodes with; an SDR
 /// colorspace other than 0 and 1 is encoded as Rec.709.
-fn requested_color(sdp: &Session) -> Result<RequestedColor, Refusal> {
+fn requested_color(sdp: &Session, dynamic: VideoDynamicRange, foundation: bool) -> Result<RequestedColor, Refusal> {
 	const ATTRIBUTE: &str = "x-nv-video[0].encoderCscMode";
 	const CSC_COLORSPACE_REC601: u32 = 0;
 	const CSC_COLORSPACE_REC709: u32 = 1;
@@ -828,15 +877,22 @@ fn requested_color(sdp: &Session) -> Result<RequestedColor, Refusal> {
 		.map(|value| value.parse::<u32>().map_err(|_| invalid()))
 		.transpose()?;
 
+	if foundation && mode.is_none() {
+		return Err(Refusal::pyrowave(
+			"Foundation PyroWave requires an explicit color range",
+		));
+	}
+
 	let rec601 = match mode.map(|mode| mode >> 1) {
 		Some(CSC_COLORSPACE_REC601) => true,
 		None | Some(CSC_COLORSPACE_REC709) => false,
-		Some(colorspace) => {
+		Some(colorspace) if dynamic == VideoDynamicRange::Sdr => {
 			tracing::warn!(
 				"Client requested SDR colorspace {colorspace} via encoderCscMode, encoding Rec.709 instead."
 			);
 			false
 		},
+		Some(_) => false,
 	};
 	let range = if mode.unwrap_or_default() & 0x1 != 0 {
 		ColorRange::Full
@@ -1009,11 +1065,12 @@ pub(super) enum VideoAxesError {
 /// `dynamicRangeMode=1` asks for HDR10 unless the launch or resume said
 /// `hdrMode=0` outright: Sunshine reads the mode as 10-bit encoding and HDR as
 /// a separate launch choice, and Nightjar asks for 10-bit SDR that way. Only
-/// the conventional codecs encode 10-bit SDR; PyroWave's 10-bit format is HDR10.
+/// the conventional codecs negotiate 10-bit SDR.
 pub(super) fn negotiated_video_axes(
 	session: &sdp_types::Session,
 	codec: VideoCodec,
 	requested_hdr_mode: Option<bool>,
+	foundation: bool,
 ) -> Result<(VideoDynamicRange, VideoChromaSampling, BitDepth), VideoAxesError> {
 	fn optional_u32(session: &sdp_types::Session, name: &str) -> Result<Option<u32>, VideoAxesError> {
 		unique_sdp_attribute(session, name)
@@ -1033,7 +1090,7 @@ pub(super) fn negotiated_video_axes(
 			BitDepth::Ten
 		},
 		VideoDynamicRange::Hlg => {
-			if requested_hdr_mode == Some(false) || codec != VideoCodec::Hevc {
+			if requested_hdr_mode == Some(false) || (codec != VideoCodec::Hevc && !foundation) {
 				return Err(VideoAxesError::HlgUnavailable);
 			}
 			BitDepth::Ten
@@ -1189,22 +1246,22 @@ mod dynamic_hdr_tests {
 			.unwrap()
 		};
 		let sdp = parse("");
-		let axes = negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(true)).unwrap();
+		let axes = negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(true), false).unwrap();
 		assert_eq!(
 			axes,
 			(VideoDynamicRange::Hlg, VideoChromaSampling::Yuv420, BitDepth::Ten)
 		);
-		assert_eq!(negotiated_video_axes(&sdp, VideoCodec::Hevc, None), Ok(axes));
+		assert_eq!(negotiated_video_axes(&sdp, VideoCodec::Hevc, None, false), Ok(axes));
 		assert_eq!(
-			negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(false)),
+			negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(false), false),
 			Err(VideoAxesError::HlgUnavailable)
 		);
 		assert_eq!(
-			negotiated_video_axes(&sdp, VideoCodec::Av1, Some(true)),
+			negotiated_video_axes(&sdp, VideoCodec::Av1, Some(true), false),
 			Err(VideoAxesError::HlgUnavailable)
 		);
 		let yuv444 = parse("a=x-ss-video[0].chromaSamplingType:1\r\n");
-		let axes444 = negotiated_video_axes(&yuv444, VideoCodec::Hevc, Some(true)).unwrap();
+		let axes444 = negotiated_video_axes(&yuv444, VideoCodec::Hevc, Some(true), false).unwrap();
 		assert_eq!(
 			axes444,
 			(VideoDynamicRange::Hlg, VideoChromaSampling::Yuv444, BitDepth::Ten)

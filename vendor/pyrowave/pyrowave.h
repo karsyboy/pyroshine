@@ -21,7 +21,7 @@ extern "C" {
 // carried by Pyroshine's patch series (color metadata, overlay layers).
 #define PYROWAVE_API_VERSION_MAJOR 1
 #define PYROWAVE_API_VERSION_MINOR 1
-#define PYROWAVE_API_VERSION_PATCH 0
+#define PYROWAVE_API_VERSION_PATCH 1
 
 #if !defined(PYROWAVE_PUBLIC_API)
 #if defined(PYROWAVE_EXPORT_SYMBOLS)
@@ -461,7 +461,7 @@ typedef struct pyrowave_rate_control
 typedef struct pyrowave_color_metadata
 {
 	uint32_t color_primaries; // 0: sRGB (BT.709 primaries), 1: BT.2020
-	uint32_t transfer_function; // 0: sRGB, 1: PQ
+	uint32_t transfer_function; // 0: SDR (sRGB or Foundation BT.709), 1: PQ, 2: HLG
 	uint32_t ycbcr_transform; // 0: BT.709, 1: BT.2020 NCL
 	uint32_t ycbcr_range; // 0: full, 1: limited
 	uint32_t chroma_siting; // 0: center, 1: left
