@@ -209,7 +209,7 @@ impl MoonshineCompositor {
 			{
 				return Err(DirectReject::Scaling);
 			}
-			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
+			let Some(((sw, sh), _)) = self.window_source_size(window).filter(|&((w, h), _)| w > 0 && h > 0) else {
 				return Err(DirectReject::Scaling);
 			};
 			Size::from((sw, sh))
