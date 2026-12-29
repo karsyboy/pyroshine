@@ -480,6 +480,7 @@ fn a_crash_leaves_a_whole_console_or_none() {
 			let settings = ConsoleSettings {
 				name: "Sam".into(),
 				color: None,
+				icon: None,
 				view: ConsoleView::Short,
 				shared_games: SharedGames::None,
 				empties_itself: false,

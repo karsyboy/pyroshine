@@ -29,6 +29,7 @@ use crate::untrusted::Folder;
 pub(crate) mod config;
 mod copy;
 mod files;
+mod icons;
 mod layer;
 mod libraries;
 mod moment;
@@ -42,6 +43,7 @@ pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
 pub(crate) use self::copy::{Copied, Copy, Copying, LeftOut, NotCopied};
 pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
+pub(crate) use self::icons::{IconError, MAX_UPLOAD, builtin as builtin_icons, is_icon};
 pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
 pub(crate) use self::upkeep::Emptied;
@@ -54,6 +56,8 @@ pub(crate) const MAIN_CONSOLE: &str = "Main console";
 const MAX_NAME: usize = 40;
 /// The longest id made from a name, which leaves room for a number behind it.
 const MAX_NEW_ID: usize = 32;
+/// Why `icon` cannot be one.
+const NO_ICON: &str = "This is not the name of an icon.";
 /// The most games in a console's list.
 const MAX_GAMES: usize = 10_000;
 /// Beside the state file: the consoles' home folders, by id. The sandbox's profiles
@@ -352,6 +356,7 @@ impl Consoles {
 		let settings = checked(new.into()).map_err(ConsoleError::Invalid)?;
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		self.refuse_taken_name(&settings.name, None)?;
+		self.check_picture(settings.icon.as_deref())?;
 		let id = self.new_id(&settings.name)?;
 		let created_at = now();
 		self.write(&id, &settings, created_at)?;
@@ -370,7 +375,14 @@ impl Consoles {
 		let console = self.existing(id)?;
 		self.refuse_taken_name(&settings.name, Some(id))?;
 		let created_at = if self.is_new(id)? { now() } else { console.created_at };
+		let former = (console.settings.icon != settings.icon).then_some(console.settings.icon.as_deref());
+		if former.is_some() {
+			self.check_picture(settings.icon.as_deref())?;
+		}
 		self.write(id, &settings, created_at)?;
+		if let Some(former) = former {
+			self.drop_pictures(former);
+		}
 		Ok(ConsoleRecord {
 			settings,
 			created_at,
@@ -379,7 +391,8 @@ impl Consoles {
 	}
 
 	/// Record the console `id` as a backup has it, whether this PC knows it or not. Its name
-	/// may then be another console's too.
+	/// may then be another console's too, and its picture is not in the backup: without it on this PC, the
+	/// console shows its letter.
 	pub(crate) fn restore(
 		&self,
 		id: &str,
@@ -493,7 +506,7 @@ impl Consoles {
 	/// of the way when this returns;
 	/// [`Removed::delete`] deletes them.
 	pub(crate) fn remove(&self, id: &str, clear_clients: bool) -> Result<Removed, ConsoleError> {
-		self.existing(id)?;
+		let console = self.existing(id)?;
 		if let Some(pinned) = self.pinned.iter().find(|pinned| pinned.console == id) {
 			return Err(ConsoleError::UsedByConfiguration(pinned.application.clone()));
 		}
@@ -516,7 +529,9 @@ impl Consoles {
 		self.remove_linked_layers(id)?;
 		self.set_layers_aside(id, &mut removed)?;
 		self.take_leftovers(id, true, &mut removed);
+		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		self.state.remove_console(id)?;
+		self.drop_pictures(console.settings.icon.as_deref());
 		Ok(removed)
 	}
 
@@ -547,6 +562,7 @@ impl Consoles {
 	/// The files that an earlier run could not finish deleting. Blocking, and to be called with the
 	/// [`Self::turn`]: it looks for games in them.
 	pub(crate) fn leftovers(&self) -> Vec<Removed> {
+		self.drop_pictures(None);
 		let others = std::fs::read_dir(&self.files).into_iter().flatten().flatten();
 		let mut ids = files::names_left_in(&self.homes);
 		ids.extend(others.filter_map(|entry| entry.file_name().into_string().ok()));
@@ -611,6 +627,7 @@ impl Consoles {
 	fn write(&self, id: &str, settings: &ConsoleSettings, created_at: Option<u64>) -> Result<(), ConsoleError> {
 		self.state.change_console(id, |record| {
 			record.remove("color");
+			record.remove("icon");
 			record.remove("empties_itself");
 			record.extend(toml::Table::try_from(settings)?);
 			// What is in it now stays, whenever it is to empty itself again.
@@ -725,6 +742,7 @@ fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
 		settings: ConsoleSettings {
 			name: field(id, record, "name").unwrap_or_else(|| id.to_string()),
 			color: field(id, record, "color"),
+			icon: field(id, record, "icon").filter(|icon: &String| is_icon(icon)),
 			// Whoever wrote the record: elsewhere on the PC, nobody empties anything.
 			view: match empties_itself {
 				true => ConsoleView::Short,
@@ -740,6 +758,12 @@ fn read(id: &str, record: Option<&toml::Table>) -> ConsoleRecord {
 /// Whether the console `id` with this record empties itself and was used since.
 fn is_to_empty(id: &str, record: &toml::Table) -> bool {
 	record.contains_key(TO_EMPTY) && read(id, Some(record)).settings.empties_itself
+}
+
+/// Whether `color` is like `#3f7fd0`.
+fn is_color(color: &str) -> bool {
+	let digits = color.strip_prefix('#').unwrap_or_default();
+	digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
 }
 
 /// `settings` as they are stored, if they are valid.
@@ -761,13 +785,12 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 				.into(),
 		);
 	}
-	let is_color = |color: &String| {
-		let digits = color.strip_prefix('#').unwrap_or_default();
-		digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
-	};
 	let color = settings.color.map(|color| color.to_ascii_lowercase());
 	if color.as_ref().is_some_and(|color| !is_color(color)) {
 		return Err("A console's color must be like #3f7fd0.".into());
+	}
+	if settings.icon.as_deref().is_some_and(|icon| !is_icon(icon)) {
+		return Err(NO_ICON.into());
 	}
 	let shared_games = match settings.shared_games {
 		SharedGames::Only(mut games) => {
@@ -783,6 +806,7 @@ pub(crate) fn checked(settings: ConsoleSettings) -> Result<ConsoleSettings, Stri
 	Ok(ConsoleSettings {
 		name: name.to_string(),
 		color,
+		icon: settings.icon,
 		view: settings.view,
 		shared_games,
 		empties_itself: settings.empties_itself,

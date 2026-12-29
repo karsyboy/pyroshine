@@ -620,7 +620,7 @@ pub enum SharedGames {
 	Only(Vec<u32>),
 }
 
-/// What the operator sets for a console. A change names every field but `color` and
+/// What the operator sets for a console. A change names every field but `color`, `icon` and
 /// `empties_itself`, which it clears if it does not name them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleSettings {
@@ -629,6 +629,10 @@ pub struct ConsoleSettings {
 	/// `#rrggbb`.
 	#[serde(default)]
 	pub color: Option<String>,
+	/// The name of a [`BuiltinIcon`], or `picture:` and the SHA-256 of a picture that was uploaded. Absent: the
+	/// first letter of the name, which also stands for a name that the server does not know.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
 	pub view: ConsoleView,
 	pub shared_games: SharedGames,
 	/// After each session in it that ended, it is reset as `ResetConsole` does without the games.
@@ -643,6 +647,9 @@ pub struct NewConsole {
 	pub name: String,
 	#[serde(default)]
 	pub color: Option<String>,
+	/// As [`ConsoleSettings::icon`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
 	#[serde(default = "NewConsole::view")]
 	pub view: ConsoleView,
 	#[serde(default = "NewConsole::shared_games")]
@@ -666,6 +673,7 @@ impl From<NewConsole> for ConsoleSettings {
 		Self {
 			name: new.name,
 			color: new.color,
+			icon: new.icon,
 			view: new.view,
 			shared_games: new.shared_games,
 			empties_itself: new.empties_itself,
@@ -795,6 +803,18 @@ pub struct MainConsole {
 	pub clients: Vec<ConsoleClient>,
 	/// A session runs in it, which may be Desktop Mode.
 	pub in_session: bool,
+	/// As [`ConsoleSettings::icon`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
+}
+
+/// An icon that Pyroshine brings for consoles, sent by `GET consoles/icons`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinIcon {
+	/// What [`ConsoleSettings::icon`] names. The same in every version.
+	pub name: String,
+	/// For people.
+	pub label: String,
 }
 
 /// The games of the shared Steam libraries, sent by `GetSharedGames`.

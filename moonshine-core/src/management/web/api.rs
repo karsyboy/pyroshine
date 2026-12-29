@@ -21,6 +21,9 @@
 //! | `GET consoles`, `POST consoles`, `POST consoles/change` | The consoles; add one; change its settings |
 //! | `POST consoles/reset`, `POST consoles/delete` | Empty or delete a console no session runs in |
 //! | `POST consoles/copy`, `POST consoles/copy/cancel` | Copy a console; stop that, or forget how it ended |
+//! | `GET consoles/icons`, `POST consoles/icons` | The built-in icons; make one of an uploaded picture |
+//! | `GET consoles/icon?icon=&color=` | What a console with that icon and color shows, as a PNG |
+//! | `POST consoles/main-icon` | The icon of the Main console |
 //! | `GET consoles/games` | The games that consoles can share |
 //! | `GET consoles/played` | How long each console was played, and its most played games |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
@@ -44,7 +47,7 @@ use serde_json::{Value, json};
 use super::Context;
 use super::http::{
 	Body, MAX_BODY, auth_error, authenticate, changes_state, clear_cookie, error, json, json_bytes, management_error,
-	no_content, read_json, same_origin, session_cookie,
+	no_content, read_file, read_json, same_origin, session_cookie,
 };
 use crate::management::Management;
 use crate::management::auth::{Auth, AuthError, AuthStatus, MAX_LIFETIME, NewSession, Session};
@@ -130,6 +133,11 @@ struct DeleteConsoleRequest {
 	id: String,
 	#[serde(default)]
 	clear_clients: bool,
+}
+
+#[derive(Deserialize)]
+struct MainIconRequest {
+	icon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -405,6 +413,10 @@ impl SignedIn<'_> {
 			(&Method::GET, "consoles") => Ok(json(&management.op_consoles()?)),
 			(&Method::GET, "consoles/games") => Ok(json(&management.op_shared_games().await)),
 			(&Method::GET, "consoles/played") => Ok(json(&management.op_play_times().await?)),
+			(&Method::GET, "consoles/icons") => Ok(json(&json!({ "icons": management.op_builtin_icons() }))),
+			(&Method::POST, "consoles/icons") => self.add_console_icon(request).await,
+			(&Method::GET, "consoles/icon") => self.console_icon(request.uri().query()).await,
+			(&Method::POST, "consoles/main-icon") => self.set_main_console_icon(request).await,
 			(&Method::POST, "consoles") => self.create_console(request).await,
 			(&Method::POST, "consoles/change") => self.change_console(request).await,
 			(&Method::POST, "consoles/clients") => self.set_console_clients(request).await,
@@ -646,6 +658,34 @@ impl SignedIn<'_> {
 		Ok(no_content())
 	}
 
+	/// `POST consoles/icons`: the body is the picture's file.
+	async fn add_console_icon(&self, request: Request<Incoming>) -> Answer {
+		const TOO_LARGE: &str = "This file is too large. A picture for an icon can have 8 MB.";
+		let upload = read_file(request, crate::consoles::MAX_UPLOAD, TOO_LARGE).await?;
+		audit!(self, "add_console_icon", bytes = upload.len());
+		let icon = self.management.op_add_console_icon(upload, &self.actor).await?;
+		Ok(json(&json!({ "icon": icon })))
+	}
+
+	/// `GET consoles/icon?icon=&color=`. An address never gets another picture, but for a version with other
+	/// built-in ones.
+	async fn console_icon(&self, query: Option<&str>) -> Answer {
+		let find = |wanted: &str| {
+			url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+				.find(|(name, _)| name == wanted)
+				.map(|(_, value)| value.into_owned())
+		};
+		let icon = find("icon").unwrap_or_default();
+		Ok(png(self.management.op_console_icon(icon, find("color")).await?))
+	}
+
+	async fn set_main_console_icon(&self, request: Request<Incoming>) -> Answer {
+		let change: MainIconRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "set_main_console_icon");
+		self.management.op_set_main_console_icon(change.icon, &self.actor)?;
+		Ok(no_content())
+	}
+
 	async fn reset_console(&self, request: Request<Incoming>) -> Answer {
 		let reset: ResetConsoleRequest = read_json(request, SMALL_BODY).await?;
 		audit!(
@@ -701,16 +741,8 @@ impl SignedIn<'_> {
 			.find(|(name, _)| name == "key")
 			.map(|(_, value)| value.into_owned())
 			.unwrap_or_default();
-		let png = self.management.op_library_artwork(&key).await?;
-		let mut response = Response::new(super::http::body(png));
-		let headers = response.headers_mut();
-		headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
 		// The page versions the address with the catalog generation.
-		headers.insert(
-			header::CACHE_CONTROL,
-			HeaderValue::from_static("private, max-age=86400"),
-		);
-		Ok(response)
+		Ok(png(self.management.op_library_artwork(&key).await?))
 	}
 
 	async fn support_bundle(&self) -> Answer {
@@ -729,6 +761,18 @@ impl SignedIn<'_> {
 		);
 		Ok(response)
 	}
+}
+
+/// A picture that the browser keeps for a day, for this user alone.
+fn png(png: Vec<u8>) -> Response<Body> {
+	let mut response = Response::new(super::http::body(png));
+	let headers = response.headers_mut();
+	headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+	headers.insert(
+		header::CACHE_CONTROL,
+		HeaderValue::from_static("private, max-age=86400"),
+	);
+	response
 }
 
 fn is_known(route: &str) -> bool {
@@ -767,6 +811,9 @@ fn is_known(route: &str) -> bool {
 		"consoles/copy/cancel",
 		"consoles/delete",
 		"consoles/games",
+		"consoles/icon",
+		"consoles/icons",
+		"consoles/main-icon",
 		"consoles/played",
 		"consoles/reset",
 		"config",
