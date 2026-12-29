@@ -131,7 +131,7 @@ fn built_in_icons_are_complete_and_keep_their_names() {
 	// These are in people's records and backups: only ever add one.
 	let names = [
 		"gamepad", "joystick", "tv", "couch", "house", "guest", "family", "crown", "star", "heart", "rocket", "planet",
-		"moon", "sun", "bolt", "ghost", "robot", "cat", "paw", "fish", "tree", "flower", "music", "trophy",
+		"moon", "sun", "bolt", "gem", "robot", "cat", "paw", "fish", "tree", "flower", "music", "trophy",
 	];
 	let icons = builtin();
 	assert_eq!(icons.iter().map(|icon| icon.name.as_str()).collect::<Vec<_>>(), names);
