@@ -1171,6 +1171,31 @@ repeated; Pyroshine ignores it, as hosts before Rubylight 8.1 do. Nightjar on
 Android sends the request only to a host that names itself Rubylight, so it
 shows no time on the PC for Pyroshine.
 
+
+## Moonlight Qt V+ local cursor in Game Mode
+
+For a paired Qt V+ device, select **Qt V+** and **Foundation** under
+**Clients → Stream settings**. On the next launch or resume, DESCRIBE adds
+`0x40` to `x-ss-general.featureFlags`. The client requests video or local
+cursor mode with the version 1 `0x5509` message on encrypted control.
+
+In an SDR stream, **Absolute + local cursor** lets Qt draw the pointer. The
+compositor stops drawing that pointer in video and sends its visible shape
+and hotspot as reliable BGRA updates. The image follows the host's output
+scale, fits within 256×256, and is rebuilt by Qt at its display scale where
+supported. Qt places the pointer from local mouse input. Games that draw a
+cursor into their own picture can hide the system pointer as usual. Cursor
+surfaces that the host cannot read use its default arrow. Selecting video
+cursor mode or leaving the stream releases the local cursor state.
+
+An HDR negotiation keeps the pointer in the video through SDR and HDR scenes,
+using the compositor's SDR reference white. If Qt requests local mode in this
+case, the host sends a hidden local cursor. For immediate video cursor
+presentation at HDR startup, select **Absolute + video cursor** in Qt. Qt
+can briefly show its default arrow while it waits for the host and applies the
+hide. Enhanced, standard Moonlight and Desktop Mode continue using video
+composition.
+
 ## Validation
 
 Automated:

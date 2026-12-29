@@ -69,9 +69,9 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 23] = [
+const KNOWN_TYPES: [u16; 24] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e,
+	0x5503, 0x5509, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
@@ -80,6 +80,7 @@ const KNOWN_TYPES: [u16; 23] = [
 fn every_advertised_control_message_is_handled() {
 	let everything = crate::extensions::SessionOffers {
 		game_mode: true,
+		qt_cursor: true,
 		pause: true,
 		launch_curtain: true,
 		client_keyboard: true,
@@ -413,7 +414,7 @@ fn arbitrary_bytes_never_panic() {
 }
 
 mod enet {
-	use crate::session::capture::cursor::{CursorEndpoint, CursorShape, CursorView};
+	use crate::session::capture::cursor::{CursorEndpoint, CursorImage, CursorShape, CursorView, SeparationId};
 	use crate::session::display_luminance::DisplayLuminance;
 	use crate::session::ids::AuthorizationGeneration;
 	use std::net::{Ipv4Addr, SocketAddr};
@@ -595,7 +596,7 @@ mod enet {
 		/// The video stream's clock and frame counts.
 		video: VideoStreamHandle,
 		/// Whether the client draws the pointer, as told to the compositor.
-		separations: calloop::channel::Channel<bool>,
+		separations: calloop::channel::Channel<Option<SeparationId>>,
 		cursor_tx: watch::Sender<Option<CursorView>>,
 		pause: Arc<GamePause>,
 		foreground_tx: watch::Sender<Option<ForegroundApplication>>,
@@ -1228,8 +1229,9 @@ mod enet {
 				.filter(|(message_type, _)| [0x5541, 0x5542].contains(message_type))
 				.collect()
 		};
-		let view = CursorView {
-			shape: CursorShape::Default,
+		let mut view = CursorView {
+			separation: SeparationId::new(),
+			shape: CursorShape::Default(None),
 			visible: true,
 			position: (1, 2),
 			clip: None,
@@ -1244,7 +1246,7 @@ mod enet {
 
 		server.cursor_tx.send_replace(None);
 		client.send(&KEY, &draw).await;
-		assert_eq!(server.separations.try_recv(), Ok(true));
+		view.separation = server.separations.try_recv().unwrap().unwrap();
 		assert!(kinds(&client, &KEY).is_empty(), "the frames may still show it");
 		server.cursor_tx.send_replace(Some(view.clone()));
 		client.pump(Duration::from_millis(100)).await;
@@ -1258,8 +1260,8 @@ mod enet {
 		assert_eq!(kinds(&client, &KEY).len(), 3, "a new request gets everything again");
 		client.send(&KEY, &stop).await;
 		client.received.clear();
-		assert_eq!(server.separations.try_recv(), Ok(true));
-		assert_eq!(server.separations.try_recv(), Ok(false));
+		assert_eq!(server.separations.try_recv(), Ok(Some(view.separation)));
+		assert_eq!(server.separations.try_recv(), Ok(None));
 		server
 			.cursor_tx
 			.send_modify(|view| view.as_mut().unwrap().position.0 = 9);
@@ -1267,13 +1269,14 @@ mod enet {
 		assert!(kinds(&client, &KEY).is_empty(), "it stopped");
 
 		client.send(&KEY, &draw).await;
-		assert_eq!(server.separations.try_recv(), Ok(true));
+		let next_separation = server.separations.try_recv().unwrap().unwrap();
+		assert_ne!(view.separation, next_separation);
 		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		let mut next = server.connect().await;
 		next.send(&NEW_KEY, &ping()).await;
 		assert_eq!(
 			server.separations.try_recv(),
-			Ok(false),
+			Ok(None),
 			"the next client sees it in the frames"
 		);
 		server
@@ -1281,6 +1284,110 @@ mod enet {
 			.send_modify(|view| view.as_mut().unwrap().position.0 = 10);
 		next.pump(Duration::from_millis(100)).await;
 		assert!(kinds(&next, &NEW_KEY).is_empty());
+		server.cancel().await;
+	}
+
+	#[tokio::test]
+	async fn qt_cursor_is_opt_in_and_resets_at_disconnect_resume_and_hdr() {
+		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+
+		let local = plaintext_control(0x5509, &[1, 1, 0, 0]);
+		let video = plaintext_control(0x5509, &[1, 0, 0, 0]);
+		let packets = |client: &Client, key: &[u8]| {
+			client
+				.feedback(key)
+				.into_iter()
+				.filter(|message| message.starts_with(&[9, 0x55]))
+				.collect::<Vec<_>>()
+		};
+		let opt_in = |server: &Server, hdr| {
+			let grant = server.authorization_tx.borrow().clone();
+			let mut options = grant.options().clone();
+			options.settings.profile = Some(ClientProfile {
+				family: ClientFamilyPreference::QtVPlus,
+				compatibility: ClientCompatibility::Foundation,
+				..Default::default()
+			});
+			let mut grant = grant.with_options(options);
+			grant.record_qt_cursor_output(hdr);
+			server.authorization_tx.send_replace(grant);
+		};
+		let mut view = CursorView {
+			separation: SeparationId::new(),
+			shape: CursorShape::Image(Arc::new(CursorImage::new(2, 1, (1, 0), vec![255; 8].into()).unwrap())),
+			visible: true,
+			position: (1, 2),
+			clip: None,
+			warps: 0,
+		};
+		let mut server = Server::start(60);
+		server
+			.authorization_tx
+			.send_modify(|grant| grant.record_qt_cursor_output(false));
+		let mut standard = server.connect().await;
+		standard.send(&KEY, &local).await;
+		assert!(packets(&standard, &KEY).is_empty());
+		assert!(server.separations.try_recv().is_err());
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		opt_in(&server, false);
+		let mut client = server.connect().await;
+		// Model an old report before the compositor acknowledges separation.
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.send(&NEW_KEY, &local).await;
+		view.separation = server.separations.try_recv().unwrap().unwrap();
+		assert!(packets(&client, &NEW_KEY).is_empty());
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		let initial = packets(&client, &NEW_KEY);
+		assert_eq!(initial.len(), 1);
+		assert_eq!(initial[0][5], 3);
+		assert_eq!(initial[0][16..18], [1, 0]);
+
+		client.received.clear();
+		client.send(&NEW_KEY, &local).await;
+		assert!(packets(&client, &NEW_KEY).is_empty());
+		assert!(server.separations.try_recv().is_err());
+		client.send(&NEW_KEY, &video).await;
+		assert_eq!(server.separations.try_recv(), Ok(None));
+		view.position.0 = 5;
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		assert!(packets(&client, &NEW_KEY).is_empty());
+
+		client.send(&NEW_KEY, &local).await;
+		let restarted = server.separations.try_recv().unwrap().unwrap();
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		assert!(
+			packets(&client, &NEW_KEY).is_empty(),
+			"a late old report belongs to the preceding separation"
+		);
+		view.separation = restarted;
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(packets(&client, &NEW_KEY), initial);
+		client.disconnect().await;
+		assert_eq!(server.separations.try_recv(), Ok(None));
+
+		server.resume(AuthorizationGeneration::new(3), KEY);
+		opt_in(&server, false);
+		let mut same = server.connect().await;
+		same.send(&KEY, &local).await;
+		view.separation = server.separations.try_recv().unwrap().unwrap();
+		server.cursor_tx.send_replace(Some(view));
+		same.pump(Duration::from_millis(100)).await;
+		assert_eq!(packets(&same, &KEY), initial);
+
+		server.resume(AuthorizationGeneration::new(4), NEW_KEY);
+		opt_in(&server, true);
+		let mut hdr = server.connect().await;
+		assert_eq!(server.separations.try_recv(), Ok(None));
+		hdr.send(&NEW_KEY, &local).await;
+		let hidden = packets(&hdr, &NEW_KEY);
+		assert_eq!(hidden.len(), 1);
+		assert_eq!(hidden[0][5], 0);
+		assert!(server.separations.try_recv().is_err());
 		server.cancel().await;
 	}
 

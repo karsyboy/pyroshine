@@ -1521,6 +1521,25 @@ async fn describe_lists_seven_one_four_where_other_clients_skip_it() {
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 
+#[tokio::test]
+async fn qt_cursor_feature_flag_is_specific_to_opted_in_game_mode() {
+	use super::*;
+	let shutdown = ShutdownManager::new();
+	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
+	let peer = std::net::Ipv4Addr::LOCALHOST.into();
+	for (game_mode, qt_cursor, flags) in [(true, true, 67), (true, false, 3), (false, true, 3)] {
+		let offers = crate::extensions::SessionOffers {
+			game_mode,
+			qt_cursor,
+			..Default::default()
+		};
+		let description = server.description_for_codecs(peer, server.supported_codecs, None, offers);
+		assert!(description.contains(&format!("a=x-ss-general.featureFlags:{flags}\r\n")));
+		assert!(!description.contains("0x5509"), "Qt uses the Sunshine feature flag");
+	}
+	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+}
+
 /// `a=x-rl-control` lists Nightjar's messages in the hex form it parses: the
 /// statistics overlay's in both modes, phase lock and the pointer in Game Mode only.
 #[tokio::test]
@@ -1532,6 +1551,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	let control = |game_mode, pause| {
 		let offers = crate::extensions::SessionOffers {
 			game_mode,
+			qt_cursor: false,
 			pause,
 			launch_curtain: false,
 			client_keyboard: false,

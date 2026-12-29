@@ -48,6 +48,7 @@ pub(crate) mod overlay;
 pub(crate) mod pause;
 mod presence;
 mod protocol;
+pub(crate) mod qt_cursor;
 pub(crate) mod roaming;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;

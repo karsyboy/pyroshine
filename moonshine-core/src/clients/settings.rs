@@ -193,6 +193,15 @@ pub(crate) fn mac_foundation(settings: &ClientSettings) -> bool {
 	})
 }
 
+/// Qt's cursor extension is selected by the paired device's compatibility profile.
+pub(crate) fn qt_foundation(settings: &ClientSettings) -> bool {
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference};
+	settings.profile.is_some_and(|profile| {
+		profile.family == ClientFamilyPreference::QtVPlus
+			&& profile.effective_compatibility() == ClientCompatibility::Foundation
+	})
+}
+
 /// As much of `bitrate`, in bit/s, as the client may get.
 pub(crate) fn within_limit(settings: &ClientSettings, bitrate: usize) -> usize {
 	settings

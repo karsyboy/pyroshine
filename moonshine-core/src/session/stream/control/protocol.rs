@@ -16,6 +16,7 @@ use super::network;
 use super::overlay::{self, ClockProbe, ReportRequest};
 use super::pause::{self, PauseRequest};
 use super::pc_commands;
+use super::qt_cursor;
 use crate::session::capture::input::KeyboardLayout;
 
 /// Control message header: little-endian type and body length.
@@ -57,6 +58,7 @@ pub(super) enum ControlMessageType {
 	PipelineRates = pipeline_rates::MESSAGE_TYPE,
 	/// The client draws the pointer itself (see `cursor`).
 	CursorRequest = cursor::REQUEST,
+	QtCursorMode = qt_cursor::MESSAGE_TYPE,
 	/// The client pauses or resumes the game (see `pause`).
 	PauseRequest = pause::MESSAGE_TYPE,
 	KeyboardLayout = keyboard_layout::MESSAGE_TYPE,
@@ -100,6 +102,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::HostTiming as u16 => Ok(Self::HostTiming),
 			x if x == Self::PipelineRates as u16 => Ok(Self::PipelineRates),
 			x if x == Self::CursorRequest as u16 => Ok(Self::CursorRequest),
+			x if x == Self::QtCursorMode as u16 => Ok(Self::QtCursorMode),
 			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
 			x if x == Self::KeyboardLayout as u16 => Ok(Self::KeyboardLayout),
 			x if x == Self::DisplayLuminance as u16 => Ok(Self::DisplayLuminance),
@@ -163,6 +166,7 @@ pub(super) enum ControlMessage<'a> {
 	ClockProbe(Option<ClockProbe>),
 	ReportRequest(Option<ReportRequest>),
 	CursorRequest(Option<CursorRequest>),
+	QtCursorMode(Option<qt_cursor::Mode>),
 	PauseRequest(Option<PauseRequest>),
 	/// `None` for one that changes nothing here.
 	KeyboardLayout(Option<KeyboardLayout>),
@@ -298,6 +302,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::HostTiming => Ok(Self::ReportRequest(ReportRequest::decode_host_timing(body))),
 			ControlMessageType::PipelineRates => Ok(Self::ReportRequest(ReportRequest::decode_rates(body))),
 			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
+			ControlMessageType::QtCursorMode => Ok(Self::QtCursorMode(qt_cursor::Mode::decode(body))),
 			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
 			ControlMessageType::KeyboardLayout => Ok(Self::KeyboardLayout(keyboard_layout::decode(body))),
 			ControlMessageType::DisplayLuminance => Ok(Self::DisplayLuminance(DisplayLuminance::from_message(body))),

@@ -29,6 +29,8 @@ pub(crate) struct SessionOffers {
 	/// Game Mode draws its own output: it owns the capture clock (display phase
 	/// lock) and can leave the pointer out of the picture.
 	pub game_mode: bool,
+	/// The paired client opted into the Qt V+ cursor protocol.
+	pub qt_cursor: bool,
 	/// The launched application can be paused.
 	pub pause: bool,
 	/// The client asked how far the application's start is.

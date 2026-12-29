@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 
 use super::overlay::Message;
-use crate::session::capture::cursor::{CursorImage, CursorShape, CursorView, resize_premultiplied, straight_alpha};
+use crate::session::capture::cursor::{CursorImage, CursorShape, CursorView, shrink_cursor};
 
 pub(crate) const REQUEST: u16 = 0x5540;
 pub(crate) const SHAPE: u16 = 0x5541;
@@ -140,7 +140,7 @@ impl ClientPointer {
 		};
 		let image = match shape {
 			None => return bare(HIDE, 0),
-			Some(CursorShape::Default) => return bare(DEFAULT, 0),
+			Some(CursorShape::Default(_)) => return bare(DEFAULT, 0),
 			Some(CursorShape::Image(image)) => image,
 		};
 		let known = self.cached.iter().position(|id| *id == image.id);
@@ -243,25 +243,11 @@ fn encode_image(image: &CursorImage, max_edge: u16) -> Vec<u8> {
 		body.extend((image.height as u16).to_le_bytes());
 	}
 	if shrunk {
-		body.extend(shrink(image, (width, height)));
+		body.extend(shrink_cursor(image, (width, height)));
 	} else {
 		body.extend(&image.rgba);
 	}
 	body
-}
-
-fn shrink(image: &CursorImage, to: (u32, u32)) -> Vec<u8> {
-	let mut pixels = image.rgba.to_vec();
-	for [red, green, blue, alpha] in pixels.as_chunks_mut::<4>().0 {
-		for channel in [red, green, blue] {
-			*channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
-		}
-	}
-	let mut shrunk = resize_premultiplied(&pixels, (image.width, image.height), to);
-	for pixel in shrunk.as_chunks_mut::<4>().0 {
-		*pixel = straight_alpha(*pixel);
-	}
-	shrunk
 }
 
 #[cfg(test)]
@@ -279,6 +265,7 @@ mod tests {
 
 	fn view(shape: CursorShape) -> CursorView {
 		CursorView {
+			separation: crate::session::capture::cursor::SeparationId::new(),
 			shape,
 			visible: true,
 			position: (100, 200),
@@ -335,7 +322,7 @@ mod tests {
 		assert_eq!((first[0], first[1], first.len()), (1, IMAGE, 20 + 24 * 24 * 4));
 		assert_eq!([8, 10, 12, 14].map(|at| half(&first, at)), [24, 24, 12, 12]);
 		assert_eq!((first[16], half(&first, 18)), (1, 100));
-		assert_eq!(show(CursorShape::Default)[1], DEFAULT);
+		assert_eq!(show(CursorShape::Default(None))[1], DEFAULT);
 		let again = show(image(24, 200));
 		assert_eq!((again[1], again.len(), &again[4..8]), (SHOW, 8, &first[4..8]));
 		for value in 0..CACHED as u8 {
@@ -374,7 +361,7 @@ mod tests {
 	#[test]
 	fn positions_carry_visibility_only() {
 		let (mut pointer, mut sequence) = (pointer(96, 1), 6);
-		let mut at = view(CursorShape::Default);
+		let mut at = view(CursorShape::Default(None));
 		at.clip = Some([0, 0, 9, 9]);
 		let messages = pointer.update(&at, &mut sequence);
 		assert_eq!(messages.len(), 2, "the shape, then the position");
@@ -386,7 +373,7 @@ mod tests {
 	fn a_state_is_reliable_when_the_client_acts_on_it() {
 		let (mut pointer, mut sequence) = (pointer(127, 3), 0);
 		let deliveries = |messages: &[(Message, Delivery)]| messages.iter().map(|(_, how)| *how).collect::<Vec<_>>();
-		let mut at = view(CursorShape::Default);
+		let mut at = view(CursorShape::Default(None));
 		let first = pointer.update(&at, &mut sequence);
 		assert_eq!(
 			deliveries(&first),

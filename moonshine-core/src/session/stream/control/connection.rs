@@ -9,7 +9,7 @@ use crate::session::authorization::ClientMover;
 use crate::session::browser::BrowserCommand;
 use crate::session::browser::BrowserEndpoint;
 use crate::session::browser::BrowserEvent;
-use crate::session::capture::cursor::CursorEndpoint;
+use crate::session::capture::cursor::{CursorEndpoint, SeparationId};
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
 use crate::session::capture::phase_lock::{PhaseLockMessage, PhaseLockUpdate};
 use crate::session::display_luminance::DisplayLuminance;
@@ -45,6 +45,7 @@ use super::pause::{Operation, PauseRequest, state_message};
 use super::pc_commands::PcCommands;
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
+use super::qt_cursor;
 
 /// Encrypt and send a host-originated message. Its envelope sequence number
 /// is the GCM nonce counter, so it is allocated from the key's control nonce
@@ -74,6 +75,11 @@ fn send_to_peer(
 			.send(0, Packet::new(packet, mode))
 			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
 	}
+}
+
+enum SeparatePointer {
+	Nightjar(ClientPointer),
+	Qt(qt_cursor::Pointer),
 }
 
 /// The control stream of one session.
@@ -109,7 +115,7 @@ struct ControlLoop {
 	/// The backend's pointer; `None` when its frames always show it.
 	cursor: Option<CursorEndpoint>,
 	/// The pointer as the client draws it, while it does.
-	client_pointer: Option<ClientPointer>,
+	client_pointer: Option<(SeparationId, SeparatePointer)>,
 	/// Pauses the application; `None` when the session launched none.
 	pause: Option<PauseControl>,
 	/// How far the application's start is, for a client that asked.
@@ -533,6 +539,10 @@ impl ControlLoop {
 			self.input.set_permissions(permissions).await?;
 			if self.authorization_rx.borrow().dismissed() {
 				self.dismiss_client().await?;
+			} else if matches!(self.client_pointer, Some((_, SeparatePointer::Qt(_))))
+				&& self.authorization_rx.borrow().qt_cursor_hdr() == Some(true)
+			{
+				self.keep_qt_cursor_in_video().await;
 			}
 			return Ok(());
 		}
@@ -665,20 +675,62 @@ impl ControlLoop {
 	/// The client starts or stops drawing the pointer. Every start is a new
 	/// session: the client has forgotten what it was sent before.
 	async fn follow_cursor_request(&mut self, request: CursorRequest) {
-		let Some(cursor) = &mut self.cursor else {
+		let Some(cursor) = self
+			.cursor
+			.as_mut()
+			.filter(|_| !matches!(self.client_pointer, Some((_, SeparatePointer::Qt(_)))))
+		else {
 			return;
 		};
 		match request {
 			CursorRequest::Draw { max_edge, place } => {
-				self.client_pointer = Some(ClientPointer::new(max_edge, place));
-				// A compositor that stopped takes no more; the session is ending.
-				let _ = cursor.separate.send(true);
-				// At once when the pointer is separate already, else with the
-				// compositor's first report.
-				self.send_pointer().await;
+				let previous = self.client_pointer.as_ref().map(|(id, _)| *id);
+				let id = previous.unwrap_or_else(SeparationId::new);
+				if cursor.separate.send(Some(id)).is_ok() {
+					self.client_pointer = Some((id, SeparatePointer::Nightjar(ClientPointer::new(max_edge, place))));
+					if previous.is_some() {
+						self.send_pointer().await;
+					}
+				}
 			},
 			CursorRequest::Stop => self.stop_client_pointer(),
 		}
+	}
+
+	/// Qt requests the mode over the encrypted control connection. Keep an
+	/// HDR-capable epoch composited even while its scene is SDR, so the
+	/// pointer uses the same reference white as the rest of the picture.
+	async fn follow_qt_cursor_mode(&mut self, mode: qt_cursor::Mode) {
+		let hdr = {
+			let grant = self.authorization_rx.borrow();
+			if !self.game_mode
+				|| self.cursor.is_none()
+				|| matches!(self.client_pointer, Some((_, SeparatePointer::Nightjar(_))))
+				|| grant.generation() != self.peers.generation()
+			{
+				return;
+			}
+			let Some(hdr) = grant.qt_cursor_hdr() else { return };
+			hdr
+		};
+		match mode {
+			qt_cursor::Mode::Video => self.stop_client_pointer(),
+			qt_cursor::Mode::Local if hdr => self.keep_qt_cursor_in_video().await,
+			qt_cursor::Mode::Local if self.client_pointer.is_none() => {
+				let cursor = self.cursor.as_mut().expect("Game Mode cursor");
+				let id = SeparationId::new();
+				if cursor.separate.send(Some(id)).is_ok() {
+					self.client_pointer = Some((id, SeparatePointer::Qt(qt_cursor::Pointer::default())));
+				}
+			},
+			qt_cursor::Mode::Local => {},
+		}
+	}
+
+	async fn keep_qt_cursor_in_video(&mut self) {
+		self.send_to_client(&qt_cursor::hidden().as_packet(), "Qt cursor hidden for HDR");
+		self.host.flush().await;
+		self.stop_client_pointer();
 	}
 
 	/// Carry out a pause or resume off this loop, which keeps the connection
@@ -721,26 +773,46 @@ impl ControlLoop {
 		if self.client_pointer.take().is_some()
 			&& let Some(cursor) = &self.cursor
 		{
-			let _ = cursor.separate.send(false);
+			let _ = cursor.separate.send(None);
 		}
 	}
 
 	async fn send_pointer(&mut self) {
-		let (Some(cursor), Some(pointer)) = (&mut self.cursor, &mut self.client_pointer) else {
+		let Some(cursor) = &mut self.cursor else {
 			return;
 		};
 		let Some(view) = cursor.view.borrow_and_update().clone() else {
 			return;
 		};
-		let messages = pointer.update(&view, &mut self.pointer_sequence);
-		for (message, delivery) in &messages {
-			let mode = match delivery {
-				Delivery::Reliable => PacketMode::ReliableSequenced,
-				Delivery::Unreliable => PacketMode::Unsequenced,
-			};
-			self.send_to_client_as(&message.as_packet(), mode, "pointer");
+		let Some((id, pointer)) = &mut self.client_pointer else {
+			return;
+		};
+		// Only the compositor's report for this separation can reach the
+		// peer. It may have published another old report before switching over.
+		if view.separation != *id {
+			return;
 		}
-		if !messages.is_empty() {
+		let sent = match pointer {
+			SeparatePointer::Qt(pointer) => {
+				let messages = pointer.update(&view);
+				for message in &messages {
+					self.send_to_client(&message.as_packet(), "Qt cursor");
+				}
+				!messages.is_empty()
+			},
+			SeparatePointer::Nightjar(pointer) => {
+				let messages = pointer.update(&view, &mut self.pointer_sequence);
+				for (message, delivery) in &messages {
+					let mode = match delivery {
+						Delivery::Reliable => PacketMode::ReliableSequenced,
+						Delivery::Unreliable => PacketMode::Unsequenced,
+					};
+					self.send_to_client_as(&message.as_packet(), mode, "pointer");
+				}
+				!messages.is_empty()
+			},
+		};
+		if sent {
 			self.host.flush().await;
 		}
 	}
@@ -1152,6 +1224,7 @@ impl ControlLoop {
 				tracing::debug!(?request, "The client asks for the pointer");
 				self.follow_cursor_request(request).await;
 			},
+			ControlMessage::QtCursorMode(Some(mode)) => self.follow_qt_cursor_mode(mode).await,
 			ControlMessage::PauseRequest(Some(request)) => {
 				tracing::debug!(?request, "The client's request about pausing the game");
 				if let Some(pause) = &mut self.pause {

@@ -173,7 +173,7 @@ fn follow_phase_lock(
 /// A client starts or stops drawing the pointer itself.
 fn separate_cursor(
 	handle: &LoopHandle<'static, MoonshineCompositor>,
-	requests: Channel<bool>,
+	requests: Channel<Option<crate::session::capture::cursor::SeparationId>>,
 ) -> Result<RegistrationToken, String> {
 	handle
 		.insert_source(requests, |event, _, state: &mut MoonshineCompositor| {

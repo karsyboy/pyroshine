@@ -26,8 +26,12 @@ pub(super) enum EncryptionFlags {
 }
 
 impl RtspServer {
-	fn capabilities(&self) -> u8 {
-		ServerCapabilities::PenTouchEvents as u8 | ServerCapabilities::ControllerTouchEvents as u8
+	fn capabilities(&self, offers: SessionOffers) -> u8 {
+		let mut flags = ServerCapabilities::PenTouchEvents as u8 | ServerCapabilities::ControllerTouchEvents as u8;
+		if offers.game_mode && offers.qt_cursor {
+			flags |= crate::session::stream::control::qt_cursor::FEATURE;
+		}
+		flags
 	}
 
 	pub(super) fn encryption_flags_supported(&self, mode: EncryptionMode) -> u8 {
@@ -74,7 +78,10 @@ impl RtspServer {
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		let mut result = String::new();
 
-		result.push_str(&format!("a=x-ss-general.featureFlags:{}\r\n", self.capabilities()));
+		result.push_str(&format!(
+			"a=x-ss-general.featureFlags:{}\r\n",
+			self.capabilities(offers)
+		));
 		result.push_str(&format!(
 			"a=x-ss-general.encryptionSupported:{}\r\n",
 			self.encryption_flags_supported(mode)

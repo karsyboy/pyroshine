@@ -16,6 +16,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Local cursor for Moonlight Qt V+ in Game Mode.** Paired devices using the Qt V+ / Foundation profile can draw the game's cursor locally in SDR. HDR keeps the cursor in the video at the compositor's SDR reference white. [Client integration](CLIENT_INTEGRATION.md#moonlight-qt-v-local-cursor-in-game-mode)
+
 - **Adaptive bitrate for Enhanced and Moonlight Qt V+ in Game Mode.** Paired clients can send network feedback for conventional video streams and switch to a manual rate. Enhanced can also measure download throughput before streaming. [Client integration](CLIENT_INTEGRATION.md#foundation-abr-and-bandwidth-probe)
 
 - **The web interface works like an app on a phone.** Added to the home screen, it has Pyroshine's icon and opens without the browser's bars (on Android, only with a certificate the phone trusts). The pages have a navigation bar at the bottom and keep clear of the notch. See [add it to a phone's home screen](MANAGEMENT.md#add-it-to-a-phones-home-screen).

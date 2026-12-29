@@ -359,6 +359,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		let Some(live) = guard.live() else {
 			return SessionOffers {
 				game_mode: true,
+				qt_cursor: false,
 				pause: false,
 				launch_curtain: false,
 				client_keyboard: false,
@@ -369,6 +370,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		let game_mode = live.record.context.application.mode.is_game();
 		SessionOffers {
 			game_mode,
+			qt_cursor: false,
 			launch_curtain: game_mode && launch_curtain,
 			client_keyboard: false,
 			adaptive_bitrate: false,

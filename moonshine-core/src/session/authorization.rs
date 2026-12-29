@@ -63,6 +63,8 @@ pub struct StreamAuthorization {
 	control_connect_data: u32,
 	session_id_v1: bool,
 	pub(super) accepted_announce: Option<super::dynamic_hdr::AcceptedAnnounce>,
+	/// HDR selection from ANNOUNCE for the Qt V+ cursor protocol.
+	qt_cursor_hdr: Option<bool>,
 	/// What its launch or resume request asked for.
 	options: ClientOptions,
 	/// Host capture policy resolved for this generation.
@@ -105,6 +107,7 @@ impl StreamAuthorization {
 			control_connect_data: connect_data.max(1),
 			session_id_v1: false,
 			accepted_announce: None,
+			qt_cursor_hdr: None,
 			options: ClientOptions::default(),
 			capture_pacing: CapturePacing::Fixed,
 			browser: None,
@@ -161,6 +164,14 @@ impl StreamAuthorization {
 	pub(crate) fn with_options(mut self, options: ClientOptions) -> Self {
 		self.options = options;
 		self
+	}
+
+	pub(super) fn record_qt_cursor_output(&mut self, hdr: bool) {
+		self.qt_cursor_hdr = crate::clients::settings::qt_foundation(&self.options.settings).then_some(hdr);
+	}
+
+	pub(crate) fn qt_cursor_hdr(&self) -> Option<bool> {
+		self.qt_cursor_hdr
 	}
 
 	pub(crate) fn options(&self) -> &ClientOptions {

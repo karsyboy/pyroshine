@@ -1074,7 +1074,10 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 			.unwrap()
 	};
 	let cursor = handles.cursor.as_ref().unwrap();
-	cursor.separate.send(true).unwrap();
+	cursor
+		.separate
+		.send(Some(crate::session::capture::cursor::SeparationId::new()))
+		.unwrap();
 	let move_to = |x, y| {
 		handles
 			.input
@@ -2908,7 +2911,10 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 		.unwrap_or_else(|colors| panic!("the frames show another pointer: {colors:?}"));
 	assert_eq!(view(), None, "nobody asked");
 
-	endpoint.separate.send(true).unwrap();
+	endpoint
+		.separate
+		.send(Some(crate::session::capture::cursor::SeparationId::new()))
+		.unwrap();
 	let shows_red = |view: Option<CursorView>| {
 		view.is_some_and(|view| {
 			let CursorShape::Image(image) = &view.shape else {
@@ -2996,19 +3002,21 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 				refresh_rate: 60,
 				hdr: false,
 				capture_pacing: crate::session::capture::CapturePacing::Fixed,
+				auto_hdr_output: Default::default(),
+				output_luminance: None,
 			}))
 			.unwrap();
 	};
 	let cursor_size = || match view()?.shape {
 		CursorShape::Image(image) => Some((image.width, image.height)),
-		CursorShape::Default => None,
+		CursorShape::Default(_) => None,
 	};
 	resize(960, 540);
 	assert!(wait_until(|| cursor_size() == Some((12, 12))), "{:?}", cursor_size());
 	resize(WIDTH.into(), HEIGHT.into());
 	assert!(wait_until(|| cursor_size() == Some((16, 16))), "{:?}", cursor_size());
 
-	endpoint.separate.send(false).unwrap();
+	endpoint.separate.send(None).unwrap();
 	assert!(wait_until(|| view().is_none()));
 	move_to(640, 360);
 	FrameReader::new()

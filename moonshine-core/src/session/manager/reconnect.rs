@@ -673,11 +673,13 @@ fn publish_pending<B: SessionBackend>(
 	accepted: Option<AcceptedAnnounce>,
 ) {
 	let encrypted = pending.video.encrypt_video && pending.audio.encrypt_audio;
+	let hdr = pending.video.format.hdr;
 	guard.pending = Some(pending);
 	guard.progress_at = Instant::now();
 	if let Some(tx) = &guard.authorization_tx {
 		tx.send_modify(|authorization| {
 			authorization.accepted_announce = accepted;
+			authorization.record_qt_cursor_output(hdr);
 			authorization.record_media_encryption(encrypted);
 			if session_id_v1 {
 				authorization.require_session_id();

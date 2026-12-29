@@ -8,7 +8,7 @@ use std::sync::mpsc;
 // `super::super::frame` and `super::super::admission`.
 use super::admission::{CaptureSender, capture_channel};
 use crate::session::capture::clipboard::{Clipboard, ClipboardRequest, Copied};
-use crate::session::capture::cursor::{CursorEndpoint, CursorView};
+use crate::session::capture::cursor::{CursorEndpoint, CursorView, SeparationId};
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{ApplicationDisplay, CaptureCapabilities, CapturePacing, OutputMode};
@@ -74,7 +74,7 @@ pub(super) enum CompositorReconfigure {
 pub(super) struct CompositorRequests {
 	pub(super) input: calloop::channel::Channel<CaptureInputEvent>,
 	pub(super) phase_lock: calloop::channel::Channel<PhaseLockUpdate>,
-	pub(super) separate_cursor: calloop::channel::Channel<bool>,
+	pub(super) separate_cursor: calloop::channel::Channel<Option<SeparationId>>,
 	pub(super) clipboard: calloop::channel::Channel<ClipboardRequest>,
 	pub(super) reconfigure: calloop::channel::Channel<CompositorReconfigure>,
 }
