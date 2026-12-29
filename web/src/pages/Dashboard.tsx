@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -24,7 +24,8 @@ import type { AudioDetails, CapturePathStats, CaptureStats, Console, Finding, Gp
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
 import { fecPolicy, pacingDescription } from "../util/transport";
-import { consoleLabel } from "../state/consoles";
+import { ConsoleBadge } from "../components/ConsoleParts";
+import { consoleLabel, faceOf } from "../state/consoles";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
 import { DesktopRecoveryNotice } from "./DesktopMode";
@@ -219,7 +220,23 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
             </Typography>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
               {session
-                ? [launchedFrom, console && `In the console ${console}`, `Streaming to ${session.client_address}`].filter(Boolean).join(" · ")
+                ? [
+                    launchedFrom,
+                    console && (
+                      <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.75, verticalAlign: "bottom" }}>
+                        <ConsoleBadge console={faceOf(session.console!.id, daemon.consoles)} size={20} />
+                        <span>In the console {console}</span>
+                      </Box>
+                    ),
+                    `Streaming to ${session.client_address}`,
+                  ]
+                    .filter(Boolean)
+                    .map((part, index) => (
+                      <Fragment key={index}>
+                        {index > 0 && " · "}
+                        {part}
+                      </Fragment>
+                    ))
                 : daemon.server
                   ? `Clients on your network can find “${daemon.server.name}” and start streaming.`
                   : null}

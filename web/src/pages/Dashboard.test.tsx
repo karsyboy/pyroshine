@@ -58,7 +58,7 @@ describe("console of the session", () => {
 
   it("is named beside the title and in the details", () => {
     const html = render({ ...snapshot, session: { ...snapshot.session!, console: { id: "alex", name: "Alex" } } });
-    expect(html).toContain("In the console Alex · Streaming to");
+    expect(html.replace(/<style.*?<\/style>|<[^>]+>/g, "")).toContain("In the console Alex · Streaming to");
     expect(html).toContain("Alex</dd>");
   });
 

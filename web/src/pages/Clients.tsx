@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -10,6 +10,7 @@ import Divider from "@mui/material/Divider";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
+import Link from "@mui/material/Link";
 import LinearProgress from "@mui/material/LinearProgress";
 import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
@@ -29,10 +30,10 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, ClientSettings, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientPermissions, ClientSettings, Console, ConsolesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
-import { labelOf } from "../state/consoles";
+import { comesWithMain, consolesOf, faceOf, hasMainConsole, hasNothing, list, MAIN_CONSOLE, namedConsolesOf } from "../state/consoles";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
 
@@ -380,6 +381,48 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   );
 }
 
+/// Which consoles a device has, with the way to the page that changes that. Nothing on a PC without consoles.
+export function ClientConsoles({ client, snapshot }: { client: PairedClient; snapshot: ConsolesSnapshot | null }) {
+  const nothing = hasNothing(client);
+  const consoles = snapshot?.consoles ?? [];
+  if (consoles.length === 0 && !nothing) return null;
+  const named = namedConsolesOf(client, consoles);
+  return (
+    <Typography variant="body2" sx={{ mt: 0.75, overflowWrap: "anywhere" }}>
+      {nothing ? "No console: it is offered nothing" : named.length === 1 ? "Console: " : "Consoles: "}
+      {named.map(({ id, label }, index) => (
+        <Fragment key={id}>
+          {index > 0 && (index === named.length - 1 ? " and " : ", ")}
+          <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.5, verticalAlign: "bottom" }}>
+            <ConsoleBadge console={faceOf(id, snapshot)} size={18} />
+            <span>{label}</span>
+          </Box>
+        </Fragment>
+      ))}{" "}
+      ·{" "}
+      <Link href="#/consoles" aria-label="Change on the Consoles page">
+        Change
+      </Link>
+    </Typography>
+  );
+}
+
+/// What revoking a device does with its consoles. Nothing for one that has only the Main console anyway.
+export function RevokedConsoles({ client, consoles }: { client: PairedClient; consoles: Console[] }) {
+  const own = consolesOf(client, consoles).filter((name) => name !== MAIN_CONSOLE);
+  if (own.length === 0 && !hasNothing(client)) return null;
+  // Its other settings are forgotten too, so Desktop Mode is on again.
+  const main = hasMainConsole(client) ? "only the Main console" : `the Main console, with ${comesWithMain([])}, and Desktop Mode`;
+  const again = `if it pairs again, it has ${main}, until you choose others.`;
+  return (
+    <Box sx={{ mt: 1.5, overflowWrap: "anywhere" }}>
+      {own.length === 0
+        ? `I${again.slice(1)}`
+        : `It also loses the ${own.length === 1 ? "console" : "consoles"} that you gave it (${list(own)}): ${again} What is in ${own.length === 1 ? "that console" : "those consoles"} stays on this PC.`}
+    </Box>
+  );
+}
+
 /// `opened`: a link asks for this client's settings.
 function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }) {
   const daemon = useDaemon();
@@ -396,11 +439,10 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
     row.current?.scrollIntoView({ block: "start" });
   }, [opened]);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const { console: uses, console_choices: _consoles, desktop_mode: _desktop, ...streams } = client.settings;
+  const { console: _last, console_choices: _consoles, desktop_mode: _desktop, ...streams } = client.settings;
   const changed = Object.values(streams).filter((value) => value !== null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const consoles = daemon.consoles?.consoles ?? [];
-  const used = consoles.find((console) => console.id === uses);
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
   const rename = async () => {
@@ -476,12 +518,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               ? `Last seen ${relative(client.last_seen_ms, now)} from ${client.last_address}`
               : "Not seen since Pyroshine started"}
           </Typography>
-          {uses !== null && (
-            <Stack direction="row" sx={{ alignItems: "center", gap: 0.75, mt: 0.75 }}>
-              {used && <ConsoleBadge console={used} size={20} />}
-              <Typography variant="body2">Plays in {labelOf(uses, consoles)}</Typography>
-            </Stack>
-          )}
+          <ClientConsoles client={client} snapshot={daemon.consoles} />
         </Box>
         <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>
           <Button
@@ -524,7 +561,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
         {streaming && " If it owns the running session, that ends too."}
-        {uses !== null && ` The console ${labelOf(uses, consoles)} stays on this PC.`}
+        <RevokedConsoles client={client} consoles={consoles} />
       </ConfirmDialog>
     </Box>
   );

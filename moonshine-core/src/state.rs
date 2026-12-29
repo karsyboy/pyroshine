@@ -24,6 +24,9 @@ struct StateData {
 	/// versions drop this name, which shows that one of them wrote the file.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	consoles_saved: bool,
+	/// As [`moonshine_management::dto::ConsoleSettings::icon`], for the Main console, which has no record.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	main_console_icon: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
 	client_certs: HashMap<String, HashSet<String>>,
@@ -96,6 +99,7 @@ impl StateData {
 			clients: Default::default(),
 			paired_certs: Default::default(),
 			consoles_saved: false,
+			main_console_icon: None,
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
@@ -548,6 +552,19 @@ impl PersistentState {
 				settings::validate(&settings).map_err(StateError::Settings)?;
 				changed |= data.change_client_settings(&client, |current| *current = settings)?;
 			}
+			Ok(changed)
+		})
+	}
+
+	pub(crate) fn main_console_icon(&self) -> Result<Option<String>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.main_console_icon.clone())
+	}
+
+	pub(crate) fn set_main_console_icon(&self, icon: Option<String>) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			let changed = data.main_console_icon != icon;
+			data.main_console_icon = icon;
 			Ok(changed)
 		})
 	}

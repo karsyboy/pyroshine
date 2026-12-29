@@ -18,7 +18,7 @@ runtime. The desktop tray (`../src/tray`) only opens these pages.
 | API contract | `src/api/backend.ts` (typed operations and stream events) |
 | Server client | `src/api/http.ts` (JSON with the session cookie and CSRF token; Server-Sent Events) |
 | Sign-in and live state | `src/state/auth.tsx`, `src/state/daemon.tsx` |
-| Consoles | `src/pages/Consoles.tsx`, `src/components/ConsoleDialog.tsx`, `src/state/consoles.ts` (names, sizes); what a console is: [Consoles](../docs/CONSOLES.md) |
+| Consoles | `src/pages/Consoles.tsx`, `src/components/ConsoleDialog.tsx`, `src/components/ConsoleDevices.tsx` (their devices), `src/components/IconPicker.tsx` (their icons, which come from the server), `src/components/DesktopDevices.tsx` (who sees Desktop Mode, also in Settings), `src/state/consoles.ts` (names, sizes, what a change of devices means and sends); what a console is: [Consoles](../docs/CONSOLES.md) |
 | Settings page | `src/pages/Settings.tsx`, `src/config/sections.ts` (menu, search and which settings apply), from the server's schema |
 | Routes | `src/state/route.ts` (hash routes the tray and notifications open) |
 
@@ -124,7 +124,9 @@ desktop environment and client used.
 8. **Applications.** With a Steam scanner, install or uninstall a small game:
    within about 15 seconds it appears in or leaves **Applications** and the
    client's list. Hide a game; restart: it stays hidden with the same ID.
-9. **Consoles.** Create one, choose it for a client and start Steam from that client: the
-   card says **On**, **Home** names the console, and **Reset** and **Delete** are off.
-   After the session its size appears. Reset it, then delete it: each says first what goes,
-   and the client is back on this PC's own Steam.
+9. **Consoles.** Create one: the **Main console** appears with every client. Select **Choose devices**
+   on the new card and tick a client: the page says that the client loses the Main console. Save, and the
+   client lists only what the console has. Start Steam from it: the card says **On**, **Home** names the
+   console, and **Reset** and **Delete** are off. After the session its size appears. Reset it, then delete
+   it: each says first what goes, and the delete that the client gets the Main console again. Turn a client off
+   under **Devices that see Desktop Mode**: Desktop Mode leaves its list.

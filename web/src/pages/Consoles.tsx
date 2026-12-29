@@ -15,15 +15,19 @@ import Typography from "@mui/material/Typography";
 import Add from "@mui/icons-material/Add";
 import CleaningServicesOutlined from "@mui/icons-material/CleaningServicesOutlined";
 import ContentCopy from "@mui/icons-material/ContentCopy";
+import DevicesOutlined from "@mui/icons-material/DevicesOutlined";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
 import RestartAlt from "@mui/icons-material/RestartAlt";
 import { api, errorMessage } from "../api/client";
-import type { Console, ConsoleCopy, PairedClient, PlayTimesSnapshot } from "../api/types";
+import { HOST_CONSOLE, type Console, type ConsoleClient, type ConsoleCopy, type MainConsole, type PairedClient, type PlayTimesSnapshot } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { ConsoleBadge } from "../components/ConsoleParts";
+import { DevicesDialog } from "../components/ConsoleDevices";
 import { ConsoleDialog } from "../components/ConsoleDialog";
-import { backToMain, consoleLabel, copyName, deviceName, freeColor, list, MAX_NAME, nameProblem, playedTexts, playTime, sizeText } from "../state/consoles";
+import { DesktopDevicesCard } from "../components/DesktopDevices";
+import { MainIconDialog } from "../components/IconPicker";
+import { assignments, backToMain, comesWithMain, consoleLabel, copyName, deviceName, freeColor, hasNothing, list, MAIN_CONSOLE, MAX_NAME, nameProblem, playedTexts, playTime, sizeText } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
 
@@ -52,19 +56,88 @@ function obstacle(console: Console): string | null {
   return null;
 }
 
-function Devices({ console, navigate }: { console: Console; navigate: (to: string) => void }) {
-  if (console.clients.length === 0) return <span>None yet</span>;
+/// The devices of a console. `clients` are all paired ones, to tell apart those with the same name.
+function Devices({ devices, clients, navigate }: { devices: ConsoleClient[]; clients: PairedClient[]; navigate: (to: string) => void }) {
+  if (devices.length === 0) return <span>None yet</span>;
   return (
     <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap" }}>
-      {console.clients.map((client) => (
+      {devices.map((client) => (
         <Chip
           key={client.fingerprint}
           size="small"
-          label={deviceName(client)}
+          label={deviceName(client, clients)}
+          variant={client.by_default ? "outlined" : "filled"}
           onClick={() => navigate(`clients?client=${client.fingerprint}`)}
         />
       ))}
     </Stack>
+  );
+}
+
+function DevicesButton({ onClick }: { onClick: () => void }) {
+  return (
+    <Button size="small" variant="outlined" startIcon={<DevicesOutlined />} onClick={onClick}>
+      Choose devices
+    </Button>
+  );
+}
+
+/// This PC's own account among the consoles.
+export function MainConsoleCard({ main, clients, navigate, onDevices, onIcon }: { main: MainConsole; clients: PairedClient[]; navigate: (to: string) => void; onDevices: () => void; onIcon: () => void }) {
+  const byDefault = main.clients.filter((client) => client.by_default);
+  const assigned = main.clients.filter((client) => !client.by_default);
+  const rows: [string, ReactNode][] = [];
+  if (assigned.length > 0 || byDefault.length === 0) rows.push(["Devices", <Devices key="devices" devices={assigned} clients={clients} navigate={navigate} />]);
+  if (byDefault.length > 0) {
+    rows.push([
+      "By default",
+      <Stack key="default" sx={{ gap: 0.75 }}>
+        <Devices devices={byDefault} clients={clients} navigate={navigate} />
+        <Typography variant="body2" color="text.secondary">
+          You gave {byDefault.length === 1 ? "it" : "them"} no console, so {byDefault.length === 1 ? "it has" : "they have"} this one.
+        </Typography>
+      </Stack>,
+    ]);
+  }
+  return (
+    <Card component="section" aria-label={MAIN_CONSOLE}>
+      <CardContent sx={{ display: "flex", flexDirection: "column", gap: 2, height: "100%", boxSizing: "border-box" }}>
+        <Stack direction="row" sx={{ alignItems: "center", gap: 1.5 }}>
+          <ConsoleBadge console={{ name: MAIN_CONSOLE, color: null, icon: main.icon }} />
+          <Typography variant="h6" component="h2" sx={{ flex: 1, minWidth: 0 }}>
+            {MAIN_CONSOLE}
+          </Typography>
+          <OnChip on={main.in_session} />
+        </Stack>
+        <Typography variant="body2">This PC's own Steam, with your sign-in and saves, all other applications of this PC and Desktop Mode.</Typography>
+        <Facts dense rows={rows} />
+        <Stack direction="row" sx={{ mt: "auto", gap: 1, flexWrap: "wrap" }}>
+          <DevicesButton onClick={onDevices} />
+          <Button size="small" startIcon={<EditOutlined />} onClick={onIcon}>
+            Change icon
+          </Button>
+        </Stack>
+      </CardContent>
+    </Card>
+  );
+}
+
+function OnChip({ on }: { on: boolean }) {
+  return <Chip size="small" color={on ? "success" : "default"} label={on ? "On" : "Off"} />;
+}
+
+/// A device that has no console at all: it can only come from settings of an earlier version, or damaged ones.
+export function NothingAlert({ client, clients, onMain }: { client: PairedClient; clients: PairedClient[]; onMain: () => void }) {
+  return (
+    <Alert severity="warning" sx={{ mb: 3, overflowWrap: "anywhere" }}>
+      <AlertTitle>{deviceName(client, clients)} is offered nothing</AlertTitle>
+      It has no console, not even the Main console. Choose it on the card of a console, or give it the Main console, with {comesWithMain([client])}.
+      <Box sx={{ mt: 1.5 }}>
+        <Button size="small" color="inherit" variant="outlined" onClick={onMain}>
+          Give it the Main console
+        </Button>
+      </Box>
+    </Alert>
   );
 }
 
@@ -130,10 +203,12 @@ function played(console: Console, times: PlayTimesSnapshot | null): [string, Rea
 export function ConsoleCard({
   console,
   consoles,
+  clients,
   copy,
   playTimes,
   streaming,
   navigate,
+  onDevices,
   onEdit,
   onCopy,
   onStopCopy,
@@ -142,6 +217,8 @@ export function ConsoleCard({
 }: {
   console: Console;
   consoles: Console[];
+  /// All paired devices.
+  clients: PairedClient[];
   /// The copy of any console that runs, or how the last one ended.
   copy?: ConsoleCopy | null;
   /// Null until they arrive.
@@ -149,6 +226,7 @@ export function ConsoleCard({
   /// Something streams, so no sizes are measured.
   streaming: boolean;
   navigate: (to: string) => void;
+  onDevices: () => void;
   onEdit: () => void;
   onCopy: () => void;
   onStopCopy: () => void;
@@ -168,12 +246,12 @@ export function ConsoleCard({
           <Typography variant="h6" component="h2" sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
             {label}
           </Typography>
-          <Chip size="small" color={console.in_session ? "success" : "default"} label={console.in_session ? "On" : "Off"} />
+          <OnChip on={console.in_session} />
         </Stack>
         <Facts
           dense
           rows={[
-            ["Devices", <Devices key="devices" console={console} navigate={navigate} />],
+            ["Devices", <Devices key="devices" devices={console.clients} clients={clients} navigate={navigate} />],
             ...played(console, playTimes),
             ["Shared games", sharedText(console)],
             ["Files", console.view === "short" ? "Sees only its own" : "Sees this PC's too, except your home folder"],
@@ -190,7 +268,8 @@ export function ConsoleCard({
           </Typography>
         )}
         <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", mt: "auto" }}>
-          <Button size="small" variant="outlined" startIcon={<EditOutlined />} onClick={onEdit}>
+          <DevicesButton onClick={onDevices} />
+          <Button size="small" startIcon={<EditOutlined />} onClick={onEdit}>
             Change
           </Button>
           <Button size="small" startIcon={<ContentCopy />} disabled={console.in_session || copying} onClick={onCopy}>
@@ -313,8 +392,9 @@ export function DeleteText({ console, clients }: { console: Console; clients: Pa
       <span>This PC's own games and saves stay.</span>
       {back.length > 0 && (
         <span>
-          {list(back.map(deviceName))} {back.length === 1 ? "has" : "have"} no other console, so {back.length === 1 ? "it gets" : "they get"} the Main
-          console: this PC's own Steam, its applications and Desktop Mode.
+          <b>{list(back.map((client) => deviceName(client, clients)))}</b> {back.length === 1 ? "has" : "have"} no other console, so{" "}
+          {back.length === 1 ? "it gets" : "they get"} the Main console, with {comesWithMain(back)}. If {back.length === 1 ? "it" : "they"} should not have
+          that, first give {back.length === 1 ? "it" : "them"} another console.
         </span>
       )}
     </Stack>
@@ -450,9 +530,28 @@ function usePlayTimes(consoles: Console[]): PlayTimesSnapshot | null {
   return times;
 }
 
+/// Not on a page without consoles: there Settings, Desktop Mode has it.
+function DesktopSection() {
+  const { connected } = useDaemon();
+  const [off, setOff] = useState(false);
+  // Its entry in the list of applications tells: asking for its status would start its helper program.
+  useEffect(() => {
+    if (!connected) return;
+    let current = true;
+    api.library().then(
+      ({ applications }) => current && setOff(!applications.some((application) => application.mode === "desktop")),
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [connected]);
+  return <DesktopDevicesCard off={off} />;
+}
+
 export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
-  const [dialog, setDialog] = useState<{ kind: "new" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "new" | "devices" | "icon" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
   const consoles = daemon.consoles?.consoles ?? [];
   const copy = daemon.consoles?.copy ?? null;
   const playTimes = usePlayTimes(consoles);
@@ -461,6 +560,15 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const streaming = (daemon.session?.phase ?? "idle") !== "idle";
   const close = () => setDialog(null);
   const endCopy = () => void api.cancelConsoleCopy().catch((e) => daemon.notify("error", errorMessage(e)));
+  const main = daemon.consoles?.main_console;
+  const giveMain = async (client: PairedClient) => {
+    try {
+      const [{ id, clients: devices }] = assignments(HOST_CONSOLE, clients, new Map([[client.fingerprint, true]]), new Set());
+      await api.setConsoleClients(id, devices);
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+    }
+  };
   // A console deleted elsewhere takes its dialog with it.
   const chosen = consoles.find((console) => console.id === dialog?.id);
 
@@ -492,27 +600,34 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
         </Alert>
       )}
       {copy && !isRunning(copy) && <CopyResult copy={copy} onClose={endCopy} />}
+      {clients.filter(hasNothing).map((client) => (
+        <NothingAlert key={client.fingerprint} client={client} clients={clients} onMain={() => void giveMain(client)} />
+      ))}
       {consoles.length === 0 ? (
         <Card>
           <CardContent sx={{ p: 3 }}>
             <Typography sx={{ mb: 2, maxWidth: "70ch" }}>{EXPLANATION}</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 2, maxWidth: "70ch" }}>
-              Without a console everything runs in this PC's own Steam. A new one changes nothing until you choose it for a device.
+              You do not need one: without it, everything runs in this PC's own Steam. Once you make one, the page calls that the Main console,
+              and every device keeps it until you give the device another one.
             </Typography>
             {create}
           </CardContent>
         </Card>
       ) : (
-        <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 360px), 1fr))" }}>
+        <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 360px), 1fr))", mb: 3 }}>
+          {main && <MainConsoleCard main={main} clients={clients} navigate={navigate} onDevices={() => setDialog({ kind: "devices", id: HOST_CONSOLE })} onIcon={() => setDialog({ kind: "icon" })} />}
           {consoles.map((console) => (
             <ConsoleCard
               key={console.id}
               console={console}
               consoles={consoles}
+              clients={clients}
               copy={copy}
               playTimes={playTimes}
               streaming={streaming}
               navigate={navigate}
+              onDevices={() => setDialog({ kind: "devices", id: console.id })}
               onEdit={() => setDialog({ kind: "change", id: console.id })}
               onCopy={() => setDialog({ kind: "copy", id: console.id })}
               onStopCopy={endCopy}
@@ -522,13 +637,18 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
           ))}
         </Box>
       )}
+      {consoles.length > 0 && <DesktopSection />}
+      {dialog?.kind === "devices" && (chosen || (dialog.id === HOST_CONSOLE && main)) && (
+        <DevicesDialog id={dialog.id!} clients={clients} consoles={consoles} onClose={close} />
+      )}
+      {dialog?.kind === "icon" && main && <MainIconDialog current={main.icon} onClose={close} />}
       {(dialog?.kind === "new" || (dialog?.kind === "change" && chosen)) && (
         <ConsoleDialog
           editing={chosen}
           consoles={consoles}
           unavailable={unavailable}
           onDone={(saved) => {
-            daemon.notify("success", chosen ? `${saved.name} was changed.` : `${saved.name} is ready. Choose the devices that use it under Clients.`);
+            daemon.notify("success", chosen ? `${saved.name} was changed.` : `${saved.name} is ready. Choose its devices on its card.`);
             close();
           }}
           onClose={close}

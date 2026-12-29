@@ -321,6 +321,8 @@ export interface ConsoleSettings {
   name: string;
   /** `#rrggbb`. */
   color: string | null;
+  /** The name of a built-in icon, or `picture:` and the hash of an uploaded one. Absent: the first letter of the name. */
+  icon?: string;
   view: ConsoleView;
   shared_games: SharedGames;
   /** After each session in it that ended, it is reset without its games. Absent when it is not. */
@@ -399,6 +401,14 @@ export interface MainConsole {
   clients: ConsoleClient[];
   /** A session runs in it, which may be Desktop Mode. */
   in_session: boolean;
+  /** As `ConsoleSettings.icon`. */
+  icon?: string;
+}
+
+/// An icon that the server brings.
+export interface BuiltinIcon {
+  name: string;
+  label: string;
 }
 
 export interface ConsolesSnapshot {

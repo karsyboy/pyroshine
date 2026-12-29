@@ -25,6 +25,7 @@ import { consoleLabel, freeColor, MAX_NAME, nameProblem } from "../state/console
 import { bytes } from "../util/format";
 import { ConfirmDialog } from "./common";
 import { ColorPicker } from "./ConsoleParts";
+import { IconPicker } from "./IconPicker";
 
 /// Games shown at once; the search finds the others.
 export const SHOWN_GAMES = 100;
@@ -38,9 +39,9 @@ interface Draft extends Omit<ConsoleSettings, "shared_games" | "empties_itself">
   chosen: number[];
 }
 
-export function draftOf({ name, color, view, shared_games, empties_itself = false }: ConsoleSettings): Draft {
+export function draftOf({ name, color, icon, view, shared_games, empties_itself = false }: ConsoleSettings): Draft {
   const listed = typeof shared_games !== "string";
-  return { name, color, view, emptiesItself: empties_itself, games: listed ? "chosen" : shared_games, chosen: listed ? shared_games : [] };
+  return { name, color, icon, view, emptiesItself: empties_itself, games: listed ? "chosen" : shared_games, chosen: listed ? shared_games : [] };
 }
 
 export function settingsOf({ games, chosen, emptiesItself, ...rest }: Draft): ConsoleSettings {
@@ -212,6 +213,11 @@ export function ConsoleForm({
       <Group title="Color">
         <Box sx={{ pt: 0.5 }}>
           <ColorPicker value={draft.color} onChange={(color) => onChange({ color })} />
+        </Box>
+      </Group>
+      <Group title="Icon">
+        <Box sx={{ pt: 0.5 }}>
+          <IconPicker name={draft.name} color={draft.color} icon={draft.icon} onChange={(icon) => onChange({ icon })} />
         </Box>
       </Group>
       <Group title="Shared games">

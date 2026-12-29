@@ -18,17 +18,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleCopy, ConsoleCopyState, ConsoleSettings, ConsoleSizes, ConsolesSnapshot,
-	MainConsole, NewConsole, NewConsoleCopy, PlayTimesSnapshot, ServerEvent, SharedGamesSnapshot,
+	BuiltinIcon, Console, ConsoleClient, ConsoleCopy, ConsoleCopyState, ConsoleSettings, ConsoleSizes,
+	ConsolesSnapshot, MainConsole, NewConsole, NewConsoleCopy, PlayTimesSnapshot, ServerEvent, SharedGamesSnapshot,
 };
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
+use tokio::sync::{Mutex as TaskMutex, Notify, OwnedRwLockWriteGuard, watch};
 
 use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
 use crate::consoles::{
-	self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, Emptied, LeftOut, NotCopied,
+	self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, Emptied, IconError, LeftOut, NotCopied,
 };
 use crate::state::{PairedCredential, StateError};
 
@@ -151,6 +151,8 @@ pub(super) struct ConsoleManagement {
 	copies: Mutex<Copies>,
 	/// Wakes [`follow_copies`].
 	copy: Notify,
+	/// Held while an uploaded picture is decoded, which takes memory: one at a time.
+	decoding: TaskMutex<()>,
 	/// What was last published.
 	published: watch::Sender<ConsolesSnapshot>,
 }
@@ -164,6 +166,7 @@ impl ConsoleManagement {
 			measure: Notify::new(),
 			copies: Default::default(),
 			copy: Notify::new(),
+			decoding: Default::default(),
 			published: watch::channel(Default::default()).0,
 		}
 	}
@@ -245,6 +248,7 @@ impl Management {
 				.map(|client| console_client(client, None))
 				.collect(),
 			in_session: running.as_ref().is_some_and(Option::is_none),
+			icon: self.clients.persistent_state().main_console_icon()?,
 		};
 		let session = running.flatten();
 		let consoles = consoles
@@ -388,6 +392,54 @@ impl Management {
 		if changed {
 			// Which also tells about the consoles.
 			self.clients.announce_settings();
+		}
+		Ok(())
+	}
+
+	pub(crate) fn op_builtin_icons(&self) -> Vec<BuiltinIcon> {
+		consoles::builtin_icons()
+	}
+
+	/// The PNG of a console with this icon and color.
+	pub(crate) async fn op_console_icon(
+		&self,
+		icon: String,
+		color: Option<String>,
+	) -> Result<Vec<u8>, ManagementError> {
+		let registry = self.consoles.registry.clone();
+		let picture = tokio::task::spawn_blocking(move || registry.picture_of(&icon, color.as_deref())).await;
+		let missing = || ManagementError::NotFound("There is no such icon.".into());
+		picture.ok().flatten().ok_or_else(missing)
+	}
+
+	/// Make an icon of the uploaded picture. Returns what [`ConsoleSettings::icon`] names it by. It is
+	/// deleted after a while if no console gets it.
+	pub(crate) async fn op_add_console_icon(
+		&self,
+		upload: impl AsRef<[u8]> + Send + 'static,
+		actor: &str,
+	) -> Result<String, ManagementError> {
+		let _one_at_a_time = self.consoles.decoding.lock().await;
+		let registry = self.consoles.registry.clone();
+		let icon = tokio::task::spawn_blocking(move || registry.add_picture(upload.as_ref()))
+			.await
+			.map_err(|error| ManagementError::Failed(format!("The picture could not be read: {error}.")))?
+			.map_err(|error| match error {
+				IconError::Storage(_) => ManagementError::Failed(error.to_string()),
+				error => {
+					tracing::debug!(?error, "Refusing an uploaded picture");
+					ManagementError::Invalid(error.to_string())
+				},
+			})?;
+		tracing::info!(actor, icon, "Icon for a console uploaded");
+		Ok(icon)
+	}
+
+	/// Set the icon of the Main console, which has no other settings.
+	pub(crate) fn op_set_main_console_icon(&self, icon: Option<String>, actor: &str) -> Result<(), ManagementError> {
+		if self.consoles.registry.set_main_icon(icon)? {
+			tracing::info!(actor, "Icon of the Main console changed");
+			self.publish_consoles();
 		}
 		Ok(())
 	}

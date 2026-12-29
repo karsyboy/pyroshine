@@ -96,6 +96,8 @@ pub(crate) struct Copying {
 	pub source: String,
 	/// What the new console will be called.
 	pub name: String,
+	/// The icon that it will have, whatever its source gets meanwhile.
+	pub icon: Option<String>,
 	stop: Mutex<Option<Stop>>,
 	changed: Condvar,
 	/// Nothing reads the files of the source any more.
@@ -107,10 +109,11 @@ pub(crate) struct Copying {
 }
 
 impl Copying {
-	fn new(source: String, name: String) -> Self {
+	fn new(source: String, settings: &ConsoleSettings) -> Self {
 		Self {
 			source,
-			name,
+			name: settings.name.clone(),
+			icon: settings.icon.clone(),
 			stop: Mutex::default(),
 			changed: Condvar::new(),
 			released: watch::channel(false).0,
@@ -218,7 +221,7 @@ impl Consoles {
 		if current.is_some() {
 			return Err(ConsoleError::CopyRuns);
 		}
-		let state = Arc::new(Copying::new(id.to_string(), settings.name.clone()));
+		let state = Arc::new(Copying::new(id.to_string(), &settings));
 		*current = Some(state.clone());
 		drop(current);
 		Ok(Copy {

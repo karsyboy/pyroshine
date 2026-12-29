@@ -54,6 +54,9 @@ pub(crate) struct Backup {
 	/// By id.
 	#[serde(default)]
 	consoles: BTreeMap<String, ConsoleBackup>,
+	/// Absent also in a backup of a version without icons, so that a restore leaves the icon then.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	main_console_icon: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,6 +175,13 @@ impl Backup {
 			consoles::validate_id(id).map_err(refused)?;
 			console.settings = consoles::checked(console.settings.clone()).map_err(refused)?;
 		}
+		if backup
+			.main_console_icon
+			.as_deref()
+			.is_some_and(|icon| !consoles::is_icon(icon))
+		{
+			return Err(invalid("the icon of the Main console has no valid name"));
+		}
 		Ok(backup)
 	}
 
@@ -242,6 +252,11 @@ impl Management {
 			.collect())
 	}
 
+	fn main_console_icon(&self) -> Result<Option<String>, ManagementError> {
+		let icon = self.clients.persistent_state().main_console_icon();
+		icon.map_err(|error| failed("The consoles could not be read", error))
+	}
+
 	pub(crate) async fn op_backup(&self) -> Result<Backup, ManagementError> {
 		Ok(Backup {
 			format: FORMAT.into(),
@@ -256,6 +271,7 @@ impl Management {
 				.map(|client| (client.fingerprint.clone(), ClientBackup::of(client)))
 				.collect(),
 			consoles: self.recorded_consoles()?,
+			main_console_icon: self.main_console_icon()?,
 		})
 	}
 
@@ -280,6 +296,8 @@ impl Management {
 		};
 		let hidden = keys(&self.library.hidden().await?);
 		let consoles = self.recorded_consoles()?;
+		let main_console_changes =
+			backup.main_console_icon.is_some() && backup.main_console_icon != self.main_console_icon()?;
 		Ok(RestorePlan {
 			created_at_ms: backup.created_at_ms,
 			server: backup.server.clone(),
@@ -298,6 +316,7 @@ impl Management {
 				.iter()
 				.filter(|(id, saved)| consoles.get(*id) != Some(saved))
 				.map(|(_, saved)| saved.settings.name.clone())
+				.chain(main_console_changes.then(|| consoles::MAIN_CONSOLE.into()))
 				.collect(),
 			unknown_clients: backup
 				.clients
@@ -329,6 +348,9 @@ impl Management {
 			self.consoles
 				.registry
 				.restore(id, &console.settings, console.created_at)?;
+		}
+		if let Some(icon) = &backup.main_console_icon {
+			self.consoles.registry.restore_main_icon(icon)?;
 		}
 		for client in self.paired_clients()? {
 			let Some(saved) = backup.clients.get(&client.fingerprint) else {
