@@ -12,9 +12,10 @@ import DialogTitle from "@mui/material/DialogTitle";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
+import { ConsoleBadge } from "./ConsoleParts";
 import { api, errorMessage } from "../api/client";
 import { HOST_CONSOLE, type Console, type PairedClient } from "../api/types";
-import { assignments, comesWithMain, consolesOf, deviceName, hasNothing, isAssigned, labelOf, list, MAIN_CONSOLE, mainChange, needsMain } from "../state/consoles";
+import { assignments, comesWithMain, consolesOf, deviceName, faceOf, hasNothing, isAssigned, labelOf, list, MAIN_CONSOLE, mainChange, needsMain } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 
 /// What the operator changed and did not save yet, by the devices' fingerprints.
@@ -178,7 +179,12 @@ export function DevicesDialog({ id, clients, consoles, onClose }: { id: string; 
   };
   return (
     <Dialog open onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth>
-      <DialogTitle sx={{ overflowWrap: "anywhere" }}>Devices of {label}</DialogTitle>
+      <DialogTitle sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
+        <ConsoleBadge console={faceOf(id, daemon.consoles)} size={32} />
+        <Box component="span" sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
+          Devices of {label}
+        </Box>
+      </DialogTitle>
       <DialogContent dividers>
         <DeviceChoices id={id} clients={clients} consoles={consoles} draft={draft} onChange={setDraft} busy={busy} />
       </DialogContent>

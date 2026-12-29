@@ -5,7 +5,7 @@
 // never visible here.
 
 import type { Backend, StreamEventName, StreamHandlers } from "./backend";
-import type { AuthState, UiError } from "./types";
+import type { AuthState, BuiltinIcon, UiError } from "./types";
 
 const BASE = "/api/v1/";
 
@@ -13,6 +13,13 @@ const BASE = "/api/v1/";
 /// catalog generation) renews the browser's cached copy when art changes.
 export function artworkUrl(key: string, version: number): string {
   return `${BASE}library/artwork?key=${encodeURIComponent(key)}&v=${version}`;
+}
+
+/// The picture of an icon that a console has. Only a built-in one shows the console's color.
+export function iconUrl(icon: string, color: string | null): string {
+  const query = new URLSearchParams({ icon });
+  if (color && !icon.startsWith("picture:")) query.set("color", color);
+  return `${BASE}consoles/icon?${query}`;
 }
 
 /** The CSRF token of the current session, from the last sign-in state. */
@@ -36,7 +43,7 @@ const unreachable: UiError = {
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (body !== undefined) headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
   if (method !== "GET" && csrf) headers["X-CSRF-Token"] = csrf;
   let response: Response;
   try {
@@ -45,7 +52,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       headers,
       credentials: "same-origin",
       cache: "no-store",
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
     });
   } catch {
     throw unreachable;
@@ -196,6 +203,9 @@ export const http: Backend = {
   resetConsole: (id, removeGames) => request("POST", "consoles/reset", { id, remove_games: removeGames }),
   deleteConsole: (id, clearClients) => request("POST", "consoles/delete", { id, clear_clients: clearClients }),
   setConsoleClients: (id, clients) => request("POST", "consoles/clients", { id, clients }),
+  consoleIcons: async () => (await json<{ icons: BuiltinIcon[] }>("consoles/icons")).icons,
+  addConsoleIcon: async (picture) => (await request<{ icon: string }>("POST", "consoles/icons", picture)).icon,
+  setMainConsoleIcon: (icon) => request("POST", "consoles/main-icon", { icon }),
   copyConsole: (id, copy) => request("POST", "consoles/copy", { id, ...copy }),
   cancelConsoleCopy: () => request("POST", "consoles/copy/cancel", {}),
   sharedGames: () => json("consoles/games"),

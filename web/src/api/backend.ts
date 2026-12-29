@@ -13,6 +13,7 @@ import type {
   ConfigDocument,
   ConfigSchema,
   ConfigValues,
+  BuiltinIcon,
   Console,
   ConsoleSettings,
   ConsolesSnapshot,
@@ -114,6 +115,12 @@ export interface Backend {
    * take it from all others. One that is left without any has the Main console.
    */
   setConsoleClients(id: string, clients: string[]): Promise<void>;
+  /** The icons to choose from. */
+  consoleIcons(): Promise<BuiltinIcon[]>;
+  /** Make an icon of a picture. Returns it for `ConsoleSettings.icon`; until a console gets it, the server keeps it for an hour. */
+  addConsoleIcon(picture: Blob): Promise<string>;
+  /** `null` is the letter. */
+  setMainConsoleIcon(icon: string | null): Promise<void>;
   /** Begin to copy it. `consoles.copy` tells how it goes. */
   copyConsole(id: string, copy: NewConsoleCopy): Promise<void>;
   /** Stop the copy that runs. Without one, forget how the last one ended. */

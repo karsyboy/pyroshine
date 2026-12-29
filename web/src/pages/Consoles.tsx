@@ -26,6 +26,7 @@ import { ConsoleBadge } from "../components/ConsoleParts";
 import { DevicesDialog } from "../components/ConsoleDevices";
 import { ConsoleDialog } from "../components/ConsoleDialog";
 import { DesktopDevicesCard } from "../components/DesktopDevices";
+import { MainIconDialog } from "../components/IconPicker";
 import { assignments, backToMain, comesWithMain, consoleLabel, copyName, deviceName, freeColor, hasNothing, list, MAIN_CONSOLE, MAX_NAME, nameProblem, playedTexts, playTime, sizeText } from "../state/consoles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
@@ -82,7 +83,7 @@ function DevicesButton({ onClick }: { onClick: () => void }) {
 }
 
 /// This PC's own account among the consoles.
-export function MainConsoleCard({ main, clients, navigate, onDevices }: { main: MainConsole; clients: PairedClient[]; navigate: (to: string) => void; onDevices: () => void }) {
+export function MainConsoleCard({ main, clients, navigate, onDevices, onIcon }: { main: MainConsole; clients: PairedClient[]; navigate: (to: string) => void; onDevices: () => void; onIcon: () => void }) {
   const byDefault = main.clients.filter((client) => client.by_default);
   const assigned = main.clients.filter((client) => !client.by_default);
   const rows: [string, ReactNode][] = [];
@@ -102,7 +103,7 @@ export function MainConsoleCard({ main, clients, navigate, onDevices }: { main: 
     <Card component="section" aria-label={MAIN_CONSOLE}>
       <CardContent sx={{ display: "flex", flexDirection: "column", gap: 2, height: "100%", boxSizing: "border-box" }}>
         <Stack direction="row" sx={{ alignItems: "center", gap: 1.5 }}>
-          <ConsoleBadge console={{ name: MAIN_CONSOLE, color: null }} />
+          <ConsoleBadge console={{ name: MAIN_CONSOLE, color: null, icon: main.icon }} />
           <Typography variant="h6" component="h2" sx={{ flex: 1, minWidth: 0 }}>
             {MAIN_CONSOLE}
           </Typography>
@@ -110,8 +111,11 @@ export function MainConsoleCard({ main, clients, navigate, onDevices }: { main: 
         </Stack>
         <Typography variant="body2">This PC's own Steam, with your sign-in and saves, all other applications of this PC and Desktop Mode.</Typography>
         <Facts dense rows={rows} />
-        <Stack direction="row" sx={{ mt: "auto" }}>
+        <Stack direction="row" sx={{ mt: "auto", gap: 1, flexWrap: "wrap" }}>
           <DevicesButton onClick={onDevices} />
+          <Button size="small" startIcon={<EditOutlined />} onClick={onIcon}>
+            Change icon
+          </Button>
         </Stack>
       </CardContent>
     </Card>
@@ -547,7 +551,7 @@ function DesktopSection() {
 
 export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
-  const [dialog, setDialog] = useState<{ kind: "new" | "devices" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "new" | "devices" | "icon" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
   const consoles = daemon.consoles?.consoles ?? [];
   const copy = daemon.consoles?.copy ?? null;
   const playTimes = usePlayTimes(consoles);
@@ -612,7 +616,7 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
         </Card>
       ) : (
         <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 360px), 1fr))", mb: 3 }}>
-          {main && <MainConsoleCard main={main} clients={clients} navigate={navigate} onDevices={() => setDialog({ kind: "devices", id: HOST_CONSOLE })} />}
+          {main && <MainConsoleCard main={main} clients={clients} navigate={navigate} onDevices={() => setDialog({ kind: "devices", id: HOST_CONSOLE })} onIcon={() => setDialog({ kind: "icon" })} />}
           {consoles.map((console) => (
             <ConsoleCard
               key={console.id}
@@ -637,6 +641,7 @@ export function ConsolesPage({ navigate }: { navigate: (to: string) => void }) {
       {dialog?.kind === "devices" && (chosen || (dialog.id === HOST_CONSOLE && main)) && (
         <DevicesDialog id={dialog.id!} clients={clients} consoles={consoles} onClose={close} />
       )}
+      {dialog?.kind === "icon" && main && <MainIconDialog current={main.icon} onClose={close} />}
       {(dialog?.kind === "new" || (dialog?.kind === "change" && chosen)) && (
         <ConsoleDialog
           editing={chosen}

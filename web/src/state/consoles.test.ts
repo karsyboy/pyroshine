@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixtureJson from "../api/consoles.fixture.json";
 import type { Console, ConsolesSnapshot, PairedClient, PlayTimesSnapshot } from "../api/types";
-import { assignments, backToMain, COLORS, comesWithMain, consoleLabel, consolesOf, copyName, deviceName, freeColor, hasMainConsole, labelOf, list, mainChange, playedTexts, playTime, sizeText, MAX_NAME, nameProblem, textOn } from "./consoles";
+import { assignments, backToMain, COLORS, comesWithMain, consoleLabel, consolesOf, copyName, deviceName, faceOf, freeColor, hasMainConsole, labelOf, list, mainChange, playedTexts, playTime, sizeText, MAX_NAME, nameProblem, textOn } from "./consoles";
 
 const { consoles } = fixtureJson as ConsolesSnapshot;
 const [alex, family, sam] = consoles;
@@ -11,6 +11,14 @@ describe("console names", () => {
     expect(consoleLabel(alex, consoles)).toBe("Alex");
     const restored: Console = { ...alex, id: "alex-2", name: "alex" };
     expect([alex, restored].map((console) => consoleLabel(console, [...consoles, restored]))).toEqual(["Alex (alex)", "alex (alex-2)"]);
+  });
+
+  it("come with what their badge shows", () => {
+    const snapshot = fixtureJson as ConsolesSnapshot;
+    expect(faceOf("sam", snapshot)).toMatchObject({ name: "Sam", color: "#d05a3f", icon: "rocket" });
+    expect(faceOf("@host", snapshot)).toEqual({ name: "Main console", color: null, icon: "tv" });
+    expect(faceOf("gone", snapshot)).toEqual({ name: "gone", color: null });
+    expect(faceOf("@host", null).icon).toBeUndefined();
   });
 
   it("cover the Main console and consoles that it does not have", () => {

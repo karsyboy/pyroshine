@@ -1,4 +1,4 @@
-import { HOST_CONSOLE, NO_CONSOLE, type Console, type ConsolePlayTime, type ConsoleSizes, type PairedClient, type PlayTimesSnapshot, type SessionConsole } from "../api/types";
+import { HOST_CONSOLE, NO_CONSOLE, type Console, type ConsolePlayTime, type ConsoleSizes, type ConsolesSnapshot, type PairedClient, type PlayTimesSnapshot, type SessionConsole } from "../api/types";
 import { bytes, fingerprint } from "../util/format";
 
 /// What the interface calls this PC's own account, with its own Steam, among the consoles.
@@ -45,6 +45,11 @@ export function labelOf(id: string, consoles: Console[]): string {
   if (id === HOST_CONSOLE) return MAIN_CONSOLE;
   const console = consoles.find((candidate) => candidate.id === id);
   return console ? consoleLabel(console, consoles) : `${id} (not on this PC)`;
+}
+
+/// Whether an icon is an uploaded picture and not a built-in one.
+export function isPicture(icon: string | undefined): icon is string {
+  return icon?.startsWith("picture:") ?? false;
 }
 
 /// The longest name, in characters.
@@ -124,10 +129,22 @@ export function hasNothing(client: PairedClient): boolean {
   return isAssigned(client, NO_CONSOLE);
 }
 
-/// The names of a device's consoles, the Main console first.
-export function consolesOf(client: PairedClient, consoles: Console[]): string[] {
+/// The ids and names of a device's consoles, the Main console first.
+export function namedConsolesOf(client: PairedClient, consoles: Console[]): { id: string; label: string }[] {
   const others = client.settings.console_choices.filter((id) => id !== HOST_CONSOLE && id !== NO_CONSOLE);
-  return [...(hasMainConsole(client) ? [MAIN_CONSOLE] : []), ...others.map((id) => labelOf(id, consoles)).sort((a, b) => a.localeCompare(b))];
+  const named = others.map((id) => ({ id, label: labelOf(id, consoles) })).sort((a, b) => a.label.localeCompare(b.label));
+  return [...(hasMainConsole(client) ? [{ id: HOST_CONSOLE, label: MAIN_CONSOLE }] : []), ...named];
+}
+
+/// What the badge of a console shows. Without the console, or before they arrive, its letter.
+export function faceOf(id: string, snapshot: ConsolesSnapshot | null): Pick<Console, "name" | "color" | "icon"> {
+  if (id === HOST_CONSOLE) return { name: MAIN_CONSOLE, color: null, icon: snapshot?.main_console?.icon };
+  return snapshot?.consoles.find((console) => console.id === id) ?? { name: id, color: null };
+}
+
+/// Only the names.
+export function consolesOf(client: PairedClient, consoles: Console[]): string[] {
+  return namedConsolesOf(client, consoles).map(({ label }) => label);
 }
 
 /// What these devices get or lose with the Main console.

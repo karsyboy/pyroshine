@@ -112,7 +112,7 @@ describe("consoles page", () => {
 describe("Main console card", () => {
   const main = fixture.main_console!;
   const card = (changes: Partial<typeof main> = {}) =>
-    text(renderToStaticMarkup(<MainConsoleCard main={{ ...main, ...changes }} clients={paired} navigate={() => {}} onDevices={() => {}} />));
+    text(renderToStaticMarkup(<MainConsoleCard main={{ ...main, ...changes }} clients={paired} navigate={() => {}} onDevices={() => {}} onIcon={() => {}} />));
 
   it("tells devices that have it by default from those it was given to", () => {
     expect(card()).toMatch(/Devices\s*TV\s*By default\s*Phone\s*You gave it no console, so it has this one\./);
@@ -121,8 +121,10 @@ describe("Main console card", () => {
     expect(card({ clients: [] })).toContain("DevicesNone yet");
   });
 
-  it("can be neither changed, copied, reset nor deleted", () => {
-    for (const button of ["Change", "Copy", "Reset", "Delete"]) expect(card()).not.toContain(button);
+  it("has an icon, and can be neither copied, reset nor deleted", () => {
+    for (const button of ["Copy", "Reset", "Delete"]) expect(card()).not.toContain(button);
+    expect(card()).toContain("Change icon");
+    expect(card()).not.toMatch(/Change(?! icon)/);
   });
 });
 
