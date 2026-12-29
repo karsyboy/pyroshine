@@ -593,6 +593,11 @@ with `0x5540`. From then on frames carry no pointer, and the host sends:
 | `0x5541`, reliable | Hide, the client's default arrow, or an image: RGBA at the size it has in the stream, shrunk to the edge the client takes (at most 127 pixels). An image goes once while it is among the last 32 |
 | `0x5542`, unreliable | The pointer's place, and for a client that asks for the state also whether it is visible and the area an application confines it to. A change of visibility or area also goes reliably, because the client switches between absolute and relative input on it |
 
+During downward live resizes, the Game Mode host limits separate cursor
+images relative to the output size at the start of the cursor request.
+This keeps a fixed-size game cursor from growing as the client enlarges
+the smaller picture.
+
 The state follows the application as a local mouse would:
 
 - Hidden: the application sets no pointer or a wholly transparent image. A hide

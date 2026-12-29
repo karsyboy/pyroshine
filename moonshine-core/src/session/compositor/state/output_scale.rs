@@ -1,14 +1,56 @@
 //! How windows are scaled into the output, and input back into them.
 
-use smithay::backend::renderer::utils::with_renderer_surface_state;
+use std::cell::Cell;
+
+use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, with_renderer_surface_state};
 use smithay::desktop::Space;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor;
 use smithay::wayland::seat::WaylandFocus;
 
 use super::MoonshineCompositor;
 use super::elements::SceneTransform;
+
+pub(super) struct RetainedFullscreenSubsurface {
+	root: ObjectId,
+	size: Size<i32, Logical>,
+	settled: Cell<bool>,
+}
+
+pub(in crate::session::compositor) struct PointerSceneMapping {
+	origin: Point<f64, Logical>,
+	scene_per_output: (f64, f64),
+	output_scale: f64,
+	/// Bars beside a letterboxed picture, in output pixels.
+	bars: Point<f64, Logical>,
+}
+
+impl PointerSceneMapping {
+	/// The first and last position of the pointer: the part of the picture
+	/// the output shows. The bars beside it belong to no application, so
+	/// the pointer stops at the picture as it does at a monitor's edge.
+	pub(in crate::session::compositor) fn bounds(
+		&self,
+		output: Size<i32, Logical>,
+	) -> (Point<f64, Logical>, Point<f64, Logical>) {
+		let last = Point::from((f64::from(output.w - 1), f64::from(output.h - 1)));
+		(self.position(self.bars), self.position(last - self.bars))
+	}
+
+	pub(in crate::session::compositor) fn position(&self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+		self.origin + Point::from((point.x * self.scene_per_output.0, point.y * self.scene_per_output.1))
+	}
+
+	pub(in crate::session::compositor) fn relative_delta(&self, dx: i16, dy: i16) -> Point<f64, Logical> {
+		Point::from((
+			f64::from(dx) * self.scene_per_output.0 / self.output_scale,
+			f64::from(dy) * self.scene_per_output.1 / self.output_scale,
+		))
+	}
+}
 
 impl MoonshineCompositor {
 	/// Compute the scaling transform that fits the main window to the output.
@@ -75,11 +117,11 @@ impl MoonshineCompositor {
 		// itself (e.g. borderless fullscreen at another resolution). Avoid
 		// computing `window.geometry()` (`X11Surface::bbox` + surface lock) and
 		// `surface_origin()` on the common unscaled 1:1 path.
-		let (mut source_w, mut source_h) = match self.window_source_size(window) {
+		let ((mut source_w, mut source_h), retained_fullscreen) = match self.window_source_size(window) {
 			Some(size) => size,
 			None => {
 				let geo = *geo_cache.insert(window.geometry());
-				(geo.size.w, geo.size.h)
+				((geo.size.w, geo.size.h), false)
 			},
 		};
 
@@ -100,7 +142,7 @@ impl MoonshineCompositor {
 			out.size.h as f64,
 			source_w as f64,
 			source_h as f64,
-			1.0,
+			if retained_fullscreen { f64::MAX } else { 1.0 },
 			self.global_scale,
 		);
 		let is_focus = self.focus.window.as_ref() == Some(window);
@@ -143,30 +185,28 @@ impl MoonshineCompositor {
 		Some((scale, origin))
 	}
 
-	/// Map an output-space point into the compositor's scene space, inverting
-	/// the output scaling transform.
-	///
-	/// Absolute pointer input arrives in output coordinates; the scene is what
-	/// windows (and hit-testing) live in, so it must be un-transformed.
-	pub fn output_to_scene(
-		&self,
-		point: smithay::utils::Point<f64, smithay::utils::Logical>,
-	) -> smithay::utils::Point<f64, smithay::utils::Logical> {
-		let Some((scale, origin)) = self.input_output_scale() else {
-			return point;
+	/// Use the same inverse transform for pointer motion and the visible bounds.
+	pub(in crate::session::compositor) fn pointer_scene_mapping(&self) -> PointerSceneMapping {
+		let output_scale = self.output.current_scale().fractional_scale();
+		let (origin, scene_per_output, bars) = match self.input_output_scale() {
+			Some((scale, origin)) => {
+				let origin = origin.to_f64().to_logical(output_scale);
+				let scene_per_output = (1.0 / scale.scale_x, 1.0 / scale.scale_y);
+				let offset = Point::from((scale.offset_x * scene_per_output.0, scale.offset_y * scene_per_output.1));
+				let bars = Point::from((scale.offset_x.max(0.0), scale.offset_y.max(0.0)));
+				(origin - offset, scene_per_output, bars)
+			},
+			None => (Point::from((0.0, 0.0)), (1.0, 1.0), Point::default()),
 		};
-		// The origin is in physical output pixels; the offset and `point` are
-		// logical.
-		let origin = origin
-			.to_f64()
-			.to_logical(self.output.current_scale().fractional_scale());
-		smithay::utils::Point::from((
-			(point.x - scale.offset_x) / scale.scale_x + origin.x,
-			(point.y - scale.offset_y) / scale.scale_y + origin.y,
-		))
+		PointerSceneMapping {
+			origin,
+			scene_per_output,
+			output_scale,
+			bars,
+		}
 	}
 
-	/// Where the output shows a scene point: the inverse of [`Self::output_to_scene`].
+	/// Project a scene point into output coordinates.
 	pub(in crate::session::compositor) fn scene_to_output(&self, point: Point<f64, Logical>) -> Point<f64, Logical> {
 		let Some((scale, origin)) = self.input_output_scale() else {
 			return point;
@@ -180,23 +220,61 @@ impl MoonshineCompositor {
 		))
 	}
 
-	/// Scene-space per output-pixel ratio for relative input, inverting the
-	/// output scaling (`1.0` per axis when no scaling is active).
-	pub fn scene_input_ratio(&self) -> (f64, f64) {
-		let output_scale = self.output.current_scale().fractional_scale();
-		match self.input_output_scale() {
-			Some((scale, _)) => (
-				1.0 / (output_scale * scale.scale_x),
-				1.0 / (output_scale * scale.scale_y),
-			),
-			None => (1.0 / output_scale, 1.0 / output_scale),
+	/// Rendered logical size of the window and whether its previous
+	/// fullscreen picture may be enlarged while an output resize is pending.
+	pub(super) fn window_source_size(&self, window: &smithay::desktop::Window) -> Option<((i32, i32), bool)> {
+		let root = window.wl_surface()?;
+		let source = Self::surface_source_size(&root)?;
+		let output = self.output_rect().size;
+		let retained = self
+			.retained_fullscreen_subsurface
+			.as_ref()
+			.filter(|old| !old.settled.get() && old.size != output && root.id() == old.root);
+		// During a resize, Wine can keep its shell buffer at the
+		// old size after its swapchain already fills the new window. Before
+		// the configure arrives, keep fitting the previous fullscreen picture.
+		if window.toplevel().is_some() && (retained.is_some() || source.0 > output.w || source.1 > output.h) {
+			let geometry = window.geometry();
+			let previous = retained.map(|old| old.size);
+			let fills_configured_window =
+				geometry.loc == Point::from((0, 0)) && (geometry.size == output || previous == Some(geometry.size));
+			if fills_configured_window && let Some(size) = fullscreen_subsurface(&root, output, previous) {
+				if let Some(old) = retained
+					&& size == output
+					&& geometry.size == output
+				{
+					old.settled.set(true);
+				}
+				return Some(((size.w, size.h), size != output));
+			}
+			if !fills_configured_window && let Some(old) = retained {
+				old.settled.set(true);
+			}
 		}
+		Some((source, false))
 	}
 
-	/// Rendered logical size of the window's content, if any.
-	///
-	pub(super) fn window_source_size(&self, window: &smithay::desktop::Window) -> Option<(i32, i32)> {
-		window.wl_surface().as_deref().and_then(Self::surface_source_size)
+	pub(super) fn retain_fullscreen_subsurface(&self) -> Option<RetainedFullscreenSubsurface> {
+		let window = self.focus.window.as_ref()?;
+		let toplevel = window.toplevel()?;
+		let root = toplevel.wl_surface();
+		let geometry = window.geometry();
+		let output = self.output_rect().size;
+		let root_id = root.id();
+		let previous = self
+			.retained_fullscreen_subsurface
+			.as_ref()
+			.filter(|old| !old.settled.get() && old.root == root_id)
+			.map(|old| old.size);
+		if geometry.loc != Point::from((0, 0)) || (geometry.size != output && previous != Some(geometry.size)) {
+			return None;
+		}
+		let size = fullscreen_subsurface(root, output, previous)?;
+		Some(RetainedFullscreenSubsurface {
+			root: root_id,
+			size,
+			settled: Cell::new(false),
+		})
 	}
 
 	/// The logical destination size Smithay renders for a `wl_surface`.
@@ -226,6 +304,48 @@ pub(super) fn surface_origin(
 	window: &smithay::desktop::Window,
 ) -> Point<i32, Logical> {
 	space.element_location(window).unwrap_or_default() - window.geometry().loc
+}
+
+/// Inspect the topmost buffered layer only. A subsurface at the root's
+/// origin that opaquely covers the current or previous output hides the root
+/// there even if the root's retained buffer is opaque.
+fn fullscreen_subsurface(
+	root: &WlSurface,
+	output: Size<i32, Logical>,
+	previous: Option<Size<i32, Logical>>,
+) -> Option<Size<i32, Logical>> {
+	let fills = Cell::new(None);
+	compositor::with_surface_tree_downward(
+		root,
+		Point::from((0, 0)),
+		|_, states, parent| {
+			if fills.get().is_some() {
+				return compositor::TraversalAction::Break;
+			}
+			match renderer_view(states) {
+				Some(view) => compositor::TraversalAction::DoChildren(*parent + view.offset),
+				None => compositor::TraversalAction::SkipChildren,
+			}
+		},
+		|surface, states, parent| {
+			let Some(state) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+				return;
+			};
+			let state = state.lock().unwrap();
+			let Some(view) = state.view() else { return };
+			let covers_output = surface != root
+				&& *parent + view.offset == Point::from((0, 0))
+				&& (view.dst == output || previous == Some(view.dst))
+				&& state.opaque_regions().is_some_and(|regions| {
+					regions
+						.iter()
+						.any(|region| region.contains_rect(Rectangle::from_size(view.dst)))
+				});
+			fills.set(Some(covers_output.then_some(view.dst)));
+		},
+		|_, _, _| fills.get().is_none(),
+	);
+	fills.get().flatten()
 }
 
 fn select_surface_source_size(surface_size: Option<(i32, i32)>, buffer_size: Option<(i32, i32)>) -> Option<(i32, i32)> {
