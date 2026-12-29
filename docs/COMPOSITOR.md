@@ -560,9 +560,14 @@ mapped (`read_xwayland`, `state/processes.rs`). It must not do so in `XwmHandler
 while it has a window locked: a commit that is read there can wait for the same lock for good.
 
 A reset of the GPU loses the compositor's OpenGL context. Mesa's driver for AMD ends the process if a context did
-not ask to be told, so the compositor makes its context itself, with the notification (`gl_context.rs`), and looks for a
+not ask to be told, so the compositor's asks for the notification (`gl_context.rs`), and the compositor looks for a
 loss after each frame that it composed. A loss ends the session; the server and its web interface go on. If the driver has no
-such notification, the log has a warning.
+such notification, the context is an ordinary one, and the log has a warning.
+
+Smithay cannot ask for the notification, and it takes a context that it did not create for a shared one, which costs a fence for each
+texture. So Smithay creates the context, and `egl.rs` adds the notification to its call of `eglCreateContext`. The pointer that it
+replaces for that is Smithay's own, for the whole process and without a lock. Every context therefore comes from `egl.rs`, which
+replaces it once before the first one; `clippy.toml` refuses Smithay's own functions elsewhere.
 
 ## Validation and runtime checks
 

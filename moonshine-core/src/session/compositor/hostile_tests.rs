@@ -582,6 +582,25 @@ fn a_lost_x_connection_ends_the_session_alone() {
 	}
 }
 
+/// One session follows another in the same process, and two overlap while one is replaced.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn compositors_work_at_once_and_after_each_other() {
+	for _ in 0..2 {
+		let both = std::thread::scope(|scope| {
+			let both = [(); 2].map(|()| scope.spawn(launch));
+			both.map(|one| one.join().unwrap())
+		});
+		// One after the other: NVIDIA's driver may not end two at the same moment.
+		for (stop, _handles, launched) in both {
+			let mut it = Attack::new(Program::over(Program::socket(&launched)));
+			it.window();
+			assert!(!stop.is_shutdown_triggered(), "{:?}", stop.shutdown_reason());
+			shut_down(stop);
+		}
+	}
+}
+
 /// Steam or Wine can open many windows at once. XWayland answered the window manager only slowly then, and with 60 the
 /// session stood still for more than five seconds. They need a color: XWayland sends nothing for one without a picture.
 #[test]

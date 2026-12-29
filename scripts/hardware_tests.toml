@@ -121,6 +121,16 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "egl::tests::each_context_is_what_its_thread_asked_for"
+requires = ["render-node"]
+timeout = 60
+
+[[test]]
+name = "session::compositor::gl_context::tests::a_driver_without_the_notification_gets_an_ordinary_context"
+requires = ["render-node"]
+timeout = 60
+
+[[test]]
 name = "session::compositor::gl_context::tests::the_context_is_told_about_a_reset_and_goes_with_its_renderer"
 requires = ["render-node"]
 timeout = 60
@@ -137,6 +147,11 @@ timeout = 120
 
 [[test]]
 name = "session::compositor::hostile_tests::a_wayland_program_cannot_end_the_compositor"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::compositors_work_at_once_and_after_each_other"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
