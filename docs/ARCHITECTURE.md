@@ -579,7 +579,7 @@ Input routing on the host is separate from virtual-device delivery. See
 | Server configuration | `config.toml` (`$XDG_CONFIG_HOME/moonshine/` by default), read once at startup | `config.rs` and the owning subsystem's config type |
 | TLS identity | `cert.pem`, `key.pem` (default `~/.config/moonshine/`) | `tls.rs` |
 | Server UUID and paired-client trust | `state.toml` in the data directory (default `~/.local/share/moonshine/`) | `state.rs`, `clients.rs`; atomic replacement through `durable.rs` |
-| [Consoles](CONSOLES.md) | Records in `state.toml`, with a copy in `consoles.toml`; files in `profiles/` and `consoles/` beside it | `consoles.rs` |
+| [Consoles](CONSOLES.md) | Records in `state.toml`, with a copy in `consoles.toml`; files in `profiles/`, `consoles/` and `console-icons/` beside it | `consoles.rs` |
 | Application IDs and visibility choices | `library.toml` beside `state.toml` | `app_scanner/identity.rs`; atomic replacement through `durable.rs` |
 | Last successful scan results, rendered box art | `library-cache.json` and `boxart/` in `$XDG_CACHE_HOME/moonshine/` (regenerable) | `app_scanner/service.rs`, `app_scanner/artwork.rs` |
 | Negotiated stream properties | RTSP ANNOUNCE, per stream epoch | `rtsp/announce.rs`, session manager |

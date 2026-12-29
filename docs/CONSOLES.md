@@ -515,6 +515,39 @@ stays, and it would run for the next one. The shared games cost nothing to bring
 - The registry tells `Management` (`ConsoleUpkeep::emptied`), which sends an event: `console_emptied` with the
   level `info`, or `console_not_emptied`.
 
+## Icons
+
+A console shows the first letter of its name on its color, a built-in icon on its color, or a picture that the
+operator uploaded. `consoles/icons.rs` has all of it. Whoever shows one, a page or the stream, gets the same finished
+256 x 256 PNG from the server: `Consoles::icon` returns it for an id, and nothing for the letter.
+
+| In the record, `icon` | Meaning |
+| --- | --- |
+| Absent | The letter |
+| A name such as `rocket` | A built-in icon of `consoles/icons/builtin.rs`, drawn for Pyroshine as 16 x 16 dots. Names never change |
+| `picture:<SHA-256>` | An uploaded picture, stored as `console-icons/<SHA-256>.png` beside the state file |
+
+- The Main console has no record. Its icon is `main_console_icon` in `state.toml`, which an older version drops.
+- A name that this version does not know stays in the record and shows the letter. So does a picture that is not there.
+- An upload is not trusted. It is at most 8 MiB, and only PNG, JPEG and WebP by their content. The size of the
+  picture is checked before it is decoded: at most 8192 pixels on a side, 40 million in all and 160 MB in memory, one
+  upload at a time. Only a new PNG of the result is stored, and the upload itself never is.
+- No program in a console sees the state file or this folder. A stored file counts only if its content has the
+  hash in its name, which the state file names, and links are not followed. So nothing that is written into the folder, or into the files of a
+  console, becomes an icon.
+- A picture goes with the last console that has it. A reset keeps it, and a copy has it too. One that was uploaded and not
+  saved goes with a later upload or change after an hour, or at the next start; at most 16 of these are kept.
+- A backup has the `icon` of each console and of the Main console, but no pictures.
+
+`GET consoles/icons` lists the built-in ones, `POST consoles/icons` takes a file and returns the `icon` for it, `GET
+consoles/icon?icon=&color=` is the PNG, and `POST consoles/main-icon` sets that of the Main console. These are on
+the web only. `icon` is also in `ConsoleSettings`, so `ChangeConsole` sets it. The document has it, so an event
+follows each change.
+
+`consoles/icons/tests.rs` checks every limit, disguised, damaged and animated files, links, what a program in a
+console writes, and what a reset, copy or delete does. `management/web/tests.rs` compares the PNG of the
+page with that of `Consoles::icon`.
+
 ## Copy
 
 `consoles/copy.rs` makes a new console from one that is not on. It is a console like any other: its next

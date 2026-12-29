@@ -239,7 +239,7 @@ that account the **Main console**. Every device keeps it until you give the devi
 ### Create a console
 
 1. Open **Consoles** and select **New console**.
-2. Enter a name, usually the person's, and choose a color.
+2. Enter a name, usually the person's, and choose a color and an [icon](#give-a-console-an-icon).
 3. Choose its **Shared games**:
 
    | Choice | What the person gets |
@@ -278,7 +278,8 @@ What a device sees follows from its consoles alone:
 - A device that loses its last console has the Main console again, with everything in it. If it
   should not have that, give it another console first.
 - To take the Main console from a device, give the device another console.
-- A device that you revoke loses its consoles. If it pairs again, it has the Main console until you choose others.
+- A device that you revoke loses its consoles. If it pairs again, it has the Main console with Desktop Mode until you
+  choose others. The page says so before you revoke it.
 
 ### Choose a console when a game starts
 
@@ -361,12 +362,12 @@ its most played games. Time counts while a device streams and the game is not pa
 from the [session history](#session-history), so there is none while that is off or after you
 clear it, and with a history that is kept for less than 30 days the card shows fewer days.
 
-The **Main console** is the PC itself, so you can only choose its devices.
+The **Main console** is the PC itself, so you can only choose its devices and its icon.
 
 | Button | What it does |
 | --- | --- |
 | **Choose devices** | Which devices have it. See [choose the devices of a console](#choose-the-devices-of-a-console) |
-| **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
+| **Change** | Its name, color, [icon](#give-a-console-an-icon) and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
 | **Copy** | Makes a new console with the same settings, games, sign-in and saves. See [copy a console](#copy-a-console) |
 | **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and its play times stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the console goes to somebody else. The person signs in again |
 | **Delete** | Deletes the console with everything in it. A device that has no other console gets the Main console, with the PC's own Steam, its other applications and Desktop Mode. The page names these devices first |
@@ -375,6 +376,30 @@ Reset and delete cannot be undone, and only saves in Steam Cloud come back. The 
 own games and saves are never touched. Both wait until the session in the console has
 ended. A console that an application or launcher in the settings always uses can be
 deleted only after you change that entry under **Applications** and restart Pyroshine.
+
+### Give a console an icon
+
+1. Select **Change** on the console's card, or **Change icon** on the card of the Main console.
+2. Under **Icon**, choose one:
+
+   | Choice | What the console shows |
+   | --- | --- |
+   | **Letter** | The first letter of its name, on its color |
+   | One of the built-in icons, such as **Rocket** or **Cat** | That icon, on its color |
+   | **Your own picture** | A picture from the device that you use the page on |
+
+3. The large icon at the top shows how it will look. Select **Save**.
+
+For a picture of your own:
+
+- It can be a PNG, JPEG or WebP file with up to 8 MB, 40 megapixels and 8192 pixels on each side. Of an animation,
+  the first picture is used.
+- The whole picture is fitted into a square, so a square one fills the icon. Pyroshine stores only that small copy.
+- **Remove picture**, or choosing another icon, deletes that copy once no other console has it.
+
+An icon stays when you reset the console, and goes when you delete it. A copy of the console has it too.
+A [backup](#back-up-and-restore-the-settings) says which built-in icon a console has, but does not hold your own
+pictures: a restored console shows its letter if this PC does not have the picture any more. Choose it again then.
 
 ### Copy a console
 
@@ -773,7 +798,7 @@ A backup has no passwords, keys or certificates, so it pairs no devices: pair th
 the other PC first, and then restore. It does hold the commands you configured, so
 restore only files that you made. Each PC keeps its own certificate files and web
 interface folder. A console is in the backup with its name and settings only: its files, with
-the sign-in, saves and games, stay on this PC.
+the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-console-an-icon).
 
 The settings from before a restore stay on this PC, in
 `~/.local/share/moonshine/backups/` (the newest five). Restore such a file the same way
