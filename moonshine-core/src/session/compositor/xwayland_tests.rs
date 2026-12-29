@@ -2893,7 +2893,7 @@ fn the_selection_of_a_console_is_seen_steered_and_gives_way() {
 		"test",
 		"It did not start.",
 	));
-	let color = |reader: &mut FrameReader| reader.next(&handles.frames, &[alex]).map(|colors| colors[0]);
+	let color = |reader: &mut FrameReader| reader.next(&handles.frames, &[alex], None).map(|colors| colors[0]);
 	assert!(
 		wait_until(|| color(&mut reader).is_some_and(|color| color != OTHER && color != SELECTED)),
 		"the reason takes the place of the cards"
@@ -2968,7 +2968,7 @@ fn the_selection_of_a_console_is_sdr_in_an_hdr_stream() {
 	open(selection(&["Alex", "Sam"]), socket).unwrap();
 	let mut reader = FrameReader::new();
 	let card = (390, 505);
-	let mut color = || reader.next(&handles.frames, &[card]).map(|colors| colors[0]);
+	let mut color = || reader.next(&handles.frames, &[card], None).map(|colors| colors[0]);
 	let mut own = [0; 3];
 	assert!(wait_until(|| {
 		own = color().unwrap_or_default();
