@@ -6,14 +6,14 @@
 //! client's request reads them, and only again once a file changed.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
+use super::console::{ConsoleFolders, Scanner, steam_scanners};
+use super::steam::SteamApplicationScannerConfig;
 use super::{ApplicationScannerConfig, expand_path_for};
 
 /// Larger files are not what is expected here.
@@ -48,6 +48,8 @@ type Stamp = (PathBuf, Option<(u64, Option<SystemTime>)>);
 #[derive(Default)]
 pub(crate) struct PlayDataReader {
 	scanners: Vec<ApplicationScannerConfig>,
+	/// The console whose Steam is read instead of the host's.
+	console: Option<ConsoleFolders>,
 	last: Mutex<(Vec<Stamp>, Arc<PlayRecords>)>,
 }
 
@@ -55,6 +57,15 @@ impl PlayDataReader {
 	pub(crate) fn new(scanners: &[ApplicationScannerConfig]) -> Self {
 		Self {
 			scanners: scanners.to_vec(),
+			..Default::default()
+		}
+	}
+
+	/// The records of a console: those of its Steam, and of the other launchers here.
+	pub(crate) fn in_console(&self, console: ConsoleFolders) -> Self {
+		Self {
+			scanners: self.scanners.clone(),
+			console: Some(console),
 			last: Default::default(),
 		}
 	}
@@ -62,7 +73,12 @@ impl PlayDataReader {
 	/// The current records. Reads files. One that cannot be read counts as empty:
 	/// clients then show nothing about its games.
 	pub(crate) fn read(&self) -> Arc<PlayRecords> {
-		let sources: Vec<Source> = self.scanners.iter().filter_map(Source::of).collect();
+		let beside = steam_scanners(self.scanners.iter(), None);
+		let sources: Vec<Source> = self
+			.scanners
+			.iter()
+			.filter_map(|scanner| Source::of(scanner, self.console.as_ref(), &beside))
+			.collect();
 		let stamps: Vec<Stamp> = sources.iter().flat_map(Source::files).map(stamp).collect();
 		let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
 		if last.0 != stamps {
@@ -90,27 +106,41 @@ enum Source {
 		collections: PathBuf,
 		/// Its non-Steam games: only this file says when one was started last.
 		shortcuts: PathBuf,
+		/// Whose files they are, unless they are the host's.
+		console: Option<ConsoleFolders>,
 	},
-	Lutris(PathBuf),
+	Lutris {
+		database: PathBuf,
+		in_console: bool,
+	},
 	Heroic(PathBuf),
 }
 
 impl Source {
-	fn of(scanner: &ApplicationScannerConfig) -> Option<Self> {
+	fn of(
+		scanner: &ApplicationScannerConfig,
+		console: Option<&ConsoleFolders>,
+		beside: &[&SteamApplicationScannerConfig],
+	) -> Option<Self> {
 		match scanner {
 			ApplicationScannerConfig::Steam(config) => {
-				let root = expand_path_for(&config.library, config.profile.as_deref())?;
+				let console = console.filter(|_| config.profile.is_none());
+				let root = match console {
+					Some(console) => console.steam(Scanner { config, beside }),
+					None => expand_path_for(&config.library, config.profile.as_deref())?,
+				};
 				let config = last_used_account(&root)?;
 				Some(Self::Steam {
 					played: config.join("localconfig.vdf"),
 					collections: config.join("cloudstorage/cloud-storage-namespace-1.json"),
 					shortcuts: config.join("shortcuts.vdf"),
+					console: console.cloned(),
 				})
 			},
-			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris(expand_path_for(
-				&config.pga_db,
-				config.profile.as_deref(),
-			)?)),
+			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris {
+				database: expand_path_for(&config.pga_db, config.profile.as_deref())?,
+				in_console: config.profile.is_some(),
+			}),
 			ApplicationScannerConfig::Heroic(config) => {
 				let directory = expand_path_for(&config.config_dir, config.profile.as_deref())?;
 				Some(Self::Heroic(directory.join("store/timestamp.json")))
@@ -125,8 +155,9 @@ impl Source {
 				played,
 				collections,
 				shortcuts,
+				..
 			} => vec![played.clone(), collections.clone(), shortcuts.clone()],
-			Self::Lutris(database) => {
+			Self::Lutris { database, .. } => {
 				let mut journal = database.clone().into_os_string();
 				journal.push("-wal");
 				vec![database.clone(), journal.into()]
@@ -141,20 +172,26 @@ impl Source {
 				played,
 				collections,
 				shortcuts,
+				console,
 			} => {
-				if let Some(text) = read_text(played) {
+				let read = |path: &Path| match console {
+					Some(console) => console.read(path, MAX_FILE),
+					None => read_bytes(path),
+				};
+				let text = |path: &Path| read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+				if let Some(text) = text(played) {
 					steam_play_times(&text, records);
 				}
-				if let Some(bytes) = read_bytes(shortcuts) {
+				if let Some(bytes) = read(shortcuts) {
 					steam_shortcut_starts(&bytes, records);
 				}
-				if let Some(text) = read_text(collections) {
+				if let Some(text) = text(collections) {
 					steam_collections(&text, records);
 				}
 			},
-			Self::Lutris(database) => {
+			Self::Lutris { database, in_console } => {
 				if database.exists()
-					&& let Err(error) = lutris_play_times(database, records)
+					&& let Err(error) = lutris_play_times(database, *in_console, records)
 				{
 					tracing::debug!(%error, "Cannot read play times from Lutris");
 				}
@@ -173,14 +210,7 @@ fn read_text(path: &Path) -> Option<String> {
 }
 
 fn read_bytes(path: &Path) -> Option<Vec<u8>> {
-	// Opening anything else, such as a pipe, could wait forever.
-	if !std::fs::metadata(path).ok()?.is_file() {
-		return None;
-	}
-	let mut bytes = Vec::new();
-	let file = std::fs::File::open(path).ok()?;
-	file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
-	(bytes.len() as u64 <= MAX_FILE).then_some(bytes)
+	crate::untrusted::read_file(path, MAX_FILE).ok()
 }
 
 /// The `config` directory of the account whose settings changed last.
@@ -436,14 +466,12 @@ fn steam_collections(text: &str, records: &mut PlayRecords) {
 }
 
 /// `lastplayed` (seconds) and `playtime` (hours) in Lutris' database.
-fn lutris_play_times(database: &Path, records: &mut PlayRecords) -> rusqlite::Result<()> {
-	let connection = Connection::open_with_flags(
-		database,
-		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-	)?;
-	connection.busy_timeout(std::time::Duration::from_secs(1))?;
-	let mut statement = connection
-		.prepare("SELECT slug, MAX(lastplayed), SUM(playtime) FROM games WHERE installed = 1 GROUP BY slug")?;
+fn lutris_play_times(database: &Path, in_console: bool, records: &mut PlayRecords) -> rusqlite::Result<()> {
+	let connection = super::lutris::open(database, in_console, std::time::Duration::from_secs(1))?;
+	let mut statement = connection.prepare(&format!(
+		"SELECT slug, MAX(lastplayed), SUM(playtime) FROM {} WHERE installed = 1 GROUP BY slug",
+		super::lutris::games_table(in_console)
+	))?;
 	let games = statement.query_map([], |row| {
 		Ok((
 			row.get::<_, String>(0)?,
@@ -469,6 +497,8 @@ fn lutris_play_times(database: &Path, records: &mut PlayRecords) -> rusqlite::Re
 
 #[cfg(test)]
 mod tests {
+	use rusqlite::Connection;
+
 	use super::*;
 	use crate::app_scanner::steam::tests::{config, steam_root};
 
@@ -591,6 +621,35 @@ mod tests {
 	}
 
 	#[test]
+	fn a_link_in_a_console_tells_nothing_of_another_account() {
+		let directory = tempfile::tempdir().unwrap();
+		let root = directory.path();
+		let folders = ConsoleFolders {
+			id: "alex".into(),
+			host_home: root.join("home"),
+			home: root.join("alex"),
+			layers: None,
+			shared: None,
+			visible: None,
+		};
+		let steam = |home: &str| root.join(home).join(".local/share/Steam/userdata/1/config");
+		for home in ["home", "alex"] {
+			std::fs::create_dir_all(steam(home)).unwrap();
+			std::fs::write(steam(home).join("localconfig.vdf"), LOCAL_CONFIG).unwrap();
+		}
+		let scanner = ApplicationScannerConfig::Steam(config(&root.join("home/.local/share/Steam")));
+		let reader = || PlayDataReader::new(std::slice::from_ref(&scanner)).in_console(folders.clone());
+		assert_eq!(reader().read()["steam:620"].minutes, Some(5412));
+		std::fs::remove_file(steam("alex").join("localconfig.vdf")).unwrap();
+		std::os::unix::fs::symlink(
+			steam("home").join("localconfig.vdf"),
+			steam("alex").join("localconfig.vdf"),
+		)
+		.unwrap();
+		assert!(reader().read().is_empty());
+	}
+
+	#[test]
 	fn the_account_used_last_counts_and_changes_are_noticed() {
 		let directory = tempfile::tempdir().unwrap();
 		let root = directory.path();
@@ -692,7 +751,10 @@ mod tests {
 			)
 			.unwrap();
 		let mut records = PlayRecords::new();
-		lutris_play_times(&path, &mut records).unwrap();
+		lutris_play_times(&path, false, &mut records).unwrap();
+		let mut in_console = PlayRecords::new();
+		lutris_play_times(&path, true, &mut in_console).unwrap();
+		assert_eq!(in_console, records);
 		assert_eq!(
 			(records["lutris:doom"].last_played, records["lutris:doom"].minutes),
 			(Some(1_788_025_796), Some(120))

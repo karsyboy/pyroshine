@@ -30,6 +30,9 @@ use steam::SteamApplicationScannerConfig;
 pub(crate) mod artwork;
 pub mod bottles;
 pub mod catalog;
+pub(crate) mod console;
+mod console_pictures;
+pub mod cover;
 pub mod desktop;
 pub mod epic;
 pub mod faugus;
@@ -49,6 +52,7 @@ use updates::GameUpdates;
 
 pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
+pub use self::cover::Cover;
 pub(crate) use self::identity::app_uuid;
 pub use self::identity::{HiddenApplication, legacy_id};
 pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth, SourceStatus};
@@ -214,6 +218,25 @@ impl ApplicationScannerConfig {
 		}
 	}
 
+	/// The folders in which the launcher keeps what this scanner reads, as they are on the disk.
+	pub(crate) fn folders(&self) -> Vec<PathBuf> {
+		let folders: Vec<&std::path::Path> = match self {
+			Self::Steam(config) => vec![&config.library],
+			Self::Desktop(config) => config.directories.iter().map(PathBuf::as_path).collect(),
+			Self::Lutris(config) => vec![crate::durable::directory(&config.pga_db)],
+			Self::Heroic(config) => vec![&config.config_dir],
+			Self::Epic(config) => std::iter::once(config.data_dir.as_path())
+				.chain(config.cache_dir.as_deref())
+				.collect(),
+			Self::Bottles(config) => vec![&config.data_dir],
+			Self::Faugus(config) => vec![&config.data_dir],
+		};
+		let folders = folders.into_iter();
+		folders
+			.filter_map(|folder| expand_path_for(folder, self.profile()))
+			.collect()
+	}
+
 	/// Run the scanner. Blocking: call it from the library worker only.
 	pub(crate) fn scan(&self, icons: &mut icons::IconIndex) -> SourceScan {
 		match self {
@@ -262,6 +285,10 @@ pub(crate) struct Discovered {
 	/// or cannot be decoded.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub artwork_fallbacks: Vec<PathBuf>,
+	/// Which of these are icons of installed programs that a launcher in a console named. They are
+	/// here by their paths without links, and no other file counts for them.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub icons_in_place: Vec<PathBuf>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub artwork_origin: Option<ArtworkOrigin>,
 	/// Other identities of the same application (`lutris:id:42`), which
@@ -280,6 +307,7 @@ impl Discovered {
 			native_id: native_id.into(),
 			application,
 			artwork_fallbacks: Vec::new(),
+			icons_in_place: Vec::new(),
 			artwork_origin: None,
 			aliases: Vec::new(),
 			launches: None,
@@ -389,6 +417,43 @@ impl SourceScan {
 	}
 }
 
+/// The most games of one launcher in a console, whose files can name any number.
+pub(crate) const MOST_IN_CONSOLE: usize = 5_000;
+/// The most files of one kind that are read of a launcher in a console.
+const MOST_FILES_IN_CONSOLE: usize = 64;
+
+/// Whether a scanner with this `profile` has found enough.
+fn is_full(profile: &Option<String>, found: usize) -> bool {
+	profile.is_some() && found >= MOST_IN_CONSOLE
+}
+
+/// Keep what is found in a console within limits, because it goes to clients and stays in memory.
+pub(crate) fn limit_console(scan: &mut SourceScan) {
+	/// In bytes; no launcher has longer ones.
+	const LONGEST_NAME: usize = 1 << 10;
+	const LONGEST_COMMAND: usize = 32 << 10;
+	let mut left = MOST_IN_CONSOLE;
+	let mut dropped = 0;
+	for entries in scan.units.iter_mut().filter_map(|unit| unit.result.as_mut().ok()) {
+		let found = entries.len();
+		entries.retain(|entry| {
+			let names = [&entry.native_id, &entry.application.title].into_iter();
+			let mut names = names.chain(&entry.aliases).chain(&entry.launches);
+			let command: usize = entry.application.command.iter().map(String::len).sum();
+			names.all(|name| name.len() <= LONGEST_NAME) && command <= LONGEST_COMMAND
+		});
+		entries.truncate(left);
+		left -= entries.len();
+		dropped += found - entries.len();
+	}
+	if dropped > 0 {
+		tracing::warn!(
+			dropped,
+			"Ignoring games of a console with too many of them or too long names"
+		);
+	}
+}
+
 /// Expand `~` and environment variables in a configured path.
 pub(crate) fn expand_path(path: &std::path::Path) -> Option<PathBuf> {
 	let path = path.to_string_lossy();
@@ -400,15 +465,19 @@ pub(crate) fn expand_path(path: &std::path::Path) -> Option<PathBuf> {
 /// home folder moves into the profile's folder: the sandbox mounts the profile over the home
 /// folder, so the launcher keeps its files there. A path outside the home folder stays.
 pub(crate) fn expand_path_for(path: &std::path::Path, profile: Option<&str>) -> Option<PathBuf> {
-	let expanded = expand_path(path)?;
+	path_for(expand_path(path)?, profile)
+}
+
+/// [`expand_path_for`] for a path that needs no expansion.
+pub(crate) fn path_for(path: PathBuf, profile: Option<&str>) -> Option<PathBuf> {
 	let Some(profile) = profile else {
-		return Some(expanded);
+		return Some(path);
 	};
 	let profile_home = crate::sandbox::profiles::profile_dir(profile)
 		.map_err(|e| tracing::warn!("{e}"))
 		.ok()?;
 	let home = dirs::home_dir()?;
-	Some(in_profile(expanded, &home, &profile_home))
+	Some(in_profile(path, &home, &profile_home))
 }
 
 /// `path` with the home folder replaced by `profile_home`. A path in the profiles folder (the
@@ -500,7 +569,18 @@ fn bottles_shortcut_target(command: &[String]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	/// A temporary folder that is not in the home folder, where a path would mean the console's.
+	pub(crate) fn outside_home() -> tempfile::TempDir {
+		let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
+		[std::env::temp_dir(), "/var/tmp".into(), "/dev/shm".into()]
+			.into_iter()
+			.filter_map(|folder| folder.canonicalize().ok())
+			.filter(|folder| home.as_ref().is_none_or(|home| !folder.starts_with(home)))
+			.find_map(|folder| tempfile::tempdir_in(folder).ok())
+			.expect("a folder for temporary files outside the home folder")
+	}
+
 	#[test]
 	fn paths_in_the_home_folder_move_into_the_profile() {
 		use std::path::{Path, PathBuf};
@@ -525,6 +605,58 @@ mod tests {
 	}
 
 	use super::*;
+
+	/// A program in a console can write any launcher's files.
+	#[test]
+	fn a_launcher_in_a_console_has_a_limited_number_of_games() {
+		let directory = outside_home();
+		let root = directory.path();
+		let games = MOST_IN_CONSOLE + 100;
+		let heroic: Vec<_> = (0..games)
+			.map(|index| serde_json::json!({ "app_name": format!("g{index}"), "title": "G", "runner": "legendary", "is_installed": true }))
+			.collect();
+		std::fs::create_dir_all(root.join("store_cache")).unwrap();
+		for store in ["legendary", "nile"] {
+			std::fs::write(
+				root.join(format!("store_cache/{store}_library.json")),
+				serde_json::json!({ "library": heroic }).to_string(),
+			)
+			.unwrap();
+		}
+		let faugus: Vec<_> = (0..games)
+			.map(|index| serde_json::json!({ "gameid": format!("g{index}"), "title": "G" }))
+			.collect();
+		std::fs::write(root.join("games.json"), serde_json::Value::from(faugus).to_string()).unwrap();
+		for (kind, folder) in [("heroic", "config_dir"), ("faugus", "data_dir")] {
+			let found = |console: &str| {
+				let text = format!("type = '{kind}'\n{folder} = {root:?}\ncommand = ['x']\n{console}");
+				let scanner: ApplicationScannerConfig = toml::from_str(&text).unwrap();
+				let mut scan = scanner.scan(&mut icons::IconIndex::with_roots(Vec::new()));
+				if scanner.profile().is_some() {
+					limit_console(&mut scan);
+				}
+				scan.applications().len()
+			};
+			assert_eq!(found("console = 'alex'"), MOST_IN_CONSOLE, "{kind}");
+			assert!(found("") >= games, "{kind}: no limit for this PC's own");
+		}
+
+		let game = |title: String| {
+			Discovered::new(
+				"g",
+				ApplicationConfig {
+					title,
+					..Default::default()
+				},
+			)
+		};
+		let mut scan = SourceScan {
+			units: vec![Unit::ok("unit", vec![game("G".repeat(2_000)), game("G".into())])],
+			failure: None,
+		};
+		limit_console(&mut scan);
+		assert_eq!(scan.applications().len(), 1);
+	}
 
 	#[test]
 	fn recognizes_launcher_shortcuts() {

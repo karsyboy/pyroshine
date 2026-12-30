@@ -553,15 +553,13 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 		.advanced()
 		.0,
 		Field::new(
-			"profile",
+			"console",
 			section,
-			"Profile",
+			"Console",
 			&if scanner {
-				"Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.".to_string()
+				"Find the applications of this console, and always run them in it, for example the games of a second Steam account.".to_string()
 			} else {
-				format!(
-					"Run {of} with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only."
-				)
+				format!("Always run {of} in this console, for example for a second Steam account.")
 			},
 			text(true, Some("none"), &[]),
 		)
@@ -701,9 +699,8 @@ fn override_fields() -> Vec<FieldSpec> {
 		if field.path == "title" {
 			field.help = "Override the displayed name without changing the catalog key or Moonlight ID.".into();
 		}
-		if field.path == "profile" {
-			field.help =
-				"Override the launch profile without changing discovery. Clear it to use the normal home.".into();
+		if field.path == "console" {
+			field.help = "Override the console without changing discovery. Clear it to use the normal home.".into();
 		}
 		let mode = match field.path.as_str() {
 			"pre_command" => Some(("pre_command_mode", "Before launch policy")),
@@ -733,7 +730,7 @@ fn override_fields() -> Vec<FieldSpec> {
 			"Clear optional settings",
 			"Explicitly remove inherited optional values. A field cannot be set and cleared together.",
 			FieldKind::TextList {
-				placeholder: Some("profile".into()),
+				placeholder: Some("console".into()),
 			},
 		)
 		.advanced()
@@ -922,7 +919,10 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 					section,
 					"Directories",
 					"Directories scanned recursively for .desktop files.",
-					FieldKind::PathList { expands: true },
+					FieldKind::PathList {
+						expands: true,
+						automatic: false,
+					},
 				)
 				.required()
 				.0,
@@ -993,6 +993,8 @@ pub(crate) mod tests {
 		config["stream"]["wan_encryption_mode"] = json!(2);
 		config["sandbox"] =
 			json!({"devices": ["/dev/ttyACM0"], "hide": ["~/.config/moonshine"], "stop_timeout_secs": 30});
+		config["consoles"] =
+			json!({"shared_libraries": ["/games"], "extra_folders": ["/srv/mods:rw"], "layers_dir": "/srv/layers"});
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],
@@ -1004,7 +1006,7 @@ pub(crate) mod tests {
 			"frame_limit_mode": "custom",
 			"frame_limit_fps": 90,
 			"frame_limit_method": "mangohud",
-			"profile": "alice",
+			"console": "alex",
 		});
 		let mut application = json!({
 			"title": "Game",
@@ -1035,7 +1037,7 @@ pub(crate) mod tests {
 		application_override["post_command_mode"] = json!("replace");
 		application_override["prep_command_mode"] = json!("append");
 		application_override["env_remove"] = json!(["OLD_SETTING"]);
-		config[OVERRIDES] = json!([application_override, {"key": "steam:620", "clear": ["profile"]}]);
+		config[OVERRIDES] = json!([application_override, {"key": "steam:620", "clear": ["console"]}]);
 		config["application"] = json!([application]);
 		let scanners = [
 			json!({"type": "steam", "library": "~/.steam", "command": ["steam"]}),

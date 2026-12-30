@@ -13,7 +13,7 @@
 //! corrupt image falls back to other art instead of failing every request.
 
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,6 +23,8 @@ use image::ImageFormat;
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use super::console_pictures::{ConsolePlaces, open_in, open_in_place};
 
 /// Where an entry's box art came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,9 +100,24 @@ pub(crate) fn fit_to_boxart(asset: image::DynamicImage) -> image::DynamicImage {
 	image::DynamicImage::ImageRgba8(canvas)
 }
 
+/// A box art candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Picture {
+	pub path: PathBuf,
+	/// Only the file at exactly this path counts, and nothing that a link leads to.
+	pub in_place: bool,
+}
+
+impl From<PathBuf> for Picture {
+	fn from(path: PathBuf) -> Self {
+		Self { path, in_place: false }
+	}
+}
+
 /// Rendered box art, cached on disk.
 pub(crate) struct ArtworkCache {
 	directory: Option<PathBuf>,
+	consoles: ConsolePlaces,
 	state: Mutex<CacheState>,
 }
 
@@ -138,13 +155,19 @@ impl ArtworkCache {
 	pub(crate) fn new(directory: Option<PathBuf>) -> Self {
 		Self {
 			directory,
+			consoles: Default::default(),
 			state: Mutex::default(),
 		}
 	}
 
+	/// Take a picture in a console's folder only if the file is that console's own.
+	pub(super) fn with_consoles(self, consoles: ConsolePlaces) -> Self {
+		Self { consoles, ..self }
+	}
+
 	/// Render the first candidate that can be decoded. Blocking (file I/O
 	/// and image decoding): run it on a blocking thread.
-	pub(crate) fn render(&self, candidates: &[PathBuf]) -> Result<Rendered, String> {
+	pub(crate) fn render(&self, candidates: &[Picture]) -> Result<Rendered, String> {
 		let mut reasons = Vec::new();
 		for candidate in candidates {
 			match self.render_one(candidate) {
@@ -159,9 +182,23 @@ impl ArtworkCache {
 		})
 	}
 
-	fn render_one(&self, configured: &Path) -> Result<Rendered, String> {
-		let path = super::expand_path(configured).ok_or_else(|| format!("Cannot expand {}", configured.display()))?;
-		let metadata = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+	fn render_one(&self, picture: &Picture) -> Result<Rendered, String> {
+		let path = if picture.in_place {
+			picture.path.clone()
+		} else {
+			super::expand_path(&picture.path).ok_or_else(|| format!("Cannot expand {}", picture.path.display()))?
+		};
+		let failed = |error| format!("{}: {error}", path.display());
+		let own = match self.consoles.folders_of(&path) {
+			Some(folders) => Some(open_in(&path, &folders).map_err(failed)?),
+			None if picture.in_place => Some(open_in_place(&path).map_err(failed)?),
+			None => None,
+		};
+		let metadata = match &own {
+			Some(file) => file.metadata(),
+			None => std::fs::metadata(&path),
+		}
+		.map_err(failed)?;
 		if !metadata.is_file() {
 			return Err(format!("{} is not a file", path.display()));
 		}
@@ -188,7 +225,14 @@ impl ArtworkCache {
 			return Ok(Rendered::Cached(bytes));
 		}
 
-		let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+		let bytes = match own {
+			Some(file) => {
+				let mut bytes = Vec::new();
+				file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes).map(|_| bytes)
+			},
+			None => std::fs::read(&path),
+		}
+		.map_err(failed)?;
 		let png = match decode(&bytes) {
 			Ok(png) => png,
 			Err(error) => {
@@ -321,12 +365,12 @@ mod tests {
 		png(&source, 460, 215);
 		let cache = ArtworkCache::new(Some(directory.path().join("cache")));
 
-		let first = cache.render(std::slice::from_ref(&source)).unwrap();
+		let first = cache.render(&[source.clone().into()]).unwrap();
 		assert!(matches!(first, Rendered::Fresh(_)));
 		let tile = image::load_from_memory(&first.into_bytes()).unwrap();
 		assert_eq!((tile.width(), tile.height()), (BOXART_WIDTH, BOXART_HEIGHT));
 		assert!(matches!(
-			cache.render(std::slice::from_ref(&source)).unwrap(),
+			cache.render(&[source.clone().into()]).unwrap(),
 			Rendered::Cached(_)
 		));
 
@@ -337,7 +381,7 @@ mod tests {
 			.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
 			.unwrap();
 		assert!(matches!(
-			cache.render(std::slice::from_ref(&source)).unwrap(),
+			cache.render(&[source.clone().into()]).unwrap(),
 			Rendered::Fresh(_)
 		));
 	}
@@ -354,9 +398,12 @@ mod tests {
 		png(&icon, 64, 64);
 		let cache = ArtworkCache::new(None);
 		let candidates = [missing.clone(), corrupt.clone(), icon];
-		assert!(matches!(cache.render(&candidates).unwrap(), Rendered::Fresh(_)));
+		assert!(matches!(
+			cache.render(&candidates.map(Picture::from)).unwrap(),
+			Rendered::Fresh(_)
+		));
 		assert_eq!(cache.state.lock().unwrap().failed.len(), 1);
-		let error = cache.render(&[missing, corrupt]).unwrap_err();
+		let error = cache.render(&[missing.into(), corrupt.into()]).unwrap_err();
 		assert!(error.contains("cannot be decoded"), "{error}");
 		assert_eq!(cache.state.lock().unwrap().failed.len(), 1, "not decoded again");
 		assert!(cache.render(&[]).is_err());
@@ -395,7 +442,7 @@ mod tests {
 			.unwrap()
 			.set_len(MAX_SOURCE_BYTES + 1)
 			.unwrap();
-		let error = ArtworkCache::new(None).render(&[huge]).unwrap_err();
+		let error = ArtworkCache::new(None).render(&[huge.into()]).unwrap_err();
 		assert!(error.contains("larger than"), "{error}");
 	}
 
@@ -407,13 +454,13 @@ mod tests {
 
 		let ppm = directory.path().join("cover.ppm");
 		sample.save_with_format(&ppm, ImageFormat::Pnm).unwrap();
-		let rendered_ppm = cache.render(&[ppm]).unwrap();
+		let rendered_ppm = cache.render(&[ppm.into()]).unwrap();
 		let tile_ppm = image::load_from_memory(&rendered_ppm.into_bytes()).unwrap();
 		assert_eq!((tile_ppm.width(), tile_ppm.height()), (BOXART_WIDTH, BOXART_HEIGHT));
 
 		let qoi = directory.path().join("cover.qoi");
 		sample.save_with_format(&qoi, ImageFormat::Qoi).unwrap();
-		let rendered_qoi = cache.render(&[qoi]).unwrap();
+		let rendered_qoi = cache.render(&[qoi.into()]).unwrap();
 		let tile_qoi = image::load_from_memory(&rendered_qoi.into_bytes()).unwrap();
 		assert_eq!((tile_qoi.width(), tile_qoi.height()), (BOXART_WIDTH, BOXART_HEIGHT));
 	}

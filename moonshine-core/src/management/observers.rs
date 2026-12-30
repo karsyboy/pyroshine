@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::{broadcast, watch};
 
-use super::{Management, findings, library, telemetry};
+use super::{Management, consoles, findings, library, telemetry};
 
 /// Follow the daemon's state and publish every change to the hub.
 pub(super) async fn follow(management: &Management) {
@@ -21,6 +21,7 @@ pub(super) async fn follow(management: &Management) {
 		follow_stats(management),
 		follow_problems(management),
 		library::follow_library(management),
+		consoles::follow_consoles(management),
 	);
 }
 
@@ -59,6 +60,7 @@ async fn follow_sessions(management: &Management) {
 			management
 				.history
 				.observe(&snapshot, |address| management.client_label(address));
+			management.publish_consoles();
 		}
 		if manager.last_stop != reported_stop {
 			reported_stop = manager.last_stop.clone();
@@ -184,6 +186,7 @@ async fn follow_pairing(management: &Management) {
 		}
 		if clients_changed && let Ok(clients) = management.clients_snapshot() {
 			management.hub.publish(EventKind::Clients, json(&clients));
+			management.publish_consoles();
 		}
 	}
 }

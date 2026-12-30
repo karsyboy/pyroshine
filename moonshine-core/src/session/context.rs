@@ -69,6 +69,10 @@ impl LaunchMetadata {
 				self.application_source = kind.id().into();
 				self.application_native_id.clone_from(native_id);
 			},
+			Origin::Console { id, .. } => {
+				self.application_source = "console".into();
+				self.application_native_id = id.clone().unwrap_or_default();
+			},
 		}
 	}
 }
@@ -181,6 +185,9 @@ pub(crate) enum SessionScope {
 	Any,
 	/// Only a session this certificate launched or last resumed.
 	OwnedBy(String),
+	/// Only this session, whoever owns it: one that the client may use was found in this state,
+	/// and another one may have replaced it.
+	Session(crate::session::ids::SessionEpoch),
 }
 
 /// Session-level values carried by the authenticated HTTP `/resume` request.

@@ -245,10 +245,28 @@ of the games it starts, choose how it starts to listen, and give it a Steam acco
 DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
 first, except above its highest bitrate, which also bounds `GET /bitrate`.
 
-The Steam profile applies when the client launches Steam or a Steam game. The reply to a
-`/resume` of one that runs in another profile than it would for this client carries
+That account is in a [console](CONSOLES.md), which applies when the client launches Steam or a
+Steam game. The reply to a `/resume` of one that runs in another console than it would for this
+client carries
 `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which Nightjar
-shows once the stream runs. No other reply has these elements.
+shows once the stream runs. A `/resume` of a session in a console whose
+[shared games](CONSOLES.md#when-a-shared-game-changes-while-a-console-is-on) changed on the PC in
+the meantime carries the code `shared_game_changed` with their names. No other reply has these
+elements.
+
+The operator can also let a client choose between consoles. This uses only the application list,
+so it works with every client:
+
+- `/applist` and the native library differ from client to client. They begin with an entry for each
+  console that the client may open, followed by what it can start in its current one. A client that
+  sorts by title shows them among the others.
+- Launching such an entry opens Steam in that console, and the next list has that console's
+  games. Entries and games keep their IDs, so a client's saved settings stay valid.
+- `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
+  an application that is not in it, when another client started it. The operator can limit a client
+  to its consoles; `/resume` and `/cancel` then answer such a session with the status 400, as
+  `/launch` answers an unknown application.
+- See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
 
 ## Sound on the PC too
 

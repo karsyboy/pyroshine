@@ -76,6 +76,7 @@ const EVENTS: StreamEventName[] = [
   "pairing-requested",
   "pairing-resolved",
   "clients",
+  "consoles",
   "config-saved",
   "stats",
   "server-event",
@@ -187,6 +188,13 @@ export const http: Backend = {
   checkBackup: (backup) => request("POST", "backup/check", { backup }),
   restoreBackup: (backup, revision) => request("POST", "backup/restore", { backup, revision }),
   revokeClient: (fingerprint) => request("POST", "clients/revoke", { fingerprint }),
+
+  consoles: () => json("consoles"),
+  createConsole: (console) => request("POST", "consoles", console),
+  changeConsole: (id, settings) => request("POST", "consoles/change", { id, settings }),
+  resetConsole: (id, removeGames) => request("POST", "consoles/reset", { id, remove_games: removeGames }),
+  deleteConsole: (id, clearClients) => request("POST", "consoles/delete", { id, clear_clients: clearClients }),
+  sharedGames: () => json("consoles/games"),
 
   loadConfig: () => json("config"),
   validateConfig: (values) => request("POST", "config/validate", { values }),

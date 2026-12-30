@@ -118,7 +118,7 @@ pub fn delete(name: &str) -> Result<(), String> {
 	}
 }
 
-fn make_folders_writable(path: &Path) {
+pub(super) fn make_folders_writable(path: &Path) {
 	use std::os::unix::fs::PermissionsExt;
 	for entry in walkdir::WalkDir::new(path)
 		.follow_links(false)

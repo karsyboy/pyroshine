@@ -20,10 +20,11 @@ import CheckCircleOutlined from "@mui/icons-material/CheckCircleOutlined";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
-import type { AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
+import type { AudioDetails, CapturePathStats, CaptureStats, Console, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
 import { fecPolicy, pacingDescription } from "../util/transport";
+import { consoleLabel } from "../state/consoles";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
 import { DesktopRecoveryNotice } from "./DesktopMode";
@@ -181,6 +182,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
     session && session.foreground_application && session.foreground_application.title !== session.application.title
       ? `Started from ${session.application.title}`
       : null;
+  const console = session?.console && consoleLabel(session.console, daemon.consoles?.consoles);
   const chips = session ? formatChips(session, daemon.stats).filter((chip) => chip === "Encrypted" || chip === "VRR capture") : [];
 
   return (
@@ -217,7 +219,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
             </Typography>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
               {session
-                ? [launchedFrom, `Streaming to ${session.client_address}`].filter(Boolean).join(" · ")
+                ? [launchedFrom, console && `In the console ${console}`, `Streaming to ${session.client_address}`].filter(Boolean).join(" · ")
                 : daemon.server
                   ? `Clients on your network can find “${daemon.server.name}” and start streaming.`
                   : null}
@@ -630,7 +632,7 @@ function captureRows(capture: SessionDetails["capture"]): [string, string][] {
   return rows;
 }
 
-function StreamDetails({ session }: { session: SessionDetails }) {
+function StreamDetails({ session, consoles }: { session: SessionDetails; consoles?: Console[] }) {
   const video = session.video;
   // Always a wrapping row: in a column the cards' 300px flex basis becomes
   // their height, and Card's overflow: hidden clipped the facts on phones.
@@ -680,6 +682,7 @@ function StreamDetails({ session }: { session: SessionDetails }) {
                 : []),
               ["Moonlight application", session.application.title],
               ["Application ID", String(session.application.id)],
+              ...(session.console ? [["Console", consoleLabel(session.console, consoles)] as [string, string]] : []),
               ["Client", session.client_address],
               ["Requested mode", `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz${session.requested.hdr ? " · HDR" : ""}`],
               ["Started", new Date(session.started_at_ms).toLocaleTimeString()],
@@ -823,7 +826,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
           Collecting performance statistics…
         </Typography>
       )}
-      {session && <StreamDetails session={session} />}
+      {session && <StreamDetails session={session} consoles={daemon.consoles?.consoles} />}
       {!session && <Overview navigate={navigate} />}
       <ConfirmDialog
         open={confirm}

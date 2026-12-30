@@ -22,12 +22,14 @@ use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::dto::ClientPermissions;
 use serde_json::{Value, json};
 
+use super::client_list::Read;
 use super::responses::json_response;
 use super::{Caller, Webserver};
 use crate::app_scanner::play_data::{PlayRecords, record_key};
 use crate::app_scanner::updates::{GameUpdates, UpdateState, steam_runs};
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
+use crate::session::SessionScope;
 use crate::session::error::SessionError;
 use crate::session::manager::{ClientCurtain, ClientSession, SessionOwner};
 use crate::session::pause::GamePause;
@@ -153,6 +155,16 @@ impl Webserver {
 			return self.change_listening(client, &body).await;
 		}
 		no_arguments(&body)?;
+		// What the client may do with the session, not in general.
+		let mut permissions = permissions;
+		let mut sessions = self.session_scope(Some(client));
+		if route.starts_with("session") && permissions.other_sessions {
+			sessions = self
+				.sessions_of(client)
+				.await
+				.unwrap_or_else(|_| SessionScope::OwnedBy(client.to_owned()));
+			permissions.other_sessions = !matches!(sessions, SessionScope::OwnedBy(_));
+		}
 		match (method, route.as_str()) {
 			(Method::GET, "audio") => self.listening(client).await,
 			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
@@ -177,12 +189,12 @@ impl Webserver {
 				let (_, session) = self.session_manager.client_session(client).await;
 				match session {
 					Some(session) if session.desktop && session.owner == SessionOwner::You => {
-						self.end_session(client, permissions).await
+						self.end_session(client, permissions, &sessions).await
 					},
 					_ => self.end_stream(client, permissions).await,
 				}
 			},
-			(Method::POST, "session/close-game") => self.end_session(client, permissions).await,
+			(Method::POST, "session/close-game") => self.end_session(client, permissions, &sessions).await,
 			(Method::GET, "session/suspend") => {
 				let (_, session) = self.session_manager.client_session(client).await;
 				let session = session.filter(|session| may_act(session, permissions));
@@ -243,9 +255,8 @@ impl Webserver {
 		self.native_session(client, permissions).await
 	}
 
-	async fn end_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
-		let scope = self.session_scope(Some(client));
-		match self.session_manager.stop_session_in_scope(&scope).await {
+	async fn end_session(&self, client: &str, permissions: ClientPermissions, sessions: &SessionScope) -> Answer {
+		match self.session_manager.stop_session_in_scope(sessions).await {
 			Ok(()) => self.native_session(client, permissions).await,
 			Err(SessionError::OtherOwner) => Err(Refusal::not_owner()),
 			Err(error) => {
@@ -307,12 +318,19 @@ impl Webserver {
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
-		let games = self.library.clone();
+		let list = self.client_list(Some(client), Read::Now).await;
+		// A console's Steam only runs in a session of that console.
+		let in_session = match &list.console {
+			Some(console) => {
+				let session = self.session_manager.get_session_context().await;
+				Some(session.is_some_and(|session| session.application.profile.as_ref() == Some(console)))
+			},
+			None => None,
+		};
 		// Reads the time and size of every cover.
 		let library = tokio::task::spawn_blocking(move || {
-			let view = games.view();
-			let updates = updates_now(&view.updates, steam_runs);
-			library(&view.catalog, &games.play_data(), &updates, running)
+			let updates = updates_now(&list.updates, || in_session.unwrap_or_else(steam_runs));
+			library(&list.catalog, &list.play_data.read(), &updates, running)
 		})
 		.await
 		.map_err(|error| {
@@ -442,7 +460,7 @@ fn game(entry: &CatalogEntry) -> Value {
 		"game_id": store.as_ref().map(|(source, id, _)| format!("{source}:{id}")),
 		"store": store.as_ref().map(|(source, id, name)| json!({ "source": source, "id": id, "name": name })),
 		// Scanners list only what is installed.
-		"installed": (!entry.is_manual()).then_some(true),
+		"installed": matches!(entry.origin, Origin::Discovered { .. }).then_some(true),
 		"running": false,
 		"artwork": artwork(entry),
 	})
@@ -473,10 +491,15 @@ fn identity(entry: &CatalogEntry) -> Option<String> {
 	match &entry.origin {
 		Origin::Discovered { .. } => Some(entry.key.clone()),
 		Origin::Manual { .. } => crate::app_scanner::launcher_target(&entry.application.command),
+		Origin::Console { .. } => None,
 	}
 }
 
 fn artwork(entry: &CatalogEntry) -> Value {
+	let cover = format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id);
+	if let Origin::Console { cover: generated, .. } = &entry.origin {
+		return json!({ "cover": cover, "version": format!("{:016x}", hash(generated)) });
+	}
 	if entry.artwork.is_empty() {
 		return json!({ "version": "" });
 	}
@@ -494,7 +517,7 @@ fn artwork(entry: &CatalogEntry) -> Value {
 		})
 		.collect();
 	json!({
-		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
+		"cover": cover,
 		"version": format!("{:016x}", hash(&files)),
 	})
 }

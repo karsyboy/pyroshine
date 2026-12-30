@@ -1,7 +1,7 @@
 # Pyroshine web interface
 
 The management interface for a running Pyroshine server: sign-in, pairing,
-the stream on Home, Play in the browser, paired clients, applications,
+the stream on Home, Play in the browser, paired clients, consoles, applications,
 settings (with updates and maintenance) and logs (diagnostics and session
 history). User documentation is in
 [Web interface and tray](../docs/MANAGEMENT.md); the design is described in
@@ -18,6 +18,7 @@ runtime. The desktop tray (`../src/tray`) only opens these pages.
 | API contract | `src/api/backend.ts` (typed operations and stream events) |
 | Server client | `src/api/http.ts` (JSON with the session cookie and CSRF token; Server-Sent Events) |
 | Sign-in and live state | `src/state/auth.tsx`, `src/state/daemon.tsx` |
+| Consoles | `src/pages/Consoles.tsx`, `src/components/ConsoleDialog.tsx`, `src/components/ClientConsole.tsx` (a client's console), `src/state/consoles.ts` (names, sizes); what a console is: [Consoles](../docs/CONSOLES.md) |
 | Settings page | `src/pages/Settings.tsx`, `src/config/sections.ts` (menu, search and which settings apply), from the server's schema |
 | Routes | `src/state/route.ts` (hash routes the tray and notifications open) |
 
@@ -66,6 +67,8 @@ The settings editor renders forms from the server's configuration schema.
 ```sh
 MOONSHINE_UPDATE_UI_FIXTURES=1 cargo test -p moonshine-core ui_schema_fixture_is_current
 ```
+
+`src/api/consoles.fixture.json` is a document as the server sends it; a server test checks that.
 
 Icons derive from `assets/logo-no-text.png`; regenerate them with
 `python3 web/scripts/generate-icons.py` (requires Pillow).
@@ -121,3 +124,7 @@ desktop environment and client used.
 8. **Applications.** With a Steam scanner, install or uninstall a small game:
    within about 15 seconds it appears in or leaves **Applications** and the
    client's list. Hide a game; restart: it stays hidden with the same ID.
+9. **Consoles.** Create one, choose it for a client and start Steam from that client: the
+   card says **On**, **Home** names the console, and **Reset** and **Delete** are off.
+   After the session its size appears. Reset it, then delete it: each says first what goes,
+   and the client is back on this PC's own Steam.

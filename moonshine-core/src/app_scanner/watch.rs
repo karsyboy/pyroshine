@@ -331,6 +331,12 @@ impl Watcher {
 	}
 }
 
+impl AsRawFd for Watcher {
+	fn as_raw_fd(&self) -> RawFd {
+		self.raw_fd()
+	}
+}
+
 /// Wait until any of `fds` is readable or `timeout` passes; which are readable.
 pub(crate) fn wait_readable(fds: &[RawFd], timeout: std::time::Duration) -> Vec<bool> {
 	let mut polls: Vec<libc::pollfd> = fds

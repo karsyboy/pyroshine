@@ -130,6 +130,19 @@ creates a pad and moves its sticks, buttons and touchpad. See
 [drive a virtual pad without a client](NATIVE_CONTROLLERS.md#drive-a-virtual-pad-without-a-client),
 also for the access it needs.
 
+The tests of the sandbox's views and layered folders
+(`sandbox::launcher::view_tests`) and of pausing need a delegated cgroup. From a
+terminal, run them in a scope of their own:
+
+```sh
+systemd-run --user --scope -p Delegate=yes env MOONSHINE_TEST_SANDBOX=1 \
+  cargo test -p moonshine-core --all-features view_tests -- --ignored --test-threads 1
+```
+
+`moonshine-sandbox-test` runs any command in a sandbox. `--home`, `--short`,
+`--extra`, `--folder` and `--layer` set what it sees, and `--check-layers` tells
+whether this computer can layer folders.
+
 ## Lifecycle cycles on real hardware
 
 `moonshine-bench --cycles N` and `--reconnect-cycles N` drive the production

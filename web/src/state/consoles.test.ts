@@ -1,0 +1,59 @@
+import { describe, expect, it } from "vitest";
+import fixtureJson from "../api/consoles.fixture.json";
+import type { Console, ConsolesSnapshot, PairedClient } from "../api/types";
+import { COLORS, consoleLabel, freeColor, labelOf, list, sizeText, strandedBy, textOn, withChoice } from "./consoles";
+
+const { consoles } = fixtureJson as ConsolesSnapshot;
+const [alex, family, sam] = consoles;
+
+describe("console names", () => {
+  it("add the id only where two consoles have the same name", () => {
+    expect(consoleLabel(alex, consoles)).toBe("Alex");
+    const restored: Console = { ...alex, id: "alex-2", name: "alex" };
+    expect([alex, restored].map((console) => consoleLabel(console, [...consoles, restored]))).toEqual(["Alex (alex)", "alex (alex-2)"]);
+  });
+
+  it("cover this PC and consoles that it does not have", () => {
+    expect(["@host", "sam", "gone"].map((id) => labelOf(id, consoles))).toEqual(["This PC", "Sam", "gone (not on this PC)"]);
+  });
+
+  it("make a readable list", () => {
+    expect([[], ["TV"], ["TV", "Tablet"], ["TV", "Tablet", "Phone"]].map(list)).toEqual(["", "TV", "TV and Tablet", "TV, Tablet and Phone"]);
+  });
+});
+
+describe("console colors", () => {
+  it("offer a new console one that no other has", () => {
+    expect(freeColor(consoles)).toBe("#3f9a5f");
+    expect(freeColor([])).toBe(COLORS[0].value);
+    expect(freeColor(COLORS.map(({ value }) => ({ color: value })))).toBe(COLORS[0].value);
+  });
+
+  it("keep the letter readable", () => {
+    expect([textOn("#000000"), textOn("#ffffff"), textOn("#d09a2f")]).toEqual(["#ffffff", "#000000", "#000000"]);
+  });
+});
+
+it("says what a console's space is used for", () => {
+  expect(sizeText(alex.sizes!)).toBe("6.0 GiB: 5.0 GiB of Steam, settings and saves, 1.0 GiB of games");
+  expect(sizeText({ ...alex.sizes!, games_bytes: 0 })).toBe("5.0 GiB of Steam, settings and saves");
+  expect(sizeText({ ...alex.sizes!, home_bytes: 0 })).toBe("1.0 GiB of games");
+  expect(sizeText(sam.sizes!)).toContain("Nothing yet");
+  expect(sizeText({ ...sam.sizes!, home_bytes: 40_000 })).toContain("Nothing yet");
+});
+
+it("keeps a device's choices in the order that this PC lists them", () => {
+  const all = ["@host", "alex", "sam"];
+  expect(withChoice(["sam"], "alex", true, all)).toEqual(["alex", "sam"]);
+  expect(withChoice(["gone", "sam"], "@host", true, all)).toEqual(["@host", "sam", "gone"]);
+  expect(withChoice(["gone", "sam"], "gone", false, all)).toEqual(["sam"]);
+});
+
+it("knows the devices that deleting a console leaves without anything", () => {
+  const device = (console: string | null, console_choices: string[], console_only: boolean) =>
+    ({ settings: { console, console_choices, console_only } }) as PairedClient;
+  const stranded = [device("alex", [], true), device(null, ["alex"], true), device("alex", ["alex"], true)];
+  const fine = [device("alex", [], false), device("alex", ["alex", "@host"], true), device("sam", ["alex"], true), device("sam", [], true), device(null, [], true)];
+  expect(strandedBy(alex, [...stranded, ...fine])).toEqual(stranded);
+  expect(strandedBy(family, stranded)).toEqual([]);
+});

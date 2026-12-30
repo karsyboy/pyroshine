@@ -28,6 +28,7 @@
 pub(crate) mod auth;
 mod backup;
 mod config_store;
+mod consoles;
 mod dbus;
 #[cfg(test)]
 pub(crate) mod dbus_tests;
@@ -58,6 +59,7 @@ use crate::ShutdownReason;
 use crate::app_scanner::Library;
 use crate::clients::ClientManager;
 use crate::config::{Config, HostCapabilities};
+use crate::consoles::Consoles;
 use crate::healthcheck;
 use crate::session::manager::SessionManager;
 
@@ -104,6 +106,7 @@ pub(crate) struct Management {
 	library: Library,
 	clients: ClientManager,
 	config: ConfigStore,
+	consoles: consoles::ConsoleManagement,
 	/// `health` is replaced by `RunHealthCheck`; the rest is fixed at startup.
 	server: Mutex<ServerInfo>,
 	/// The running configuration, for re-running the health check.
@@ -177,6 +180,7 @@ impl Management {
 			health_running: tokio::sync::Mutex::new(()),
 			events: Mutex::new(VecDeque::with_capacity(EVENT_LOG)),
 			config: ConfigStore::open(facts.config_path),
+			consoles: consoles::ConsoleManagement::new(Consoles::open(clients.persistent_state(), config)),
 			pairing_enabled: config.webserver.enable_pairing,
 			host: facts.host,
 			hdr_advertised: facts.hdr_advertised,

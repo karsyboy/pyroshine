@@ -107,6 +107,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				started_at: live.record.started_at,
 				application_title: context.application.title.clone(),
 				application_id: context.application_id,
+				console: context.application.profile.clone(),
 				foreground_application: live.record.foreground.borrow().clone(),
 				steam_game: live.record.steam_game.as_ref().and_then(|state| state.borrow().clone()),
 				resolution: context.resolution,

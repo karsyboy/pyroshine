@@ -1,8 +1,9 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
+use crate::app_scanner::Origin;
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
-	application::{ApplicationConfig, SessionMode},
+	application::SessionMode,
 	error::SessionError,
 	failure::{Problem, SessionFailure},
 	keys::RtspKeyError,
@@ -16,12 +17,15 @@ use hyper::{
 	body::Bytes,
 	header::{self, HeaderValue},
 };
+use moonshine_management::dto::HOST_CONSOLE;
 use std::{
+	borrow::Cow,
 	collections::HashMap,
 	net::{IpAddr, SocketAddr},
 };
 
 use super::Webserver;
+use super::client_list::Read;
 use super::parameters::{LaunchRequest, request_keys, resume_parameters};
 use super::replacement::REPLACEMENT_CONFIRMATION;
 use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
@@ -45,14 +49,21 @@ impl From<Rejection> for LaunchError {
 #[derive(Debug)]
 pub(super) struct ClientWarning {
 	pub(super) code: &'static str,
-	message: &'static str,
+	pub(super) message: Cow<'static, str>,
 }
 
 const STEAM_ACCOUNT_KEPT: ClientWarning = ClientWarning {
 	code: "steam_account_kept",
-	message: "This game runs with the Steam account it started with, not with the one for this device. \
-	          To change that, quit the game and start it again.",
+	message: Cow::Borrowed(
+		"This game runs with the Steam account it started with, not with the one for this device. \
+		 To change that, quit the game and start it again.",
+	),
 };
+
+/// The answer to a request for an application that is not in the client's list.
+pub(super) fn unknown_application(id: i32) -> Rejection {
+	Rejection::invalid(format!("Couldn't find application with ID {id}."))
+}
 
 /// The answer to a request for a session that the client may not touch.
 fn other_owner() -> Rejection {
@@ -92,24 +103,26 @@ impl Webserver {
 		options
 	}
 
-	/// The sandbox profile in which `application`, as the catalog has it, runs
-	/// for `client`: its own, else for Steam the one in the client's settings.
-	pub(super) fn profile_for(&self, application: &ApplicationConfig, client: Option<&str>) -> Option<String> {
-		let own = application.profile.clone();
-		own.or_else(|| {
-			let client = client.filter(|_| application.mode.is_game() && runs_steam(&application.command))?;
-			self.client_manager.settings(client).steam_profile
-		})
-	}
-
 	/// What `client`, which resumed the session, should know: Steam runs with
-	/// another account than if this client had started it.
+	/// another account than if this client had started it, or games changed on
+	/// this PC under the session's console.
 	pub(super) async fn resume_warning(&self, client: &str) -> Option<ClientWarning> {
 		let session = self.session_manager.get_session_context().await?;
-		let catalog = self.library.catalog();
-		let entry = catalog.find(session.application_id)?;
-		let differs = self.profile_for(&entry.application, Some(client)) != session.application.profile;
-		(differs && runs_steam(&session.application.command)).then_some(STEAM_ACCOUNT_KEPT)
+		let list = self.client_list(Some(client), Read::Last).await;
+		let differs = self.starts_elsewhere(&list, &session);
+		if differs && runs_steam(&session.application.command) {
+			return Some(STEAM_ACCOUNT_KEPT);
+		}
+		let consoles = self.session_manager.consoles()?;
+		let games = consoles.replaced_games(session.application.profile.as_deref());
+		(!games.is_empty()).then(|| ClientWarning {
+			code: "shared_game_changed",
+			message: format!(
+				"{} changed on this PC in the meantime. If it does not work, quit it and start it again.",
+				games.join(", ")
+			)
+			.into(),
+		})
 	}
 
 	/// Apply the stored permissions of the session's client, which may send no
@@ -204,7 +217,7 @@ impl Webserver {
 			)
 		});
 		let warning = warning.map_or_else(String::new, |ClientWarning { code, message }| {
-			let message = escape_xml(message);
+			let message = escape_xml(&message);
 			format!("<clientWarning>{code}</clientWarning><clientWarningMessage>{message}</clientWarningMessage>")
 		});
 		// Keep GameStream's element order.
@@ -256,14 +269,15 @@ impl Webserver {
 		let application_id = request.application_id;
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
-		let catalog = self.library.catalog();
-		let entry = catalog
+		let list = self.client_list(client_identity.as_deref(), Read::Now).await;
+		let entry = list
+			.catalog
 			.find(application_id)
-			.ok_or_else(|| Rejection::invalid(format!("Couldn't find application with ID {application_id}.")))?;
+			.ok_or_else(|| unknown_application(application_id))?;
 		let mut application = entry.application.clone();
-		let profile = self.profile_for(&application, client_identity.as_deref());
+		let profile = list.console_of(entry);
 		if application.profile != profile {
-			tracing::info!(profile, "Steam runs in the profile that this client's settings name");
+			tracing::info!(console = profile, "Steam runs in this client's console");
 			application.profile = profile;
 		}
 		let mut launch_metadata = request.metadata;
@@ -302,6 +316,11 @@ impl Webserver {
 			tracing::info!("Desktop Mode streams SDR content; the client's HDR request falls back to SDR");
 		}
 
+		// What the client changes to once this runs.
+		let opened = match (&entry.origin, client_identity.clone()) {
+			(Origin::Console { id, .. }, Some(client)) => Some((client, id.clone())),
+			_ => None,
+		};
 		let title = application.title.clone();
 		let failed = |failure| LaunchError::Failed {
 			title: title.clone(),
@@ -348,7 +367,26 @@ impl Webserver {
 			let _ = self.session_manager.stop_session().await;
 			return Err(failed(failure));
 		}
+		if let Some((client, console)) = opened {
+			self.enter_console(&client, console);
+		}
 		Ok(())
+	}
+
+	/// Make `console`, or the account that runs Pyroshine, the one of a client that opened it from
+	/// its list.
+	pub(super) fn enter_console(&self, client: &str, console: Option<String>) {
+		let changed = self.client_manager.change_settings(client, |settings| {
+			let choice = console.as_deref().unwrap_or(HOST_CONSOLE);
+			// The operator may have taken the choice away meanwhile.
+			if settings.console_choices.iter().any(|offered| offered == choice) {
+				settings.console = console;
+			}
+		});
+		if let Err(error) = changed {
+			// It plays all the same; only its list stays that of the console before.
+			tracing::error!(%error, "Cannot save which console a client changed to");
+		}
 	}
 
 	/// The running application a launch of `application_id` replaces, if any.
@@ -430,6 +468,9 @@ impl Webserver {
 		if !self.session_manager.admits_scope(&request.scope).await {
 			return Err(other_owner());
 		}
+		if let Some(client) = request.client_identity.as_deref() {
+			request.scope = self.sessions_of(client).await?;
+		}
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
 		// A session that ended meanwhile is reported below.
@@ -451,12 +492,15 @@ impl Webserver {
 	}
 
 	/// End the session, if it is the client's own or its permissions cover
-	/// other clients' sessions.
+	/// other clients' sessions and it is one of [`Self::sessions_of`].
 	pub(super) async fn cancel(&self, client: &str) -> Response<Full<Bytes>> {
-		let scope = self.session_scope(Some(client));
+		let (scope, refusal) = match self.sessions_of(client).await {
+			Ok(scope) => (scope, other_owner()),
+			Err(refusal) => (SessionScope::OwnedBy(client.to_owned()), refusal),
+		};
 		if let Err(error) = self.session_manager.stop_session_in_scope(&scope).await {
 			if matches!(error, SessionError::OtherOwner) {
-				return other_owner().response();
+				return refusal.response();
 			}
 			let message = "Failed to stop session".to_string();
 			tracing::warn!(%error, "{message}");

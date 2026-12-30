@@ -82,6 +82,7 @@ pub(super) fn sections() -> Vec<Section> {
 		input(),
 		connection(),
 		game_mode(),
+		consoles(),
 		desktop(),
 		security(),
 		network(),
@@ -599,7 +600,10 @@ fn game_mode() -> Section {
 				"Extra devices",
 				"More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, \
 				 /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
-				FieldKind::PathList { expands: false },
+				FieldKind::PathList {
+					expands: false,
+					automatic: false,
+				},
 			)
 			.advanced(),
 			setting(
@@ -608,7 +612,10 @@ fn game_mode() -> Section {
 				"Files and folders that applications must not see, for example ~/.config/moonshine with \
 				 Pyroshine's private key. In the sandbox a folder is empty and a file cannot be opened. Paths that \
 				 do not exist are skipped. Takes effect at the next launch.",
-				FieldKind::PathList { expands: true },
+				FieldKind::PathList {
+					expands: true,
+					automatic: false,
+				},
 			)
 			.advanced(),
 			setting(
@@ -622,6 +629,46 @@ fn game_mode() -> Section {
 			.advanced(),
 		],
 	)
+}
+
+fn consoles() -> Section {
+	Section::new(
+		"consoles",
+		"Games & desktop",
+		"Consoles",
+		"What consoles, each with a home folder and a Steam of its own, share with this PC.",
+	)
+	.add(vec![
+		setting(
+			"consoles.shared_libraries",
+			"Shared games",
+			"Steam library folders whose games every console can play without installing them again. Automatic: the \
+			 libraries of this PC's own Steam. An empty list shares no games.",
+			FieldKind::PathList {
+				expands: true,
+				automatic: true,
+			},
+		),
+		setting(
+			"consoles.extra_folders",
+			"Extra folders",
+			"More folders that consoles with the short folder list see, for example /srv/mods. They can only read \
+			 them; end the path with :rw to let them write too.",
+			FieldKind::TextList {
+				placeholder: Some("/srv/mods:rw".into()),
+			},
+		)
+		.advanced(),
+		setting(
+			"consoles.layers_dir",
+			"Folder for changed games",
+			"Where consoles keep their updates and additions to shared games outside the home folder, for example on \
+			 the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
+			path(false, true, true),
+		)
+		.advanced()
+		.caution("What consoles keep in the former folder is not moved."),
+	])
 }
 
 fn desktop() -> Section {

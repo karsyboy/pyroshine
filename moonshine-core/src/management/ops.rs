@@ -25,6 +25,7 @@ use super::hub::EventKind;
 use super::observers::json;
 use crate::ShutdownReason;
 use crate::clients::{RevokeError, normalize_client_label};
+use crate::consoles::ConsoleError;
 
 /// How long a restart waits after answering, so the caller gets the answer.
 const RESTART_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -259,8 +260,27 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
 		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
+		let current = self.clients.settings(&fingerprint);
+		self.consoles
+			.registry
+			.check_client_settings(&settings, &current)
+			.map_err(|error| match error {
+				ConsoleError::Unknown(_) => ManagementError::Invalid(error.to_string()),
+				error => error.into(),
+			})?;
+		self.store_client_settings(&fingerprint, &settings, actor)
+	}
+
+	/// Store checked settings, also ones that name a console this PC does not have, as a backup
+	/// may. Its first launch makes that one.
+	pub(super) fn store_client_settings(
+		&self,
+		fingerprint: &str,
+		settings: &ClientSettings,
+		actor: &str,
+	) -> Result<(), ManagementError> {
 		self.clients
-			.set_settings(&fingerprint, &settings)
+			.set_settings(fingerprint, settings)
 			.map_err(|error| match error {
 				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
 				error => ManagementError::Failed(format!("The settings could not be saved: {error}.")),
@@ -345,7 +365,7 @@ impl Management {
 			let entry = catalog
 				.find_key(key)
 				.ok_or_else(|| ManagementError::NotFound("No such application.".into()))?;
-			entry.artwork.clone()
+			entry.pictures()
 		};
 		if candidates.is_empty() {
 			return Err(ManagementError::NotFound("This application has no artwork.".into()));

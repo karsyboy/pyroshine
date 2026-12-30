@@ -34,8 +34,10 @@ use super::devices::DeviceTask;
 use super::host_commands::{CLEANUP_TIMEOUT, CommandError, HostCommands, StopRequest, stop_requested};
 use super::hostdev::Entry;
 use super::init::{GO_FD, InitSpec, READY_FD};
+use super::layers::{LayerError, LayerMount, LayerReport, Layers};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
+use super::view::{OwnFolder, View};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::application::PrepCommand;
 
@@ -44,8 +46,7 @@ mod process_io;
 mod registry;
 
 use self::mounts::{
-	INIT_PATH, STEAMOS_SESSION_SELECT, hidden_paths, private_runtime, run_entries, sandbox_devices, start_directory,
-	steam_path, x11_locks, x11_sockets,
+	INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_locks, x11_sockets,
 };
 pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
@@ -108,6 +109,12 @@ pub(crate) struct LaunchSpec {
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
+	/// How much of the computer's files the application sees.
+	pub view: View,
+	/// Folders of the application's own, shown at other paths. The layers are mounted after them.
+	pub folders: Vec<OwnFolder>,
+	/// Shared folders with a folder of the application's own on top.
+	pub layers: Vec<LayerMount>,
 	/// Game Mode: the compositor's input channel for the uinput proxy's keyboard and pointer
 	/// relay. `None` keeps devices on the kernel path alone (Desktop Mode, sandbox tests).
 	pub seat_input: Option<super::uinput_seat::InputSender>,
@@ -118,6 +125,8 @@ pub(crate) struct LaunchSpec {
 pub(crate) enum LaunchError {
 	/// bubblewrap is missing, or the sandbox could not be set up.
 	Setup(String),
+	/// The application's layers could not be mounted.
+	Layers(LayerError),
 	/// A pre command failed or took too long.
 	PreCommand,
 	/// The pre command could not be confirmed terminated.
@@ -522,6 +531,22 @@ async fn start_sandbox(
 	stop: &StopRequest,
 	process: &mut SandboxProcess,
 ) -> Result<(), LaunchError> {
+	if matches!(spec.view, View::Short { .. }) && spec.profile_home.is_none() {
+		return Err(LaunchError::Setup(
+			"The short view needs a home folder of its own.".into(),
+		));
+	}
+	for folder in &spec.folders {
+		std::fs::create_dir_all(&folder.own)
+			.map_err(|e| format!("Cannot create the folder {}: {e}", folder.own.display()))?;
+	}
+	let (layers, layer_report) = match spec.layers.as_slice() {
+		[] => (None, None),
+		layers => {
+			let (layers, report) = Layers::prepare(layers).map_err(LaunchError::Layers)?;
+			(Some(layers), Some(report))
+		},
+	};
 	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration)?;
 	// The compositor's sockets live in the service runtime, not in a runtime
 	// named by the application's configuration. Always isolate that directory.
@@ -569,22 +594,25 @@ async fn start_sandbox(
 			_ => None,
 		})
 		.collect();
+	let sight = Sight::new(spec, home);
 	let mut args = bwrap_args(&MountPlan {
+		short: sight.short,
+		folders: sight.folders,
 		devices,
 		uinput: process
 			.resources
 			.uinput_proxy
 			.as_ref()
 			.map(|proxy| proxy.node().to_path_buf()),
-		run_entries: run_entries(),
+		run_entries: sight.run_entries,
 		home: home.to_path_buf(),
 		profile_home: spec.profile_home.clone(),
-		working_directory: start_directory(spec, home),
+		working_directory: sight.working_directory,
 		steam_helpers: spec.steam_integration,
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
 		x11_sockets: x11_sockets(),
 		x11_locks: x11_locks(),
-		hidden: hidden_paths(&spec.sandbox.hide, home, spec.profile_home.is_some()),
+		hidden: sight.hidden,
 	});
 	args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
 
@@ -592,7 +620,8 @@ async fn start_sandbox(
 	let mut command = bwrap_command(spec, bwrap, &args, &runtime_dir)?;
 	let fds = child_pipes.numbers();
 	let cgroup_procs = process.resources.cgroup.as_ref().map(SandboxCgroup::procs_fd);
-	// SAFETY: only async-signal-safe calls (write, dup2) between fork and exec.
+	// SAFETY: only async-signal-safe calls (write, umask, dup2 and those of `Layers::enter`)
+	// between fork and exec.
 	unsafe {
 		command.pre_exec(move || {
 			// Into the sandbox's cgroup, before the fds move: the fixed numbers could replace
@@ -604,23 +633,32 @@ async fn start_sandbox(
 			// Pyroshine's service keeps its own files private (`UMask=0077`); applications
 			// get the usual mask, as a user service would.
 			libc::umask(APPLICATION_UMASK);
+			// Before the fds move, too. bwrap then runs in the namespace with the layers.
+			if let Some(layers) = &layers {
+				layers.enter()?;
+			}
 			dup_to_fixed(&fds)
 		});
 	}
 	tracing::info!(
 		command = ?spec.command,
 		profile = ?spec.profile_home,
+		view = ?spec.view,
+		layers = spec.layers.len(),
 		user_manager = process.resources.cgroup.is_some(),
 		"Launching application in a sandbox."
 	);
 	tracing::debug!(?args, "bwrap arguments");
 	// Store bwrap immediately: partial setup is also stopped and reaped by the owner.
-	process.child = Some(
-		command
-			.kill_on_drop(true)
-			.spawn()
-			.map_err(|e| LaunchError::Setup(format!("Failed to start bwrap: {e}")))?,
-	);
+	let started = command.kill_on_drop(true).spawn();
+	// Its `pre_exec` holds this side's copy of the layers.
+	drop(command);
+	process.child = Some(started.map_err(|e| {
+		layer_report.and_then(LayerReport::failure).map_or_else(
+			|| LaunchError::Setup(format!("Failed to start bwrap: {e}")),
+			LaunchError::Layers,
+		)
+	})?);
 	// The child has its copies now.
 	drop(child_pipes);
 
@@ -822,13 +860,18 @@ const _: () = assert!(
 );
 
 #[cfg(test)]
+mod view_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::sandbox::device_helper::HOSTDEV;
 	use crate::sandbox::launcher::mounts::PrivateRuntime;
 	use crate::sandbox::launcher::mounts::STEAM_HELPERS;
 	use crate::sandbox::launcher::mounts::env_value;
+	use crate::sandbox::launcher::mounts::hidden_paths;
 	use crate::sandbox::launcher::mounts::is_x11_lock;
+	use crate::sandbox::launcher::mounts::start_directory;
 	use crate::sandbox::launcher::process_io::parse_child_pid;
 	use crate::sandbox::launcher::registry::terminate_helper;
 	use crate::sandbox::launcher::registry::wait_for_helper_exit;
@@ -846,7 +889,7 @@ mod tests {
 		vec!["sh".into(), "-c".into(), script.into()]
 	}
 
-	fn hook_spec(dir: &Path) -> LaunchSpec {
+	pub(super) fn hook_spec(dir: &Path) -> LaunchSpec {
 		let name = format!("lifecycle-test-{}", uuid::Uuid::new_v4());
 		LaunchSpec {
 			sandbox: SandboxConfig::default(),
@@ -866,6 +909,9 @@ mod tests {
 			steam_integration: false,
 			launch_timeout: Duration::ZERO,
 			profile_home: None,
+			view: View::Whole,
+			folders: Vec::new(),
+			layers: Vec::new(),
 			seat_input: None,
 		}
 	}

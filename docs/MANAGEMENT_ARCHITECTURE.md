@@ -27,10 +27,11 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
 | Revoke client | `ClientManager::revoke_and_stop_session`, shared with a client's own HTTPS `/unpair`. Nothing on the plain HTTP port revokes: applications in a session reach it |
 | Client permissions | `ClientManager::set_permissions`: saves, then applies to the running session under the manager lock |
 | Client stream settings | `ClientManager::set_settings`: saved per certificate; `Webserver::grant_options` adds them to the client's next launch or resume, and negotiation reads them from its authorization |
+| Consoles: list, create, change, reset, delete; shared games | `management/consoles.rs` over the registry in `consoles.rs` (see [Consoles](CONSOLES.md#management-contract)). Reset and delete hold the authorization gate and refuse a console that a session runs in |
 | Name a client | Optional, display-only metadata in `state.toml`, written through the state transaction |
 | Configuration | `config_store` (below) |
 | Run health check | `healthcheck::recheck_in_server` (below), serialized |
-| Backup, check, restore | `management/backup.rs` (web only). A restore names the configuration revision that was checked, keeps a copy beside the state file, saves the configuration through `config_store` first, then the settings of clients paired here and the hidden applications. A backup holds no trust and grants none |
+| Backup, check, restore | `management/backup.rs` (web only). A restore names the configuration revision that was checked, keeps a copy beside the state file, saves the configuration through `config_store` first, then the records of consoles, the settings of clients paired here and the hidden applications. A backup holds no trust and grants none |
 | Library, rescan, show/hide, box art | `app_scanner::Library` (see [Application catalog](APPLICATION_CATALOG.md)); box art is the cached `/appasset` rendering |
 | Restart | Triggers the global shutdown with `ShutdownReason::Restart` after answering; once shutdown completes, `src/restart.rs` marks every descriptor close-on-exec and executes the executable path recorded at startup (an upgrade takes effect) with the original arguments, keeping the PID, so it works without a supervisor |
 | Show tray | Wakes the server's tray launcher (`src/tray/launcher.rs`), which starts a tray hidden from its menu again; `pyroshine open` asks when no tray answers |
@@ -44,7 +45,7 @@ private keys cross either transport.
 ## Event hub
 
 The `follow_*` tasks (session, pairing, statistics, problems,
-library) and the history writer publish each change once to `management/hub.rs`,
+library, consoles) and the history writer publish each change once to `management/hub.rs`,
 a bounded `broadcast`. The D-Bus service turns events into signals; each web
 event stream turns them into Server-Sent Events. A transport that lags loses
 events and resynchronizes from complete snapshots; no publisher waits for a
@@ -269,8 +270,8 @@ from the daemon's own cgroup), and `vulkaninfo --summary`; external commands
 have a deadline. `pyroshine diag` saves it, and collects a bundle itself when
 no daemon is reachable, running the health check only when no Pyroshine server
 runs. Everything passes through one `Redactor`: the home directory, user and
-host names, the configured server name, the server ID, client IDs and names
-from `state.toml`, fingerprints, UUIDs and IP addresses become placeholders,
+host names, the configured server name, the server ID, client IDs and names,
+console IDs and names from `state.toml`, fingerprints, UUIDs and IP addresses become placeholders,
 and the configuration is redacted by setting (unknown keys are blanked; the
 schema test guarantees every real setting is known). `GetDiagnosticReport` is
 redacted the same way.
@@ -315,7 +316,8 @@ storage. The writer applies age and count retention after each write, migrates
 by `user_version` (records are versioned JSON, so fields can be added), moves a
 database that fails `quick_check` aside and starts a new one, closes rows left
 open by a previous run as `interrupted`, and reports storage failures to the
-page. Only host measurements are stored; client addresses and labels only when
+page. An entry names the [console](CONSOLES.md) its session ran in. Only host
+measurements are stored; client addresses and labels only when
 `record_client_address` is on.
 
 ## Release notifications

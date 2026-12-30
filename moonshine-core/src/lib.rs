@@ -1,6 +1,7 @@
 pub mod app_scanner;
 pub mod clients;
 pub mod config;
+pub mod consoles;
 pub(crate) mod crypto;
 pub mod desktop;
 pub mod discovery;
@@ -23,6 +24,7 @@ pub mod support;
 #[cfg(test)]
 pub(crate) mod test_fuzz;
 pub mod tls;
+pub(crate) mod untrusted;
 pub mod webserver;
 
 pub use gpu::{request_low_latency_encoding, restore_driver_options};

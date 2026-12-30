@@ -444,10 +444,24 @@ impl ClientManager {
 
 	/// Store them for the client's next launch or resume.
 	pub(crate) fn set_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<(), StateError> {
-		if self.state.set_client_settings(fingerprint, settings)? {
+		self.change_settings(fingerprint, |current| current.clone_from(settings))
+	}
+
+	/// Change some of them, for example its console, and leave the others as they are.
+	pub(crate) fn change_settings(
+		&self,
+		fingerprint: &str,
+		change: impl FnOnce(&mut ClientSettings),
+	) -> Result<(), StateError> {
+		if self.state.change_client_settings(fingerprint, change)? {
 			self.emit(PairingEvent::TrustChanged);
 		}
 		Ok(())
+	}
+
+	/// Tell followers that something else changed the clients' settings in the state.
+	pub(crate) fn announce_settings(&self) {
+		self.emit(PairingEvent::TrustChanged);
 	}
 
 	/// The canonical revocation: revoke durable trust, drain in-flight

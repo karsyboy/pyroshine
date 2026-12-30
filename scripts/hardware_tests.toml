@@ -28,9 +28,64 @@
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
 #   desktop-takeover     explicit MOONSHINE_TEST_TAKEOVER=1 and a saved desktop input grant
 #   input-devices        writable /dev/uhid
+#   pad-access           a user in the pyroshine group, which may open the virtual pads' nodes
 #   nvidia-gpu           an NVIDIA GPU (sets MOONSHINE_TEST_NVML to its PCI address)
 #   pyrowave-library     the pinned PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
+
+[[test]]
+name = "consoles::sync_tests::a_console_that_updated_first_gets_every_file_of_the_newer_build"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::an_update_keeps_the_players_files_that_it_did_not_change"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::an_update_during_a_session_keeps_what_it_did_not_change"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::a_long_file_outlasts_a_new_installation_of_the_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::a_game_installed_again_in_a_console_gives_its_space_back"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::a_layer_is_cleaned_by_the_rules"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::a_players_files_outlast_the_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::hostile::the_kernels_folder_is_the_consoles"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "consoles::sync_tests::a_runtimes_copies_stay_until_it_changes"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
 name = "gpu::tests::capture_device_selection_on_gpu"
@@ -49,6 +104,54 @@ requires = ["nvidia-gpu"]
 [[test]]
 name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_layer_never_changes_the_shared_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_layer_that_the_kernel_refuses_fails_the_launch"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_shared_library_outside_the_home_keeps_its_path"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::an_extra_folder_shows_nothing_that_is_hidden"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::every_view_gets_the_pads_of_its_session"
+requires = ["sandbox", "input-devices", "pad-access"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
+name = "sandbox::launcher::view_tests::every_view_has_a_user_manager_and_can_be_paused_and_stopped"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
+name = "sandbox::launcher::view_tests::the_short_view_shows_the_system_and_its_own_home_only"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::layers::tests::this_computer_can_layer_folders"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
 name = "session::application::tests::sandbox::a_paused_application_stands_still_and_exits_cleanly"

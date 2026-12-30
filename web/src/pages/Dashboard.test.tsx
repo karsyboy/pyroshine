@@ -53,6 +53,20 @@ describe("foreground session display", () => {
   });
 });
 
+describe("console of the session", () => {
+  const snapshot: SessionSnapshot = { ...fixture, phase: "streaming" };
+
+  it("is named beside the title and in the details", () => {
+    const html = render({ ...snapshot, session: { ...snapshot.session!, console: { id: "alex", name: "Alex" } } });
+    expect(html).toContain("In the console Alex · Streaming to");
+    expect(html).toContain("Alex</dd>");
+  });
+
+  it.each([null, undefined])("is not mentioned without one (%s)", (console) => {
+    expect(render({ ...snapshot, session: { ...snapshot.session!, console } })).not.toMatch(/console/i);
+  });
+});
+
 describe("Steam game state", () => {
   const snapshot: SessionSnapshot = { ...fixture, phase: "streaming" };
 

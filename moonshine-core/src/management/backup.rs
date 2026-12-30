@@ -1,5 +1,5 @@
 //! The settings in one file: the configuration, the applications hidden from clients, and what
-//! the operator set for each paired client.
+//! the operator set for each paired client and each console. A console's files are not in it.
 //!
 //! A backup holds no trust and no secrets: no certificates or keys, no administrator password.
 //! Restoring one therefore pairs nobody; what it says about a client applies only if that client
@@ -11,13 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, SaveOutcome};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, SaveOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::Management;
 use crate::app_scanner::HiddenApplication;
 use crate::clients::{normalize_client_label, settings};
+use crate::consoles::{self, ConsoleRecord};
 use crate::state::PairedCredential;
 
 const FORMAT: &str = "pyroshine-settings";
@@ -50,6 +51,18 @@ pub(crate) struct Backup {
 	/// By certificate fingerprint.
 	#[serde(default)]
 	clients: BTreeMap<String, ClientBackup>,
+	/// By id.
+	#[serde(default)]
+	consoles: BTreeMap<String, ConsoleBackup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ConsoleBackup {
+	#[serde(flatten)]
+	settings: ConsoleSettings,
+	/// In seconds since 1970.
+	#[serde(default)]
+	created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -73,6 +86,8 @@ pub(crate) struct RestorePlan {
 	changed_paths: Vec<String>,
 	/// The clients paired here that change, by name or fingerprint.
 	clients: Vec<String>,
+	/// The consoles that are added or change, by name.
+	consoles: Vec<String>,
 	/// Clients in the backup that are not paired here.
 	unknown_clients: usize,
 	/// Applications that become hidden or visible.
@@ -151,6 +166,12 @@ impl Backup {
 		for client in backup.clients.values_mut() {
 			*client = client.checked()?;
 		}
+		for (id, console) in &mut backup.consoles {
+			// These end their sentences themselves.
+			let refused = |reason: String| invalid(reason.trim_end_matches('.'));
+			consoles::validate_id(id).map_err(refused)?;
+			console.settings = consoles::checked(console.settings.clone()).map_err(refused)?;
+		}
 		Ok(backup)
 	}
 
@@ -208,6 +229,19 @@ impl Management {
 		Ok(clients)
 	}
 
+	fn recorded_consoles(&self) -> Result<BTreeMap<String, ConsoleBackup>, ManagementError> {
+		let consoles = consoles::recorded(self.clients.persistent_state())
+			.map_err(|error| failed("The consoles could not be read", error))?;
+		let backup = |console: ConsoleRecord| ConsoleBackup {
+			settings: console.settings,
+			created_at: console.created_at,
+		};
+		Ok(consoles
+			.into_iter()
+			.map(|(id, console)| (id, backup(console)))
+			.collect())
+	}
+
 	pub(crate) async fn op_backup(&self) -> Result<Backup, ManagementError> {
 		Ok(Backup {
 			format: FORMAT.into(),
@@ -221,6 +255,7 @@ impl Management {
 				.iter()
 				.map(|client| (client.fingerprint.clone(), ClientBackup::of(client)))
 				.collect(),
+			consoles: self.recorded_consoles()?,
 		})
 	}
 
@@ -244,6 +279,7 @@ impl Management {
 			applications.iter().map(|application| application.key.clone()).collect()
 		};
 		let hidden = keys(&self.library.hidden().await?);
+		let consoles = self.recorded_consoles()?;
 		Ok(RestorePlan {
 			created_at_ms: backup.created_at_ms,
 			server: backup.server.clone(),
@@ -256,6 +292,12 @@ impl Management {
 					saved.is_some_and(|saved| *saved != ClientBackup::of(client))
 				})
 				.map(|client| client.label.clone().unwrap_or_else(|| client.fingerprint.clone()))
+				.collect(),
+			consoles: backup
+				.consoles
+				.iter()
+				.filter(|(id, saved)| consoles.get(*id) != Some(saved))
+				.map(|(_, saved)| saved.settings.name.clone())
 				.collect(),
 			unknown_clients: backup
 				.clients
@@ -283,6 +325,11 @@ impl Management {
 		let config = backup.config_for(&self.op_config()?.values).to_string();
 		let SaveOutcome { restart_required, .. } = self.op_save_config(&config, revision, actor).await?;
 
+		for (id, console) in &backup.consoles {
+			self.consoles
+				.registry
+				.restore(id, &console.settings, console.created_at)?;
+		}
 		for client in self.paired_clients()? {
 			let Some(saved) = backup.clients.get(&client.fingerprint) else {
 				continue;
@@ -291,8 +338,9 @@ impl Management {
 			self.op_rename_client(&client.fingerprint, label)?;
 			self.op_set_client_permissions(&client.fingerprint, saved.permissions()?, actor)
 				.await?;
-			self.op_set_client_settings(&client.fingerprint, saved.settings.clone(), actor)?;
+			self.store_client_settings(&client.fingerprint, &saved.settings, actor)?;
 		}
+		self.publish_consoles();
 		self.library.restore_hidden(backup.hidden_applications.clone()).await?;
 		tracing::info!(actor, copy = %copy.display(), "Settings restored from a backup");
 		Ok(Restored {
@@ -342,10 +390,7 @@ mod tests {
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
 		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
 		assert_eq!(
-			profile("alice").unwrap().clients["ab"]
-				.settings
-				.steam_profile
-				.as_deref(),
+			profile("alice").unwrap().clients["ab"].settings.console.as_deref(),
 			Some("alice")
 		);
 		for name in ["", "..", "/etc", "a/../b", "a b", "é", &"a".repeat(65)] {

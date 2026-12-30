@@ -42,6 +42,9 @@ async fn start() -> Server {
 		ClientManager::isolated_with_identity(directory.path().join("state.toml"), certificate, String::new());
 	clients.ensure_cleanup(shutdown.clone());
 	let mut config = Config::default();
+	config.consoles.shared_libraries =
+		crate::consoles::SharedLibraries::Folders(vec![directory.path().join("library")]);
+	config.consoles.layers_dir = directory.path().join("changed").display().to_string();
 	config.webserver.enable_pairing = true;
 	let facts = ServerFacts {
 		version: "test".into(),
@@ -244,6 +247,8 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		"/api/v1/server",
 		"/api/v1/clients",
 		"/api/v1/config",
+		"/api/v1/consoles",
+		"/api/v1/consoles/games",
 		"/api/v1/diagnostics/report",
 		"/api/v1/stream",
 		"/api/v1/auth/sessions",
@@ -260,6 +265,8 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		("/api/v1/session/end", json!({})),
 		("/api/v1/server/restart", json!({})),
 		("/api/v1/clients/revoke", json!({ "fingerprint": "00".repeat(32) })),
+		("/api/v1/consoles", json!({ "name": "Alex" })),
+		("/api/v1/consoles/delete", json!({ "id": "alex" })),
 		(
 			"/api/v1/pairing/approve",
 			json!({ "client_id": "a", "request": "b", "pin": "1234" }),
@@ -429,7 +436,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 		.unwrap();
 	let settings = moonshine_management::dto::ClientSettings {
 		night_mode: Some(true),
-		steam_profile: Some("alice".into()),
+		console: Some("alice".into()),
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();
@@ -486,6 +493,313 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	for refused in [broken, json!({ "format": "other" })] {
 		let reply = browser.post("/api/v1/backup/check", json!({ "backup": refused })).await;
 		assert_eq!(reply.status, 422, "{}", reply.body);
+	}
+}
+
+/// A session of `application`, without its processes.
+fn session_of(application: crate::session::application::ApplicationConfig) -> crate::session::SessionContext {
+	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+	crate::session::SessionContext {
+		application,
+		application_id: 42,
+		launch_metadata: Default::default(),
+		resolution: (1920, 1080),
+		refresh_rate: 60,
+		hdr: false,
+		hdr_mode: None,
+		audio_channels: crate::session::stream::audio::AudioChannels::Stereo,
+		audio_channel_mask: 3,
+		client_ip: "127.0.0.1".parse().unwrap(),
+		client_identity: None,
+		options: Default::default(),
+		browser: None,
+		keys: crate::session::SessionKeys::Keys(SessionKeyData::new(
+			RemoteInputKey::from_bytes([7; 16]),
+			RemoteInputKeyId::new(1),
+		)),
+	}
+}
+
+/// The reason that this PC cannot share its games goes away once the operator solved it.
+#[tokio::test]
+async fn sharing_games_is_tried_again_after_it_failed() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	// A file where the folder for changed games belongs.
+	let blocked = server._directory.path().join("changed");
+	std::fs::write(&blocked, "").unwrap();
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let mut reason = Value::Null;
+	for _ in 0..500 {
+		reason = browser.get("/api/v1/consoles").await.json()["shared_games_unavailable"].clone();
+		if !reason.is_null() {
+			break;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	}
+	assert!(
+		reason.as_str().unwrap().contains("the folder for changed games"),
+		"{reason}"
+	);
+
+	std::fs::remove_file(&blocked).unwrap();
+	assert_eq!(
+		browser.get("/api/v1/consoles").await.json()["shared_games_unavailable"],
+		reason
+	);
+	server.management.sharing_was_tried_long_ago();
+	for _ in 0..500 {
+		// Where the tests run, there may be another reason.
+		if browser.get("/api/v1/consoles").await.json()["shared_games_unavailable"] != reason {
+			assert!(blocked.is_dir());
+			return;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	}
+	panic!("not tried again");
+}
+
+/// A sync that takes long keeps a reset waiting, but no client's request.
+#[tokio::test]
+async fn a_reset_does_not_wait_for_a_sync_with_the_authorization_gate() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let turn = server.management.turn_of_consoles().await;
+	let reset = tokio::spawn({
+		let management = server.management.clone();
+		async move { management.op_reset_console("alex", false, "test").await }
+	});
+	for _ in 0..10 {
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		let gate = server.clients.authorization_gate.clone();
+		let free = tokio::time::timeout(std::time::Duration::from_millis(500), gate.read_owned());
+		assert!(free.await.is_ok(), "requests of clients wait for the sync");
+	}
+	assert!(!reset.is_finished());
+	drop(turn);
+	reset.await.unwrap().unwrap();
+
+	// A launch has the gate, and may wait for the turn: neither waits for the other for long.
+	let launch = server.clients.authorization_gate.clone().read_owned().await;
+	let refused = server.management.op_reset_console("alex", false, "test").await;
+	assert!(matches!(
+		refused,
+		Err(moonshine_management::ManagementError::Conflict(_))
+	));
+	drop((server.management.turn_of_consoles().await, launch));
+}
+
+#[tokio::test]
+async fn consoles_are_made_changed_reset_and_deleted() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let none = json!({ "consoles": [], "shared_games_unavailable": null });
+	assert_eq!(browser.get("/api/v1/consoles").await.json(), none);
+	assert_eq!(browser.get("/api/v1/overview").await.json()["consoles"], none);
+	let games = async |browser: &mut Browser| browser.get("/api/v1/consoles/games").await.json();
+	assert_eq!(games(&mut browser).await, json!({ "games": [] }));
+	let library = server._directory.path().join("library/steamapps");
+	std::fs::create_dir_all(library.join("common")).unwrap();
+	for (id, name, size) in [
+		(20, "Star Kitchen", "\"SizeOnDisk\" \"7000\""),
+		(10, "Meadow Racer", ""),
+		(30, "Proton 1.0", ""),
+	] {
+		let manifest = format!(
+			"\"AppState\" {{ \"appid\" \"{id}\" \"name\" \"{name}\" \"installdir\" \"{name}\" \"StateFlags\" \"4\" {size} }}"
+		);
+		std::fs::write(library.join(format!("appmanifest_{id}.acf")), manifest).unwrap();
+	}
+	assert_eq!(
+		games(&mut browser).await,
+		json!({ "games": [
+			{ "app_id": 10, "title": "Meadow Racer", "size_bytes": null },
+			{ "app_id": 20, "title": "Star Kitchen", "size_bytes": 7000 },
+		] })
+	);
+
+	let body = json!({ "name": "Alex" }).to_string();
+	let forged = browser.send("POST", "/api/v1/consoles", &[], Some(&body)).await;
+	assert_eq!(forged.status, 403);
+	let created = browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	assert_eq!(created.status, 200, "{}", created.body);
+	let created = created.json();
+	let expected = json!({
+		"id": "alex", "name": "Alex", "color": null, "view": "short", "shared_games": "all",
+		"created_at_ms": created["created_at_ms"], "home": created["home"], "sizes": null,
+		"clients": [], "applications": [], "in_session": false,
+	});
+	assert_eq!(created, expected);
+	let home = std::path::PathBuf::from(created["home"].as_str().unwrap());
+	assert!(home.starts_with(server._directory.path()) && !home.exists());
+	assert_eq!(
+		browser.get("/api/v1/consoles").await.json()["consoles"],
+		json!([expected])
+	);
+
+	let taken = browser.post("/api/v1/consoles", json!({ "name": "alex" })).await;
+	assert_eq!((taken.status, taken.kind().as_str()), (409, "conflict"));
+	assert_eq!(
+		browser.post("/api/v1/consoles", json!({ "name": "" })).await.status,
+		422
+	);
+
+	// A change names everything but the color.
+	let change = |id: &str, settings: Value| json!({ "id": id, "settings": settings });
+	let path = "/api/v1/consoles/change";
+	let settings = json!({ "name": "Alex", "color": "#3F7FD0", "view": "whole", "shared_games": [20, 10] });
+	let changed = browser.post(path, change("alex", settings.clone())).await.json();
+	assert_eq!(
+		(&changed["color"], &changed["view"], &changed["shared_games"]),
+		(&json!("#3f7fd0"), &json!("whole"), &json!([10, 20]))
+	);
+	assert_eq!(browser.post(path, change("sam", settings)).await.status, 404);
+	for refused in [
+		json!({ "name": "Alex" }),
+		json!({ "name": "Alex", "view": "wide", "shared_games": "all" }),
+		json!({ "name": "Alex", "view": "short", "shared_games": "some" }),
+	] {
+		assert_eq!(browser.post(path, change("alex", refused)).await.status, 400);
+	}
+
+	// A client gets only a console that exists.
+	let fingerprint = "ab".repeat(32);
+	let state = server.clients.persistent_state();
+	state
+		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
+		.unwrap();
+	let use_console = |id: &str| json!({ "fingerprint": fingerprint, "settings": { "console": id } });
+	let unknown = browser.post("/api/v1/clients/settings", use_console("sam")).await;
+	assert_eq!((unknown.status, unknown.kind().as_str()), (422, "invalid"));
+	let used = browser.post("/api/v1/clients/settings", use_console("alex")).await;
+	assert_eq!(used.status, 204, "{}", used.body);
+	let console = browser.get("/api/v1/consoles").await.json()["consoles"][0].clone();
+	assert_eq!(
+		console["clients"],
+		json!([{ "fingerprint": fingerprint, "label": "TV", "current": true }])
+	);
+
+	std::fs::create_dir_all(&home).unwrap();
+	std::fs::write(home.join("save"), "x").unwrap();
+	let reset = browser.post("/api/v1/consoles/reset", json!({ "id": "alex" })).await;
+	assert_eq!(reset.status, 204, "{}", reset.body);
+	assert!(home.is_dir() && !home.join("save").exists());
+
+	let delete = |clear: bool| json!({ "id": "alex", "clear_clients": clear });
+	let in_use = browser.post("/api/v1/consoles/delete", delete(false)).await;
+	assert_eq!((in_use.status, in_use.kind().as_str()), (409, "conflict"));
+	assert!(in_use.body.contains("TV"), "{}", in_use.body);
+	let deleted = browser.post("/api/v1/consoles/delete", delete(true)).await;
+	assert_eq!(deleted.status, 204, "{}", deleted.body);
+	assert!(!home.exists());
+	assert_eq!(browser.get("/api/v1/consoles").await.json(), none);
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
+	assert_eq!(browser.post("/api/v1/consoles/delete", delete(true)).await.status, 404);
+}
+
+#[tokio::test]
+async fn a_running_sessions_console_is_left_alone() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	for name in ["Alex", "Sam"] {
+		assert_eq!(
+			browser.post("/api/v1/consoles", json!({ "name": name })).await.status,
+			200
+		);
+	}
+	let sessions = server.management.sessions.clone();
+	let _foreground = sessions
+		.reporting_session_for_test(session_of(crate::session::application::ApplicationConfig {
+			title: "Steam".into(),
+			profile: Some("alex".into()),
+			..Default::default()
+		}))
+		.await;
+	// Wakes the observers, as a launch does.
+	sessions.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+	let session = tokio::time::timeout(Duration::from_secs(5), async {
+		loop {
+			let session = browser.get("/api/v1/session").await.json();
+			if !session["session"].is_null() {
+				break session;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.unwrap();
+	assert_eq!(session["session"]["console"], json!({ "id": "alex", "name": "Alex" }));
+	let consoles = browser.get("/api/v1/consoles").await.json();
+	let in_session = |index: usize| consoles["consoles"][index]["in_session"].clone();
+	assert_eq!((in_session(0), in_session(1)), (json!(true), json!(false)));
+
+	for path in ["/api/v1/consoles/reset", "/api/v1/consoles/delete"] {
+		let refused = browser.post(path, json!({ "id": "alex" })).await;
+		assert_eq!((refused.status, refused.kind().as_str()), (409, "conflict"), "{path}");
+	}
+	// Another console is not in its way.
+	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "sam" })).await;
+	assert_eq!(deleted.status, 204, "{}", deleted.body);
+	sessions.stop_session().await.unwrap();
+	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "alex" })).await;
+	assert_eq!(deleted.status, 204, "{}", deleted.body);
+}
+
+#[tokio::test]
+async fn a_backup_brings_consoles_back_and_an_old_one_still_works() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let fingerprint = "ab".repeat(32);
+	let state = server.clients.persistent_state();
+	state
+		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
+		.unwrap();
+	browser
+		.post("/api/v1/consoles", json!({ "name": "Alex", "color": "#3f7fd0" }))
+		.await;
+	let backup = browser.get("/api/v1/backup").await.json();
+	assert_eq!(backup["consoles"]["alex"]["name"], "Alex");
+	let record = state.console("alex").unwrap().unwrap();
+	browser.post("/api/v1/consoles/delete", json!({ "id": "alex" })).await;
+
+	let plan = browser
+		.post("/api/v1/backup/check", json!({ "backup": backup }))
+		.await
+		.json();
+	assert_eq!(plan["consoles"], json!(["Alex"]));
+	let restore = |backup: &Value| json!({ "backup": backup, "revision": plan["revision"] });
+	let restored = browser.post("/api/v1/backup/restore", restore(&backup)).await;
+	assert_eq!(restored.status, 200, "{}", restored.body);
+	assert_eq!(state.console("alex").unwrap(), Some(record));
+
+	// From before consoles, with a profile that this PC does not have.
+	let mut old = backup.clone();
+	old.as_object_mut().unwrap().remove("consoles");
+	old["clients"][&fingerprint]["settings"] = json!({
+		"max_bitrate_kbps": null, "adaptive_bitrate": null, "frame_limit": null, "night_mode": null,
+		"headphone_surround": null, "steam_profile": "sam",
+	});
+	old["config"].as_object_mut().unwrap().remove("consoles");
+	old["config"]["application"][0]["profile"] = json!("family");
+	let restored = browser.post("/api/v1/backup/restore", restore(&old)).await;
+	assert_eq!(restored.status, 200, "{}", restored.body);
+	let settings = state.client_settings(&fingerprint).unwrap();
+	assert_eq!(settings.console.as_deref(), Some("sam"));
+	let config = browser.get("/api/v1/config").await.json();
+	assert_eq!(config["document"]["values"]["application"][0]["console"], "family");
+	assert!(state.console("alex").unwrap().is_some(), "not in the backup, and stays");
+
+	for (id, name) in [("../alex", "Alex"), ("alex", "")] {
+		let mut broken = backup.clone();
+		broken["consoles"] = json!({ id: { "name": name, "view": "short", "shared_games": "all" } });
+		let refused = browser.post("/api/v1/backup/check", json!({ "backup": broken })).await;
+		assert_eq!(refused.status, 422, "{}", refused.body);
 	}
 }
 

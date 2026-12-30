@@ -82,6 +82,12 @@ pub(crate) fn replace_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) ->
 	})
 }
 
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+	checkpoint("remove")?;
+	std::fs::remove_file(path)?;
+	sync_parent(path)
+}
+
 pub(crate) fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
 	let temporary = stage(path, bytes)?;
 	checkpoint("create")?;

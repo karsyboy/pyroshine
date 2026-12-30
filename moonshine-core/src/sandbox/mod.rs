@@ -9,7 +9,9 @@
 //! - gets a systemd user manager and a session bus of its own, when systemd is installed and
 //!   Pyroshine's cgroup is delegated (see `user_manager.rs`);
 //! - can have a profile: its own home folder, so that for example Steam in the stream can use
-//!   another account than Steam on the desktop.
+//!   another account than Steam on the desktop;
+//! - sees the whole disk or, with a profile, only the system's files and its own home (see
+//!   `view.rs`), and can have shared folders that it changes only for itself (see `layers.rs`).
 //!
 //! The sandbox is not a security boundary. The application can still write to the user's files
 //! (outside a profile) and talk to the session bus. It stops well-behaved games from taking pads
@@ -30,10 +32,12 @@ mod host_commands;
 mod hostdev;
 mod init;
 mod launcher;
+pub mod layers;
 pub mod profiles;
 mod uinput_proxy;
 mod uinput_seat;
 mod user_manager;
+pub mod view;
 
 pub(crate) use freezer::FreezeError;
 pub(crate) use launcher::{
@@ -226,18 +230,30 @@ pub(crate) fn device_tag(device_name: &str) -> String {
 	format!("moonshine/{device_name}/")
 }
 
-/// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
+/// What [`run_test_sandbox`] runs, and what it sees.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct TestSandbox {
+	pub command: Vec<String>,
+	pub host_gamepads: bool,
+	pub steam_integration: bool,
+	pub pre_commands: Vec<Vec<String>>,
+	pub post_commands: Vec<Vec<String>>,
+	/// The home folder of a profile.
+	pub home: Option<PathBuf>,
+	pub view: view::View,
+	pub folders: Vec<view::OwnFolder>,
+	pub layers: Vec<layers::LayerMount>,
+}
+
+/// Run `test.command` in a sandbox for the session `session_name` (no compositor, the caller's
 /// environment and output), and wait until it exits or `stop` triggers. For tests and tools such
 /// as `moonshine-sandbox-test`. Call [`run_helper_if_requested`] first in `main`.
 #[doc(hidden)]
 #[allow(clippy::result_unit_err)]
 pub async fn run_test_sandbox(
 	session_name: &str,
-	command: &[String],
-	host_gamepads: bool,
-	steam_integration: bool,
-	pre_commands: &[Vec<String>],
-	post_commands: &[Vec<String>],
+	test: TestSandbox,
 	stop: async_shutdown::ShutdownManager<()>,
 ) -> Result<(), ()> {
 	let config = SandboxConfig::default();
@@ -249,18 +265,21 @@ pub async fn run_test_sandbox(
 		name: session_name.to_string(),
 		session_name: session_name.to_string(),
 		device_name: session_name.to_string(),
-		command: command.to_vec(),
+		command: test.command,
 		envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
 		working_directory: None,
-		pre_commands: pre_commands.to_vec(),
-		post_commands: post_commands.to_vec(),
+		pre_commands: test.pre_commands,
+		post_commands: test.post_commands,
 		prep_commands: Vec::new(),
 		stdout: inherit.clone(),
 		stderr: inherit,
-		host_gamepads,
-		steam_integration,
+		host_gamepads: test.host_gamepads,
+		steam_integration: test.steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
-		profile_home: None,
+		profile_home: test.home,
+		view: test.view,
+		folders: test.folders,
+		layers: test.layers,
 		seat_input: None,
 	};
 	let application = tokio::select! {

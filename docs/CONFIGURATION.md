@@ -26,6 +26,7 @@ from this file.
 | Capping game frame rates | [`[frame_limit]`](#frame_limit) |
 | Session history | [`[history]`](#history) |
 | Extra devices, hidden paths and the stop timeout of the application sandbox | [`[sandbox]`](#sandbox) |
+| Which games consoles share, and where their changes go | [`[consoles]`](#consoles) |
 | Where the file lives | [File location and loading](#file-location-and-loading) |
 
 ## File location and loading
@@ -118,6 +119,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | `compositor` | table | GPU, capture, HDR, window focus, and keyboard settings. |
 | `frame_limit` | table, off | Optional frame limiting of launched games; see [`[frame_limit]`](#frame_limit). |
 | `sandbox` | table | The sandbox every Game Mode application runs in; see [`[sandbox]`](#sandbox). |
+| `consoles` | table | What consoles, each with a home folder of its own, share; see [`[consoles]`](#consoles). |
 
 ## `[webserver]`
 
@@ -498,7 +500,7 @@ layouts stay. Desktop Mode always uses the desktop's own layout.
 | `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
 | `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
-| `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
+| `console` | optional string, unset | The ID of the console in which the application always runs: with a home folder of its own, `~/.local/share/moonshine/profiles/<ID>`, and a private `/tmp`, for example for [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. `profile`, the former name, is still read; the web interface writes `console` when you change the entry. Set only one of them. |
 | `gamepad_emulation` | optional string | Overrides `emulation` in [the controller settings](#streamcontrolgamepad). Omit to inherit. Explicit `"auto"` uses client metadata even if the global setting forces a model. |
 | `gamepad_sony_transport` | optional string | Overrides `sony_transport` for the application. Omit to inherit. |
 | `gamepad_xbox_fallback`, `gamepad_playstation_fallback`, `gamepad_motion_profile` | optional strings | Override the Auto fallbacks for this application. Omitted values inherit independently. |
@@ -568,7 +570,7 @@ launch. These are runtime environment variables, not TOML fields:
 | --- | --- |
 | `MOONSHINE_APP_ID`, `MOONSHINE_APP_NAME` | Application ID and title. |
 | `MOONSHINE_APP_KEY` | Catalog key, such as `lutris:game#123` or `manual:0`; empty for a local launch without a catalog. Manual keys are configuration indices, not persistent discovered identities. |
-| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual` or scanner type) and launcher-native ID (empty for manual entries). Both empty for local tools without a catalog. |
+| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual`, a scanner type, or `console` for an entry that opens a console) and launcher-native ID (empty for manual entries; a console's ID). Both empty for local tools without a catalog. |
 | `MOONSHINE_CLIENT_NAME` | Operator-assigned name of the authenticated paired client, or an empty string (including browser and local tool launches). Never a fingerprint or a caller-supplied ID. |
 | `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` | Requested width and height in pixels. |
 | `MOONSHINE_CLIENT_FRAMERATE`, `MOONSHINE_CLIENT_FPS` | Requested refresh rate in Hz (equivalent). |
@@ -665,7 +667,7 @@ removed and renamed games reach clients without a restart (see
 a restart. Each entry requires `type`.
 
 All scanner types accept `pre_command`, `post_command`, `prep_command`, `stdout`, `stderr`,
-`launch_timeout_secs`, `env`, `profile` and the `frame_limit_*` overrides, with the same
+`launch_timeout_secs`, `env`, `console` and the `frame_limit_*` overrides, with the same
 defaults and behavior as applications.
 Those values are copied to each discovered application. Scanners do not accept
 `output_scale`, `title`, `boxart` or `working_directory` overrides directly; use
@@ -764,12 +766,12 @@ include_terminal = false
 resolve_icons = true
 ```
 
-With `profile`, the scanner reads the launcher's data in the profile's home
+With `console`, the scanner reads the launcher's data in that console's home
 folder: a path in your home folder (with `~`, `$HOME` or written out) means the
-same path there, and the applications it finds start with that profile. Start
-the launcher once with the same profile (an `[[application]]` with that
-`profile`) and install games there; a new profile is empty. The default paths
-come from your own home folder, so set the path if the profile uses another
+same path there, and the applications it finds start in that console. Start
+the launcher once in the same console (an `[[application]]` with that
+`console`) and install games there; a new console's home is empty. The default paths
+come from your own home folder, so set the path if the console uses another
 installation of the launcher (for example the Flatpak).
 
 ```toml
@@ -777,7 +779,7 @@ installation of the launcher (for example the Flatpak).
 type = "steam"
 library = "~/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
-profile = "alice"
+console = "alex"
 ```
 
 For Flatpak Steam, see the [D-Bus wrapper recipe](TIPS.md#run-flatpak-steam-inside-pyroshines-compositor);
@@ -805,9 +807,9 @@ been expanded during discovery). `mode = "desktop"` retains Desktop Mode's
 existing behavior: no application or host hooks are launched.
 
 `clear` is a list of optional fields to remove from the discovered configuration:
-`working_directory`, `boxart`, `output_scale`, `stdout`, `stderr`, `profile`,
+`working_directory`, `boxart`, `output_scale`, `stdout`, `stderr`, `console`,
 `frame_limit_mode`, `frame_limit_fps`, `frame_limit_method`. For example clearing
-`profile` uses the ordinary home for launch, without changing where the scanner
+`console` uses the ordinary home for launch, without changing where the scanner
 looks for games; clearing a frame limit setting uses the global frame limit.
 Clearing `boxart` removes all art candidates; setting `boxart` uses only the
 specified path. A field cannot be set and cleared together.
@@ -836,7 +838,7 @@ post_command_mode = "replace" # disables inherited post commands
 prep_command_mode = "append"
 host_gamepads = false
 launch_timeout_secs = 0
-clear = ["profile"]
+clear = ["console"]
 env_remove = ["OLD_OPTION"]
 env = { EXAMPLE = "enabled" }
 
@@ -845,7 +847,7 @@ do = ["/home/user/scripts/print-environment.sh", "start"]
 undo = ["/home/user/scripts/print-environment.sh", "stop"]
 ```
 
-Changes apply after restarting Pyroshine. Title, command and profile overrides
+Changes apply after restarting Pyroshine. Title, command and console overrides
 do not change catalog identity, visibility, scanner discovery or the retained
 scan cache. Shadowing by a manual entry and duplicate shortcut reconciliation
 are decided using the original discovery metadata. Resetting an override means
@@ -929,7 +931,7 @@ frame_limit_mode = "off"
 [Source](../moonshine-core/src/sandbox/mod.rs). Every Game Mode application
 runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox
 (from upstream Moonshine). It is not a security boundary: the application still
-sees your files (outside a profile) and other host resources. Its runtime and session bus are private. The sandbox:
+sees your files (outside a console) and other host resources. Its runtime and session bus are private. The sandbox:
 
 - shows the application only the stream's gamepads (and with `host_gamepads`
   your own controllers): its `/dev/input` starts empty, and the session's pads
@@ -960,7 +962,7 @@ sees your files (outside a profile) and other host resources. Its runtime and se
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `devices` | array of paths, `[]` | More device nodes or folders to show in the sandbox's `/dev`, for example `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there. |
-| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `profile`, paths in your home folder are already out of sight. |
+| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `console`, paths in your home folder are already out of sight, except in the [`extra_folders`](#consoles) of consoles, where they are hidden too. An extra folder in a hidden one is not shown. |
 | `stop_timeout_secs` | integer seconds `0`–`30`, `5` | How long applications get to exit when a stream stops: every process in the sandbox gets SIGTERM, and SIGKILL after this time. Raise it for a game that saves when it exits. Clients wait for the application to exit before they start the next stream. |
 
 ```toml
@@ -977,6 +979,29 @@ bubblewrap must be installed and able to nest a sandbox (Steam's games run in
 one). The health check fails without it. On Ubuntu, unprivileged user
 namespaces need the package's AppArmor profile; see
 [the tip](TIPS.md#ubuntu-allow-the-application-sandbox).
+
+## `[consoles]`
+
+[Source](../moonshine-core/src/consoles/config.rs). A console is a home folder of its own
+on this PC, for example for one person with their own Steam. Consoles themselves are not in
+this file: Pyroshine keeps them in its state (see [consoles](CONSOLES.md)). These
+settings are what all of them share. They change nothing while there are no consoles.
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `shared_libraries` | `"auto"` or array of paths, `"auto"` | The Steam library folders whose games consoles can play without installing them again. `"auto"`: every library of the Steam of the account that runs Pyroshine, and its custom Proton versions. Pyroshine only reads them. `[]` shares no games. Each folder is one that Steam lists under **Settings → Storage**, with a `steamapps` folder in it. |
+| `extra_folders` | array of strings, `[]` | More folders that a console with the short folder list sees. `"/path"` can only be read; `"/path:rw"` can be written too. |
+| `layers_dir` | path string, `""` | Where consoles keep what they change in shared libraries outside your home folder, in `<layers_dir>/<ID>/`. Empty: `~/.local/share/moonshine/consoles`. The folder must be on a Linux file system such as ext4, XFS or btrfs. Pyroshine does not move what is in the former folder. |
+
+`~` and `$VARIABLES` are expanded in all of them. A path that is then not absolute, or that
+contains `..`, is refused.
+
+```toml
+[consoles]
+shared_libraries = ["~/.local/share/Steam", "/mnt/games/SteamLibrary"]
+extra_folders = ["/srv/music", "/srv/mods:rw"]
+layers_dir = "/mnt/games/consoles"
+```
 
 ## Diagnostics outside config.toml
 
