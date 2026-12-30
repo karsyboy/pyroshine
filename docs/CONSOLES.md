@@ -80,7 +80,7 @@ the id as the name, `view = "whole"`, `shared_games = "none"`. A console made th
 management interface starts with `"short"` and `"all"`. So a profile folder from an earlier
 version is a console that behaves as before, and it gets a record with its first change. It also
 keeps the PC's system bus and services, which a console that was made as one (`created_at`), or has
-the short view, does not get (`ConsoleRecord::is_console`). If you give such a profile the short view, it
+the short view, does not get (`ConsoleRecord::is_console`): that one has an empty system bus of its own. If you give such a profile the short view, it
 does without them for as long as it has that view; back on the whole view it is a profile again, with
 the system bus.
 

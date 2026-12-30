@@ -308,7 +308,7 @@ host's.
 | The management socket, also of another Pyroshine | Not shown: no `/run/pyroshine-*` is | The same |
 | uinput proxies, keyboard and mouse relay | No node that creates devices but its session's proxy (`sandbox/hostdev.rs`) | The same |
 | The ports of video, sound, control and microphone | Cannot be bound a second time: they have neither `SO_REUSEADDR` nor `SO_REUSEPORT` | The same |
-| `/run` | Only what is listed in `sandbox/view.rs`: name resolution, the journal, drivers; with the whole view also other disks. Not the system bus (logind lets a user end all of their logins), systemd's services, among them the user lookup (it gives a program of the user the hash of their password), or Docker | All of it |
+| `/run` | Only what is listed in `sandbox/view.rs`: name resolution, the journal, drivers; with the whole view also other disks. Not the system bus (logind lets a user end all of their logins): the sandbox's init starts an empty one for the console in its runtime folder (`user_manager::empty_system_bus`), since a program that finds none may fail where it would only find a service missing. Not systemd's services, among them the user lookup (it gives a program of the user the hash of their password), or Docker | All of it |
 | Control groups | Read-only, but for its own. Where Pyroshine's is delegated, the user may freeze and kill the processes in all of them | Writable |
 | `/tmp`, `/dev/shm` | Its own | The host's; a profile's own |
 | `/run/lock` | Its own | The host's |
