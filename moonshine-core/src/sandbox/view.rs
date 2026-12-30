@@ -77,17 +77,16 @@ const VAR: &[&str] = &[
 	"/var/usrlocal",
 ];
 
-/// The entries of `/run` in the short view: name resolution, the system bus and what it stands for,
+/// The entries of `/run` in a console: name resolution, what programs ask of systemd (see [`SYSTEMD`]),
 /// and the graphics drivers and programs of NixOS. Not `/run/media` (other disks) and not the sockets
-/// of services that give access to the whole disk, such as Docker's.
+/// of services that give access to the whole disk, such as Docker's. Nor `/run/lock`, where everybody may
+/// leave files on some systems: the sandbox has one of its own.
 const RUN: &[&str] = &[
 	"NetworkManager",
 	"avahi-daemon",
 	"booted-system",
 	"connman",
 	"current-system",
-	"dbus",
-	"lock",
 	"nscd",
 	"nvidia-persistenced",
 	"opengl-driver",
@@ -137,15 +136,43 @@ fn entries_in(root: &Path, names: &[&str], var: &[&str]) -> Vec<Entry> {
 	kept.into_iter().map(Entry::Bind).chain(links).collect()
 }
 
-/// The entries of the host's `/run` (see `launcher::mounts::run_entries`) that the short view keeps,
-/// and the one that `/etc/resolv.conf` leads to.
-pub(super) fn keep_run_entries(entries: &mut Vec<(PathBuf, Option<PathBuf>)>) {
+/// What a console keeps of `/run/systemd`: name resolution, the journal, and what tells programs that
+/// systemd runs. Not the sockets of its services, logind's and the manager's among them.
+///
+/// Nor `userdb`, where programs look up users: a caller with the user's own ID, as the ones in a console
+/// have, also gets the hash of their password (`userwork.c` and `homed-varlink.c` in systemd's source).
+/// A console gets the user's name another way (`launcher/users.rs`).
+const SYSTEMD: &[&str] = &["journal", "netif", "resolve", "seats", "sessions", "system", "users"];
+
+/// The entries of `/run` that a console with the whole view keeps besides [`RUN`]: other disks.
+const RUN_OF_THE_WHOLE_VIEW: &[&str] = &["media", "mount"];
+
+/// The entries of the host's `/run` (see `launcher::mounts::run_entries`) that a console keeps, and the
+/// one that `/etc/resolv.conf` leads to.
+///
+/// It is a list of what is kept, since other services have their sockets there too, and some give the
+/// user more rights than a console should have. The system bus is one: logind lets a user end all of
+/// their logins, and does not ask who in particular calls (`bus_user_method_kill` and
+/// `check_good_user` in systemd's source).
+pub(super) fn keep_run_entries(entries: &mut Vec<(PathBuf, Option<PathBuf>)>, whole: bool) {
 	let resolver = Path::new("/etc/resolv.conf").canonicalize().ok();
 	entries.retain(|(path, _)| {
-		path.file_name()
-			.is_some_and(|name| RUN.iter().any(|kept| name == *kept))
+		let is_in = |names: &[&str]| {
+			path.file_name()
+				.is_some_and(|name| names.iter().any(|kept| name == *kept))
+		};
+		is_in(RUN)
+			|| (whole && is_in(RUN_OF_THE_WHOLE_VIEW))
 			|| resolver.as_deref().is_some_and(|file| file.starts_with(path))
 	});
+	if let Some(at) = entries.iter().position(|(path, _)| path.ends_with("systemd")) {
+		let (systemd, _) = entries.remove(at);
+		let kept = SYSTEMD
+			.iter()
+			.map(|name| systemd.join(name))
+			.filter(|path| path.exists());
+		entries.splice(at..at, kept.map(|path| (path, None)));
+	}
 }
 
 /// The extra folders that exist.
@@ -261,20 +288,37 @@ mod tests {
 	}
 
 	#[test]
-	fn run_keeps_no_other_disks_and_no_way_out() {
-		let mut entries: Vec<(PathBuf, Option<PathBuf>)> = [
-			"/run/current-system",
-			"/run/dbus",
-			"/run/docker.sock",
-			"/run/media",
-			"/run/mount",
-			"/run/systemd",
-			"/run/user",
-		]
-		.map(|path| (path.into(), None))
-		.into();
-		keep_run_entries(&mut entries);
-		let kept: Vec<&str> = entries.iter().map(|(path, _)| path.to_str().unwrap()).collect();
-		assert_eq!(kept, ["/run/current-system", "/run/dbus", "/run/systemd"]);
+	fn a_console_keeps_only_what_is_listed_of_run() {
+		let run = tempfile::tempdir().unwrap();
+		for path in [
+			"systemd/resolve",
+			"systemd/system",
+			"systemd/machine",
+			"systemd/userdb/io.systemd.Multiplexer",
+		] {
+			std::fs::create_dir_all(run.path().join(path)).unwrap();
+		}
+		let entries = |names: &[&str]| -> Vec<_> { names.iter().map(|name| (run.path().join(name), None)).collect() };
+		for whole in [false, true] {
+			let mut shown = entries(&[
+				"current-system",
+				"dbus",
+				"docker.sock",
+				"media",
+				"mount",
+				"screen",
+				"systemd",
+				"user",
+				"varlink",
+			]);
+			keep_run_entries(&mut shown, whole);
+			let systemd = ["systemd/resolve", "systemd/system"];
+			let disks: &[&str] = if whole { &["media", "mount"] } else { &[] };
+			assert_eq!(
+				shown,
+				entries(&[&["current-system"], disks, &systemd].concat()),
+				"{whole}"
+			);
+		}
 	}
 }

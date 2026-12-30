@@ -52,6 +52,8 @@ pub(crate) enum StreamSetupError {
 	Control(#[source] tokio_enet::Error),
 	#[error("no runtime directory for the PulseAudio socket")]
 	NoRuntimeDirectory,
+	#[error("cannot make the session's runtime folder: {0}")]
+	RuntimeFolder(#[source] std::io::Error),
 	#[error("cannot open the PulseAudio socket: {0}")]
 	PulseSocket(#[source] std::io::Error),
 	#[error("cannot start the audio source: {0}")]

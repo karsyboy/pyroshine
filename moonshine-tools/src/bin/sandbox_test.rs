@@ -53,6 +53,10 @@ struct Args {
 	#[arg(long)]
 	home: Option<PathBuf>,
 
+	/// Keep the command from the services of the PC, as in a console. Needs `--home`.
+	#[arg(long, requires = "home")]
+	console: bool,
+
 	/// Show only the system's files, the home folder and the folders below. Needs `--home`.
 	#[arg(long, requires = "home")]
 	short: bool,
@@ -166,6 +170,7 @@ fn main() -> std::process::ExitCode {
 		post_commands: shell(&args.post),
 		command: args.command,
 		home: args.home,
+		console: args.console || args.short,
 		view: if args.short {
 			View::Short { extra: args.extra }
 		} else {

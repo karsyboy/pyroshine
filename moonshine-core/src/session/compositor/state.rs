@@ -19,7 +19,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
 use smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
 use smithay::reexports::wayland_server::backend::ClientData;
-use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::reexports::wayland_server::{BindError, Display, DisplayHandle};
 use smithay::utils::{Clock, Logical, Monotonic, Point, Rectangle, Transform};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState};
@@ -553,12 +553,29 @@ fn create_seat(
 	(seat, pen)
 }
 
+/// Bind the first free one of `wayland-1` to `wayland-32`. (`wayland-0` is what clients try that were
+/// told none.)
+///
+/// Smithay's own search ends at a lock file that cannot be opened. A sandbox shows its application the
+/// lock file of its session, for compositors that it starts, and the application can take away
+/// everybody's right to open it. That must not keep the next session from starting.
+fn first_free_name<T>(mut bind: impl FnMut(&str) -> Result<T, BindError>) -> Result<T, BindError> {
+	let mut failure = BindError::AlreadyInUse;
+	for number in 1..33 {
+		match bind(&format!("wayland-{number}")) {
+			Err(error @ (BindError::AlreadyInUse | BindError::PermissionDenied)) => failure = error,
+			result => return result,
+		}
+	}
+	Err(failure)
+}
+
 /// Accept Wayland clients on a new socket; returns its name and event source.
 fn listen(
 	handle: &LoopHandle<'static, MoonshineCompositor>,
 	mut display_handle: DisplayHandle,
 ) -> (String, RegistrationToken) {
-	let source = ListeningSocketSource::new_auto().expect("Failed to create Wayland listening socket");
+	let source = first_free_name(ListeningSocketSource::with_name).expect("Failed to create Wayland listening socket");
 	let name = source.socket_name().to_string_lossy().into_owned();
 	tracing::debug!("Wayland socket: {name:?}");
 	let token = handle
@@ -573,4 +590,33 @@ fn listen(
 		})
 		.expect("Failed to register socket source");
 	(name, token)
+}
+
+#[cfg(test)]
+mod socket_tests {
+	use super::{BindError, first_free_name};
+	use smithay::reexports::wayland_server::ListeningSocket;
+
+	#[test]
+	fn a_lock_file_that_an_application_closed_does_not_stop_the_next_session() {
+		use std::os::unix::fs::PermissionsExt;
+		let runtime = tempfile::tempdir().unwrap();
+		let bind = |name: &str| ListeningSocket::bind_absolute(runtime.path().join(name));
+		let first = first_free_name(bind).unwrap();
+		let lock = runtime.path().join("wayland-1.lock");
+		std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o000)).unwrap();
+		let second = first_free_name(bind).unwrap();
+		assert!(runtime.path().join("wayland-2").exists());
+		drop((first, second));
+		assert!(!lock.exists(), "a session removes its files");
+		drop(first_free_name(bind).unwrap());
+
+		let mut tried = 0;
+		let none = first_free_name::<()>(|_| {
+			tried += 1;
+			Err(BindError::PermissionDenied)
+		});
+		assert!(matches!(none, Err(BindError::PermissionDenied)));
+		assert_eq!(tried, 32);
+	}
 }

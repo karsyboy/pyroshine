@@ -92,7 +92,11 @@ struct TempProbeFile(PathBuf);
 impl TempProbeFile {
 	fn create() -> std::io::Result<Self> {
 		use std::os::unix::fs::OpenOptionsExt;
-		let dir = std::env::temp_dir();
+		// Not in `/tmp`, which applications outside of consoles share: one could put a link there.
+		let dir = std::env::var_os("XDG_RUNTIME_DIR")
+			.map(PathBuf::from)
+			.filter(|dir| dir.is_absolute() && dir.is_dir())
+			.unwrap_or_else(std::env::temp_dir);
 		let pid = std::process::id();
 		for attempt in 0u32..32 {
 			let path = dir.join(format!("moonshine-probe-{pid}-{attempt}.json"));

@@ -1321,6 +1321,7 @@ async fn pipewire_preferring_clients_use_the_stream_server() {
 		seat_input: None,
 		unit_name: "test.service".into(),
 		pulse_socket_path: server.path.clone(),
+		runtime_folder: None,
 		xdisplay: 0,
 		wayland_display: "wayland-test".into(),
 		hdr: false,

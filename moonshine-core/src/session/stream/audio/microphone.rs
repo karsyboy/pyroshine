@@ -909,6 +909,8 @@ mod tests {
 	async fn the_receiver_plays_the_authorized_client() {
 		use crate::session::authorization::StreamAuthorization;
 		let socket = MicrophoneSocket::bind("127.0.0.1", 0).await.unwrap();
+		let port = socket.socket.local_addr().unwrap().port();
+		assert!(!crate::session::stream::test_support::udp_port_can_be_taken(port));
 		let target = socket.socket.local_addr().unwrap();
 		let feed = socket.feed();
 		let keys = ActiveKeys::for_test(KEY, KEY_ID);
