@@ -82,6 +82,10 @@ pub struct SessionDetails {
 	/// Absent when it runs in the account that runs Pyroshine.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub console: Option<SessionConsole>,
+	/// The player chooses the console in the stream now, or it is being started; the application does
+	/// not run yet. Absent when not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub choosing_console: bool,
 }
 
 /// Steam's own state of the game a session launched, read from Steam's logs.
@@ -526,10 +530,11 @@ impl Default for ClientPermissions {
 	}
 }
 
-/// How a paired client's streams differ from the configuration. `None` is what
-/// the configuration says.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// How a paired client's streams differ from the configuration, where `None` is what the
+/// configuration says, and which consoles it has. Reading one brings the consoles in the one form
+/// that [`Self::settle`] describes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ReadClientSettings")]
 pub struct ClientSettings {
 	/// The most the client gets of what it asks for, in kbit/s.
 	pub max_bitrate_kbps: Option<u32>,
@@ -539,18 +544,63 @@ pub struct ClientSettings {
 	pub frame_limit: Option<ClientFrameLimit>,
 	pub night_mode: Option<bool>,
 	pub headphone_surround: Option<bool>,
-	/// The id of the console, a home folder of its own, in which Steam runs when the
-	/// client starts it or one of its games. `None` is the account that runs Pyroshine.
+	/// The console, by id, that the client used last, or if it used none yet the first of
+	/// [`Self::console_choices`]. `None` is the Main console, the account that runs Pyroshine.
 	/// Read by its former name too, `steam_profile`.
-	#[serde(alias = "steam_profile")]
 	pub console: Option<String>,
-	/// The consoles, by id or [`HOST_CONSOLE`], that the client may switch between from its
-	/// application list. Empty: the list has no console entries.
+	/// The consoles that the client is assigned to, by id or [`HOST_CONSOLE`]. It is offered what
+	/// runs in them and nothing else. Empty: it is assigned to none, and has the Main console.
+	/// Only [`NO_CONSOLE`]: it has not even that.
 	pub console_choices: Vec<String>,
-	/// The client's application list holds only what runs in its console: none of the
-	/// applications of the account that runs Pyroshine, and no Desktop Mode. Without a
-	/// console it holds only the entries of [`Self::console_choices`].
-	pub console_only: bool,
+	/// Whether the client is offered Desktop Mode. Only a client that has the Main console ever is.
+	pub desktop_mode: bool,
+}
+
+impl Default for ClientSettings {
+	fn default() -> Self {
+		ReadClientSettings::default().into()
+	}
+}
+
+/// [`ClientSettings`] as they are written anywhere, also by the versions before the consoles that
+/// a client is assigned to were one list.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ReadClientSettings {
+	max_bitrate_kbps: Option<u32>,
+	adaptive_bitrate: Option<bool>,
+	frame_limit: Option<ClientFrameLimit>,
+	night_mode: Option<bool>,
+	headphone_surround: Option<bool>,
+	#[serde(alias = "steam_profile")]
+	console: Option<String>,
+	console_choices: Vec<String>,
+	/// The client was offered nothing of the account that runs Pyroshine.
+	console_only: bool,
+	desktop_mode: Option<bool>,
+}
+
+impl From<ReadClientSettings> for ClientSettings {
+	fn from(read: ReadClientSettings) -> Self {
+		let mut settings = Self {
+			max_bitrate_kbps: read.max_bitrate_kbps,
+			adaptive_bitrate: read.adaptive_bitrate,
+			frame_limit: read.frame_limit,
+			night_mode: read.night_mode,
+			headphone_surround: read.headphone_surround,
+			console: read.console,
+			console_choices: read.console_choices,
+			desktop_mode: read.desktop_mode.unwrap_or(true),
+		};
+		if read.console_only {
+			settings.console_choices.retain(|choice| choice != HOST_CONSOLE);
+			if settings.console.is_none() && settings.console_choices.is_empty() {
+				settings.console_choices.push(NO_CONSOLE.into());
+			}
+		}
+		settings.settle();
+		settings
+	}
 }
 
 /// How much of this PC a console sees.
@@ -574,7 +624,7 @@ pub enum SharedGames {
 	Only(Vec<u32>),
 }
 
-/// What the operator sets for a console. A change names every field but `color` and
+/// What the operator sets for a console. A change names every field but `color`, `icon` and
 /// `empties_itself`, which it clears if it does not name them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleSettings {
@@ -583,6 +633,10 @@ pub struct ConsoleSettings {
 	/// `#rrggbb`.
 	#[serde(default)]
 	pub color: Option<String>,
+	/// The name of a [`BuiltinIcon`], or `picture:` and the SHA-256 of a picture that was uploaded. Absent: the
+	/// first letter of the name, which also stands for a name that the server does not know.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
 	pub view: ConsoleView,
 	pub shared_games: SharedGames,
 	/// After each session in it that ended, it is reset as `ResetConsole` does without the games.
@@ -597,6 +651,9 @@ pub struct NewConsole {
 	pub name: String,
 	#[serde(default)]
 	pub color: Option<String>,
+	/// As [`ConsoleSettings::icon`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
 	#[serde(default = "NewConsole::view")]
 	pub view: ConsoleView,
 	#[serde(default = "NewConsole::shared_games")]
@@ -620,6 +677,7 @@ impl From<NewConsole> for ConsoleSettings {
 		Self {
 			name: new.name,
 			color: new.color,
+			icon: new.icon,
 			view: new.view,
 			shared_games: new.shared_games,
 			empties_itself: new.empties_itself,
@@ -643,8 +701,11 @@ pub struct NewConsoleCopy {
 /// The consoles of this PC, sent by `GetConsoles` and `ConsolesChanged`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolesSnapshot {
-	/// By name.
+	/// By name, without the Main console.
 	pub consoles: Vec<Console>,
+	/// Absent without other consoles: every client has it then.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub main_console: Option<MainConsole>,
 	/// Why this PC cannot give consoles the shared games, and what to do, in sentences for the
 	/// administrator. `None`: it can, or that has not been checked.
 	pub shared_games_unavailable: Option<String>,
@@ -704,7 +765,7 @@ pub struct Console {
 	/// Absent until measured, which starts when somebody asks for the consoles and no session
 	/// runs; `ConsolesChanged` follows.
 	pub sizes: Option<ConsoleSizes>,
-	/// The paired clients that use it or may switch to it.
+	/// The paired clients that are assigned to it.
 	pub clients: Vec<ConsoleClient>,
 	/// The configured applications and scanners that always run in it. While there are any,
 	/// it cannot be deleted.
@@ -730,9 +791,34 @@ pub struct ConsoleSizes {
 pub struct ConsoleClient {
 	pub fingerprint: String,
 	pub label: Option<String>,
-	/// It is the client's [`ClientSettings::console`]. Otherwise only one of its
-	/// [`ClientSettings::console_choices`].
+	/// It is the one that the client used last, [`ClientSettings::console`].
 	pub current: bool,
+	/// Only for the Main console: the client has it because it is assigned to no console. Assigned
+	/// to one, it does not have the Main console any more.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub by_default: bool,
+}
+
+/// The Main console: the account that runs Pyroshine, with its own Steam and all its applications.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainConsole {
+	/// The paired clients that have it. Only these can have Desktop Mode, unless
+	/// [`ClientSettings::desktop_mode`] says no.
+	pub clients: Vec<ConsoleClient>,
+	/// A session runs in it, which may be Desktop Mode.
+	pub in_session: bool,
+	/// As [`ConsoleSettings::icon`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
+}
+
+/// An icon that Pyroshine brings for consoles, sent by `GET consoles/icons`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinIcon {
+	/// What [`ConsoleSettings::icon`] names. The same in every version.
+	pub name: String,
+	/// For people.
+	pub label: String,
 }
 
 /// The games of the shared Steam libraries, sent by `GetSharedGames`.
@@ -795,6 +881,11 @@ pub struct SessionConsole {
 /// can have this id.
 pub const HOST_CONSOLE: &str = "@host";
 
+/// In place of the consoles of a client that has none at all, not even the Main console. No operation
+/// takes a client's last console away like that; it is what a client keeps that an earlier version
+/// limited to consoles that it did not have, or whose consoles cannot be read.
+pub const NO_CONSOLE: &str = "@none";
+
 impl ClientSettings {
 	/// The names of the fields.
 	pub const NAMES: [&str; 8] = [
@@ -805,8 +896,55 @@ impl ClientSettings {
 		"headphone_surround",
 		"console",
 		"console_choices",
-		"console_only",
+		"desktop_mode",
 	];
+
+	/// Whether the client has the Main console: it is assigned to it, or to none.
+	pub fn has_main_console(&self) -> bool {
+		self.console_choices.is_empty() || self.is_assigned_to(HOST_CONSOLE)
+	}
+
+	/// Whether the client is assigned to the console `id`, or with [`HOST_CONSOLE`] to the Main console.
+	pub fn is_assigned_to(&self, id: &str) -> bool {
+		self.console_choices.iter().any(|choice| choice == id)
+	}
+
+	/// Assign the client to the console `id`, or no longer.
+	pub fn assign(&mut self, id: &str, assigned: bool) {
+		if assigned == self.is_assigned_to(id) {
+			return;
+		}
+		if assigned {
+			self.console_choices.push(id.into());
+		} else {
+			self.console_choices.retain(|choice| choice != id);
+			self.console.take_if(|console| console == id);
+		}
+		self.settle();
+	}
+
+	/// Bring the consoles in their one form: each is named once, [`Self::console`] is one of
+	/// [`Self::console_choices`], and it is `None` only for a client that has the Main console or
+	/// no console at all.
+	pub fn settle(&mut self) {
+		let choices = &mut self.console_choices;
+		let last = self.console.take().filter(|console| console != HOST_CONSOLE);
+		if let Some(last) = &last
+			&& !choices.contains(last)
+		{
+			choices.insert(0, last.clone());
+		}
+		let mut seen = std::collections::HashSet::new();
+		choices.retain(|choice| seen.insert(choice.clone()));
+		if choices.len() > 1 {
+			choices.retain(|choice| choice != NO_CONSOLE);
+		}
+		let first = || choices.iter().find(|choice| *choice != NO_CONSOLE).cloned();
+		self.console = last.or_else(|| match choices.iter().any(|choice| choice == HOST_CONSOLE) {
+			true => None,
+			false => first(),
+		});
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1752,6 +1890,94 @@ pub struct DesktopOutputMode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The consoles of the settings that `json` describes: the last one, and those it is assigned to.
+	fn consoles(json: serde_json::Value) -> (Option<String>, Vec<String>) {
+		let settings: ClientSettings = serde_json::from_value(json).unwrap();
+		let again = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+		assert_eq!(settings, again, "one form");
+		(settings.console, settings.console_choices)
+	}
+
+	#[test]
+	fn the_consoles_of_a_client_are_read_in_one_form() {
+		use serde_json::json;
+		for (stored, last, choices) in [
+			(json!({}), None, &[][..]),
+			(json!({ "console": "alex" }), Some("alex"), &["alex"]),
+			(json!({ "steam_profile": "alex" }), Some("alex"), &["alex"]),
+			(json!({ "console": "@host" }), None, &[]),
+			(json!({ "console_choices": ["@host"] }), None, &["@host"]),
+			(
+				json!({ "console_choices": ["alex", "sam"] }),
+				Some("alex"),
+				&["alex", "sam"],
+			),
+			(
+				json!({ "console_choices": ["alex", "@host", "alex"] }),
+				None,
+				&["alex", "@host"],
+			),
+			(
+				json!({ "console": "sam", "console_choices": ["alex", "sam"] }),
+				Some("sam"),
+				&["alex", "sam"],
+			),
+			(
+				json!({ "console": "robin", "console_choices": ["alex", "@host"] }),
+				Some("robin"),
+				&["robin", "alex", "@host"],
+			),
+			// As the versions before wrote a client that was limited to its consoles.
+			(
+				json!({ "console": "alex", "console_only": true }),
+				Some("alex"),
+				&["alex"],
+			),
+			(
+				json!({ "console": "alex", "console_choices": ["alex", "@host"], "console_only": true }),
+				Some("alex"),
+				&["alex"],
+			),
+			(json!({ "console_only": true }), None, &["@none"]),
+			(
+				json!({ "console_choices": ["@host"], "console_only": true }),
+				None,
+				&["@none"],
+			),
+			(json!({ "console_choices": ["@none", "alex"] }), Some("alex"), &["alex"]),
+		] {
+			let expected = (
+				last.map(str::to_owned),
+				choices.iter().map(|id| id.to_string()).collect(),
+			);
+			assert_eq!(consoles(stored.clone()), expected, "{stored}");
+		}
+	}
+
+	#[test]
+	fn a_client_without_an_assignment_has_the_main_console() {
+		let mut settings = ClientSettings::default();
+		assert!(settings.has_main_console() && settings.desktop_mode);
+		settings.assign("alex", true);
+		assert!(!settings.has_main_console(), "its first console takes its place");
+		settings.assign("sam", true);
+		assert_eq!(settings.console.as_deref(), Some("alex"));
+		settings.assign("alex", false);
+		assert_eq!(settings.console.as_deref(), Some("sam"));
+		settings.assign(HOST_CONSOLE, true);
+		assert!(settings.has_main_console());
+		assert_eq!(settings.console.as_deref(), Some("sam"), "it goes on with the last one");
+		settings.assign("sam", false);
+		assert_eq!(settings.console_choices, [HOST_CONSOLE]);
+		settings.assign(HOST_CONSOLE, false);
+		assert_eq!(settings, ClientSettings::default());
+
+		let mut nothing: ClientSettings = serde_json::from_str(r#"{ "console_only": true }"#).unwrap();
+		assert!(!nothing.has_main_console());
+		nothing.assign("alex", true);
+		assert_eq!(nothing.console_choices, ["alex"]);
+	}
 
 	#[test]
 	fn session_fixture_preserves_launch_identity_and_round_trips() {

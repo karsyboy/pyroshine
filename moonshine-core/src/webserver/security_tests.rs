@@ -2437,21 +2437,33 @@ async fn a_client_can_have_a_steam_of_its_own() {
 		clients.persistent_state().add_paired_cert(client.into()).unwrap();
 	}
 	let settings = moonshine_management::dto::ClientSettings {
-		console: Some("alice".into()),
+		console_choices: vec!["alice".into(), moonshine_management::dto::HOST_CONSOLE.into()],
 		..Default::default()
 	};
 	clients.set_settings("a", &settings).unwrap();
 	let profile = async |application: &ApplicationConfig, client| {
 		let list = server.client_list(client, super::client_list::Read::Now).await;
 		let id = crate::app_scanner::legacy_id(&application.title);
-		list.console_of(list.catalog.find(id).unwrap())
+		let places = list.places(id).into_iter();
+		places
+			.map(|place| place.console.unwrap_or("this PC".into()))
+			.collect::<Vec<_>>()
 	};
-	assert_eq!(profile(&game, Some("a")).await.as_deref(), Some("alice"));
-	assert_eq!(profile(&own, Some("a")).await.as_deref(), Some("family"));
-	assert_eq!(profile(&other, Some("a")).await, None);
-	assert_eq!(profile(&game, Some("b")).await, None);
-	assert_eq!(profile(&game, None).await, None, "the web interface");
-	assert_eq!(profile(&desktop, Some("a")).await, None, "the desktop's own Steam");
+	assert_eq!(profile(&game, Some("a")).await, ["this PC", "alice"]);
+	assert_eq!(profile(&own, Some("a")).await, ["family"]);
+	assert_eq!(profile(&other, Some("a")).await, ["this PC"]);
+	assert_eq!(profile(&game, Some("b")).await, ["this PC"]);
+	assert_eq!(profile(&game, None).await, ["this PC"], "the web interface");
+	assert_eq!(
+		profile(&desktop, Some("a")).await,
+		["this PC"],
+		"the desktop's own Steam"
+	);
+	clients
+		.change_settings("a", |settings| settings.assign("@host", false))
+		.unwrap();
+	assert_eq!(profile(&game, Some("a")).await, ["alice"]);
+	assert!(profile(&own, Some("a")).await.is_empty() && profile(&other, Some("a")).await.is_empty());
 
 	// The application, the profile it runs in, and whether each client is told.
 	for (application, running, told_a, told_b) in [

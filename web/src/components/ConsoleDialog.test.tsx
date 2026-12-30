@@ -13,9 +13,10 @@ const games: SharedGame[] = [
 
 describe("console settings", () => {
   it("send only what a console's settings are, unchanged", () => {
-    for (const { name, color, view, shared_games } of consoles) {
+    expect(settingsOf(draftOf(sam)).icon).toBe("rocket");
+    for (const { name, color, icon, view, shared_games } of consoles) {
       const console = consoles.find((candidate) => candidate.name === name)!;
-      expect(settingsOf(draftOf(console))).toEqual({ name, color, view, shared_games });
+      expect(settingsOf(draftOf(console))).toEqual({ name, color, icon, view, shared_games });
     }
   });
 

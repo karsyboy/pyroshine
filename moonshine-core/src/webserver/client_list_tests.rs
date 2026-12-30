@@ -91,13 +91,21 @@ async fn host_with_consoles() -> (Fixture, tempfile::TempDir) {
 	(host, folder)
 }
 
-fn settings(console: Option<&str>, choices: &[&str], only: bool) -> ClientSettings {
-	ClientSettings {
-		console: console.map(str::to_owned),
-		console_choices: choices.iter().map(|choice| choice.to_string()).collect(),
-		console_only: only,
+/// The settings of a client that is assigned to these consoles, of which `@host` is the Main console
+/// and the first one was used last.
+fn assigned(consoles: &[&str]) -> ClientSettings {
+	let mut settings = ClientSettings {
+		console: consoles.first().map(|console| console.to_string()),
+		console_choices: consoles.iter().map(|console| console.to_string()).collect(),
 		..Default::default()
-	}
+	};
+	settings.settle();
+	settings
+}
+
+/// One without any console, not even the Main console.
+fn nothing() -> ClientSettings {
+	assigned(&["@none"])
 }
 
 impl Fixture {
@@ -205,13 +213,7 @@ async fn a_client_without_settings_gets_the_lists_from_before_consoles() {
 	let host = host();
 	let trust = host.client_manager.persistent_state();
 	trust.add_paired_cert("other".into()).unwrap();
-	let console = ClientSettings {
-		console: Some("alex".into()),
-		console_choices: vec!["alex".into()],
-		console_only: true,
-		..Default::default()
-	};
-	host.client_manager.set_settings("other", &console).unwrap();
+	host.client_manager.set_settings("other", &assigned(&["alex"])).unwrap();
 
 	assert_eq!(host.read("/applist?uniqueid=1").await, (200, APP_LIST.into()));
 	let (status, library) = host.read("/api/native/v1/library").await;
@@ -223,153 +225,198 @@ async fn a_client_without_settings_gets_the_lists_from_before_consoles() {
 	assert_eq!(host.read(&art("870178041")).await, (404, missing.into()));
 	let unknown = "Couldn't find application with ID 1.";
 	assert_eq!(host.read(&art("1")).await, (404, unknown.into()));
+
+	// Nor does it make a difference to say that it has the Main console.
+	host.set(assigned(&["@host"]));
+	assert_eq!(host.read("/applist?uniqueid=1").await, (200, APP_LIST.into()));
+	let list = host.server.client_list(Some("tv"), Read::Now).await;
+	assert!(std::sync::Arc::ptr_eq(&list.catalog, &host.server.library.catalog()));
 }
 
 const HOST: [&str; 5] = ["Steam", "Lantern & Tide", "Browser", "Family", "Desktop"];
 
 #[tokio::test]
-async fn a_console_replaces_the_steam_games_and_nothing_else() {
+async fn a_client_is_offered_what_its_consoles_have() {
 	let (host, _folder) = host_with_consoles().await;
 	assert_eq!(host.titles().await, [&HOST[..], &["Host's Game"]].concat());
 	let before = host.entries().await;
 
-	// As after an upgrade from a version that called it a Steam profile.
-	host.set(settings(Some("alex"), &[], false));
+	// One console: what runs in it, and nothing of this PC.
+	host.set(assigned(&["alex"]));
 	assert_eq!(
 		host.titles().await,
-		[&HOST[..], &["Alex's Game", "Shared Game"]].concat()
+		["Steam", "Lantern & Tide", "Alex's Game", "Shared Game"]
 	);
-	assert_eq!(host.entries().await[..5], before[..5]);
+	assert_eq!(host.entries().await[..2], before[..2]);
 	let shared = host.id("Shared Game").await;
-	let game = &host.native_games().await[6];
+	let game = &host.native_games().await[3];
 	assert_eq!(
 		(&game["game_id"], &game["installed"], &game["install_id"]),
 		(&json!("steam:7003"), &json!(true), &json!(app_uuid(shared as i32)))
 	);
-
-	host.set(settings(Some("sam"), &[], false));
-	assert_eq!(host.titles().await, [&HOST[..], &["Shared Game"]].concat());
-	assert_eq!(host.id("Shared Game").await, shared, "one ID in every console");
-	// A console nobody made yet, as an old state file may name one.
-	host.set(settings(Some("new"), &[], false));
-	assert_eq!(host.titles().await, HOST);
-}
-
-#[tokio::test]
-async fn choices_are_entries_that_open_consoles() {
-	let (host, _folder) = host_with_consoles().await;
-	host.set(settings(None, &["sam", "gone", "alex", "@host"], false));
-	let consoles = ["Sam", "Alex", "This PC"];
-	assert_eq!(host.titles().await, [&consoles[..], &HOST, &["Host's Game"]].concat());
-	let entries = host.entries().await;
-	host.set(settings(Some("alex"), &["alex", "sam", "@host"], false));
-	for (title, id) in &entries[..3] {
-		assert_eq!(host.id(title).await, *id, "{title} has one ID in every list");
-	}
-
-	let game = &host.native_games().await[0];
+	host.set(assigned(&["family"]));
 	assert_eq!(
-		(&game["title"], &game["game_id"], &game["store"], &game["installed"]),
-		(&json!("Alex"), &Value::Null, &Value::Null, &Value::Null)
+		host.titles().await,
+		["Steam", "Lantern & Tide", "Family"],
+		"what the configuration runs in it"
 	);
-	let version = game["artwork"]["version"].clone();
-	assert_eq!(version.as_str().unwrap().len(), 16);
-	let list = host.server.client_list(Some("tv"), Read::Last).await;
-	let steam = list.catalog.find_key("manual:0").unwrap();
-	for (entry, runs_in) in list.catalog.offered().zip([Some("alex"), Some("sam"), None]) {
-		assert_eq!(list.console_of(entry).as_deref(), runs_in, "{}", entry.key);
-		assert_eq!(entry.application.command, steam.application.command);
-	}
 
-	// Renamed and in another color, it is the same entry with another cover.
-	let registry = &host.server.consoles.registry;
-	let mut changed = registry.get("alex").unwrap().unwrap().settings;
-	(changed.name, changed.color) = ("Sam & Alex".into(), Some("#ffffff".into()));
-	registry.change("alex", changed).unwrap();
-	assert_eq!(host.id("Sam & Alex").await, entries[1].1);
-	assert_ne!(host.native_games().await[0]["artwork"]["version"], version);
-	// A restored backup may bring a name twice.
-	let twice = registry.get("sam").unwrap().unwrap().settings;
-	registry.restore("alex", &twice, None).unwrap();
-	assert_eq!(host.titles().await[..3], ["Sam (alex)", "Sam (sam)", "This PC"]);
+	// Several: the games of all, each once and with the ID that it has everywhere.
+	host.set(assigned(&["sam", "alex"]));
+	let of_both = ["Steam", "Lantern & Tide", "Alex's Game", "Shared Game"];
+	assert_eq!(host.titles().await, of_both);
+	assert_eq!(host.id("Shared Game").await, shared);
+
+	// With the Main console, also everything of this PC.
+	host.set(assigned(&["alex", "@host"]));
+	let games = ["Alex's Game", "Host's Game", "Shared Game"];
+	assert_eq!(host.titles().await, [&HOST[..], &games].concat());
+	assert_eq!(host.entries().await[..5], before[..5]);
+
+	// A console nobody made yet, as an old state file may name one.
+	host.set(assigned(&["new"]));
+	assert_eq!(host.titles().await, ["Steam", "Lantern & Tide"]);
+	host.set(nothing());
+	assert!(host.titles().await.is_empty());
 }
 
 #[tokio::test]
-async fn a_client_limited_to_consoles_sees_nothing_of_this_pc() {
+async fn games_of_two_people_with_one_title_are_told_apart() {
 	let (host, _folder) = host_with_consoles().await;
-	let host_game = host.id("Host's Game").await;
-	let browser = host.id("Browser").await;
-	host.set(settings(Some("alex"), &["alex", "sam"], true));
-	let expected = ["Alex", "Sam", "Steam", "Lantern & Tide", "Alex's Game", "Shared Game"];
-	assert_eq!(host.titles().await, expected);
-	for id in [host_game, browser] {
+	let registry = &host.server.consoles.registry;
+	for (console, id) in [("alex", 7010), ("sam", 7011)] {
+		install(&registry.home(console).join(".local/share/Steam"), id, "Toolbox");
+	}
+	host.set(assigned(&["alex", "sam"]));
+	let titles = host.titles().await;
+	assert_eq!(titles[4..], ["Toolbox (Alex)", "Toolbox (Sam)"], "{titles:?}");
+	let id = host.id("Toolbox (Sam)").await as i32;
+	let list = host.server.client_list(Some("tv"), Read::Last).await;
+	let [place] = &list.places(id)[..] else { panic!() };
+	assert_eq!(place.console.as_deref(), Some("sam"));
+	assert_eq!(place.entry.application.title, "Toolbox");
+}
+
+#[tokio::test]
+async fn a_client_without_the_main_console_starts_nothing_of_this_pc() {
+	let (host, _folder) = host_with_consoles().await;
+	let own = [
+		host.id("Host's Game").await,
+		host.id("Browser").await,
+		host.id("Family").await,
+		host.id("Desktop").await,
+	];
+	host.set(assigned(&["alex", "sam"]));
+	for id in own {
 		let answer = host.launch(id).await;
 		assert!(answer.contains("status_code=\"400\""), "{answer}");
 		assert!(answer.contains("find application with ID"), "{answer}");
 		let art = host.read(&format!("/appasset?appid={id}")).await;
 		assert_eq!(art, (404, format!("Couldn't find application with ID {id}.")));
 	}
-	host.set(settings(Some("family"), &[], true));
-	assert_eq!(
-		host.titles().await,
-		["Steam", "Lantern & Tide", "Family"],
-		"one pinned to it"
-	);
+}
 
-	// Without a console, such as after its deletion or with damaged settings.
-	host.set(settings(None, &["sam"], true));
-	assert_eq!(host.titles().await, ["Sam"]);
-	host.set(settings(None, &[], true));
-	assert!(host.titles().await.is_empty());
+/// The operator takes Desktop Mode from single clients, also on a PC without consoles.
+#[tokio::test]
+async fn desktop_mode_is_only_for_clients_that_may_have_it() {
+	let host = host();
+	let desktop = host.id("Desktop").await;
+	let sessions = &host.server.session_manager;
+	let without = |consoles: &[&str]| ClientSettings {
+		desktop_mode: false,
+		..assigned(consoles)
+	};
+	for settings in [without(&[]), without(&["@host"])] {
+		host.set(settings);
+		assert_eq!(host.titles().await, HOST[..4]);
+		let answer = host.launch(desktop).await;
+		assert!(answer.contains("find application with ID"), "{answer}");
+	}
+	for (key, console, joins) in [
+		("manual:4", None, false),
+		("manual:0", None, true),
+		("manual:0", Some("sam"), true),
+	] {
+		let started_by = assigned(&[console.unwrap_or("@host"), "@host"]);
+		let _foreground = play(&host, started_by, key).await;
+		let resumed = host.resume().await;
+		assert_eq!(resumed.contains("find application with ID"), !joins, "{key}: {resumed}");
+		let moved = host.native(Some("tv"), "POST", "session/continue-here", "", "").await;
+		assert_eq!(moved.status, if joins { 200 } else { 403 }, "{key}");
+		sessions.stop_session().await.unwrap();
+	}
+	host.set(ClientSettings::default());
+	assert_eq!(host.titles().await, HOST);
+}
+
+/// Where Steam, a game and everything else may start, by the consoles of a client.
+#[tokio::test]
+async fn a_launch_has_the_consoles_that_have_the_game() {
+	let (host, _folder) = host_with_consoles().await;
+	let library = &host.server.library;
+	for console in ["alex", "sam"] {
+		host.set(assigned(&[console]));
+		host.titles().await;
+	}
+	let id = |key: &str| {
+		let of_console = |console| library.last_of_console(console).unwrap().catalog;
+		let mut catalogs = [library.catalog(), of_console("alex"), of_console("sam")].into_iter();
+		catalogs.find_map(|catalog| Some(catalog.find_key(key)?.id)).unwrap()
+	};
+	for (consoles, key, places) in [
+		(&["sam", "alex"][..], "manual:0", &["sam", "alex"][..]),
+		(&["alex", "@host", "sam"], "manual:0", &["alex", "@host", "sam"]),
+		(&["sam", "alex"], "steam:7003", &["sam", "alex"]),
+		(&["sam", "alex"], "steam:7004", &["alex"]),
+		(&["sam", "alex", "@host"], "steam:7002", &["@host"]),
+		// Nobody has the game that this one starts, so each of them may get it.
+		(&["sam", "alex"], "manual:1", &["sam", "alex"]),
+		(&["sam", "@host"], "manual:2", &["@host"]),
+		(&["sam", "@host"], "manual:3", &["family"]),
+		(&["sam", "@host"], "manual:4", &["@host"]),
+		(&["sam"], "manual:3", &[]),
+		(&["sam"], "steam:7004", &[]),
+	] {
+		host.set(assigned(consoles));
+		let list = host.server.client_list(Some("tv"), Read::Now).await;
+		let found = list.places(id(key)).into_iter();
+		let found: Vec<_> = found.map(|place| place.console.unwrap_or("@host".into())).collect();
+		assert_eq!(found, places, "{key} for {consoles:?}");
+	}
+
+	// Once somebody has it, only they do.
+	install(
+		&host.server.consoles.registry.home("sam").join(".local/share/Steam"),
+		7001,
+		"Lantern",
+	);
+	host.set(assigned(&["alex", "sam"]));
+	let list = host.server.client_list(Some("tv"), Read::Now).await;
+	let places = list.places(id("manual:1"));
+	assert_eq!(places.len(), 1);
+	assert_eq!(places[0].console.as_deref(), Some("sam"));
 }
 
 #[tokio::test]
-async fn opening_a_console_makes_it_the_clients() {
+async fn the_console_used_last_is_remembered() {
 	let (host, _folder) = host_with_consoles().await;
 	let server = &host.server;
-	let current = || host.client_manager.settings("tv").console;
-	host.set(settings(None, &["alex", "@host"], false));
-	let alex = host.id("Alex").await;
+	let last = || host.client_manager.settings("tv").console;
 	host.set(ClientSettings {
 		night_mode: Some(true),
-		..settings(Some("sam"), &["sam", "@host"], false)
+		..assigned(&["alex", "sam", "@host"])
 	});
-	let refused = host.launch(alex).await;
-	assert!(
-		refused.contains("find application with ID"),
-		"not one of its choices: {refused}"
-	);
-	assert_eq!(current().as_deref(), Some("sam"));
-
-	server.enter_console("tv", None);
-	assert_eq!(current(), None);
-	server.enter_console("tv", Some("alex".into()));
-	assert_eq!(current(), None, "taken away while it started");
-	server.enter_console("tv", Some("sam".into()));
-	assert_eq!(current().as_deref(), Some("sam"));
+	server.remember_console("tv", Some("sam".into()));
+	assert_eq!(last().as_deref(), Some("sam"));
+	server.remember_console("tv", None);
+	assert_eq!(last(), None);
+	server.remember_console("tv", Some("robin".into()));
+	assert_eq!(last(), None, "taken away while it started");
 	assert_eq!(host.client_manager.settings("tv").night_mode, Some(true));
-
-	// Another application runs: the first request only asks, and changes nothing.
-	host.set(settings(None, &["alex"], false));
-	let context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
-	let _foreground = server.session_manager.reporting_session_for_test(context).await;
-	let asked = host.launch(alex).await;
-	assert!(asked.contains("status_code=\"410\""), "{asked}");
-	assert_eq!(current(), None);
-	server.session_manager.stop_session().await.unwrap();
-
-	let permissions = moonshine_management::dto::ClientPermissions {
-		launch: false,
-		..Default::default()
-	};
-	let sessions = &server.session_manager;
-	host.client_manager
-		.set_permissions(sessions, "tv", permissions)
-		.await
-		.unwrap();
-	let refused = host.launch(alex).await;
-	assert!(refused.contains("status_code=\"403\""), "{refused}");
-	assert_eq!(current(), None);
+	// One without a choice has nothing to remember.
+	host.set(ClientSettings::default());
+	server.remember_console("tv", Some("alex".into()));
+	assert_eq!(host.client_manager.settings("tv"), ClientSettings::default());
 }
 
 /// What each client is told when it resumes a session of a console.
@@ -383,26 +430,27 @@ async fn a_resumed_session_in_another_console_is_told() {
 		.add_paired_cert("phone".into())
 		.unwrap();
 	host.client_manager
-		.set_settings("phone", &settings(Some("alex"), &["alex"], false))
+		.set_settings("phone", &assigned(&["alex", "@host"]))
 		.unwrap();
 	let list = server.client_list(Some("phone"), Read::Now).await;
 	for (key, tv, told) in [
-		("console:alex", settings(None, &[], false), true),
-		("console:alex", settings(Some("alex"), &[], false), false),
-		("console:alex", settings(Some("sam"), &["alex", "sam"], false), false),
-		("steam:7004", settings(None, &[], false), true),
-		("steam:7004", settings(Some("sam"), &[], false), true),
-		("steam:7004", settings(Some("alex"), &[], false), false),
-		("manual:3", settings(Some("sam"), &[], true), false),
+		("manual:0", assigned(&[]), true),
+		("manual:0", assigned(&["alex"]), false),
+		("manual:0", assigned(&["sam", "alex"]), false),
+		("steam:7004", assigned(&[]), true),
+		("steam:7004", assigned(&["sam"]), true),
+		("steam:7004", assigned(&["sam", "alex"]), false),
+		("manual:3", assigned(&["sam"]), false),
 	] {
 		host.set(tv.clone());
-		let entry = list.catalog.find_key(key).unwrap();
+		let id = list.catalog.find_key(key).unwrap().id;
+		let place = list.places(id).remove(0);
 		let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
-		context.application_id = entry.id;
-		context.launch_metadata.set_application(entry);
+		context.application_id = id;
+		context.launch_metadata.set_application(place.entry);
 		context.application = ApplicationConfig {
-			profile: list.console_of(entry),
-			..entry.application.clone()
+			profile: place.console,
+			..place.entry.application.clone()
 		};
 		let _foreground = server.session_manager.reporting_session_for_test(context).await;
 		assert_eq!(server.resume_warning("tv").await.is_some(), told, "{key} {tv:?}");
@@ -418,14 +466,15 @@ async fn play(host: &Fixture, settings: ClientSettings, key: &str) -> impl Sized
 	let _ = server.client_manager.persistent_state().add_paired_cert("phone".into());
 	server.client_manager.set_settings("phone", &settings).unwrap();
 	let list = server.client_list(Some("phone"), Read::Now).await;
-	let entry = list.catalog.find_key(key).unwrap();
+	let id = list.catalog.find_key(key).unwrap().id;
+	let place = list.places(id).remove(0);
 	let mut context = session_context("192.168.1.60".parse().unwrap());
-	context.application_id = entry.id;
+	context.application_id = id;
 	context.client_identity = Some("phone".into());
-	context.launch_metadata.set_application(entry);
+	context.launch_metadata.set_application(place.entry);
 	context.application = ApplicationConfig {
-		profile: list.console_of(entry),
-		..entry.application.clone()
+		profile: place.console,
+		..place.entry.application.clone()
 	};
 	server.session_manager.reporting_session_for_test(context).await
 }
@@ -442,41 +491,34 @@ impl Fixture {
 	}
 }
 
-/// A client limited to its consoles neither joins nor ends what runs elsewhere, whoever it is
+/// A client without the Main console neither joins nor ends what runs elsewhere, whoever it is
 /// allowed to take sessions from.
 #[tokio::test]
-async fn a_client_limited_to_consoles_joins_only_their_sessions() {
+async fn a_client_without_the_main_console_joins_only_sessions_of_its_consoles() {
 	let (host, _folder) = host_with_consoles().await;
 	let sessions = &host.server.session_manager;
-	let phone = |console| settings(console, &["alex", "sam", "@host"], false);
-	let limited = |choices: &[&str]| settings(Some("alex"), choices, true);
+	let phone = |console: Option<&str>| {
+		let mut settings = assigned(&["@host", "alex", "sam"]);
+		settings.console = console.map(str::to_owned);
+		settings
+	};
 	for (key, console, tv, joins) in [
 		// This PC's own Steam, a game with the ID that it has in the console, and Desktop Mode.
-		("manual:0", None, limited(&["alex", "sam"]), false),
-		("steam:7002", None, limited(&["alex"]), false),
-		("manual:4", None, limited(&["alex", "@host"]), false),
-		("manual:2", None, limited(&["alex", "@host"]), false),
+		("manual:0", None, assigned(&["alex", "sam"]), false),
+		("steam:7002", None, assigned(&["alex"]), false),
+		("manual:4", None, assigned(&["alex"]), false),
+		("manual:2", None, assigned(&["alex"]), false),
 		// The same game in both consoles.
-		("steam:7003", Some("sam"), limited(&[]), false),
-		("steam:7003", Some("sam"), limited(&["alex"]), false),
-		("steam:7003", Some("sam"), limited(&["alex", "sam"]), true),
-		("steam:7003", Some("alex"), limited(&[]), true),
-		("manual:0", Some("alex"), limited(&[]), true),
-		("console:sam", None, limited(&["alex"]), false),
-		("console:sam", None, limited(&["alex", "sam"]), true),
-		("console:@host", None, limited(&["alex"]), false),
-		("console:@host", None, limited(&["alex", "@host"]), true),
-		// Without a console, and with damaged settings.
-		("manual:0", Some("alex"), settings(None, &[], true), false),
-		("console:sam", None, settings(None, &["sam"], true), true),
+		("steam:7003", Some("sam"), assigned(&["alex"]), false),
+		("steam:7003", Some("sam"), assigned(&["alex", "sam"]), true),
+		("steam:7003", Some("alex"), assigned(&["alex"]), true),
+		("manual:0", Some("alex"), assigned(&["alex"]), true),
+		("manual:0", Some("sam"), assigned(&["alex"]), false),
+		("manual:0", Some("alex"), nothing(), false),
 		// Everybody else as before.
-		(
-			"steam:7003",
-			Some("sam"),
-			settings(Some("alex"), &["alex"], false),
-			true,
-		),
-		("manual:4", None, settings(None, &[], false), true),
+		("steam:7003", Some("sam"), assigned(&["alex", "@host"]), true),
+		("manual:0", None, assigned(&["alex", "@host"]), true),
+		("manual:4", None, assigned(&[]), true),
 	] {
 		let case = format!("{key} in {console:?} for {tv:?}");
 		let _foreground = play(&host, phone(console), key).await;
@@ -518,30 +560,28 @@ async fn a_client_limited_to_consoles_joins_only_their_sessions() {
 	let scope = host.server.sessions_of("tv").await.unwrap();
 	let replaced = SessionScope::Session(SessionEpoch::new(99));
 	assert!(!sessions.admits_scope(&replaced).await);
-	host.set(limited(&[]));
+	host.set(assigned(&["alex"]));
 	assert_eq!(
 		host.server.sessions_of("tv").await.unwrap(),
 		SessionScope::Session(SessionEpoch::new(1))
 	);
-	assert_eq!(scope, SessionScope::Any, "a client without the limit");
+	assert_eq!(scope, SessionScope::Any, "a client with the Main console");
 	sessions.stop_session().await.unwrap();
 
 	// With nothing to protect, the answers are the usual ones.
-	host.set(limited(&[]));
+	host.set(assigned(&["alex"]));
 	assert!(host.resume().await.contains("No running app to resume"));
 	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 
 	// Its own game goes on being its own when it is no longer in the list, such as after it was
 	// uninstalled, while the client may still open that console.
 	for (console, title, desktop, tv, resumes) in [
-		(Some("alex"), "Gone", false, limited(&[]), true),
-		(Some("sam"), "Gone", false, limited(&["alex", "sam"]), true),
-		(Some("sam"), "Gone", false, limited(&["alex"]), false),
-		(Some("sam"), "Gone", false, settings(None, &["sam"], true), true),
-		(None, "Gone", false, limited(&["@host"]), true),
-		(None, "Gone", false, limited(&[]), false),
-		(None, "Gone", false, settings(None, &[], true), false),
-		(None, "Desktop", true, limited(&["@host"]), false),
+		(Some("alex"), "Gone", false, assigned(&["alex"]), true),
+		(Some("sam"), "Gone", false, assigned(&["alex", "sam"]), true),
+		(Some("sam"), "Gone", false, assigned(&["alex"]), false),
+		(None, "Gone", false, assigned(&["alex"]), false),
+		(None, "Gone", false, nothing(), false),
+		(None, "Desktop", true, assigned(&["alex"]), false),
 	] {
 		let case = format!("{title} in {console:?} for {tv:?}");
 		let run = |owner: &str| {
@@ -589,12 +629,89 @@ async fn a_client_limited_to_consoles_joins_only_their_sessions() {
 		sessions.stop_session().await.unwrap();
 	}
 
-	// What it started itself before it was limited, it can still end.
-	host.set(limited(&[]));
+	// What it started itself before the Main console was taken from it, it can still end.
+	host.set(assigned(&["alex"]));
 	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
 	context.client_identity = Some("tv".into());
 	let _foreground = sessions.reporting_session_for_test(context).await;
 	assert!(host.resume().await.contains("find application with ID"));
 	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 	assert!(!host.runs().await);
+}
+
+/// The selection that a client with these consoles gets for Steam: the names in their order.
+#[tokio::test]
+async fn the_selection_begins_with_the_console_used_last() {
+	let (host, _folder) = host_with_consoles().await;
+	let steam = host.id("Steam").await as i32;
+	let offered = async |consoles: &[&str]| {
+		host.set(assigned(consoles));
+		let list = host.server.client_list(Some("tv"), Read::Now).await;
+		let selection = host
+			.server
+			.console_selection("Steam".into(), list.places(steam))
+			.unwrap();
+		let choices = selection.choices.iter();
+		choices
+			.map(|choice| (choice.name.clone(), choice.console.clone(), choice.color.clone()))
+			.collect::<Vec<_>>()
+	};
+	let names = async |consoles: &[&str]| {
+		let offered = offered(consoles).await.into_iter();
+		offered.map(|(name, ..)| name).collect::<Vec<_>>()
+	};
+	assert_eq!(names(&["sam", "alex", "@host"]).await, ["Sam", "Main console", "Alex"]);
+	assert_eq!(names(&["@host", "sam", "alex"]).await, ["Main console", "Alex", "Sam"]);
+	let first = offered(&["alex", "sam"]).await.remove(0);
+	assert_eq!(first, ("Alex".into(), Some("alex".into()), Some("#3f7fd0".into())));
+
+	// A restored backup may bring a name twice.
+	let registry = &host.server.consoles.registry;
+	let twice = registry.get("sam").unwrap().unwrap().settings;
+	registry.restore("alex", &twice, None).unwrap();
+	assert_eq!(names(&["alex", "sam"]).await, ["Sam (alex)", "Sam (sam)"]);
+}
+
+/// Nothing runs yet. The device that started it may go on or start something else, and nobody can take
+/// it over.
+#[tokio::test]
+async fn a_selection_is_only_for_the_client_that_makes_it() {
+	let (host, _folder) = host_with_consoles().await;
+	let server = &host.server;
+	let sessions = &server.session_manager;
+	let steam = host.id("Steam").await as i32;
+	let _ = server.client_manager.persistent_state().add_paired_cert("phone".into());
+	let choosing = async |owner: &str| {
+		let list = server.client_list(Some(owner), Read::Now).await;
+		let selection = server.console_selection("Steam".into(), list.places(steam)).unwrap();
+		let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+		context.application_id = steam;
+		context.client_identity = Some(owner.into());
+		context.launch_metadata.selection = Some(selection);
+		sessions.reporting_session_for_test(context).await
+	};
+	let both = assigned(&["alex", "sam"]);
+	server.client_manager.set_settings("phone", &both).unwrap();
+	for settings in [both.clone(), assigned(&[])] {
+		host.set(settings);
+		let _foreground = choosing("phone").await;
+		let resumed = host.resume().await;
+		assert!(resumed.contains("status_code=\"403\""), "{resumed}");
+		let moved = host.native(Some("tv"), "POST", "session/continue-here", "", "").await;
+		assert_eq!(moved.status, 403);
+		assert_eq!(host.get("tv", "session").await["owner"], "other_device");
+		// Some clients end what runs before they start something themselves.
+		assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
+		assert!(!host.runs().await);
+	}
+	host.set(both);
+	let _foreground = choosing("tv").await;
+	let resumed = host.resume().await;
+	assert!(!resumed.contains("status_code=\"403\""), "{resumed}");
+	assert_eq!(host.get("tv", "session").await["owner"], "you");
+	assert_eq!(
+		server.sessions_of("tv").await.unwrap(),
+		SessionScope::OwnedBy("tv".into())
+	);
+	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 }

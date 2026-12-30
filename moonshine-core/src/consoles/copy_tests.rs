@@ -227,6 +227,7 @@ fn a_copy_is_a_console_of_its_own() {
 		assert!(copy.created_at > alex.created_at);
 		let uses = ClientSettings {
 			console: Some("alex".into()),
+			console_choices: vec!["alex".into()],
 			..Default::default()
 		};
 		assert_eq!(pc.consoles.state.client_settings("a").unwrap(), uses);
@@ -479,6 +480,7 @@ fn a_crash_leaves_a_whole_console_or_none() {
 			let settings = ConsoleSettings {
 				name: "Sam".into(),
 				color: None,
+				icon: None,
 				view: ConsoleView::Short,
 				shared_games: SharedGames::None,
 				empties_itself: false,

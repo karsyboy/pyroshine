@@ -216,15 +216,25 @@ impl Browser {
 	}
 }
 
-async fn raw(address: SocketAddr, request: &str) -> Reply {
+/// What the server answers, byte by byte.
+async fn exchange(address: SocketAddr, request: &[u8]) -> Vec<u8> {
 	let mut stream = TcpStream::connect(address).await.unwrap();
-	stream.write_all(request.as_bytes()).await.unwrap();
+	// It may answer, and close, before it has read all.
+	let _ = stream.write_all(request).await;
 	let mut response = Vec::new();
-	tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+	let read = stream.read_to_end(&mut response);
+	let _ = tokio::time::timeout(Duration::from_secs(10), read)
 		.await
-		.expect("response in time")
-		.unwrap();
-	let text = String::from_utf8_lossy(&response).to_string();
+		.expect("response in time");
+	response
+}
+
+async fn raw(address: SocketAddr, request: &str) -> Reply {
+	reply(&exchange(address, request.as_bytes()).await)
+}
+
+fn reply(response: &[u8]) -> Reply {
+	let text = String::from_utf8_lossy(response).to_string();
 	let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
 	let mut lines = head.lines();
 	let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
@@ -250,6 +260,8 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		"/api/v1/config",
 		"/api/v1/consoles",
 		"/api/v1/consoles/games",
+		"/api/v1/consoles/icons",
+		"/api/v1/consoles/icon?icon=star",
 		"/api/v1/consoles/played",
 		"/api/v1/diagnostics/report",
 		"/api/v1/stream",
@@ -441,6 +453,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	let settings = moonshine_management::dto::ClientSettings {
 		night_mode: Some(true),
 		console: Some("alice".into()),
+		console_choices: vec!["alice".into()],
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();
@@ -676,7 +689,7 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	state
 		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
 		.unwrap();
-	let use_console = |id: &str| json!({ "fingerprint": fingerprint, "settings": { "console": id } });
+	let use_console = |id: &str| json!({ "fingerprint": fingerprint, "settings": { "console_choices": [id] } });
 	let unknown = browser.post("/api/v1/clients/settings", use_console("sam")).await;
 	assert_eq!((unknown.status, unknown.kind().as_str()), (422, "invalid"));
 	let used = browser.post("/api/v1/clients/settings", use_console("alex")).await;
@@ -703,6 +716,237 @@ async fn consoles_are_made_changed_reset_and_deleted() {
 	assert_eq!(browser.get("/api/v1/consoles").await.json(), none);
 	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
 	assert_eq!(browser.post("/api/v1/consoles/delete", delete(true)).await.status, 404);
+}
+
+/// The clients of each console, the Main console's and who may have Desktop Mode, by an administrator.
+#[tokio::test]
+async fn consoles_are_assigned_to_clients() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let (tv, tablet) = ("ab".repeat(32), "cd".repeat(32));
+	let state = server.clients.persistent_state();
+	for (client, name) in [(&tv, "TV"), (&tablet, "Tablet")] {
+		state
+			.pair_with_label("client".into(), client.clone(), Some(name.into()))
+			.unwrap();
+	}
+	assert!(
+		browser
+			.get("/api/v1/consoles")
+			.await
+			.json()
+			.get("main_console")
+			.is_none()
+	);
+	browser.post("/api/v1/consoles", json!({ "name": "Alex" })).await;
+	let one = |fingerprint: &str, label: &str, current: bool| json!({ "fingerprint": fingerprint, "label": label, "current": current });
+	let by_default = |fingerprint: &str, label: &str| json!({ "fingerprint": fingerprint, "label": label, "current": true, "by_default": true });
+	let snapshot = browser.get("/api/v1/consoles").await.json();
+	assert_eq!(
+		snapshot["main_console"],
+		json!({ "clients": [by_default(&tv, "TV"), by_default(&tablet, "Tablet")], "in_session": false })
+	);
+
+	let path = "/api/v1/consoles/clients";
+	let assign = |id: &str, clients: &[&str]| json!({ "id": id, "clients": clients });
+	let forged = browser
+		.send("POST", path, &[], Some(&assign("alex", &[&tablet]).to_string()))
+		.await;
+	assert_eq!(forged.status, 403);
+	let assigned = browser.post(path, assign("alex", &[&tablet])).await;
+	assert_eq!(assigned.status, 204, "{}", assigned.body);
+	let snapshot = browser.get("/api/v1/consoles").await.json();
+	assert_eq!(
+		snapshot["consoles"][0]["clients"],
+		json!([one(&tablet, "Tablet", true)])
+	);
+	assert_eq!(snapshot["main_console"]["clients"], json!([by_default(&tv, "TV")]));
+	let assigned = browser.post(path, assign("@host", &[&tablet.to_uppercase()])).await;
+	assert_eq!(assigned.status, 204, "{}", assigned.body);
+	let snapshot = browser.get("/api/v1/consoles").await.json();
+	assert_eq!(
+		snapshot["main_console"]["clients"],
+		json!([by_default(&tv, "TV"), one(&tablet, "Tablet", false)])
+	);
+	let settings = state.client_settings(&tablet).unwrap();
+	assert_eq!(settings.console_choices, ["alex", "@host"]);
+
+	let stranger = "ef".repeat(32);
+	for (refused, status) in [
+		(assign("nobody", &[&tv]), 404),
+		(assign("alex", &[&stranger]), 404),
+		(assign("alex", &["TV"]), 422),
+	] {
+		assert_eq!(browser.post(path, refused.clone()).await.status, status, "{refused}");
+	}
+	assert_eq!(state.client_settings(&tablet).unwrap(), settings);
+
+	let path = "/api/v1/clients/desktop-mode";
+	let allow = |client: &str, allowed: bool| json!({ "fingerprint": client, "allowed": allowed });
+	let forged = browser
+		.send("POST", path, &[], Some(&allow(&tablet, false).to_string()))
+		.await;
+	assert_eq!(forged.status, 403);
+	assert_eq!(browser.post(path, allow(&tablet, false)).await.status, 204);
+	assert_eq!(browser.post(path, allow(&stranger, false)).await.status, 404);
+	let changed = state.client_settings(&tablet).unwrap();
+	assert!(!changed.desktop_mode && changed.console_choices == settings.console_choices);
+	let clients = browser.get("/api/v1/clients").await.json();
+	assert_eq!(clients["clients"][1]["settings"]["desktop_mode"], json!(false));
+
+	// Deleting its last console gives a client the Main console again.
+	browser.post("/api/v1/consoles/clients", assign("@host", &[])).await;
+	let delete = json!({ "id": "alex", "clear_clients": true });
+	assert_eq!(browser.post("/api/v1/consoles/delete", delete).await.status, 204);
+	assert!(state.client_settings(&tablet).unwrap().has_main_console());
+}
+
+/// Send `file` as the page does, with other or more headers.
+async fn upload(browser: &Browser, file: &[u8], kind: &str, headers: &[(&str, String)]) -> Reply {
+	let mut head = format!(
+		"POST /api/v1/consoles/icons HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {}\r\nContent-Type: {kind}\r\n\
+		 Content-Length: {}\r\n",
+		browser.host(),
+		browser.cookie.as_deref().unwrap_or("none=0"),
+		file.len()
+	);
+	for (name, value) in headers {
+		head.push_str(&format!("{name}: {value}\r\n"));
+	}
+	reply(&exchange(browser.address, &[head.as_bytes(), b"\r\n", file].concat()).await)
+}
+
+#[tokio::test]
+async fn a_console_gets_a_built_in_or_an_uploaded_icon() {
+	const FILE: &str = "application/octet-stream";
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	let picture = {
+		let mut png = std::io::Cursor::new(Vec::new());
+		let red = image::RgbImage::from_pixel(30, 20, image::Rgb([200, 10, 10]));
+		red.write_to(&mut png, image::ImageFormat::Png).unwrap();
+		png.into_inner()
+	};
+	assert_eq!(upload(&browser, &picture, FILE, &[]).await.status, 401);
+	browser.sign_in(&server).await;
+
+	// Only the page itself may upload, and only a picture that is not too large.
+	let own = browser.same_origin();
+	assert_eq!(upload(&browser, &picture, FILE, &[]).await.status, 403);
+	for form in ["multipart/form-data; boundary=x", "text/plain", "image/png"] {
+		assert_eq!(upload(&browser, &picture, form, &own).await.status, 415, "{form}");
+	}
+	let refused = upload(&browser, b"<svg/>", FILE, &own).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (422, "invalid"));
+	assert!(refused.body.contains("PNG, JPEG or WebP"), "{}", refused.body);
+	let long = vec![0; crate::consoles::MAX_UPLOAD + 1];
+	let refused = upload(&browser, &long, FILE, &own).await;
+	assert_eq!(refused.status, 413);
+	assert!(refused.body.contains("8 MB"), "{}", refused.body);
+
+	let uploaded = upload(&browser, &picture, FILE, &own).await;
+	assert_eq!(uploaded.status, 200, "{}", uploaded.body);
+	let uploaded = uploaded.json()["icon"].as_str().unwrap().to_string();
+	let icons = browser.get("/api/v1/consoles/icons").await.json();
+	assert!(
+		icons["icons"]
+			.as_array()
+			.unwrap()
+			.contains(&json!({ "name": "star", "label": "Star" }))
+	);
+
+	let body = json!({ "name": "Alex", "color": "#3f7fd0", "icon": uploaded });
+	let created = browser.post("/api/v1/consoles", body).await;
+	assert_eq!(
+		(created.status, &created.json()["icon"]),
+		(200, &json!(uploaded)),
+		"{}",
+		created.body
+	);
+	let settings = |icon: Option<&str>| {
+		let settings =
+			json!({ "name": "Alex", "color": "#3f7fd0", "view": "short", "shared_games": "all", "icon": icon });
+		json!({ "id": "alex", "settings": settings })
+	};
+	let consoles = crate::consoles::Consoles::open(server.clients.persistent_state(), &Default::default());
+	for icon in [uploaded.as_str(), "rocket"] {
+		let changed = browser.post("/api/v1/consoles/change", settings(Some(icon))).await;
+		assert_eq!(changed.status, 200, "{}", changed.body);
+		assert_eq!(
+			browser.get("/api/v1/consoles").await.json()["consoles"][0]["icon"],
+			json!(icon)
+		);
+		// The page and the stream show the same.
+		let request = format!(
+			"GET /api/v1/consoles/icon?icon={icon}&color=%233f7fd0 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {}\r\n\r\n",
+			browser.host(),
+			browser.cookie.as_deref().unwrap()
+		);
+		let answer = exchange(browser.address, request.as_bytes()).await;
+		let png = consoles.icon("alex").unwrap();
+		assert!(answer.ends_with(&png) && answer.len() < png.len() + 2000, "{icon}");
+		let answer = reply(&answer);
+		assert_eq!(answer.header("content-type"), Some("image/png"));
+		assert_eq!(answer.header("cache-control"), Some("private, max-age=86400"));
+		assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+	}
+	// Nobody has the uploaded one any more.
+	let gone = format!("/api/v1/consoles/icon?icon={uploaded}");
+	assert_eq!(browser.get(&gone).await.status, 404);
+	assert_eq!(browser.get("/api/v1/consoles/icon?icon=../state").await.status, 404);
+	assert_eq!(
+		browser
+			.post("/api/v1/consoles/change", settings(Some(&uploaded)))
+			.await
+			.status,
+		422
+	);
+	let letter = browser.post("/api/v1/consoles/change", settings(None)).await.json();
+	assert!(letter.get("icon").is_none(), "{letter}");
+
+	let path = "/api/v1/consoles/main-icon";
+	let forged = browser.send("POST", path, &[], Some("{\"icon\":\"tv\"}")).await;
+	assert_eq!(forged.status, 403);
+	assert_eq!(browser.post(path, json!({ "icon": "tv" })).await.status, 204);
+	assert_eq!(browser.post(path, json!({ "icon": "../tv" })).await.status, 422);
+	assert_eq!(
+		browser.get("/api/v1/consoles").await.json()["main_console"]["icon"],
+		json!("tv")
+	);
+	let backup = browser.get("/api/v1/backup").await.json();
+	assert_eq!(backup["main_console_icon"], json!("tv"));
+	assert_eq!(browser.post(path, json!({ "icon": null })).await.status, 204);
+
+	// A restore brings it back, and says so before.
+	let plan = browser
+		.post("/api/v1/backup/check", json!({ "backup": backup }))
+		.await
+		.json();
+	assert_eq!(plan["consoles"], json!(["Main console"]));
+	let restore = |backup: &Value| json!({ "backup": backup, "revision": plan["revision"] });
+	assert_eq!(
+		browser.post("/api/v1/backup/restore", restore(&backup)).await.status,
+		200
+	);
+	assert_eq!(
+		server
+			.clients
+			.persistent_state()
+			.main_console_icon()
+			.unwrap()
+			.as_deref(),
+		Some("tv")
+	);
+	let mut wrong = backup.clone();
+	wrong["main_console_icon"] = json!("../tv");
+	assert_eq!(
+		browser
+			.post("/api/v1/backup/check", json!({ "backup": wrong }))
+			.await
+			.status,
+		422
+	);
 }
 
 /// The setting comes and goes with a change, and whoever follows the consoles hears of an emptied one.

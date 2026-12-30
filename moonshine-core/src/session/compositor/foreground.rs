@@ -58,7 +58,10 @@ impl MoonshineCompositor {
 			.filter(|window| {
 				self.space.elements().any(|mapped| mapped == *window)
 					&& self.window_metadata.get(*window).is_some_and(|meta| {
-						!meta.excluded_from_primary_focus() && meta.map_state_viewable && meta.opacity > 0
+						!meta.gives_way
+							&& !meta.excluded_from_primary_focus()
+							&& meta.map_state_viewable
+							&& meta.opacity > 0
 					})
 			})
 			.and_then(|window| {

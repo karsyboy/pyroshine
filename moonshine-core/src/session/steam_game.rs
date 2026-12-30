@@ -21,10 +21,12 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 
 use super::application::ApplicationConfig;
 use super::manager::SessionShutdownReason;
@@ -281,9 +283,26 @@ pub(crate) fn observe(
 	application: &ApplicationConfig,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Option<watch::Receiver<Option<SteamGame>>> {
-	if !application.mode.is_game() {
-		return None;
-	}
+	let sender = Arc::new(expect(application)?.0);
+	follow(application, sender.clone(), stop)?;
+	Some(sender.subscribe())
+}
+
+type StateChannel = (watch::Sender<Option<SteamGame>>, watch::Receiver<Option<SteamGame>>);
+
+/// Where the state of the game that `application` launches will be told, for one that is started
+/// later. `None` as for [`observe`].
+pub(crate) fn expect(application: &ApplicationConfig) -> Option<StateChannel> {
+	let is_game = application.mode.is_game() && steam_app_id(&application.command).is_some();
+	is_game.then(|| watch::channel(None))
+}
+
+/// [`observe`], and tell `states`.
+pub(crate) fn follow(
+	application: &ApplicationConfig,
+	states: Arc<watch::Sender<Option<SteamGame>>>,
+	stop: ShutdownManager<SessionShutdownReason>,
+) -> Option<AbortHandle> {
 	let app_id = steam_app_id(&application.command)?;
 	let home = PathBuf::from(std::env::var_os("HOME")?);
 	let logs = match &application.profile {
@@ -295,23 +314,25 @@ pub(crate) fn observe(
 		},
 		None => logs_dir(&application.command, &home),
 	};
-	Some(observe_logs(
+	Some(follow_logs(
 		app_id,
 		application.title.clone(),
 		logs,
+		states,
 		stop,
 		POLL_INTERVAL,
 	))
 }
 
-fn observe_logs(
+fn follow_logs(
 	app_id: u32,
 	title: String,
 	logs: PathBuf,
+	tx: Arc<watch::Sender<Option<SteamGame>>>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	interval: Duration,
-) -> watch::Receiver<Option<SteamGame>> {
-	let (tx, rx) = watch::channel(Some(details(app_id, SteamGameState::Launching)));
+) -> AbortHandle {
+	tx.send_replace(Some(details(app_id, SteamGameState::Launching)));
 	tracing::debug!(app_id, logs = %logs.display(), "Following Steam's state of the launched game");
 	let mut tails = [
 		LogTail::at_end(logs.join("content_log.txt")),
@@ -351,8 +372,8 @@ fn observe_logs(
 			_ = stop.wait_shutdown_triggered() => {},
 			() = follow => {},
 		}
-	});
-	rx
+	})
+	.abort_handle()
 }
 
 #[cfg(test)]
@@ -559,7 +580,17 @@ mod tests {
 		let process = logs.join("gameprocess_log.txt");
 		std::fs::write(&content, format!("{RUNNING}\n")).unwrap();
 		let stop = ShutdownManager::new();
-		let mut rx = observe_logs(892970, "Valheim".into(), logs, stop.clone(), Duration::from_millis(20));
+		let tx = Arc::new(watch::Sender::new(None));
+		follow_logs(
+			892970,
+			"Valheim".into(),
+			logs,
+			tx.clone(),
+			stop.clone(),
+			Duration::from_millis(20),
+		);
+		let mut rx = tx.subscribe();
+		drop(tx);
 		assert_eq!(rx.borrow().as_ref().unwrap().state, SteamGameState::Launching);
 
 		let append = |path: &Path, line: &str| {

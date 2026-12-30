@@ -46,6 +46,7 @@
       "id": "sam",
       "name": "Sam",
       "color": "#d05a3f",
+      "icon": "rocket",
       "view": "short",
       "shared_games": [100, 200],
       "created_at_ms": 1766772600000,
@@ -61,5 +62,22 @@
       "in_session": false
     }
   ],
+  "main_console": {
+    "clients": [
+      {
+        "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "label": "TV",
+        "current": true
+      },
+      {
+        "fingerprint": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+        "label": "Phone",
+        "current": true,
+        "by_default": true
+      }
+    ],
+    "in_session": false,
+    "icon": "tv"
+  },
   "shared_games_unavailable": null
 }

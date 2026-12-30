@@ -42,6 +42,7 @@ mod security_tests;
 
 mod applications;
 mod authorization;
+mod choosing;
 mod client_list;
 pub(crate) mod clipboard;
 mod config;

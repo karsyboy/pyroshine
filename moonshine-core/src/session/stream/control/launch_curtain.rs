@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 use super::overlay::Message;
+use crate::session::console_choice::Stage;
 use crate::session::status::ForegroundApplication;
 use crate::session::steam_game::{SteamGame, SteamGameState};
 
@@ -121,10 +122,27 @@ const DISMISSIBLE: u8 = 0x08;
 /// What a session knows about the start of its application.
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchProgress {
+	/// The player chooses a console first; the application starts after that.
+	pub selection: Option<watch::Receiver<Stage>>,
 	pub started: Instant,
 	pub foreground: watch::Receiver<Option<ForegroundApplication>>,
 	/// For a game that Steam starts; Steam's own windows are then not the game.
 	pub steam_game: Option<watch::Receiver<Option<SteamGame>>>,
+}
+
+impl LaunchProgress {
+	fn is_choosing(&self) -> bool {
+		let stage = self.selection.as_ref().map(|selection| *selection.borrow());
+		stage == Some(Stage::Choosing)
+	}
+
+	/// When the application's start began.
+	fn started(&self) -> Instant {
+		match self.selection.as_ref().map(|selection| *selection.borrow()) {
+			Some(Stage::Starting(at)) => at,
+			_ => self.started,
+		}
+	}
 }
 
 /// The window in front, as far as it matters here.
@@ -196,6 +214,14 @@ impl LaunchCurtain {
 			}
 			std::future::pending().await
 		};
+		let selection = async {
+			if let Some(selection) = &mut self.progress.selection
+				&& selection.changed().await.is_ok()
+			{
+				return;
+			}
+			std::future::pending().await
+		};
 		let foreground = async {
 			if self.progress.foreground.changed().await.is_err() {
 				std::future::pending::<()>().await;
@@ -203,6 +229,7 @@ impl LaunchCurtain {
 		};
 		tokio::select! {
 			() = steam => {},
+			() = selection => {},
 			() = foreground => {},
 		}
 	}
@@ -222,7 +249,7 @@ impl LaunchCurtain {
 		front
 			.filter(|due| *due > sent)
 			.into_iter()
-			.chain([sent + REPEAT, self.progress.started + LIMIT])
+			.chain([sent + REPEAT, self.progress.started() + LIMIT])
 			.min()
 	}
 
@@ -235,7 +262,7 @@ impl LaunchCurtain {
 			curtain.front = front;
 			curtain.since = now;
 		}
-		let elapsed = now.saturating_duration_since(self.progress.started);
+		let elapsed = now.saturating_duration_since(self.progress.started());
 		let (phase, prompt) = match self.state(now, elapsed)? {
 			(phase, _) if lifted && phase != Phase::Ready => (Phase::Dismissed, Prompt::None),
 			state => state,
@@ -306,6 +333,11 @@ impl LaunchCurtain {
 
 	fn state(&self, now: Instant, elapsed: Duration) -> Option<(Phase, Prompt)> {
 		let curtain = self.curtain.as_ref()?;
+		if self.progress.is_choosing() {
+			// Clients lift their screen once and for good, so the player sees the selection, and what it
+			// says about the start of the application after that.
+			return Some((Phase::Ready, Prompt::None));
+		}
 		let in_front = now.saturating_duration_since(curtain.since);
 		let steam = self.steam_state();
 		Some(match curtain.front {
@@ -356,6 +388,7 @@ mod tests {
 			let (steam, state) = watch::channel(None);
 			let at = Instant::now();
 			let mut curtain = LaunchCurtain::new(LaunchProgress {
+				selection: None,
 				started: at,
 				foreground: front,
 				steam_game: steam_game.then_some(state),
@@ -399,6 +432,26 @@ mod tests {
 
 	const STARTING: Option<(u8, u8)> = Some((1, 0));
 	const READY: Option<(u8, u8)> = Some((5, 0));
+
+	/// Clients lift their screen for good, so it goes as soon as there is something to choose. A client
+	/// that comes after the choice waits for the application, from the choice on.
+	#[test]
+	fn a_selection_of_a_console_is_seen_at_once() {
+		let mut start = Start::new(true);
+		let selection = watch::Sender::new(Stage::Choosing);
+		start.curtain.progress.selection = Some(selection.subscribe());
+		assert_eq!(start.poll(0.0), READY);
+		assert_eq!(start.poll(5.0), None);
+
+		let at = |seconds| start.at + Duration::from_secs(seconds);
+		let (chosen, back) = (at(200), at(230));
+		selection.send_replace(Stage::Starting(chosen));
+		assert_eq!(start.poll(201.0), None, "the client's screen is gone");
+		start.curtain.begin(true, back);
+		assert_eq!(start.poll(230.0), STARTING);
+		assert_eq!(start.poll(244.9), STARTING);
+		assert_eq!(start.poll(245.0), Some((Phase::TimedOut as u8, 0)));
+	}
 
 	#[test]
 	fn the_screen_lifts_once_the_window_stays_in_front() {

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -24,7 +24,8 @@ import type { AudioDetails, CapturePathStats, CaptureStats, Console, Finding, Gp
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
 import { fecPolicy, pacingDescription } from "../util/transport";
-import { consoleLabel } from "../state/consoles";
+import { ConsoleBadge } from "../components/ConsoleParts";
+import { CHOOSING, consoleLabel, faceOf } from "../state/consoles";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
 import { DesktopRecoveryNotice } from "./DesktopMode";
@@ -177,12 +178,14 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
     : session
       ? `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz`
       : null;
-  const title = session ? (session.foreground_application?.title ?? session.application.title) : headlines[phase];
-  const launchedFrom =
-    session && session.foreground_application && session.foreground_application.title !== session.application.title
+  const choosing = session?.choosing_console ?? false;
+  const title = choosing ? CHOOSING : session ? (session.foreground_application?.title ?? session.application.title) : headlines[phase];
+  const launchedFrom = choosing
+    ? `For ${session!.application.title}`
+    : session && session.foreground_application && session.foreground_application.title !== session.application.title
       ? `Started from ${session.application.title}`
       : null;
-  const console = session?.console && consoleLabel(session.console, daemon.consoles?.consoles);
+  const console = !choosing && session?.console && consoleLabel(session.console, daemon.consoles?.consoles);
   const chips = session ? formatChips(session, daemon.stats).filter((chip) => chip === "Encrypted" || chip === "VRR capture") : [];
 
   return (
@@ -219,7 +222,23 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
             </Typography>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
               {session
-                ? [launchedFrom, console && `In the console ${console}`, `Streaming to ${session.client_address}`].filter(Boolean).join(" · ")
+                ? [
+                    launchedFrom,
+                    console && (
+                      <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.75, verticalAlign: "bottom" }}>
+                        <ConsoleBadge console={faceOf(session.console!.id, daemon.consoles)} size={20} />
+                        <span>In the console {console}</span>
+                      </Box>
+                    ),
+                    `Streaming to ${session.client_address}`,
+                  ]
+                    .filter(Boolean)
+                    .map((part, index) => (
+                      <Fragment key={index}>
+                        {index > 0 && " · "}
+                        {part}
+                      </Fragment>
+                    ))
                 : daemon.server
                   ? `Clients on your network can find “${daemon.server.name}” and start streaming.`
                   : null}
@@ -258,7 +277,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
         )}
         {phase === "client_disconnected" && session && (
           <Alert severity="warning" variant="outlined">
-            Client disconnected. {session.capture?.mode === "desktop" ? "Displays and audio switch back if it doesn't reconnect in time." : `${session.application.title} keeps running until you end the session or the client reconnects.`}
+            Client disconnected. {choosing ? "The session ends in a moment if it doesn't reconnect." : session.capture?.mode === "desktop" ? "Displays and audio switch back if it doesn't reconnect in time." : `${session.application.title} keeps running until you end the session or the client reconnects.`}
           </Alert>
         )}
         {phase === "reconnecting" && (
@@ -682,7 +701,9 @@ function StreamDetails({ session, consoles }: { session: SessionDetails; console
                 : []),
               ["Moonlight application", session.application.title],
               ["Application ID", String(session.application.id)],
-              ...(session.console ? [["Console", consoleLabel(session.console, consoles)] as [string, string]] : []),
+              ...(session.choosing_console
+                ? [["Console", CHOOSING] as [string, string]]
+                : session.console ? [["Console", consoleLabel(session.console, consoles)] as [string, string]] : []),
               ["Client", session.client_address],
               ["Requested mode", `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz${session.requested.hdr ? " · HDR" : ""}`],
               ["Started", new Date(session.started_at_ms).toLocaleTimeString()],
@@ -837,7 +858,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         onConfirm={() => void end()}
         onClose={() => setConfirm(false)}
       >
-        {session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
+        {session?.choosing_console ? "This disconnects the client. No game runs yet." : session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
       </ConfirmDialog>
     </>
   );

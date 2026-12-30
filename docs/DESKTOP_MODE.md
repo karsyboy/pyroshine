@@ -46,7 +46,8 @@ input-only authorization does not change displays. The web interface's
 **Settings → Desktop Mode** page also provides **Authorize remote input**. Permission can be requested again when the host
 revokes it. `input = false` permits viewing without an input portal session.
 
-Select **Desktop Mode** in the streaming client. Games selected from the library
+Select **Desktop Mode** in the streaming client. If a device does not list it, [choose who sees
+it](MANAGEMENT.md#choose-who-sees-desktop-mode). Games selected from the library
 continue to use their isolated Game Mode session. A Desktop Mode launch does
 not execute application commands or hooks. The first implementation uses SDR,
 fixed refresh, a per-client UI scale (initially 100%), an embedded cursor and

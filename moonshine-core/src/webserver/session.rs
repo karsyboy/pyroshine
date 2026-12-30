@@ -1,6 +1,5 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
-use crate::app_scanner::Origin;
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
 	application::SessionMode,
@@ -25,7 +24,7 @@ use std::{
 };
 
 use super::Webserver;
-use super::client_list::Read;
+use super::client_list::{Place, Read, follows_client};
 use super::parameters::{LaunchRequest, request_keys, resume_parameters};
 use super::replacement::REPLACEMENT_CONFIRMATION;
 use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
@@ -66,7 +65,7 @@ pub(super) fn unknown_application(id: i32) -> Rejection {
 }
 
 /// The answer to a request for a session that the client may not touch.
-fn other_owner() -> Rejection {
+pub(super) fn other_owner() -> Rejection {
 	Rejection::new(403, "Another device is using this PC")
 }
 
@@ -270,24 +269,49 @@ impl Webserver {
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
 		let list = self.client_list(client_identity.as_deref(), Read::Now).await;
-		let entry = list
-			.catalog
-			.find(application_id)
-			.ok_or_else(|| unknown_application(application_id))?;
+		let mut places = list.places(application_id);
+		let place = match places.len() {
+			0 => return Err(unknown_application(application_id).into()),
+			1 => places.remove(0),
+			// The player chooses in the stream. Until then it is the first one's, in no console.
+			_ => Place {
+				console: None,
+				entry: places[0].entry,
+			},
+		};
+		let entry = place.entry;
 		let mut application = entry.application.clone();
-		let profile = list.console_of(entry);
-		if application.profile != profile {
-			tracing::info!(console = profile, "Steam runs in this client's console");
-			application.profile = profile;
+		if application.profile != place.console {
+			tracing::info!(console = place.console, "Steam runs in this client's console");
+			application.profile = place.console;
 		}
 		let mut launch_metadata = request.metadata;
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
+		let client = client_identity.clone().unwrap_or_default();
+		let selection = (places.len() > 1)
+			.then(|| self.console_selection(application.title.clone(), places))
+			.transpose()
+			.map_err(|error| {
+				tracing::error!(%error, "Cannot prepare the selection of a console");
+				Rejection::new(503, "The selection of a console could not be shown")
+			})?;
+		launch_metadata.selection.clone_from(&selection);
 
 		let options = self.grant_options(request.options, client_identity.as_deref(), Some(application_id));
 		let scope = self.session_scope(client_identity.as_deref());
 		if !self.session_manager.admits_scope(&scope).await {
 			return Err(other_owner().into());
+		}
+		// A client that starts something else, or the same again, leaves the selection that it did not
+		// make. Nothing runs yet, so there is nothing to ask.
+		if let Some(selection) = self.session_manager.selection().await
+			&& self
+				.session_manager
+				.admits_scope(&SessionScope::OwnedBy(client.clone()))
+				.await
+		{
+			self.session_manager.end_selection(&selection, None).await;
 		}
 		let replaced = self
 			.confirm_replacement(application_id, client_identity.as_deref())
@@ -316,11 +340,7 @@ impl Webserver {
 			tracing::info!("Desktop Mode streams SDR content; the client's HDR request falls back to SDR");
 		}
 
-		// What the client changes to once this runs.
-		let opened = match (&entry.origin, client_identity.clone()) {
-			(Origin::Console { id, .. }, Some(client)) => Some((client, id.clone())),
-			_ => None,
-		};
+		let used = follows_client(&entry.application).then(|| application.profile.clone());
 		let title = application.title.clone();
 		let failed = |failure| LaunchError::Failed {
 			title: title.clone(),
@@ -346,6 +366,12 @@ impl Webserver {
 			.await
 			.map_err(failed)?;
 		self.apply_permissions().await;
+		// Before the launch: that goes on if the client does not wait for it, and then somebody still has to
+		// hear the player. If the launch fails, there is no selection any more.
+		let chooses = selection.is_some();
+		if let Some(selection) = selection {
+			tokio::spawn(self.clone().follow_selection(selection, client.clone(), application_id));
+		}
 
 		let launched = tokio::time::timeout(
 			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
@@ -367,25 +393,27 @@ impl Webserver {
 			let _ = self.session_manager.stop_session().await;
 			return Err(failed(failure));
 		}
-		if let Some((client, console)) = opened {
-			self.enter_console(&client, console);
+		if let Some(console) = used.filter(|_| !chooses) {
+			self.remember_console(&client, console);
 		}
 		Ok(())
 	}
 
-	/// Make `console`, or the account that runs Pyroshine, the one of a client that opened it from
-	/// its list.
-	pub(super) fn enter_console(&self, client: &str, console: Option<String>) {
+	/// Note that the client used `console` last, or the Main console, if it has the choice.
+	pub(super) fn remember_console(&self, client: &str, console: Option<String>) {
+		let settings = self.client_manager.settings(client);
+		if settings.console == console || settings.console_choices.len() < 2 {
+			return;
+		}
 		let changed = self.client_manager.change_settings(client, |settings| {
-			let choice = console.as_deref().unwrap_or(HOST_CONSOLE);
-			// The operator may have taken the choice away meanwhile.
-			if settings.console_choices.iter().any(|offered| offered == choice) {
+			// The operator may have taken it away meanwhile.
+			if settings.is_assigned_to(console.as_deref().unwrap_or(HOST_CONSOLE)) {
 				settings.console = console;
 			}
 		});
 		if let Err(error) = changed {
-			// It plays all the same; only its list stays that of the console before.
-			tracing::error!(%error, "Cannot save which console a client changed to");
+			// It plays all the same.
+			tracing::error!(%error, "Cannot save which console a client used last");
 		}
 	}
 
@@ -494,7 +522,13 @@ impl Webserver {
 	/// End the session, if it is the client's own or its permissions cover
 	/// other clients' sessions and it is one of [`Self::sessions_of`].
 	pub(super) async fn cancel(&self, client: &str) -> Response<Full<Bytes>> {
-		let (scope, refusal) = match self.sessions_of(client).await {
+		// Nothing runs while the player still chooses a console, so whoever may end the sessions of others
+		// may end that: some clients do so before they start something themselves.
+		let sessions = match self.session_manager.selection().await {
+			Some(_) => Ok(self.session_scope(Some(client))),
+			None => self.sessions_of(client).await,
+		};
+		let (scope, refusal) = match sessions {
 			Ok(scope) => (scope, other_owner()),
 			Err(refusal) => (SessionScope::OwnedBy(client.to_owned()), refusal),
 		};

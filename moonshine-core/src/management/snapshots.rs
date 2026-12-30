@@ -216,6 +216,7 @@ fn session_details(
 			}),
 		steam_game: view.steam_game.map(steam_game_details),
 		console: None,
+		choosing_console: view.choosing,
 		capture: view.capture.map(capture_details),
 		client_address: display_address(view.client_ip),
 		started_at_ms: unix_millis(view.started_at),

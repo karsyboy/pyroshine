@@ -1773,7 +1773,7 @@
         "applies_when": [],
         "caution": null,
         "heading": null,
-        "help": "Steam library folders whose games every console can play without installing them again. Automatic: the libraries of this PC's own Steam. An empty list shares no games.",
+        "help": "Steam library folders whose games every console can play without installing them again. Automatic: the Steam libraries of the Main console. An empty list shares no games.",
         "kind": {
           "automatic": true,
           "expands": true,

@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime};
 use tokio::sync::watch;
 
 use super::backend::SessionBackend;
+use super::choosing::Choosing;
 use super::session_core::SessionCore;
 use super::state::{Lifecycle, LiveSession, SessionRecord, SessionState};
 use super::teardown::SESSION_TEARDOWN_DEADLINE;
@@ -99,6 +100,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					streams: None,
 					application_unit: None,
 					pause: None,
+					choosing: None,
 					start_latches: Vec::new(),
 					started_at: SystemTime::now(),
 					first_generation: None,
@@ -218,8 +220,11 @@ impl<B: SessionBackend> SessionCore<B> {
 			}
 			// Before the application starts, so Steam's first log lines (an
 			// update right after start) are not mistaken for earlier history.
-			live.record.steam_game =
-				crate::session::steam_game::observe(&live.record.context.application, live.record.stop.clone());
+			// With a choice of consoles, that is only then.
+			if live.record.context.launch_metadata.selection.is_none() {
+				live.record.steam_game =
+					crate::session::steam_game::observe(&live.record.context.application, live.record.stop.clone());
+			}
 			let Some(SessionState::Initialized(session)) = live.state.take() else {
 				unreachable!("checked above");
 			};
@@ -249,6 +254,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					let desktop_lease = B::desktop_lease(&launched);
 					let desktop_codec_mask = B::desktop_codec_mask(&launched);
 					let desktop_video = B::desktop_video(&launched);
+					let place = B::place(&launched);
 					let state = SessionState::Launched(launched);
 					match guard.committable(&ticket) {
 						Some(live) => {
@@ -256,6 +262,7 @@ impl<B: SessionBackend> SessionCore<B> {
 							live.record.desktop_lease = desktop_lease;
 							live.record.desktop_codec_mask = desktop_codec_mask;
 							live.record.desktop_video = desktop_video;
+							live.record.choosing = place.map(|place| Choosing::begin(&mut live.record, place));
 							live.state = Some(state);
 							live.transition = None;
 							guard.progress_at = Instant::now();

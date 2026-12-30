@@ -140,6 +140,13 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					authorization_rx,
 					mover,
 					launch: LaunchProgress {
+						selection: live
+							.record
+							.context
+							.launch_metadata
+							.selection
+							.as_ref()
+							.map(|it| it.stage()),
 						started: Instant::now(),
 						foreground: live.record.foreground.clone(),
 						steam_game: live.record.steam_game.clone(),

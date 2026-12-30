@@ -12,25 +12,25 @@
 //! A copy takes long, so it holds neither: it only reads the console, and gives way to whoever
 //! needs it (see `consoles/copy.rs`). [`follow_copies`] runs it and tells how it goes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleCopy, ConsoleCopyState, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole,
-	NewConsoleCopy, PlayTimesSnapshot, ServerEvent, SharedGamesSnapshot,
+	BuiltinIcon, Console, ConsoleClient, ConsoleCopy, ConsoleCopyState, ConsoleSettings, ConsoleSizes,
+	ConsolesSnapshot, MainConsole, NewConsole, NewConsoleCopy, PlayTimesSnapshot, ServerEvent, SharedGamesSnapshot,
 };
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
+use tokio::sync::{Mutex as TaskMutex, Notify, OwnedRwLockWriteGuard, watch};
 
 use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
 use crate::consoles::{
-	self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, Emptied, LeftOut, NotCopied,
+	self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, Emptied, IconError, LeftOut, NotCopied,
 };
-use crate::state::StateError;
+use crate::state::{PairedCredential, StateError};
 
 /// Older sizes are measured again when somebody asks for the consoles.
 const SIZES_AGE: Duration = Duration::from_secs(10 * 60);
@@ -109,6 +109,16 @@ impl Copies {
 	}
 }
 
+/// `client` in the list of the console `id`, or without one in the list of the Main console.
+fn console_client(client: &PairedCredential, id: Option<&str>) -> ConsoleClient {
+	ConsoleClient {
+		fingerprint: client.fingerprint.clone(),
+		label: client.label.clone(),
+		current: client.settings.console.as_deref() == id,
+		by_default: client.settings.console_choices.is_empty(),
+	}
+}
+
 fn document(copy: &Copying, state: ConsoleCopyState) -> ConsoleCopy {
 	let (done_bytes, total_bytes) = copy.progress();
 	ConsoleCopy {
@@ -141,6 +151,8 @@ pub(super) struct ConsoleManagement {
 	copies: Mutex<Copies>,
 	/// Wakes [`follow_copies`].
 	copy: Notify,
+	/// Held while an uploaded picture is decoded, which takes memory: one at a time.
+	decoding: TaskMutex<()>,
 	/// What was last published.
 	published: watch::Sender<ConsolesSnapshot>,
 }
@@ -154,6 +166,7 @@ impl ConsoleManagement {
 			measure: Notify::new(),
 			copies: Default::default(),
 			copy: Notify::new(),
+			decoding: Default::default(),
 			published: watch::channel(Default::default()).0,
 		}
 	}
@@ -221,12 +234,23 @@ impl Management {
 			return Ok(ConsolesSnapshot::default());
 		}
 		let (clients, _) = self.clients.persistent_state().paired_credentials()?;
-		let session = self
-			.session
-			.borrow()
-			.session
-			.as_ref()
-			.and_then(|session| session.console.clone());
+		let running = {
+			let snapshot = self.session.borrow();
+			// While its player chooses, a session is in no console, unless one is being started.
+			let session = snapshot.session.as_ref();
+			let session = session.filter(|session| !session.choosing_console || session.console.is_some());
+			session.map(|session| session.console.clone())
+		};
+		let main_console = MainConsole {
+			clients: clients
+				.iter()
+				.filter(|client| client.settings.has_main_console())
+				.map(|client| console_client(client, None))
+				.collect(),
+			in_session: running.as_ref().is_some_and(Option::is_none),
+			icon: self.clients.persistent_state().main_console_icon()?,
+		};
+		let session = running.flatten();
 		let consoles = consoles
 			.into_iter()
 			.map(
@@ -241,12 +265,8 @@ impl Management {
 					sizes: self.consoles.sizes(&id),
 					clients: clients
 						.iter()
-						.filter(|client| crate::clients::settings::names_console(&client.settings, &id))
-						.map(|client| ConsoleClient {
-							fingerprint: client.fingerprint.clone(),
-							label: client.label.clone(),
-							current: client.settings.console.as_ref() == Some(&id),
-						})
+						.filter(|client| client.settings.is_assigned_to(&id))
+						.map(|client| console_client(client, Some(&id)))
 						.collect(),
 					applications: registry
 						.pinned()
@@ -261,6 +281,7 @@ impl Management {
 			.collect();
 		Ok(ConsolesSnapshot {
 			consoles,
+			main_console: Some(main_console),
 			shared_games_unavailable: self.consoles.sharing.lock().unwrap().unavailable.clone(),
 			copy: self.consoles.copies.lock().unwrap().current(),
 		})
@@ -281,6 +302,7 @@ impl Management {
 				self.hub.publish(EventKind::Consoles, json(&snapshot));
 				// How a copy goes is nothing to look at the consoles for.
 				let only_the_copy = published.consoles == snapshot.consoles
+					&& published.main_console == snapshot.main_console
 					&& published.shared_games_unavailable == snapshot.shared_games_unavailable;
 				*published = snapshot;
 				if !only_the_copy {
@@ -342,6 +364,86 @@ impl Management {
 		self.console(id)
 	}
 
+	/// Assign the paired clients in `clients` to the console `id`, or with `@host` to the Main
+	/// console, and take it from all others, from their next request on. One that has no console left
+	/// has the Main console again.
+	pub(crate) fn op_set_console_clients(
+		&self,
+		id: &str,
+		clients: &[String],
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let clients = clients
+			.iter()
+			.map(|client| super::ops::fingerprint(client))
+			.collect::<Result<HashSet<_>, _>>()?;
+		let changed = self
+			.consoles
+			.registry
+			.set_clients(id, &clients)
+			.map_err(|error| match error {
+				ConsoleError::State(StateError::UnknownClient) => {
+					ManagementError::NotFound("One of these clients is not paired.".into())
+				},
+				ConsoleError::State(StateError::Settings(error)) => ManagementError::Invalid(format!("{error}.")),
+				error => error.into(),
+			})?;
+		tracing::info!(actor, console = id, ?clients, "Clients assigned to a console");
+		if changed {
+			// Which also tells about the consoles.
+			self.clients.announce_settings();
+		}
+		Ok(())
+	}
+
+	pub(crate) fn op_builtin_icons(&self) -> Vec<BuiltinIcon> {
+		consoles::builtin_icons()
+	}
+
+	/// The PNG of a console with this icon and color.
+	pub(crate) async fn op_console_icon(
+		&self,
+		icon: String,
+		color: Option<String>,
+	) -> Result<Vec<u8>, ManagementError> {
+		let registry = self.consoles.registry.clone();
+		let picture = tokio::task::spawn_blocking(move || registry.picture_of(&icon, color.as_deref())).await;
+		let missing = || ManagementError::NotFound("There is no such icon.".into());
+		picture.ok().flatten().ok_or_else(missing)
+	}
+
+	/// Make an icon of the uploaded picture. Returns what [`ConsoleSettings::icon`] names it by. It is
+	/// deleted after a while if no console gets it.
+	pub(crate) async fn op_add_console_icon(
+		&self,
+		upload: impl AsRef<[u8]> + Send + 'static,
+		actor: &str,
+	) -> Result<String, ManagementError> {
+		let _one_at_a_time = self.consoles.decoding.lock().await;
+		let registry = self.consoles.registry.clone();
+		let icon = tokio::task::spawn_blocking(move || registry.add_picture(upload.as_ref()))
+			.await
+			.map_err(|error| ManagementError::Failed(format!("The picture could not be read: {error}.")))?
+			.map_err(|error| match error {
+				IconError::Storage(_) => ManagementError::Failed(error.to_string()),
+				error => {
+					tracing::debug!(?error, "Refusing an uploaded picture");
+					ManagementError::Invalid(error.to_string())
+				},
+			})?;
+		tracing::info!(actor, icon, "Icon for a console uploaded");
+		Ok(icon)
+	}
+
+	/// Set the icon of the Main console, which has no other settings.
+	pub(crate) fn op_set_main_console_icon(&self, icon: Option<String>, actor: &str) -> Result<(), ManagementError> {
+		if self.consoles.registry.set_main_icon(icon)? {
+			tracing::info!(actor, "Icon of the Main console changed");
+			self.publish_consoles();
+		}
+		Ok(())
+	}
+
 	/// Keep launches and everything else that changes a console's files out until the result is
 	/// gone, if no session runs in the console.
 	///
@@ -399,8 +501,8 @@ impl Management {
 		self.answer(left)
 	}
 
-	/// Delete a console with its files. `clear_clients` also takes it out of the settings of
-	/// the clients that name it; without, they are a conflict.
+	/// Delete a console with its files. `clear_clients` also takes it from the clients that are assigned
+	/// to it, and one without another then has the Main console; without, they are a conflict.
 	pub(crate) async fn op_delete_console(
 		&self,
 		id: &str,

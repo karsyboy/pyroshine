@@ -643,7 +643,7 @@ fn consoles() -> Section {
 			"consoles.shared_libraries",
 			"Shared games",
 			"Steam library folders whose games every console can play without installing them again. Automatic: the \
-			 libraries of this PC's own Steam. An empty list shares no games.",
+			 Steam libraries of the Main console. An empty list shares no games.",
 			FieldKind::PathList {
 				expands: true,
 				automatic: true,

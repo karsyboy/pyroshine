@@ -249,6 +249,17 @@ impl ManagementInterface {
 		self.management.op_set_client_settings(fingerprint, settings, ACTOR)
 	}
 
+	async fn allow_desktop_mode(
+		&self,
+		fingerprint: &str,
+		allowed: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_allow_desktop_mode(fingerprint, allowed, ACTOR)
+	}
+
 	async fn get_consoles(
 		&self,
 		#[zbus(connection)] connection: &zbus::Connection,
@@ -283,6 +294,17 @@ impl ManagementInterface {
 		self.management
 			.op_change_console(id, settings, ACTOR)
 			.map(|console| json(&console))
+	}
+
+	async fn set_console_clients(
+		&self,
+		id: &str,
+		clients: Vec<String>,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_set_console_clients(id, &clients, ACTOR)
 	}
 
 	async fn reset_console(

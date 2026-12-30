@@ -50,7 +50,7 @@ impl<B: SessionBackend> SessionState<B> {
 
 /// Everything the manager knows about the current session, independent of
 /// which state object currently exists.
-pub(super) struct SessionRecord {
+pub(super) struct SessionRecord<B: SessionBackend> {
 	/// Session lifetime number, distinct from authorization generations.
 	pub(super) epoch: SessionEpoch,
 	/// Cancellation and completion boundary of this session.
@@ -78,6 +78,8 @@ pub(super) struct SessionRecord {
 	pub(super) application_unit: Option<&'static str>,
 	/// Pauses that application, for its client's stream and the HTTP API alike.
 	pub(super) pause: Option<Arc<GamePause>>,
+	/// For a session whose player chooses the console first, from its launch to its end.
+	pub(super) choosing: Option<super::choosing::Choosing<B>>,
 	/// Start latches of the live stream workers.
 	pub(super) start_latches: Vec<StartLatch>,
 	/// When the launch was accepted, for status reporting.
@@ -95,7 +97,7 @@ pub(super) struct SessionRecord {
 }
 
 pub(super) struct LiveSession<B: SessionBackend> {
-	pub(super) record: SessionRecord,
+	pub(super) record: SessionRecord<B>,
 	/// `None` only while `transition` has checked the state out.
 	pub(super) state: Option<SessionState<B>>,
 	pub(super) transition: Option<Transition>,
@@ -126,6 +128,8 @@ pub(crate) struct SessionView {
 	pub starts_steam: bool,
 	/// The console it runs in, by id.
 	pub console: Option<String>,
+	/// The player still chooses the console. Nothing runs.
+	pub choosing: bool,
 	pub foreground_application: Option<crate::session::status::ForegroundApplication>,
 	pub steam_game: Option<crate::session::steam_game::SteamGame>,
 	pub resolution: (u32, u32),
@@ -230,6 +234,8 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					reconnect_pending: streaming && (self.pending.is_some() || self.resume_request.is_some()),
 					generation: self.generation(),
 					first_generation: live.record.first_generation,
+					choosing: live.record.context.launch_metadata.selection.is_some(),
+					console: live.record.context.application.profile.clone(),
 					awaiting_since: self.progress_at,
 				})
 			},

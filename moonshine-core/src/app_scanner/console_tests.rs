@@ -329,48 +329,6 @@ fn a_steam_outside_the_home_folder_is_the_hosts() {
 }
 
 #[test]
-fn a_console_starts_steam_as_the_configuration_does() {
-	let application = |title: &str, command: &[&str], profile: Option<&str>| ApplicationConfig {
-		title: title.into(),
-		command: command.iter().map(|part| part.to_string()).collect(),
-		profile: profile.map(str::to_owned),
-		..Default::default()
-	};
-	let steam = ApplicationConfig {
-		pre_command: vec![vec!["prepare".into()]],
-		..application("My Steam", &["steam", "-gamepadui"], None)
-	};
-	let manual = [
-		application("Browser", &["firefox"], None),
-		application("Family", &["steam"], Some("family")),
-		application("Lantern", &["steam", "steam://rungameid/7001"], None),
-		steam.clone(),
-	];
-	assert_eq!(big_picture(&manual, &[]), steam);
-
-	let mut flatpak = config(Path::new("/x"));
-	flatpak.command = [
-		"flatpak",
-		"run",
-		"com.valvesoftware.Steam",
-		"steam://rungameid/{game_id}",
-	]
-	.map(String::from)
-	.to_vec();
-	let family = SteamApplicationScannerConfig {
-		profile: Some("family".into()),
-		..config(Path::new("/x"))
-	};
-	let scanners = [family, flatpak].map(ApplicationScannerConfig::Steam);
-	assert_eq!(
-		big_picture(&manual[..3], &scanners).command,
-		["flatpak", "run", "com.valvesoftware.Steam", "steam://open/bigpicture"]
-	);
-	let default = crate::config::Config::default().applications.remove(0);
-	assert_eq!(big_picture(&[], &[]), default);
-}
-
-#[test]
 fn only_a_scanner_of_a_console_with_more_than_a_home_is_read_as_one() {
 	let place = place();
 	let state = place.path("state.toml");

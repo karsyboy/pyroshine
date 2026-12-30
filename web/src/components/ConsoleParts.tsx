@@ -1,14 +1,35 @@
+import { useState } from "react";
 import Box from "@mui/material/Box";
 import ButtonBase from "@mui/material/ButtonBase";
 import Tooltip from "@mui/material/Tooltip";
 import Check from "@mui/icons-material/Check";
+import { iconUrl } from "../api/client";
 import type { Console } from "../api/types";
 import { COLORS, textOn } from "../state/consoles";
 import { DISPLAY_FONT, PIXEL_CORNERS } from "../theme";
 
-/// A console's color with the first letter of its name.
-export function ConsoleBadge({ console, size = 40 }: { console: Pick<Console, "name" | "color">; size?: number }) {
-  const { color } = console;
+/// What a badge shows of a console.
+export type Face = Pick<Console, "name" | "color" | "icon">;
+
+/// A console's icon, or without one its color with the first letter of its name.
+export function ConsoleBadge({ console, size = 40 }: { console: Face; size?: number }) {
+  const { color, icon } = console;
+  const url = icon === undefined ? null : iconUrl(icon, color);
+  // An icon that the server does not know, or has no more, is the letter.
+  const [missing, setMissing] = useState<string | null>(null);
+  if (url !== null && url !== missing) {
+    return (
+      <Box
+        component="img"
+        src={url}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        onError={() => setMissing(url)}
+        sx={{ width: size, height: size, flexShrink: 0, clipPath: PIXEL_CORNERS }}
+      />
+    );
+  }
   return (
     <Box
       component="span"

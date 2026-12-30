@@ -33,7 +33,7 @@ fn title_of(view: &LibraryView, key: &str) -> String {
 
 fn application(view: &LibraryView, entry: &CatalogEntry) -> LibraryApplication {
 	let (source, source_label, scanner, native_id) = match &entry.origin {
-		Origin::Manual { .. } | Origin::Console { .. } => ("manual".to_string(), "Manual".to_string(), None, None),
+		Origin::Manual { .. } => ("manual".to_string(), "Manual".to_string(), None, None),
 		Origin::Discovered {
 			scanner,
 			kind,

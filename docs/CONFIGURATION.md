@@ -570,7 +570,7 @@ launch. These are runtime environment variables, not TOML fields:
 | --- | --- |
 | `MOONSHINE_APP_ID`, `MOONSHINE_APP_NAME` | Application ID and title. |
 | `MOONSHINE_APP_KEY` | Catalog key, such as `lutris:game#123` or `manual:0`; empty for a local launch without a catalog. Manual keys are configuration indices, not persistent discovered identities. |
-| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual`, a scanner type, or `console` for an entry that opens a console) and launcher-native ID (empty for manual entries; a console's ID). Both empty for local tools without a catalog. |
+| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual` or a scanner type) and launcher-native ID (empty for manual entries). Both empty for local tools without a catalog. |
 | `MOONSHINE_CLIENT_NAME` | Operator-assigned name of the authenticated paired client, or an empty string (including browser and local tool launches). Never a fingerprint or a caller-supplied ID. |
 | `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` | Requested width and height in pixels. |
 | `MOONSHINE_CLIENT_FRAMERATE`, `MOONSHINE_CLIENT_FPS` | Requested refresh rate in Hz (equivalent). |

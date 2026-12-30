@@ -32,7 +32,6 @@ pub mod bottles;
 pub mod catalog;
 pub(crate) mod console;
 mod console_pictures;
-pub mod cover;
 pub mod desktop;
 pub mod epic;
 pub mod faugus;
@@ -52,7 +51,6 @@ use updates::GameUpdates;
 
 pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
-pub use self::cover::Cover;
 pub(crate) use self::identity::app_uuid;
 pub use self::identity::{HiddenApplication, legacy_id};
 pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth, SourceStatus};

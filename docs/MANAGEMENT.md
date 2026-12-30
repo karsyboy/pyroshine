@@ -218,13 +218,13 @@ example night mode only on the TV or a lower bitrate only on the phone:
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
 | **Frame limit** | For games this device starts. A game's own limit comes first |
-| **Console** | The [console](#consoles) whose Steam games this device lists and plays, with that console's sign-in and saves. **This PC's own Steam** is the usual one |
-| **May switch between** | Shown once there are consoles. Each one you tick is an entry at the top of the device's list of games. Starting it opens Steam in that console and makes it the device's |
-| **Only this console** | The device is offered only what runs in its console, for example on a child's tablet: no other applications of this PC and no Desktop Mode. It can still open the consoles you ticked, and this PC's own Steam if you ticked **This PC** |
 
 **PC default** follows [the configuration](CONFIGURATION.md). A change is saved at once
-and applies the next time the device connects; the frame limit and the console apply
-to the next game it starts.
+and applies the next time the device connects; the frame limit applies to the next game it
+starts.
+
+Once there are [consoles](#consoles), each device also shows which ones it has. You change that on the
+**Consoles** page.
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
@@ -233,13 +233,13 @@ For certificate details and revoking from a terminal, see
 
 A console is a separate Steam on this PC for one person, with its own sign-in and
 saves. It can play the games that are installed on this PC, without storing them again. You do not need
-one: without a console, Steam runs in the PC's own account, and a new console changes
-nothing until you choose it for a device.
+one: without a console, everything runs in the PC's own account. Once you create one, the page calls
+that account the **Main console**. Every device keeps it until you give the device another console.
 
 ### Create a console
 
 1. Open **Consoles** and select **New console**.
-2. Enter a name, usually the person's, and choose a color.
+2. Enter a name, usually the person's, and choose a color and an [icon](#give-a-console-an-icon).
 3. Choose its **Shared games**:
 
    | Choice | What the person gets |
@@ -249,19 +249,70 @@ nothing until you choose it for a device.
    | **None** | No games at first. The person installs their own, which take their own space |
 
 4. Select **Create console**. It appears as a card.
-5. Open **Clients**, select **Stream settings** of the person's device and choose the
-   console under **Console**.
+5. Select **Choose devices** on the card, tick the person's device and select **Save**. See [choose the
+   devices of a console](#choose-the-devices-of-a-console).
 6. Start **Steam** from that device. The first start downloads Steam's own files. The
    person signs in to their own Steam account in the stream, once.
 
-It worked when Steam shows that person's account with the shared games as installed. The
-device now lists the Steam games of its console instead of the PC's; everything that is not a
-Steam game stays in its list. The PC's own Steam can stay open on the desktop meanwhile.
+It worked when Steam shows that person's account with the shared games as installed. The PC's own
+Steam can stay open on the desktop meanwhile.
 
-For a device that several people use, such as a TV, tick their consoles under **May
-switch between** instead. The device's list then begins with an entry for each console.
-Starting one opens Steam in it, and the device lists that console's games until somebody
-opens another one.
+### Choose the devices of a console
+
+1. In **Consoles**, select **Choose devices** on the console's card.
+2. Tick the devices that get it, and clear the ones that lose it.
+3. Read the notes that appear below a device. They say what it gets or loses besides this console.
+4. Select **Save**. It applies when the device asks for its list of games the next time.
+
+What a device sees follows from its consoles alone:
+
+| The device has | It sees |
+| --- | --- |
+| The **Main console** | The PC's own Steam games, its other applications and [Desktop Mode](#choose-who-sees-desktop-mode) |
+| Another console | The Steam games of that console, and applications that the settings always run in it. Nothing else of the PC, for example on a child's tablet |
+| Several consoles | What each of them has, and every game once |
+
+- A device that you gave no console has the Main console. Its card lists such devices under **By default**.
+- The first console that you give a device takes the place of the Main console. So the device no longer sees the PC's own
+  Steam, its other applications and Desktop Mode. For both, tick **Keep the Main console, too** in the note.
+- A device that loses its last console has the Main console again, with everything in it. If it
+  should not have that, give it another console first.
+- To take the Main console from a device, give the device another console.
+- A device that you revoke loses its consoles. If it pairs again, it has the Main console with Desktop Mode until you
+  choose others. The page says so before you revoke it.
+
+### Choose a console when a game starts
+
+A device that several people use, such as a TV, can have a console for each of them. When a game starts,
+the stream opens and may first show the device's consoles, each with its [icon](#give-a-console-an-icon):
+
+- If several of its consoles have the game, choose one, and the game starts in it. **Steam** itself
+  is in all of them.
+- If only one of them has the game, it starts there at once.
+- If you leave the selection, the stream ends and nothing starts.
+- If the game cannot start in that console, the screen says so. Select **Choose again** to go back to the consoles. The
+  reason is in Pyroshine's log.
+
+| | Move | Choose | Leave |
+| --- | --- | --- | --- |
+| Controller | D-pad or left stick | **A** | **B** |
+| Keyboard | Arrow keys | **Enter** or **Space** | **Escape** |
+| Mouse or touch | | Click or tap the console | Click or tap **Leave** |
+
+The console used last comes first. If nobody touches anything for 5 minutes, the stream ends; the screen counts
+down the last minute. If the device disconnects, you have 10 seconds to come back to the selection. **Home** in
+the web interface says **Choosing a console** meanwhile.
+
+Applications of the PC, Desktop Mode, and applications that the settings always run
+in one console start without a selection. So does a game that you continue.
+
+### Choose who sees Desktop Mode
+
+If you use [Desktop Mode](DESKTOP_MODE.md), every device with the Main console sees it. To keep it from one
+of them, turn the device off under **Devices that see Desktop Mode**, at the end of the **Consoles** page. The same
+switches are in **Settings → Desktop Mode**, also on a PC without consoles.
+
+A device without the Main console never sees Desktop Mode. A change is saved at once, and a stream that is running goes on.
 
 ### Share this PC's games with consoles
 
@@ -309,7 +360,7 @@ The bell at the top of the page says when a console was emptied.
 
 ### Change, copy, reset or delete a console
 
-Each card shows the devices that use the console, its shared games and the space it
+Each card shows the devices that have the console, its shared games and the space it
 takes. The space is measured while nothing streams.
 
 Once a console was played, its card also shows for how long in the last 7 and 30 days, and
@@ -317,17 +368,44 @@ its most played games. Time counts while a device streams and the game is not pa
 from the [session history](#session-history), so there is none while that is off or after you
 clear it, and with a history that is kept for less than 30 days the card shows fewer days.
 
+The **Main console** is the PC itself, so you can only choose its devices and its icon.
+
 | Button | What it does |
 | --- | --- |
-| **Change** | Its name, color and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
+| **Choose devices** | Which devices have it. See [choose the devices of a console](#choose-the-devices-of-a-console) |
+| **Change** | Its name, color, [icon](#give-a-console-an-icon) and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
 | **Copy** | Makes a new console with the same settings, games, sign-in and saves. See [copy a console](#copy-a-console) |
 | **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and its play times stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the console goes to somebody else. The person signs in again |
-| **Delete** | Deletes the console with everything in it. Devices that used it go back to this PC's own Steam; one limited to **Only this console** is offered nothing until you choose another |
+| **Delete** | Deletes the console with everything in it. A device that has no other console gets the Main console, with the PC's own Steam, its other applications and Desktop Mode. The page names these devices first |
 
 Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's
 own games and saves are never touched. Both wait until the session in the console has
 ended. A console that an application or launcher in the settings always uses can be
 deleted only after you change that entry under **Applications** and restart Pyroshine.
+
+### Give a console an icon
+
+1. Select **Change** on the console's card, or **Change icon** on the card of the Main console.
+2. Under **Icon**, choose one:
+
+   | Choice | What the console shows |
+   | --- | --- |
+   | **Letter** | The first letter of its name, on its color |
+   | One of the built-in icons, such as **Rocket** or **Cat** | That icon, on its color |
+   | **Your own picture** | A picture from the device that you use the page on |
+
+3. The large icon at the top shows how it will look. Select **Save**.
+
+For a picture of your own:
+
+- It can be a PNG, JPEG or WebP file with up to 8 MB, 40 megapixels and 8192 pixels on each side. Of an animation,
+  the first picture is used.
+- The whole picture is fitted into a square, so a square one fills the icon. Pyroshine stores only that small copy.
+- **Remove picture**, or choosing another icon, deletes that copy once no other console has it.
+
+An icon stays when you reset the console, and goes when you delete it. A copy of the console has it too.
+A [backup](#back-up-and-restore-the-settings) says which built-in icon a console has, but does not hold your own
+pictures: a restored console shows its letter if this PC does not have the picture any more. Choose it again then.
 
 ### Copy a console
 
@@ -337,7 +415,7 @@ deleted only after you change that entry under **Applications** and restart Pyro
    same files on the disk until one of them changes them. On ext4 every file is stored again. A copy
    leaves at least 1 GiB free: if the disk runs short, it stops, and nothing is left of it.
 4. Select **Copy**. The card shows how far it is, and the new console appears when it is complete.
-5. Choose the devices that use it under **Clients**. It has none yet.
+5. Select **Choose devices** on its card. It has none yet.
 
 The copy is signed in with the same Steam account, and Steam may ask to sign in again. For another person,
 tick **Copy without the Steam sign-in, settings and saves**: the copy then has what a
@@ -360,6 +438,8 @@ done, that console cannot be reset or deleted.
 | **This PC cannot share its games with consoles** | The message says why. Once that is solved, open the page again. Until then, set the console's shared games to **None** and install games in its own Steam |
 | A console does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
 | A device lists no Steam games | Its console does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
+| **… is offered nothing** | The device has no console, not even the Main console. This comes from settings of an earlier version, or damaged ones. Select **Give it the Main console**, or choose the device on the card of another one |
+| A device does not see Desktop Mode or the PC's applications | It does not have the Main console. Select **Choose devices** on the card of the Main console. For Desktop Mode, also check its switch |
 | A console you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |
 | Two consoles have the same name | A restored backup can cause this. The page then adds each console's own ID; give one another name with **Change** |
 
@@ -587,6 +667,9 @@ remote audio routing and a reconnect countdown.
   changing displays.
 - **Restore desktop** restores the displays and audio and ends Desktop Mode.
 
+**Devices that see Desktop Mode** has a switch for each device. See
+[choose who sees Desktop Mode](#choose-who-sees-desktop-mode).
+
 **Home** links here while Desktop Mode waits for a reconnect or could not
 restore the displays. See [Desktop Mode](DESKTOP_MODE.md) for setup and for
 recovery when the server is not running.
@@ -721,7 +804,7 @@ A backup has no passwords, keys or certificates, so it pairs no devices: pair th
 the other PC first, and then restore. It does hold the commands you configured, so
 restore only files that you made. Each PC keeps its own certificate files and web
 interface folder. A console is in the backup with its name and settings only: its files, with
-the sign-in, saves and games, stay on this PC.
+the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-console-an-icon).
 
 The settings from before a restore stay on this PC, in
 `~/.local/share/moonshine/backups/` (the newest five). Restore such a file the same way

@@ -255,6 +255,10 @@ applies to a running stream: input the client still holds is released.
 | Run PC commands | `commands` (off by default) | It neither sees nor runs the [configured commands](TIPS.md#run-commands-on-the-pc-from-a-device). |
 | Clipboard | `clipboard` (off by default) | It neither reads nor sets the [clipboard of a Game Mode session](TIPS.md#copy-and-paste-between-a-device-and-a-game). |
 
+The [consoles of a client](MANAGEMENT.md#choose-the-devices-of-a-console) limit it as well: without the
+**Main console** it cannot see, start or continue the PC's own Steam, its other applications or Desktop Mode. A client
+that was given no console has the Main console, and so has one that was revoked and pairs again.
+
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no
 paired client, so a client without `other_sessions` cannot touch it. The host
