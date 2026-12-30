@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "tokio-enet"
-version = "0.1.1"
+version = "0.3.1"
 dependencies = [
  "socket2",
  "thiserror 2.0.21",

@@ -5,6 +5,7 @@ use std::future::poll_fn;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 
@@ -187,21 +188,21 @@ impl ControlSocket {
 	}
 }
 
-impl tokio_enet::DatagramSocket for ControlSocket {
-	fn poll_recv_from(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<SocketAddr>> {
-		self.lock().poll_recv_from(cx, buf)
+type Io<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+/// ENet drops these futures whenever the control stream does something else. Both may be dropped at any time: a datagram
+/// is taken or sent only by the poll that completes them.
+impl tokio_enet::UdpSocketImpl for ControlSocket {
+	fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> Io<'a, (usize, SocketAddr)> {
+		let mut buf = ReadBuf::new(buf);
+		Box::pin(poll_fn(move |cx| {
+			let from = ready!(self.lock().poll_recv_from(cx, &mut buf))?;
+			Poll::Ready(Ok((buf.filled().len(), from)))
+		}))
 	}
 
-	/// ENet gives up the host, and with it the session, when a send fails. But it answers anybody who asks for a
-	/// connection, and some cannot be answered. So such a datagram counts as lost on its way: ENet sends it again and
-	/// then gives up that peer.
-	fn poll_send_to(&mut self, cx: &mut Context<'_>, data: &[u8], address: SocketAddr) -> Poll<io::Result<usize>> {
-		self.lock().poll_send_to(cx, data, address).map(|sent| {
-			sent.or_else(|error| {
-				tracing::debug!(%error, to = %address, "Cannot send on the control stream");
-				Ok(data.len())
-			})
-		})
+	fn send_to<'a>(&'a self, data: &'a [u8], address: SocketAddr) -> Io<'a, usize> {
+		Box::pin(poll_fn(move |cx| self.lock().poll_send_to(cx, data, address)))
 	}
 
 	fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -215,6 +216,7 @@ mod tests {
 	use std::time::Duration;
 
 	use socket2::SockRef;
+	use tokio_enet::UdpSocketImpl;
 
 	use super::*;
 
@@ -378,14 +380,20 @@ mod tests {
 		assert_eq!(Source::new("::ffff:0.0.0.0".parse().unwrap(), 3), None);
 	}
 
-	/// ENet ends the session if a send fails, and it answers anybody.
+	/// ENet waits for a datagram and gives up waiting all the time.
 	#[tokio::test]
-	async fn enet_does_not_hear_that_somebody_cannot_be_answered() {
-		let mut socket = ControlSocket::bind("[::]:0".parse().unwrap()).unwrap();
-		let nowhere = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 0);
-		let plain = PortSocket::bind("[::]:0").await.unwrap();
-		assert!(plain.send_to(b"answer", nowhere).await.is_err());
-		let sent = poll_fn(|cx| tokio_enet::DatagramSocket::poll_send_to(&mut socket, cx, b"answer", nowhere)).await;
-		assert_eq!(sent.unwrap(), 6);
+	async fn giving_up_a_receive_loses_no_datagram() {
+		let socket = ControlSocket::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+		let sender = client(Ipv4Addr::LOCALHOST);
+		sender.connect(socket.local_addr().unwrap()).unwrap();
+		for number in 0..100u8 {
+			let mut buf = [0; 16];
+			let early = tokio::time::timeout(Duration::from_micros(100), socket.recv_from(&mut buf)).await;
+			assert!(early.is_err(), "{early:?}");
+			sender.send(&[number]).unwrap();
+			let received = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await;
+			assert_eq!(received.expect("it arrives").unwrap().0, 1);
+			assert_eq!(buf[0], number);
+		}
 	}
 }

@@ -15,38 +15,32 @@ reliable UDP networking library, built on **tokio** and **tracing**.
 - Configurable **bandwidth throttling** and **packet throttle** tuning
 - Wire-compatible with the C ENet v1.3.x protocol
 - `SOCK_CLOEXEC` by default (no file-descriptor leaks across `fork`/`exec`)
+- **Cancel-safe** `Host::recv`, for use in `tokio::select!`
 - Optional pluggable **compression** via the [`Compressor`] trait
 
 ## Quick start
 
 ```rust
-use std::time::Duration;
 use tokio_enet::{Host, HostConfig, Event};
 
 #[tokio::main]
 async fn main() -> Result<(), tokio_enet::Error> {
     let config = HostConfig {
-        address: Some("0.0.0.0:9999".parse().unwrap()),
         peer_count: 32,
         channel_limit: 2,
         ..Default::default()
     };
-    let mut host = Host::new(config)?;
+    let mut host = Host::bind("0.0.0.0:9999".parse().unwrap(), config)?;
 
     loop {
-        if let Some(event) = host.service(Duration::from_millis(100)).await? {
-            match event {
-                Event::Connect { peer_id, .. } => {
-                    println!("Peer {peer_id} connected");
-                }
-                Event::Disconnect { peer_id, .. } => {
-                    println!("Peer {peer_id} disconnected");
-                }
-                Event::Receive { peer_id, channel_id, packet } => {
-                    println!("Received {} bytes from peer {peer_id} on channel {channel_id}",
-                             packet.len());
-                }
+        match host.recv().await? {
+            Event::Connect { peer_id, .. } => println!("Peer {peer_id} connected"),
+            Event::Disconnect { peer_id, .. } => println!("Peer {peer_id} disconnected"),
+            Event::Receive { peer_id, channel_id, packet } => {
+                println!("Received {} bytes from peer {peer_id} on channel {channel_id}",
+                         packet.len());
             }
+            _ => {}
         }
     }
 }

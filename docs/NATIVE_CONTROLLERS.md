@@ -563,7 +563,7 @@ Steam Deck client where available.
    several times. Check that the pointer moves after each right-click.
    With Moonlight on tvOS, check that moves for finger 0 keep arriving
    after moving both fingers. The [ENet receive path](../vendor/tokio-enet/LOCAL_CHANGES.md)
-   restarts movement numbering after each reliable controller update.
+   takes movements only until the next reliable controller update.
    Then scroll for several seconds with one finger stationary. Check that
    the pointer stays still during scrolling and moves after both fingers
    lift and a new one-finger stroke begins. Briefly lift and replace one
