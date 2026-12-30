@@ -62,6 +62,13 @@ pub trait Management {
 	/// the configuration names it and, unless `clear_clients` takes it out of their settings,
 	/// while clients name it.
 	fn delete_console(&self, id: &str, clear_clients: bool) -> zbus::Result<()>;
+	/// Begin to copy a console to a new one, with its files and settings but no client, as `copy`, a
+	/// [`crate::dto::NewConsoleCopy`] as JSON, says. How it goes is in
+	/// [`crate::dto::ConsolesSnapshot::copy`]. Fails with `Conflict` while a session runs in the
+	/// console, while another copy runs and if the name is taken.
+	fn copy_console(&self, id: &str, copy: &str) -> zbus::Result<()>;
+	/// Stop the copy that runs, of which nothing stays. Without one, forget how the last one ended.
+	fn cancel_console_copy(&self) -> zbus::Result<()>;
 	/// [`crate::dto::SharedGamesSnapshot`].
 	fn get_shared_games(&self) -> zbus::Result<String>;
 

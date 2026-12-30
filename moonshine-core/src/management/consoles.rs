@@ -8,15 +8,18 @@
 //! interrupts goes at the next start.
 //!
 //! Sizes are measured by [`follow_consoles`], only on request and only while no session runs.
+//!
+//! A copy takes long, so it holds neither: it only reads the console, and gives way to whoever
+//! needs it (see `consoles/copy.rs`). [`follow_copies`] runs it and tells how it goes.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, ServerEvent,
-	SharedGamesSnapshot,
+	Console, ConsoleClient, ConsoleCopy, ConsoleCopyState, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole,
+	NewConsoleCopy, ServerEvent, SharedGamesSnapshot,
 };
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
 
@@ -24,7 +27,9 @@ use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
-use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles, Emptied};
+use crate::consoles::{
+	self, ConsoleError, ConsoleRecord, Consoles, Copied, Copy, Copying, Emptied, LeftOut, NotCopied,
+};
 use crate::state::StateError;
 
 /// Older sizes are measured again when somebody asks for the consoles.
@@ -53,6 +58,72 @@ const TURN_PATIENCE: Duration = Duration::from_secs(20);
 /// How long it then waits for the requests of clients. They wait, too, meanwhile.
 const GATE_PATIENCE: Duration = Duration::from_secs(2);
 
+/// How often followers hear how a copy goes.
+const COPY_STEP: Duration = Duration::from_secs(1);
+
+/// What is known about copies of consoles.
+#[derive(Default)]
+struct Copies {
+	/// For [`follow_copies`].
+	next: Option<Copy>,
+	running: Option<Arc<Copying>>,
+	/// How the last one ended.
+	last: Option<ConsoleCopy>,
+}
+
+impl Copies {
+	fn current(&self) -> Option<ConsoleCopy> {
+		let Some(copy) = &self.running else {
+			return self.last.clone();
+		};
+		let state = if copy.waits() {
+			ConsoleCopyState::Waiting
+		} else {
+			ConsoleCopyState::Copying
+		};
+		Some(document(copy, state))
+	}
+
+	/// `copy` is over. The next one may have begun already.
+	fn end(&mut self, copy: &Arc<Copying>, result: Result<Copied, NotCopied>) {
+		if !self.running.as_ref().is_some_and(|running| Arc::ptr_eq(running, copy)) {
+			return;
+		}
+		self.running = None;
+		self.last = match result {
+			Ok(Copied {
+				id,
+				left_out: LeftOut { entries, games },
+			}) => Some(ConsoleCopy {
+				id: Some(id),
+				left_out: entries,
+				games_left_out: games,
+				..document(copy, ConsoleCopyState::Finished)
+			}),
+			Err(NotCopied::Cancelled) => None,
+			Err(error) => Some(ConsoleCopy {
+				error: Some(error.to_string()),
+				..document(copy, ConsoleCopyState::Failed)
+			}),
+		};
+	}
+}
+
+fn document(copy: &Copying, state: ConsoleCopyState) -> ConsoleCopy {
+	let (done_bytes, total_bytes) = copy.progress();
+	ConsoleCopy {
+		source: copy.source.clone(),
+		name: copy.name.clone(),
+		state,
+		done_bytes,
+		total_bytes,
+		id: None,
+		left_out: 0,
+		games_left_out: false,
+		error: None,
+	}
+}
+
 /// While it exists, nothing starts in a console and nothing changes its files.
 struct AtRest {
 	_gate: OwnedRwLockWriteGuard<()>,
@@ -67,6 +138,9 @@ pub(super) struct ConsoleManagement {
 	sharing: Mutex<Sharing>,
 	/// Wakes [`follow_consoles`].
 	measure: Notify,
+	copies: Mutex<Copies>,
+	/// Wakes [`follow_copies`].
+	copy: Notify,
 	/// What was last published.
 	published: watch::Sender<ConsolesSnapshot>,
 }
@@ -78,6 +152,8 @@ impl ConsoleManagement {
 			sizes: Default::default(),
 			sharing: Default::default(),
 			measure: Notify::new(),
+			copies: Default::default(),
+			copy: Notify::new(),
 			published: watch::channel(Default::default()).0,
 		}
 	}
@@ -103,8 +179,17 @@ impl From<ConsoleError> for ManagementError {
 			ConsoleError::NameTaken(_)
 			| ConsoleError::UsedByClients(_)
 			| ConsoleError::UsedByConfiguration(_)
-			| ConsoleError::Linked(_) => Self::Conflict(message),
-			ConsoleError::Files { .. } | ConsoleError::NotKept { .. } | ConsoleError::State(_) => Self::Failed(message),
+			| ConsoleError::Linked(_)
+			| ConsoleError::CopiedLink(_)
+			| ConsoleError::BeingCopied
+			| ConsoleError::ToBeEmptied
+			| ConsoleError::CopyRuns => Self::Conflict(message),
+			ConsoleError::Files { .. }
+			| ConsoleError::NotKept { .. }
+			| ConsoleError::NoSpace { .. }
+			| ConsoleError::TooManyFiles
+			| ConsoleError::Interrupted(_)
+			| ConsoleError::State(_) => Self::Failed(message),
 		}
 	}
 }
@@ -125,9 +210,7 @@ pub(super) async fn delete_leftovers(management: &Management) {
 		removed.delete_in_background();
 	}
 	// What did not get its turn meanwhile tries again.
-	if let Some(consoles) = management.sessions.consoles() {
-		consoles.consoles_changed();
-	}
+	management.look_at_consoles();
 }
 
 impl Management {
@@ -179,6 +262,7 @@ impl Management {
 		Ok(ConsolesSnapshot {
 			consoles,
 			shared_games_unavailable: self.consoles.sharing.lock().unwrap().unavailable.clone(),
+			copy: self.consoles.copies.lock().unwrap().current(),
 		})
 	}
 
@@ -195,13 +279,23 @@ impl Management {
 			let changed = *published != snapshot;
 			if changed {
 				self.hub.publish(EventKind::Consoles, json(&snapshot));
+				// How a copy goes is nothing to look at the consoles for.
+				let only_the_copy = published.consoles == snapshot.consoles
+					&& published.shared_games_unavailable == snapshot.shared_games_unavailable;
 				*published = snapshot;
-				if let Some(consoles) = self.sessions.consoles() {
-					consoles.consoles_changed();
+				if !only_the_copy {
+					self.look_at_consoles();
 				}
 			}
 			changed
 		});
+	}
+
+	/// Have the shared games of the consoles brought in step.
+	fn look_at_consoles(&self) {
+		if let Some(consoles) = self.sessions.consoles() {
+			consoles.consoles_changed();
+		}
 	}
 
 	/// The consoles. Sizes that are missing or old follow with a `consoles` event.
@@ -273,6 +367,9 @@ impl Management {
 			.map_err(|_| {
 				ManagementError::Conflict("A session is starting or stopping. Try again in a moment.".into())
 			})?;
+		if self.consoles.registry.is_copied(id) {
+			return Err(ConsoleError::BeingCopied.into());
+		}
 		match runs_here().await {
 			Some(true) => Err(in_session()),
 			// Its application may still be writing.
@@ -341,9 +438,7 @@ impl Management {
 		self.consoles.sizes.lock().unwrap().remove(id);
 		self.publish_consoles();
 		// A console that was reset has no shared games until the next sync.
-		if let Some(consoles) = self.sessions.consoles() {
-			consoles.consoles_changed();
-		}
+		self.look_at_consoles();
 		Ok(left)
 	}
 
@@ -368,6 +463,43 @@ impl Management {
 			at_ms: unix_millis(SystemTime::now()),
 			hint: None,
 		});
+	}
+
+	/// Begin to copy a console as `new` says. [`ConsolesSnapshot::copy`] tells how it goes.
+	pub(crate) async fn op_copy_console(
+		&self,
+		id: &str,
+		new: NewConsoleCopy,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let at_rest = self.console_at_rest(id).await?;
+		let reset = new.reset;
+		let copy = self.consoles.registry.begin_copy(id, new)?;
+		drop(at_rest);
+		tracing::info!(actor, console = id, reset, "Copying a console");
+		*self.consoles.copies.lock().unwrap() = Copies {
+			running: Some(copy.state()),
+			next: Some(copy),
+			last: None,
+		};
+		self.consoles.copy.notify_one();
+		self.publish_consoles();
+		Ok(())
+	}
+
+	/// Stop the copy that runs. Without one, forget how the last one ended.
+	pub(crate) fn op_cancel_console_copy(&self, actor: &str) {
+		{
+			let mut copies = self.consoles.copies.lock().unwrap();
+			match &copies.running {
+				Some(copy) => {
+					tracing::info!(actor, console = copy.source, "Stopping the copy of a console");
+					copy.cancel();
+				},
+				None => copies.last = None,
+			}
+		}
+		self.publish_consoles();
 	}
 
 	/// The games that consoles can share: the ones installed in the shared Steam libraries.
@@ -410,21 +542,76 @@ pub(super) async fn follow_consoles(management: &Management) {
 			let measured = tokio::task::spawn_blocking({
 				let (registry, sessions) = (management.consoles.registry.clone(), management.sessions.clone());
 				let (shutdown, id) = (management.shutdown.clone(), id.clone());
-				move || registry.measure(&id, &|| !sessions.is_idle() || shutdown.is_shutdown_triggered())
+				move || {
+					let cancelled = || !sessions.is_idle() || shutdown.is_shutdown_triggered();
+					registry
+						.measure(&id, &cancelled)
+						.zip(registry.copy_space(&id, &cancelled))
+				}
 			})
 			.await;
-			let Ok(Some((home_bytes, games_bytes))) = measured else {
+			let Ok(Some(((home_bytes, games_bytes), copy_bytes))) = measured else {
 				break;
 			};
 			let sizes = ConsoleSizes {
 				home_bytes,
 				games_bytes,
+				copy_bytes,
 				measured_at_ms: unix_millis(SystemTime::now()),
 			};
 			management.consoles.sizes.lock().unwrap().insert(id, sizes);
 			management.publish_consoles();
 		}
 		management.publish_consoles();
+	}
+}
+
+/// Run the copies that [`Management::op_copy_console`] began, one at a time.
+pub(super) async fn follow_copies(management: &Management) {
+	loop {
+		management.consoles.copy.notified().await;
+		let Some(copy) = management.consoles.copies.lock().unwrap().next.take() else {
+			continue;
+		};
+		let state = copy.state();
+		let mut running = tokio::task::spawn_blocking({
+			let (sessions, shutdown, state) = (management.sessions.clone(), management.shutdown.clone(), state.clone());
+			move || {
+				copy.run(&|| {
+					if shutdown.is_shutdown_triggered() {
+						state.cancel();
+					}
+					!sessions.is_idle()
+				})
+			}
+		});
+		let ended = loop {
+			tokio::select! {
+				ended = &mut running => break ended,
+				() = tokio::time::sleep(COPY_STEP) => management.publish_consoles(),
+			}
+		};
+		let result = match ended {
+			Ok((result, removed)) => {
+				removed.delete_in_background();
+				result
+			},
+			Err(error) => Err(NotCopied::Failed(ConsoleError::Interrupted(error.to_string()))),
+		};
+		match &result {
+			Ok(copied) => tracing::info!(
+				console = state.source,
+				copy = copied.id,
+				left_out = copied.left_out.entries,
+				games_left_out = copied.left_out.games,
+				"Console copied"
+			),
+			Err(error) => tracing::warn!(console = state.source, "No copy of the console: {error}"),
+		}
+		management.consoles.copies.lock().unwrap().end(&state, result);
+		management.publish_consoles();
+		// Nobody kept its games in step meanwhile.
+		management.look_at_consoles();
 	}
 }
 

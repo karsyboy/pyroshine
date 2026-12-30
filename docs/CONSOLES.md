@@ -370,6 +370,7 @@ state and the checked configuration.
 | `check_client_settings(new, current)` | Whether every console that the new settings name anew exists |
 | `create`, `change`, `restore` | Write a record. Only the management interface changes consoles |
 | `reset`, `remove` | Take files out of the way; see below |
+| `begin_copy`, `copy_space` | [Copy](#copy) a console, and the space that takes |
 | `measure(id, cancelled)` | The space of the home and of the games in it |
 
 `ConsoleUpkeep` (`consoles/upkeep.rs`) has the registry's other half. `prepare(id)` is what a
@@ -458,6 +459,75 @@ stays, and it would run for the next one. The shared games cost nothing to bring
 - The registry tells `Management` (`ConsoleUpkeep::emptied`), which sends an event: `console_emptied` with the
   level `info`, or `console_not_emptied`.
 
+## Copy
+
+`consoles/copy.rs` makes a new console from one that is not on. It is a console like any other: its next
+sync, launch, reset and delete know nothing of the original.
+
+| Part of the original | In the copy |
+| --- | --- |
+| The record | The settings that this version knows, with a new name, id and `created_at`. The Consoles page also gives it the next free color |
+| `to_empty` in the record | Never. While the original [is still to be emptied](#emptied-after-each-use) it is not copied, because the copy would keep the files of the last use |
+| Client settings, `console` entries of the configuration | Stay with the original. No client uses the copy |
+| The home folder | Copied, the Steam sign-in included |
+| `layers/<library>/` | Copied, with the kernel's marks: whiteouts and the attributes `user.overlay.*`. They speak of the shared library, which is the same one. Only `user.overlay.uuid`, which names one mount, stays with the original |
+| `layers/changes.toml` | Copied. It has paths, sizes and times of shared files, and nothing of the console |
+| `layers/played` | Copied, if the sync after the last session has not run yet: the copy has the changes of that session, too, and its first sync records them |
+| `shared.toml` | Copied. Its `state` includes the paths of the console's folders, so the copy's first sync looks at everything once |
+| `layers/work/`, `.pyroshine-work` | Not copied. Only the kernel uses them, and each launch makes them |
+| Other files in `<layers_dir>/<id>/` | Not copied, as they are not the console's |
+| Sizes, history, covers | Made for the copy, by its own id |
+
+- With `reset` only what a reset of the original would keep is copied (`ConsoleFolders::games`). Nothing has to
+  be taken out of the copy. The folders above the games are new ones with mode 0700, because a program may have made the
+  old ones unusable. If one of them cannot be read, `games_left_out` says that games may be missing.
+- Files keep their content, permissions, times, `user.*` attributes, holes and, within the home and
+  within the layers, their hard links. They belong to the account that runs Pyroshine. Other attributes, such as access control
+  lists, are not copied.
+- What an earlier reset could only rename (`files::is_set_aside`) is not copied.
+- Links are copied as links. Pipes, sockets, devices, files that nobody may read, and what is more than
+  128 folders deep or has a path of 4096 bytes are left out and counted (`left_out`).
+- `FICLONE` lets both share a file's space, on btrfs and XFS for example. btrfs does that only if both files are
+  written in place (`chattr +C`) or neither is, so the new one gets the flag of the old one. Where it fails, the
+  content is copied. Which of them it will be is tried with files without a name in the original's folder and beside the copy's.
+  `copy_bytes` in the sizes is what the parts without shared space take, at most.
+- That says nothing for certain about each file, and a program in the console can make files that take
+  much more space again. So whatever was expected, each step first compares what it writes with the free
+  space (`Disk::check`), counting what the copy wrote and the disk does not show yet. The home and the layers each go by their own
+  disk; what is written counts for both if these are one, by its device or, for the subvolumes of btrfs, by the file system's ID. 1 GiB and 20,000 files stay free. Otherwise
+  the copy ends with an error, and its files go.
+
+A copy only reads the original, and takes long. So it holds the turn and the authorization gate only
+while it is registered (`Turns::copy`), and then:
+
+| Who needs the original, or the disk | What happens |
+| --- | --- |
+| A launch in the original | The copy stops at once and is taken back. A player does not wait for minutes, and changes of a session would be half in the copy |
+| Any other session | The copy waits until it is over, so that it does not disturb a game |
+| The upkeep of the original, emptying it included | It comes after the copy |
+| A reset or delete of the original | Refused with `conflict` until the copy is over or stopped |
+| Another copy | Refused with `conflict`: one at a time |
+
+A copy is in no list before it is complete. It is made in `.pyroshine-copying-…` beside the home
+folders and in `<layers_dir>`: whatever interrupts it, the next start deletes what has such a name directly in these
+two folders. No other code may do that, or take it for the leftovers of a console, and nothing of a console's
+(`.pyroshine-removed-<id>-…`, `.pyroshine-emptied-<id>-…`) is deleted by this. If a copy already runs when the start comes to it,
+the leftovers wait for the next one. The complete one becomes a console in four steps:
+
+1. Its home folder is renamed to `.pyroshine-copied-<id>`.
+2. Its other files are renamed to `<layers_dir>/<id>/`.
+3. Its record is written.
+4. The home folder gets its place.
+
+Another console that sees the whole disk sees `<layers_dir>`, and its programs run while a copy waits for
+their session. So the copy works with opened folders, never by a path again. Steps 1 and 2 rename a folder only while it
+is the opened one, by device and inode, and look again afterwards. Folders that go are renamed and deleted themselves,
+not what a link in their place leads to.
+
+The next start goes on after an interruption: with a record it does step 4, and without one it deletes
+the files of steps 1 and 2 (`settle_copies`). That happens before anything else works with the consoles, as a sync
+would make a new home in that place; only the deleting is done in the background. Only `profiles/` is asked, which no console sees.
+
 ## Configuration
 
 [`[consoles]`](CONFIGURATION.md#consoles) holds what all consoles share: `shared_libraries`,
@@ -477,6 +547,8 @@ transports have in common.
 | `ChangeConsole(id, settings)` | `POST consoles/change` `{id, settings}` with `ConsoleSettings` | returns `Console` |
 | `ResetConsole(id, remove_games)` | `POST consoles/reset` `{id, remove_games}` | — |
 | `DeleteConsole(id, clear_clients)` | `POST consoles/delete` `{id, clear_clients}` | — |
+| `CopyConsole(id, name, reset)` | `POST consoles/copy` `{id, name, reset}` | —; `ConsolesSnapshot::copy` tells how it goes |
+| `CancelConsoleCopy` | `POST consoles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
 | `GetSharedGames` | `GET consoles/games` | `SharedGamesSnapshot` |
 | `ConsolesChanged` | event `consoles`; also `consoles` in the overview | `ConsolesSnapshot` |
 
@@ -484,7 +556,7 @@ transports have in common.
 | --- | --- |
 | `invalid` | An unusable name, color or list; a client setting that names an unknown console |
 | `not_found` | No such console |
-| `conflict` | The name is taken; a session, a client or the configuration uses the console; its home folder is a link |
+| `conflict` | The name is taken; a session, a client, the configuration or a copy uses the console; a console to copy is still to be emptied; its home folder is a link; another copy runs |
 
 Sizes are measured off the request path: asking for the consoles starts it when they are missing
 or older than ten minutes, and `ConsolesChanged` brings them. Reading the attributes of every file
@@ -522,6 +594,12 @@ holds the records but no console's files. A support bundle shows ids and names a
   link shared files, and remove a game and install it again. After each step, the shared library must be
   as before.
 - `consoles/upkeep.rs`: an old profile starts as it always did, and nothing is written for it.
+- `consoles/copy_tests.rs`: that a copy is the same and never leaves its folder, with and without
+  shared space; stopped at every moment and interrupted between the four steps; its folders replaced by links at
+  every moment; the free space; who comes first. The ignored
+  test does it with a played shared game on real layers, and that both go on alike through an update,
+  a reset and a delete. `TMPDIR` chooses the file system.
+- By hand, with a signed-in Steam: whether Steam in a copy is still signed in.
 - By hand, with a signed-in Steam: shared games show as installed, start, and can be updated and
   removed in the console.
 - By hand, with a signed-in Steam: reset a console that installed a game. Steam must ask for the

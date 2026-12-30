@@ -29,8 +29,8 @@ describe("console settings", () => {
     const on = { ...draftOf(alex), emptiesItself: true };
     expect(losesFiles(on, alex)).toBe(true);
     expect(losesFiles(on, { ...alex, sizes: null })).toBe(true);
-    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 0, measured_at_ms: 1 } })).toBe(false);
-    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 5, measured_at_ms: 1 } })).toBe(true);
+    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 0, copy_bytes: 0, measured_at_ms: 1 } })).toBe(false);
+    expect(losesFiles(on, { ...alex, sizes: { home_bytes: 0, games_bytes: 5, copy_bytes: 0, measured_at_ms: 1 } })).toBe(true);
     expect(losesFiles(on, { ...alex, empties_itself: true })).toBe(false);
     expect(losesFiles(on)).toBe(false);
     expect(losesFiles(draftOf(alex), alex)).toBe(false);

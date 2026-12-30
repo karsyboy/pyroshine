@@ -35,6 +35,12 @@
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
 
 [[test]]
+name = "consoles::copy::tests::a_copied_layer_shows_the_same_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
 name = "consoles::sync_tests::a_console_that_updated_first_gets_every_file_of_the_newer_build"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

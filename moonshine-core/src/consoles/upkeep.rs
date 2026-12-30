@@ -21,6 +21,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::copy::Copying;
 use super::libraries::{self, SharedLibrary};
 use super::sync::{ConsoleFolders, Given, SyncError, Synced, any_chosen};
 use super::{ConsoleError, Consoles, ConsolesConfig};
@@ -49,6 +50,9 @@ pub(super) struct Turns {
 	files: Arc<tokio::sync::Mutex<()>>,
 	/// How many wait and must not wait long.
 	waiting: AtomicUsize,
+	/// The copy of a console that runs. It takes long and only reads, so it does not have the turn, and
+	/// whoever has it leaves the files of the console alone.
+	copy: Mutex<Option<Arc<Copying>>>,
 }
 
 /// Whoever has it may change files of consoles.
@@ -88,6 +92,18 @@ impl Turns {
 	pub async fn take(&self) -> Turn {
 		let _waiting = Waiting::new(&self.waiting);
 		self.files.clone().lock_owned().await
+	}
+
+	pub fn copy(&self) -> MutexGuard<'_, Option<Arc<Copying>>> {
+		self.copy.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Stop a copy of the console `id`, which is about to start.
+	pub(super) async fn stop_copy(&self, id: &str) {
+		let copy = self.copy().clone().filter(|copy| copy.reads(id));
+		if let Some(copy) = copy {
+			copy.give_way().await;
+		}
 	}
 }
 
@@ -204,13 +220,16 @@ enum Wake {
 }
 
 impl ConsoleUpkeep {
+	/// To be called before anything works with the consoles: it completes copies that were interrupted.
 	pub fn open(state: &PersistentState, config: &Config) -> Self {
 		Self::with(state, config, dirs::home_dir())
 	}
 
 	fn with(state: &PersistentState, config: &Config, host_home: Option<PathBuf>) -> Self {
+		let consoles = Consoles::with(state, config, host_home.clone());
+		consoles.settle_copies();
 		Self(Arc::new(Inner {
-			consoles: Consoles::with(state, config, host_home.clone()),
+			consoles,
 			config: config.consoles.clone(),
 			host_home,
 			running: Mutex::default(),
@@ -224,6 +243,7 @@ impl ConsoleUpkeep {
 	/// console if that is due, and bringing its shared games in step. Nothing may run in the console.
 	pub(crate) async fn prepare(&self, id: &str) -> Result<LaunchFolders, SessionFailure> {
 		*self.running() = None;
+		self.0.consoles.turns.stop_copy(id).await;
 		let console = self.0.consoles.record(id).map_err(|error| {
 			tracing::error!(console = id, %error, "Cannot read the console's settings");
 			SessionFailure::see_log("console_unavailable", "The console's settings could not be read.")
@@ -585,6 +605,10 @@ impl ConsoleUpkeep {
 			if !sessions.is_idle() || shutdown.is_shutdown_triggered() {
 				return;
 			}
+			// The end of the copy wakes the upkeep again.
+			if self.0.consoles.is_copied(&id) {
+				continue;
+			}
 			let (upkeep, console) = (self.clone(), id.clone());
 			let emptied = tokio::task::spawn_blocking(move || {
 				let _held = (turn, unfinished);
@@ -634,7 +658,7 @@ impl ConsoleUpkeep {
 				let busy = || {
 					turns.waiting.load(Ordering::Acquire) > 0 || !sessions.is_idle() || shutdown.is_shutdown_triggered()
 				};
-				if busy() {
+				if busy() || upkeep.0.consoles.is_copied(&console) {
 					return None;
 				}
 				upkeep.tidy(&console, was_used, &busy)
@@ -1112,6 +1136,61 @@ mod tests {
 			let due = upkeep.0.consoles.to_empty().unwrap();
 			assert_eq!(due.len(), usize::from(launch_first));
 		}
+	}
+
+	/// The PC stopped after the record of a copy was written and before its home got its place. At the
+	/// next start the sync comes before the clean-up.
+	#[tokio::test]
+	async fn an_interrupted_copy_is_complete_before_the_upkeep_works() {
+		let (upkeep, _folder, root) = pc("[consoles.sam]\nname = 'Sam'\nshared_games = 'all'\n");
+		drop(upkeep);
+		let copied = root.join("profiles/.pyroshine-copied-sam");
+		std::fs::create_dir_all(copied.join(".config")).unwrap();
+		std::fs::write(copied.join(".config/save"), "gold: 7").unwrap();
+		let open = || {
+			let state = PersistentState::load(root.join("state.toml")).unwrap();
+			ConsoleUpkeep::with(&state, &Config::default(), Some(root.join("host")))
+		};
+		let clean = |upkeep: &ConsoleUpkeep| {
+			let left = upkeep.0.consoles.leftovers();
+			left.into_iter().for_each(super::super::Removed::delete);
+		};
+		let upkeep = open();
+		rest(&upkeep, &sessions(&upkeep)).await;
+		clean(&upkeep);
+		let home = root.join("profiles/sam");
+		assert_eq!(std::fs::read_to_string(home.join(".config/save")).unwrap(), "gold: 7");
+		assert!(home.join(".local/share/Steam/steamapps/appmanifest_10.acf").exists());
+		assert!(!copied.exists());
+
+		// Whatever took its place anyway: its files are not deleted.
+		std::fs::create_dir(&copied).unwrap();
+		std::fs::write(copied.join("save"), "gold: 8").unwrap();
+		clean(&open());
+		assert!(copied.join("save").exists() && home.join(".config/save").exists());
+	}
+
+	/// Whatever set the mark while a copy reads the console.
+	#[tokio::test]
+	async fn a_console_is_not_emptied_while_it_is_copied() {
+		let (upkeep, _folder, root) = pc(GUEST);
+		let sessions = sessions(&upkeep);
+		let files = play(&root);
+		let consoles = &upkeep.0.consoles;
+		let new = |name: &str| serde_json::from_value(serde_json::json!({ "name": name })).unwrap();
+		let copy = consoles.begin_copy("guest", new("Sam")).unwrap();
+		consoles.note_use("guest").unwrap();
+		soon(rest(&upkeep, &sessions)).await;
+		assert_eq!(exist(&files), [true; 3]);
+		assert_eq!(consoles.to_empty().unwrap(), ["guest"]);
+		drop(copy);
+		assert!(matches!(
+			consoles.begin_copy("guest", new("Sam")),
+			Err(ConsoleError::ToBeEmptied)
+		));
+		rest(&upkeep, &sessions).await;
+		assert_eq!(exist(&files), EMPTIED);
+		consoles.begin_copy("guest", new("Sam")).unwrap();
 	}
 
 	/// What was in the console when this was turned on is there for its first session, and a launch that

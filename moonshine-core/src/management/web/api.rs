@@ -20,6 +20,7 @@
 //! | `POST clients/permissions`, `POST clients/settings` | What a client may do; how its streams differ |
 //! | `GET consoles`, `POST consoles`, `POST consoles/change` | The consoles; add one; change its settings |
 //! | `POST consoles/reset`, `POST consoles/delete` | Empty or delete a console no session runs in |
+//! | `POST consoles/copy`, `POST consoles/copy/cancel` | Copy a console; stop that, or forget how it ended |
 //! | `GET consoles/games` | The games that consoles can share |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
 //! | `GET backup`, `POST backup/check`, `POST backup/restore` | The settings in one file; a restore needs the revision that the check named |
@@ -35,7 +36,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, NewConsole};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, NewConsole, NewConsoleCopy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -115,6 +116,13 @@ struct DeleteConsoleRequest {
 	id: String,
 	#[serde(default)]
 	clear_clients: bool,
+}
+
+#[derive(Deserialize)]
+struct CopyConsoleRequest {
+	id: String,
+	#[serde(flatten)]
+	copy: NewConsoleCopy,
 }
 
 #[derive(Deserialize)]
@@ -385,6 +393,12 @@ impl SignedIn<'_> {
 			(&Method::POST, "consoles/change") => self.change_console(request).await,
 			(&Method::POST, "consoles/reset") => self.reset_console(request).await,
 			(&Method::POST, "consoles/delete") => self.delete_console(request).await,
+			(&Method::POST, "consoles/copy") => self.copy_console(request).await,
+			(&Method::POST, "consoles/copy/cancel") => {
+				audit!(self, "cancel_console_copy");
+				management.op_cancel_console_copy(&self.actor);
+				Ok(no_content())
+			},
 
 			(&Method::GET, "config") => Ok(json(&json!({
 				"document": management.op_config()?,
@@ -621,6 +635,13 @@ impl SignedIn<'_> {
 		Ok(no_content())
 	}
 
+	async fn copy_console(&self, request: Request<Incoming>) -> Answer {
+		let CopyConsoleRequest { id, copy } = read_json(request, SMALL_BODY).await?;
+		audit!(self, "copy_console", console = id, reset = copy.reset);
+		self.management.op_copy_console(&id, copy, &self.actor).await?;
+		Ok(no_content())
+	}
+
 	async fn save_config(&self, request: Request<Incoming>) -> Answer {
 		let save: SaveRequest = read_json(request, MAX_BODY).await?;
 		audit!(self, "save_config");
@@ -706,6 +727,8 @@ fn is_known(route: &str) -> bool {
 		"backup/restore",
 		"consoles",
 		"consoles/change",
+		"consoles/copy",
+		"consoles/copy/cancel",
 		"consoles/delete",
 		"consoles/games",
 		"consoles/reset",

@@ -47,7 +47,12 @@ pub(crate) struct Removed {
 impl Removed {
 	/// Rename `path`, if it is there, to a name in its own folder that is no console's.
 	pub(super) fn set_aside(&mut self, path: &Path) -> Result<bool, ConsoleError> {
-		let target = rename_to(path, REMOVED).map_err(|source| ConsoleError::Files {
+		self.set_aside_as(REMOVED, path)
+	}
+
+	/// The same, with a name that starts with `prefix`.
+	pub(super) fn set_aside_as(&mut self, prefix: &str, path: &Path) -> Result<bool, ConsoleError> {
+		let target = rename_to(path, prefix).map_err(|source| ConsoleError::Files {
 			action: "move",
 			path: path.to_path_buf(),
 			source,
@@ -100,6 +105,21 @@ impl Removed {
 		}
 		for holder in self.holders {
 			let _ = std::fs::remove_dir(holder);
+		}
+	}
+
+	/// Also take off the disk what has a name of something to delete, at `path`.
+	pub(super) fn also(&mut self, path: PathBuf) {
+		self.paths.push(path);
+	}
+
+	/// What is in `folder` with a name that starts with `prefix`.
+	pub(super) fn called(prefix: &str, folder: &Path) -> Self {
+		let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+		let is_one = |entry: &std::fs::DirEntry| entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes());
+		Self {
+			paths: entries.filter(is_one).map(|entry| entry.path()).collect(),
+			..Self::default()
 		}
 	}
 
@@ -305,9 +325,16 @@ pub(super) fn refuse_link(home: &Path) -> Result<(), ConsoleError> {
 	Ok(())
 }
 
-/// The space that the files at `paths` use, in bytes, without what is in `except`. `None` once
-/// `cancelled`. Blocking, and slow for many files.
+/// How many files with several names [`disk_usage`] remembers. The names of others count one by one.
+const MOST_LINKED: usize = 1_000_000;
+
+/// The space that the files at `paths` use, in bytes, without what is in `except`. A file with
+/// several names counts once. `None` once `cancelled`. Blocking, and slow for many files.
 pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled: &dyn Fn() -> bool) -> Option<u64> {
+	let mut linked = HashSet::new();
+	let mut is_new = |file: &std::fs::Metadata| {
+		file.nlink() == 1 || linked.len() >= MOST_LINKED || linked.insert((file.dev(), file.ino()))
+	};
 	let mut bytes = 0;
 	for path in paths {
 		let entries = walkdir::WalkDir::new(path)
@@ -320,6 +347,7 @@ pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled
 			}
 			if let Ok(metadata) = entry.metadata()
 				&& !metadata.is_dir()
+				&& is_new(&metadata)
 			{
 				// Blocks in use, so that sparse files count as on the disk.
 				bytes += metadata.blocks() * 512;
@@ -518,6 +546,10 @@ mod tests {
 		let all = disk_usage(std::slice::from_ref(&home), &HashSet::new(), &|| false).unwrap();
 		let some = disk_usage(std::slice::from_ref(&home), &HashSet::from([home.join("a")]), &|| false).unwrap();
 		assert!(some > 0 && some < all, "{some} of {all}");
+		// Another name takes no space.
+		std::fs::hard_link(home.join("a/file"), home.join("b/again")).unwrap();
+		let linked = disk_usage(std::slice::from_ref(&home), &HashSet::new(), &|| false).unwrap();
+		assert_eq!(linked, all);
 		assert_eq!(disk_usage(&[home], &HashSet::new(), &|| true), None);
 	}
 }

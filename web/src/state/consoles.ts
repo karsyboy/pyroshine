@@ -16,10 +16,10 @@ export const COLORS: { value: string; name: string }[] = [
   { value: "#7a7f8c", name: "Gray" },
 ];
 
-/// The color for a new console: the first that no other one has.
-export function freeColor(consoles: Pick<Console, "color">[]): string {
+/// The color for a new console: the first that no other one has, or else `otherwise`.
+export function freeColor(consoles: Pick<Console, "color">[], otherwise: string = COLORS[0].value): string {
   const taken = new Set(consoles.map((console) => console.color));
-  return (COLORS.find(({ value }) => !taken.has(value)) ?? COLORS[0]).value;
+  return COLORS.find(({ value }) => !taken.has(value))?.value ?? otherwise;
 }
 
 /// Black or white, whichever is easier to read on `color`.
@@ -45,6 +45,25 @@ export function labelOf(id: string, consoles: Console[]): string {
   if (id === HOST_CONSOLE) return THIS_PC;
   const console = consoles.find((candidate) => candidate.id === id);
   return console ? consoleLabel(console, consoles) : `${id} (not on this PC)`;
+}
+
+/// The longest name, in characters.
+export const MAX_NAME = 40;
+
+/// Why a console cannot get the name, or null. `others` are the consoles besides it.
+export function nameProblem(name: string, others: Pick<Console, "name">[]): string | null {
+  const wanted = name.trim().toLowerCase();
+  if (wanted === "") return "Enter a name.";
+  return others.some((console) => console.name.toLowerCase() === wanted) ? "Another console has this name." : null;
+}
+
+/// The name to suggest for a copy: "Alex copy", or "Alex copy 2" when there is one.
+export function copyName(name: string, consoles: Pick<Console, "name">[]): string {
+  for (let number = 1; ; number++) {
+    const ending = number === 1 ? " copy" : ` copy ${number}`;
+    const copy = [...name].slice(0, MAX_NAME - ending.length).join("").trimEnd() + ending;
+    if (nameProblem(copy, consoles) === null) return copy;
+  }
 }
 
 /// Less than Steam's own files: what Pyroshine puts in a home folder before its first start, or

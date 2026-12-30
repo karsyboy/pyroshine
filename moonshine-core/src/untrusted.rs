@@ -18,7 +18,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, Stat, StatxFlags, XattrFlags};
+use rustix::fs::{
+	AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, Stat, StatxFlags, Timespec, Timestamps, XattrFlags,
+};
 use rustix::io::Errno;
 
 /// How many folders inside each other are looked at. No game has as many.
@@ -84,6 +86,29 @@ impl Found {
 	/// The space it takes, in bytes.
 	pub fn space(&self) -> u64 {
 		self.0.st_blocks as u64 * 512
+	}
+
+	/// Which file it is, whatever its name.
+	pub fn identity(&self) -> String {
+		format!("{:x}:{:x}", self.0.st_dev, self.0.st_ino)
+	}
+
+	/// The device that it is on.
+	pub fn device(&self) -> u64 {
+		self.0.st_dev
+	}
+
+	/// When it was last read and written.
+	fn times(&self) -> Timestamps {
+		#[allow(clippy::unnecessary_cast, reason = "the types differ by architecture")]
+		let time = |seconds, nanoseconds| Timespec {
+			tv_sec: seconds,
+			tv_nsec: nanoseconds as _,
+		};
+		Timestamps {
+			last_access: time(self.0.st_atime, self.0.st_atime_nsec),
+			last_modification: time(self.0.st_mtime, self.0.st_mtime_nsec),
+		}
 	}
 }
 
@@ -277,6 +302,72 @@ impl Folder {
 		})
 	}
 
+	/// Make the folder `name`, where nothing has the name. Only its owner can use it.
+	pub fn make_new(&self, name: &OsStr) -> io::Result<Self> {
+		rustix::fs::mkdirat(&self.0, name, Mode::RWXU)?;
+		self.folder(name)?.ok_or_else(|| io::ErrorKind::NotADirectory.into())
+	}
+
+	/// Make the file `name`, where nothing has the name. Only its owner can use it.
+	pub fn make_file(&self, name: &OsStr) -> io::Result<File> {
+		let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+		Ok(rustix::fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR)?.into())
+	}
+
+	/// Make the link `name` to `target`, with the times of `like`.
+	pub fn make_link(&self, name: &OsStr, target: &OsStr, like: &Found) -> io::Result<()> {
+		rustix::fs::symlinkat(target, &self.0, name)?;
+		Ok(rustix::fs::utimensat(
+			&self.0,
+			name,
+			&like.times(),
+			AtFlags::SYMLINK_NOFOLLOW,
+		)?)
+	}
+
+	/// Leave in the place of `name` what an overlay does for a deleted file.
+	pub fn make_whiteout(&self, name: &OsStr) -> io::Result<()> {
+		Ok(rustix::fs::mknodat(
+			&self.0,
+			name,
+			FileType::CharacterDevice,
+			Mode::empty(),
+			0,
+		)?)
+	}
+
+	/// Give the file `name` another name in `other` (a hard link). Returns `false` when there is no
+	/// such file, or when it cannot have more names.
+	pub fn name_again(&self, name: &OsStr, other: &Self, new: &OsStr) -> io::Result<bool> {
+		match rustix::fs::linkat(&self.0, name, &other.0, new, AtFlags::empty()) {
+			Ok(()) => Ok(true),
+			Err(Errno::NOENT | Errno::MLINK | Errno::PERM | Errno::OPNOTSUPP) => Ok(false),
+			Err(error) => Err(error.into()),
+		}
+	}
+
+	/// Give the folder the attributes of `like`, and the permissions and times that it was `found` with.
+	/// Nothing may be added to it afterwards. `before` and the result are as for [`finish_file_like`].
+	pub fn finish_like<E: From<io::Error>>(
+		&self,
+		like: &Self,
+		found: &Found,
+		buffer: &mut [u8],
+		before: impl FnMut(usize) -> Result<(), E>,
+	) -> Result<bool, E> {
+		let all = copy_attributes(like.as_fd(), self.as_fd(), buffer, before)?;
+		self.set_mode(found.mode())?;
+		rustix::fs::utimensat(CWD, self.as_path(), &found.times(), AtFlags::empty()).map_err(io::Error::from)?;
+		Ok(all)
+	}
+
+	/// Write everything that waits for the disk of the folder. Blocking, and nothing interrupts it.
+	pub fn write_out(&self) -> io::Result<()> {
+		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+		let folder = rustix::fs::openat(&self.0, ".", flags, Mode::empty())?;
+		Ok(rustix::fs::syncfs(folder)?)
+	}
+
 	/// Remove a file or link. Nothing there is fine.
 	pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
 		match rustix::fs::unlinkat(&self.0, name, AtFlags::empty()) {
@@ -297,13 +388,18 @@ impl Folder {
 	/// Move `name` to `other`, where nothing has the name. That works for a folder that nobody may
 	/// write to, too, such as a copy from a read-only one, and it stays like that.
 	pub fn move_to(&self, name: &OsStr, other: &Self) -> io::Result<()> {
+		self.rename_to(name, other, name)
+	}
+
+	/// The same, with a new name.
+	pub fn rename_to(&self, name: &OsStr, other: &Self, new: &OsStr) -> io::Result<()> {
 		self.make_writable()?;
 		let moved = self.folder(name)?;
 		let mode = moved.as_ref().map(Self::mode).transpose()?;
 		if let Some(folder) = &moved {
 			folder.make_writable()?;
 		}
-		let result = rustix::fs::renameat(&self.0, name, &other.0, name);
+		let result = rustix::fs::renameat(&self.0, name, &other.0, new);
 		if let (Some(folder), Some(mode)) = (&moved, mode) {
 			folder.set_mode(mode)?;
 		}
@@ -318,12 +414,16 @@ impl Folder {
 
 	/// Which folder it is, whatever its path: another one that takes its place has another identity.
 	pub fn identity(&self) -> io::Result<String> {
-		let found = rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?;
-		Ok(format!("{:x}:{:x}", found.st_dev, found.st_ino))
+		Ok(self.itself()?.identity())
+	}
+
+	/// What the folder is.
+	pub fn itself(&self) -> io::Result<Found> {
+		Ok(Found(rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?))
 	}
 
 	fn mode(&self) -> io::Result<RawMode> {
-		Ok(rustix::fs::statat(&self.0, "", AtFlags::EMPTY_PATH)?.st_mode)
+		Ok(self.itself()?.mode())
 	}
 
 	fn set_mode(&self, mode: RawMode) -> io::Result<()> {
@@ -477,6 +577,66 @@ impl AsFd for Folder {
 	fn as_fd(&self) -> BorrowedFd<'_> {
 		self.0.as_fd()
 	}
+}
+
+/// Give the new file `to` the attributes, permissions and times of `from`. `before` is called with the
+/// length of each attribute before it is written: one file can have hundreds of MB of them. Returns whether
+/// all could be read.
+pub(crate) fn finish_file_like<E: From<io::Error>>(
+	from: &File,
+	to: &File,
+	buffer: &mut [u8],
+	before: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+	let all = copy_attributes(from.as_fd(), to.as_fd(), buffer, before)?;
+	let found = Found(rustix::fs::fstat(from).map_err(io::Error::from)?);
+	rustix::fs::fchmod(to, Mode::from_raw_mode(found.mode() & 0o7777)).map_err(io::Error::from)?;
+	rustix::fs::futimens(to, &found.times()).map_err(io::Error::from)?;
+	Ok(all)
+}
+
+/// The longest attribute, and the longest list of their names, in bytes: the kernel's limits.
+pub(crate) const LONGEST_ATTRIBUTE: usize = 64 << 10;
+
+/// Copy the attributes that programs set, the ones of an overlay among them, but not which overlay it
+/// is. `buffer` has [`LONGEST_ATTRIBUTE`] bytes. `before` and the result are as for [`finish_file_like`].
+fn copy_attributes<E: From<io::Error>>(
+	from: BorrowedFd<'_>,
+	to: BorrowedFd<'_>,
+	buffer: &mut [u8],
+	mut before: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+	const PROGRAMS: &[u8] = b"user.";
+	// Two may be mounted at once.
+	const OVERLAY: &[u8] = b"user.overlay.uuid";
+	let (from, to) = (descriptor_path(from), descriptor_path(to));
+	let length = match rustix::fs::listxattr(&from, &mut *buffer) {
+		Ok(length) => length,
+		// None are possible on this file system.
+		Err(Errno::OPNOTSUPP) => 0,
+		Err(error) => return Err(io::Error::from(error).into()),
+	};
+	if length == 0 {
+		return Ok(true);
+	}
+	let mut all = true;
+	let names = buffer[..length].to_vec();
+	for name in names
+		.split(|byte| *byte == 0)
+		.filter(|name| name.starts_with(PROGRAMS) && *name != OVERLAY)
+	{
+		let length = match rustix::fs::getxattr(&from, name, &mut *buffer) {
+			Ok(length) => length,
+			Err(Errno::ACCESS) => {
+				all = false;
+				continue;
+			},
+			Err(error) => return Err(io::Error::from(error).into()),
+		};
+		before(length)?;
+		rustix::fs::setxattr(&to, name, &buffer[..length], XattrFlags::empty()).map_err(io::Error::from)?;
+	}
+	Ok(all)
 }
 
 fn descriptor_path(descriptor: BorrowedFd<'_>) -> PathBuf {

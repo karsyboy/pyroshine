@@ -28,6 +28,7 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
 | Client permissions | `ClientManager::set_permissions`: saves, then applies to the running session under the manager lock |
 | Client stream settings | `ClientManager::set_settings`: saved per certificate; `Webserver::grant_options` adds them to the client's next launch or resume, and negotiation reads them from its authorization |
 | Consoles: list, create, change, reset, delete; shared games | `management/consoles.rs` over the registry in `consoles.rs` (see [Consoles](CONSOLES.md#management-contract)). Reset and delete hold the authorization gate and refuse a console that a session runs in |
+| Copy a console, stop that | The same file: begun like a reset, then run by `follow_copies` without the gate. [How it gives way](CONSOLES.md#copy) |
 | Name a client | Optional, display-only metadata in `state.toml`, written through the state transaction |
 | Configuration | `config_store` (below) |
 | Run health check | `healthcheck::recheck_in_server` (below), serialized |

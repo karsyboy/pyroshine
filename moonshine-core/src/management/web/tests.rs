@@ -268,6 +268,8 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		("/api/v1/clients/revoke", json!({ "fingerprint": "00".repeat(32) })),
 		("/api/v1/consoles", json!({ "name": "Alex" })),
 		("/api/v1/consoles/delete", json!({ "id": "alex" })),
+		("/api/v1/consoles/copy", json!({ "id": "alex", "name": "Sam" })),
+		("/api/v1/consoles/copy/cancel", json!({})),
 		(
 			"/api/v1/pairing/approve",
 			json!({ "client_id": "a", "request": "b", "pin": "1234" }),
@@ -840,16 +842,106 @@ async fn a_running_sessions_console_is_left_alone() {
 	let in_session = |index: usize| consoles["consoles"][index]["in_session"].clone();
 	assert_eq!((in_session(0), in_session(1)), (json!(true), json!(false)));
 
-	for path in ["/api/v1/consoles/reset", "/api/v1/consoles/delete"] {
-		let refused = browser.post(path, json!({ "id": "alex" })).await;
+	for path in [
+		"/api/v1/consoles/reset",
+		"/api/v1/consoles/delete",
+		"/api/v1/consoles/copy",
+	] {
+		let refused = browser.post(path, json!({ "id": "alex", "name": "Alex copy" })).await;
 		assert_eq!((refused.status, refused.kind().as_str()), (409, "conflict"), "{path}");
 	}
+
+	// One that is copied stays as it is, too.
+	let copy = json!({ "id": "sam", "name": "Sam copy" });
+	let registry = &server.management.consoles.registry;
+	let copying = registry
+		.begin_copy("sam", serde_json::from_value(copy.clone()).unwrap())
+		.unwrap();
+	for path in [
+		"/api/v1/consoles/reset",
+		"/api/v1/consoles/delete",
+		"/api/v1/consoles/copy",
+	] {
+		let refused = browser.post(path, copy.clone()).await;
+		assert_eq!((refused.status, refused.kind().as_str()), (409, "conflict"), "{path}");
+	}
+	drop(copying);
+
 	// Another console is not in its way.
 	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "sam" })).await;
 	assert_eq!(deleted.status, 204, "{}", deleted.body);
 	sessions.stop_session().await.unwrap();
 	let deleted = browser.post("/api/v1/consoles/delete", json!({ "id": "alex" })).await;
 	assert_eq!(deleted.status, 204, "{}", deleted.body);
+}
+
+/// What the consoles say of a copy, as soon as it `is` so.
+async fn copy_when(browser: &mut Browser, is: impl Fn(&Value) -> bool) -> Value {
+	for _ in 0..500 {
+		let copy = browser.get("/api/v1/consoles").await.json()["copy"].clone();
+		if is(&copy) {
+			return copy;
+		}
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	panic!("the copy does not get there");
+}
+
+#[tokio::test]
+async fn a_console_is_copied() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let new = json!({ "name": "Alex", "color": "#3f7fd0", "shared_games": [10] });
+	let alex = browser.post("/api/v1/consoles", new).await.json();
+	assert_eq!(browser.get("/api/v1/consoles").await.json().get("copy"), None);
+	let home = std::path::PathBuf::from(alex["home"].as_str().unwrap());
+	std::fs::create_dir_all(&home).unwrap();
+	std::fs::write(home.join("save"), "x").unwrap();
+	let _socket = std::os::unix::net::UnixListener::bind(home.join("socket")).unwrap();
+
+	let copy = |id: &str, name: &str| json!({ "id": id, "name": name });
+	let path = "/api/v1/consoles/copy";
+	assert_eq!(browser.post(path, copy("sam", "Sam")).await.status, 404);
+	assert_eq!(browser.post(path, copy("alex", "alex")).await.status, 409);
+	assert_eq!(browser.post(path, copy("alex", "")).await.status, 422);
+	assert_eq!(browser.post(path, json!({ "id": "alex" })).await.status, 400);
+	let begun = browser.post(path, copy("alex", "Alex copy")).await;
+	assert_eq!(begun.status, 204, "{}", begun.body);
+	let finished = copy_when(&mut browser, |copy| copy["state"] == "finished").await;
+	assert_eq!(
+		(&finished["id"], &finished["left_out"], &finished["error"]),
+		(&json!("alex-copy"), &json!(1), &Value::Null)
+	);
+	let copied = browser.get("/api/v1/consoles").await.json()["consoles"][1].clone();
+	assert_eq!(
+		(
+			&copied["name"],
+			&copied["color"],
+			&copied["shared_games"],
+			&copied["clients"]
+		),
+		(&json!("Alex copy"), &alex["color"], &alex["shared_games"], &json!([]))
+	);
+	let copied = std::path::PathBuf::from(copied["home"].as_str().unwrap());
+	assert_eq!(std::fs::read(copied.join("save")).unwrap(), b"x");
+
+	// Dismissed, it is as if nothing had been copied.
+	assert_eq!(
+		browser.post("/api/v1/consoles/copy/cancel", json!({})).await.status,
+		204
+	);
+	assert_eq!(browser.get("/api/v1/consoles").await.json().get("copy"), None);
+	// The size of a copy comes with the others.
+	for _ in 0..500 {
+		let sizes = browser.get("/api/v1/consoles").await.json()["consoles"][0]["sizes"].clone();
+		if !sizes.is_null() {
+			assert!(sizes["copy_bytes"].is_u64(), "{sizes}");
+			return;
+		}
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+	panic!("not measured");
 }
 
 #[tokio::test]

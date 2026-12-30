@@ -25,6 +25,7 @@ use crate::state::{PersistentState, StateError};
 use crate::untrusted::Folder;
 
 pub(crate) mod config;
+mod copy;
 mod files;
 mod layer;
 mod libraries;
@@ -36,6 +37,7 @@ mod sync_tests;
 mod upkeep;
 
 pub use self::config::{ConsolesConfig, ExtraFolder, SharedLibraries};
+pub(crate) use self::copy::{Copied, Copy, Copying, LeftOut, NotCopied};
 pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates};
 pub(crate) use self::libraries::STEAM_FOLDERS;
@@ -85,6 +87,24 @@ pub(crate) enum ConsoleError {
 	UsedByConfiguration(String),
 	#[error("{} is a link. Pyroshine deletes only what it made; remove the link yourself.", .0.display())]
 	Linked(PathBuf),
+	#[error("{} is a link, so this console cannot be copied.", .0.display())]
+	CopiedLink(PathBuf),
+	#[error("This console still has the files of its last use. It can be copied once it has been emptied.")]
+	ToBeEmptied,
+	#[error("This console is being copied. Stop the copy first, or wait until it is done.")]
+	BeingCopied,
+	#[error("Another console is being copied. Try again when that is done.")]
+	CopyRuns,
+	/// In bytes. The reserve is to stay free.
+	#[error(
+		"The disk has too little space for the copy: it needs up to {} more, {} are free, and {} of that are kept free.",
+		gigabytes(*needed),
+		gigabytes(*free),
+		gigabytes(*reserve)
+	)]
+	NoSpace { needed: u64, free: u64, reserve: u64 },
+	#[error("The disk cannot hold as many more files as the copy needs.")]
+	TooManyFiles,
 	#[error("Cannot {action} {}: {source}.", path.display())]
 	Files {
 		action: &'static str,
@@ -102,8 +122,14 @@ pub(crate) enum ConsoleError {
 		old: PathBuf,
 		source: std::io::Error,
 	},
+	#[error("The operation was interrupted: {0}.")]
+	Interrupted(String),
 	#[error("The consoles are unavailable: {0}.")]
 	State(#[from] StateError),
+}
+
+fn gigabytes(bytes: u64) -> String {
+	format!("{:.1} GiB", bytes as f64 / f64::from(1 << 30))
 }
 
 /// A console as this PC knows it.
@@ -270,10 +296,7 @@ impl Consoles {
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		self.refuse_taken_name(&settings.name, None)?;
 		let id = self.new_id(&settings.name)?;
-		let created_at = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.map(|time| time.as_secs())
-			.ok();
+		let created_at = now();
 		self.write(&id, &settings, created_at)?;
 		Ok(ConsoleRecord {
 			id,
@@ -476,7 +499,11 @@ impl Consoles {
 			removed.also_if_empty(self.files.join(&id));
 			removed
 		};
-		ids.into_iter().map(left_of).filter(|left| !left.is_empty()).collect()
+		let consoles = ids.into_iter().map(left_of);
+		consoles
+			.chain(self.unfinished_copies())
+			.filter(|left| !left.is_empty())
+			.collect()
 	}
 
 	/// The space that a reset frees and the space of the games that it keeps, in bytes. `None`
@@ -542,7 +569,8 @@ impl Consoles {
 			.list()?
 			.iter()
 			.any(|console| Some(console.id.as_str()) != own && console.settings.name.to_lowercase() == wanted);
-		if taken {
+		let copy = self.turns.copy();
+		if taken || copy.as_ref().is_some_and(|copy| copy.name.to_lowercase() == wanted) {
 			return Err(ConsoleError::NameTaken(name.to_string()));
 		}
 		Ok(())
@@ -570,6 +598,12 @@ impl Consoles {
 			.find(free)
 			.expect("there is always another number"))
 	}
+}
+
+/// In seconds since 1970.
+fn now() -> Option<u64> {
+	let time = SystemTime::now().duration_since(UNIX_EPOCH);
+	time.map(|time| time.as_secs()).ok()
 }
 
 fn exists(path: &Path) -> bool {
