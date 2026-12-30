@@ -1,13 +1,15 @@
 //! Programs that try to end the server through its compositor. None may do more than end its own session.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::res::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::handlers::limits::{MAX_NESTED, MAX_OPAQUE_RECTANGLES, MAX_SURFACES};
 use super::xwayland_tests::{launch, shut_down, wait_until};
@@ -21,11 +23,13 @@ pub(super) struct Program {
 	globals: HashMap<String, (u32, u32)>,
 	unread: Vec<u8>,
 	/// The number in the last event 0 of each object.
-	told: HashMap<u32, u32>,
+	pub(super) told: HashMap<u32, u32>,
+	/// The descriptors that came with events.
+	pub(super) given: Vec<OwnedFd>,
 }
 
 #[derive(Clone, Copy)]
-enum Arg<'a> {
+pub(super) enum Arg<'a> {
 	Int(i32),
 	Uint(u32),
 	Text(&'a str),
@@ -34,7 +38,7 @@ use Arg::{Int, Text, Uint};
 
 const DISPLAY: u32 = 1;
 
-fn message(object: u32, opcode: u16, args: &[Arg<'_>]) -> Vec<u8> {
+pub(super) fn message(object: u32, opcode: u16, args: &[Arg<'_>]) -> Vec<u8> {
 	let mut body = Vec::new();
 	for arg in args {
 		match arg {
@@ -55,13 +59,13 @@ fn message(object: u32, opcode: u16, args: &[Arg<'_>]) -> Vec<u8> {
 }
 
 impl Program {
-	fn socket(launched: &super::LaunchedCompositor) -> UnixStream {
+	pub(super) fn socket(launched: &super::LaunchedCompositor) -> UnixStream {
 		let socket = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
 			.join(&launched.ready().display.wayland_display);
 		UnixStream::connect(socket).unwrap()
 	}
 
-	fn over(stream: UnixStream) -> Self {
+	pub(super) fn over(stream: UnixStream) -> Self {
 		stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
 		stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
 		let mut program = Self {
@@ -71,6 +75,7 @@ impl Program {
 			globals: HashMap::new(),
 			unread: Vec::new(),
 			told: HashMap::new(),
+			given: Vec::new(),
 		};
 		let registry = program.id();
 		program.send(&message(DISPLAY, 1, &[Uint(registry)]));
@@ -84,11 +89,11 @@ impl Program {
 	}
 
 	/// False once the server has closed the connection.
-	fn send(&mut self, bytes: &[u8]) -> bool {
+	pub(super) fn send(&mut self, bytes: &[u8]) -> bool {
 		self.stream.write_all(bytes).is_ok()
 	}
 
-	fn bind(&mut self, global: &str) -> u32 {
+	pub(super) fn bind(&mut self, global: &str) -> u32 {
 		let (name, version) = self.globals[global];
 		let id = self.id();
 		self.send(&message(
@@ -100,7 +105,7 @@ impl Program {
 	}
 
 	/// A request whose first argument is a new object.
-	fn create(&mut self, object: u32, opcode: u16, args: &[Arg<'_>]) -> u32 {
+	pub(super) fn create(&mut self, object: u32, opcode: u16, args: &[Arg<'_>]) -> u32 {
 		let id = self.id();
 		let mut all = vec![Uint(id)];
 		all.extend(args);
@@ -109,7 +114,7 @@ impl Program {
 	}
 
 	/// Wait until the server has done all of the above. `Err` is why it closed the connection.
-	fn sync(&mut self) -> Result<(), String> {
+	pub(super) fn sync(&mut self) -> Result<(), String> {
 		let callback = self.id();
 		self.send(&message(DISPLAY, 0, &[Uint(callback)]));
 		let mut part = [0; 65536];
@@ -135,7 +140,7 @@ impl Program {
 					_ => {},
 				}
 			}
-			match self.stream.read(&mut part) {
+			match self.read(&mut part) {
 				Ok(0) => return Err("closed".into()),
 				Ok(read) => self.unread.extend(&part[..read]),
 				Err(error) => return Err(error.to_string()),
@@ -143,8 +148,26 @@ impl Program {
 		}
 	}
 
+	fn read(&mut self, part: &mut [u8]) -> std::io::Result<usize> {
+		use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+		let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(28))];
+		let mut control = RecvAncillaryBuffer::new(&mut space);
+		let read = recvmsg(
+			&self.stream,
+			&mut [std::io::IoSliceMut::new(part)],
+			&mut control,
+			RecvFlags::CMSG_CLOEXEC,
+		)?;
+		for message in control.drain() {
+			if let RecvAncillaryMessage::ScmRights(fds) = message {
+				self.given.extend(fds);
+			}
+		}
+		Ok(read.bytes)
+	}
+
 	/// Send a descriptor with a request.
-	fn send_with(&mut self, bytes: &[u8], fd: std::os::fd::BorrowedFd<'_>) {
+	pub(super) fn send_with(&mut self, bytes: &[u8], fd: std::os::fd::BorrowedFd<'_>) {
 		use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 		let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
 		let mut control = SendAncillaryBuffer::new(&mut space);
@@ -172,8 +195,8 @@ impl Program {
 }
 
 /// The globals that the attacks need, and what they do with them.
-struct Attack {
-	program: Program,
+pub(super) struct Attack {
+	pub(super) program: Program,
 	compositor: u32,
 	subcompositor: u32,
 	shell: u32,
@@ -181,7 +204,7 @@ struct Attack {
 }
 
 impl Attack {
-	fn new(mut program: Program) -> Self {
+	pub(super) fn new(mut program: Program) -> Self {
 		let compositor = program.bind("wl_compositor");
 		let subcompositor = program.bind("wl_subcompositor");
 		let shell = program.bind("xdg_wm_base");
@@ -219,6 +242,22 @@ impl Attack {
 
 	fn commit(&mut self, surface: u32) {
 		self.program.send(&message(surface, 6, &[]));
+	}
+
+	/// A window with a picture, which gets the keyboard and is under the pointer.
+	pub(super) fn window(&mut self) {
+		let shm = self.program.bind("wl_shm");
+		let window = self.surface();
+		let shell_surface = self.program.create(self.shell, 2, &[Uint(window)]);
+		self.program.create(shell_surface, 1, &[]);
+		self.commit(window);
+		self.program.sync().unwrap();
+		let serial = self.program.told[&shell_surface];
+		self.program.send(&message(shell_surface, 4, &[Uint(serial)]));
+		let picture = self.program.picture(shm, (512, 512));
+		self.program.send(&message(window, 1, &[Uint(picture), Int(0), Int(0)]));
+		self.commit(window);
+		self.program.sync().unwrap();
 	}
 
 	/// `count` surfaces in each other, made from the outermost in or from the innermost out.
@@ -498,6 +537,18 @@ mod without_gpu {
 fn a_wayland_program_cannot_end_the_compositor() {
 	let (stop, _handles, launched) = launch();
 	attack_with(|| Program::socket(&launched));
+	let mut it = Attack::new(Program::over(Program::socket(&launched)));
+	let window = it.shell_surface();
+	// Toolkits hide a window by closing it, and show it by making the same surface one again.
+	for _ in 0..3 {
+		let shown = it.program.create(window, 1, &[]);
+		it.program.send(&message(shown, 0, &[]));
+	}
+	it.program.create(window, 1, &[]);
+	it.program.sync().unwrap();
+	it.program.create(window, 1, &[]);
+	let error = it.program.sync().unwrap_err();
+	assert!(error.ends_with("The surface is a window already"), "{error}");
 	assert!(!stop.is_shutdown_triggered(), "{:?}", stop.shutdown_reason());
 	shut_down(stop);
 }
@@ -529,6 +580,74 @@ fn a_lost_x_connection_ends_the_session_alone() {
 		drop(conn);
 		shut_down(stop);
 	}
+}
+
+/// One session follows another in the same process, and two overlap while one is replaced.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn compositors_work_at_once_and_after_each_other() {
+	for _ in 0..2 {
+		let both = std::thread::scope(|scope| {
+			let both = [(); 2].map(|()| scope.spawn(launch));
+			both.map(|one| one.join().unwrap())
+		});
+		// One after the other: NVIDIA's driver may not end two at the same moment.
+		for (stop, _handles, launched) in both {
+			let mut it = Attack::new(Program::over(Program::socket(&launched)));
+			it.window();
+			assert!(!stop.is_shutdown_triggered(), "{:?}", stop.shutdown_reason());
+			shut_down(stop);
+		}
+	}
+}
+
+/// Steam or Wine can open many windows at once. XWayland answered the window manager only slowly then, and with 60 the
+/// session stood still for more than five seconds. They need a color: XWayland sends nothing for one without a picture.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn many_x11_windows_at_once_do_not_hold_up_the_session() {
+	use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+	const WINDOWS: u32 = 200;
+	let (stop, _handles, launched) = launch();
+	let (conn, screen) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen].root;
+	let mut other = Program::over(Program::socket(&launched));
+	let started = std::time::Instant::now();
+	for _ in 0..WINDOWS {
+		let window = conn.generate_id().unwrap();
+		conn.create_window(
+			0,
+			window,
+			root,
+			0,
+			0,
+			50,
+			50,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			0,
+			&CreateWindowAux::new().background_pixel(0x00ff_00ff),
+		)
+		.unwrap();
+		conn.map_window(window).unwrap();
+	}
+	conn.sync().unwrap();
+	// All of them are mapped once the window manager says so.
+	let listed = || {
+		let atom = conn
+			.intern_atom(false, b"_NET_CLIENT_LIST")
+			.unwrap()
+			.reply()
+			.unwrap()
+			.atom;
+		let property = conn.get_property(false, root, atom, 33u32, 0, 4096).unwrap();
+		property.reply().unwrap().value_len
+	};
+	assert!(wait_until(|| listed() == WINDOWS), "after {:?}", started.elapsed());
+	other.sync().unwrap();
+	assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+	assert!(!stop.is_shutdown_triggered());
+	shut_down(stop);
 }
 
 /// XWayland can crash, too.
@@ -568,18 +687,7 @@ fn a_vast_pointer_is_not_copied() {
 	let seat = it.program.bind("wl_seat");
 	let pointer = it.program.create(seat, 0, &[]);
 
-	// A window under the pointer.
-	let window = it.surface();
-	let shell_surface = it.program.create(it.shell, 2, &[Uint(window)]);
-	it.program.create(shell_surface, 1, &[]);
-	it.commit(window);
-	it.program.sync().unwrap();
-	let serial = it.program.told[&shell_surface];
-	it.program.send(&message(shell_surface, 4, &[Uint(serial)]));
-	let picture = it.program.picture(shm, (512, 512));
-	it.program.send(&message(window, 1, &[Uint(picture), Int(0), Int(0)]));
-	it.commit(window);
-	it.program.sync().unwrap();
+	it.window();
 	assert!(wait_until(|| {
 		for (dx, dy) in [(1, 1), (-1, -1)] {
 			handles

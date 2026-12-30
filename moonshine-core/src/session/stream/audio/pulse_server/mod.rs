@@ -266,6 +266,7 @@ impl PulseServer {
 			Shares {
 				streams: sum.streams + shares.streams,
 				unread: sum.unread + shares.unread,
+				held: sum.held + shares.held,
 			}
 		})
 	}
@@ -312,9 +313,10 @@ impl PulseServer {
 		};
 		if client.is_stuck(others) {
 			tracing::warn!(
-				"PulseAudio client {} is stuck (outgoing buffers exceed {} B), dropping",
+				"PulseAudio client {} is stuck, or makes the server keep too much (more than {} B unread or {} B in all), dropping",
 				client.id,
 				MAX_OUTGOING_BUFFER,
+				client::MAX_HELD,
 			);
 			return self.remove_client(token);
 		}

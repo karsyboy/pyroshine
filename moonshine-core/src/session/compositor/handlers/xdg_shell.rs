@@ -38,6 +38,11 @@ impl XdgShellHandler for MoonshineCompositor {
 	}
 
 	fn new_toplevel(&mut self, surface: ToplevelSurface) {
+		if self.find_window_by_surface(surface.wl_surface()).is_some() {
+			// Smithay does not look, and every further window costs time in every change of the scene.
+			limits::refuse_second_role(surface.xdg_toplevel(), "The surface is a window already");
+			return;
+		}
 		tracing::debug!("New XDG toplevel mapped in space.");
 
 		// Tell the client the desired surface size so Vulkan WSI can

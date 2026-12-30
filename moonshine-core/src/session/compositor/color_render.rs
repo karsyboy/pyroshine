@@ -108,7 +108,7 @@ mod tests {
 	use smithay::{
 		backend::{
 			allocator::Fourcc,
-			egl::{EGLContext, EGLDisplay},
+			egl::EGLDisplay,
 			renderer::{Bind, ExportMem, Frame, ImportMem, Offscreen, Renderer, gles::GlesRenderbuffer},
 		},
 		utils::{Rectangle, Transform},
@@ -128,7 +128,7 @@ mod tests {
 			let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
 			// SAFETY: the EGL display owns its GBM device, and the context keeps the display.
 			let display = unsafe { EGLDisplay::new(device) }.unwrap();
-			let context = EGLContext::new(&display).unwrap();
+			let context = crate::egl::context(&display, None).unwrap();
 			// SAFETY: each test operates on one thread.
 			let mut renderer = unsafe { GlesRenderer::new(context) }.unwrap();
 			let shaders = ColorShaders::new(&mut renderer).unwrap();

@@ -59,6 +59,12 @@ const FUSE_POLL_SCHEDULE_NOTIFY: u32 = 1 << 0;
 const FUSE_NOTIFY_POLL: i32 = 1;
 const IN_HEADER: usize = 40;
 const OUT_HEADER: usize = 16;
+/// The most open files, each with a descriptor of the server and up to one device. Steam opens one for each virtual
+/// controller.
+const MAX_FILES: usize = 128;
+/// The most reads and polls that wait, each with a descriptor, too. The kernel sends one poll for each open file, but any
+/// number of threads can read one.
+const MAX_WAITERS: usize = 2 * MAX_FILES;
 const MAX_WRITE: u32 = 64 * 1024;
 
 // uinput's ioctls (include/uapi/linux/uinput.h).
@@ -400,6 +406,10 @@ impl Server {
 	}
 
 	fn open(&mut self, unique: u64, pid: u32) -> io::Result<()> {
+		if self.files.len() >= MAX_FILES {
+			tracing::debug!(pid, "uinput proxy: too many files are open.");
+			return reply(&self.cuse, unique, -libc::EMFILE, &[]);
+		}
 		let file = match open("/dev/uinput", libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) {
 			Ok(file) => file,
 			Err(e) => {
@@ -428,6 +438,9 @@ impl Server {
 		match rustix::io::read(file, &mut data) {
 			Ok(n) => reply(&self.cuse, unique, 0, &data[..n]),
 			Err(rustix::io::Errno::AGAIN) if file_flags & libc::O_NONBLOCK as u32 == 0 => {
+				if self.waiters.len() >= MAX_WAITERS {
+					return reply(&self.cuse, unique, -libc::EMFILE, &[]);
+				}
 				// The caller blocks: answer when the real file has data.
 				let dup = file.try_clone()?;
 				self.wait(Waiter::Read { unique, fh, size, dup })
@@ -713,5 +726,66 @@ mod tests {
 		assert_eq!(UI_SET_PHYS, 0x4008_556c);
 		assert_eq!(UI_GET_SYSNAME_64, 0x8040_552c);
 		assert_eq!(ioc(IOC_WRITE, 100, 4), 0x4004_5564); // UI_SET_EVBIT
+	}
+
+	/// A server whose replies come out of the pipe.
+	fn server() -> (Server, OwnedFd) {
+		let (replies, cuse) = rustix::pipe::pipe().unwrap();
+		// SAFETY: plain syscall; a new fd.
+		let epoll = unsafe { OwnedFd::from_raw_fd(libc::epoll_create1(libc::EPOLL_CLOEXEC)) };
+		let server = Server {
+			cuse,
+			epoll,
+			phys_prefix: String::new(),
+			created: 0,
+			files: HashMap::new(),
+			seat_input: None,
+			seat_devices: HashMap::new(),
+			waiters: HashMap::new(),
+			next_token: 0,
+			polled: HashSet::new(),
+		};
+		(server, replies)
+	}
+
+	/// The error of the next reply, 0 without one.
+	fn answer(replies: &OwnedFd) -> i32 {
+		let mut header = [0; OUT_HEADER];
+		assert_eq!(rustix::io::read(replies, &mut header).unwrap(), OUT_HEADER);
+		let mut body = vec![0; u32_at(&header, 0) as usize - OUT_HEADER];
+		if !body.is_empty() {
+			assert_eq!(rustix::io::read(replies, &mut body).unwrap(), body.len());
+		}
+		-(u32_at(&header, 4) as i32)
+	}
+
+	/// What the real `/dev/uinput` says does not matter here; a PC may have none, or not allow it.
+	#[test]
+	fn a_program_cannot_open_the_device_without_end() {
+		let (mut server, replies) = server();
+		let any = |_| OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+		server.files = (0..MAX_FILES as u64).map(|fh| (1_000_000 + fh, any(fh))).collect();
+		server.open(1, 0).unwrap();
+		assert_eq!(answer(&replies), libc::EMFILE);
+		assert_eq!(server.files.len(), MAX_FILES);
+		server.release(2, 1_000_000).unwrap();
+		assert_eq!(answer(&replies), 0);
+		server.open(3, 0).unwrap();
+		assert_ne!(answer(&replies), libc::EMFILE, "a file that was closed makes room");
+	}
+
+	#[test]
+	fn a_program_cannot_wait_for_the_device_without_end() {
+		let (mut server, replies) = server();
+		let (silent, _writer) =
+			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+		server.files.insert(1, silent);
+		for unique in 0..MAX_WAITERS as u64 + 5 {
+			server.read(unique, 1, 24, 0).unwrap();
+		}
+		assert_eq!(server.waiters.len(), MAX_WAITERS);
+		for _ in 0..5 {
+			assert_eq!(answer(&replies), libc::EMFILE);
+		}
 	}
 }

@@ -161,6 +161,9 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Video packets carry their priority mark.** When a client asks for it, Pyroshine marks video packets so that Wi-Fi and routers can send them before downloads. Since packets are sent in groups, nearly all of them left without the mark; sound was not affected.
 - **Streaming works over any address of the PC.** When a PC had several addresses in one network, for example a fixed one and one from the router, or a cable and Wi-Fi, Pyroshine always answered from the first. Nightjar showed no picture when it was connected to another one. Video, sound and controls now come from the address that the device connected to.
 - **A session survives a moment without network.** When the PC lost its network for a second, Pyroshine ended the session and the game with it. Now the stream goes on, or can be resumed.
+- **A reset of the graphics card no longer ends Pyroshine itself.** With an AMD card the whole service ended if the reset came while Pyroshine composed the picture. Now only the session ends, and the web interface goes on.
+- **Pyroshine restarts after a session that could not stop.** When a part of Pyroshine hung in the graphics driver, the service gave up on the session after some minutes, as intended, but then waited for that driver again and did not end by itself. Now it ends at once, and systemd starts it again.
+- **Many windows at once no longer freeze a Game Mode session.** When X11 programs, such as Steam or Windows games, opened dozens of windows at once, the picture could stand still for many seconds. Hundreds now take less than a second.
 
 ### Security
 
@@ -173,6 +176,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A program with a huge number of surfaces no longer freezes Pyroshine.** One that opens more than 8,192 at once is disconnected, and a surface's outline is ignored if it has more than 1,024 pieces.
 - **A pointer image of absurd size no longer takes gigabytes of memory, or hours.** Pyroshine copied and scaled it, whatever size a program gave it. Images above 4 million pixels are now drawn by the GPU. When Nightjar draws the pointer, it shows its usual arrow for an image with a side above 2,048 pixels.
 - **What a program can make Pyroshine hold for its sound is limited.** Nothing limited its connections and streams, and what Pyroshine kept for them added up to many gigabytes. There may now be 128 connections and 256 streams at once. PulseAudio itself takes 64 connections.
+- **A program can no longer use up Pyroshine's memory and open files so easily** (Game Mode). All programs together can now make it keep at most 256 MiB of sound, and a sandbox can have `/dev/uinput` open 128 times. At most 16 pastes wait for an X11 program that does not answer. X11 programs get up to 64 MiB of one copy from a Wayland program, and 2 GiB in all from other programs and your device during a session. A program that makes the same window twice is disconnected.
 
 ## [v0.26.0] - 2026-12-22
 

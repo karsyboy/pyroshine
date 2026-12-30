@@ -16,6 +16,7 @@ mod cursor;
 mod focus;
 mod focus_windows;
 mod foreground;
+mod gl_context;
 mod gpu_timing;
 mod graphics;
 mod handlers;
@@ -34,6 +35,8 @@ pub(crate) use self::capture::DirectReject;
 
 #[cfg(test)]
 mod capture_timing_tests;
+#[cfg(test)]
+mod clipboard_tests;
 #[cfg(test)]
 mod hostile_tests;
 #[cfg(test)]

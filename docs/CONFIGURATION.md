@@ -955,7 +955,8 @@ sees your files (outside a console) and other host resources. Its runtime and se
   essential custom PATH, Wine, Proton, Vulkan and locale settings in the service
   or application so they are available before login too;
 - lets applications create input devices, such as Steam Input's controllers,
-  through a uinput proxy (the `cuse` module and the package's udev rule). On a
+  through a uinput proxy (the `cuse` module and the package's udev rule), which
+  a sandbox can have open up to 128 times at once. On a
   kernel without CUSE, such as Unraid's, applications get the real `/dev/uinput`
   instead. Steam Input's controllers then work too, but other sessions and your
   desktop can also see what applications create there. With the proxy, keyboards

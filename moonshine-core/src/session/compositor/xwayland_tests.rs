@@ -181,7 +181,7 @@ struct FrameReader {
 
 impl FrameReader {
 	fn new() -> Self {
-		use smithay::backend::egl::{EGLContext, EGLDisplay};
+		use smithay::backend::egl::EGLDisplay;
 		let path = crate::healthcheck::find_render_node(&None).unwrap();
 		let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
 		let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
@@ -189,7 +189,7 @@ impl FrameReader {
 		// renderer, which owns a reference to it; the test uses it on one
 		// thread.
 		let display = unsafe { EGLDisplay::new(device) }.unwrap();
-		let context = EGLContext::new(&display).unwrap();
+		let context = crate::egl::context(&display, None).unwrap();
 		// SAFETY: as above.
 		let renderer = unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.unwrap();
 		Self { renderer }

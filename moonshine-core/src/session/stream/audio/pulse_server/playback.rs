@@ -183,6 +183,11 @@ impl PlaybackStream {
 		self.state == StreamState::Playing
 	}
 
+	/// How much sound waits to be played.
+	pub(super) fn buffered_bytes(&self) -> usize {
+		self.buffer.len_bytes()
+	}
+
 	/// Audio the client wrote.
 	pub(super) fn write(
 		&mut self,
@@ -466,6 +471,18 @@ mod tests {
 			.tick(&mut BytesMut::new(), pulse::MAX_VERSION, 0, 240, &mut mix, || {})
 			.unwrap();
 		mix.iter().all(|sample| *sample == 0.5)
+	}
+
+	#[test]
+	fn sound_that_waits_counts_for_its_client() {
+		let (socket, _peer) = mio::net::UnixStream::pair().unwrap();
+		let mut client = crate::session::stream::audio::pulse_server::client::Client::new(0, socket);
+		for channel in 0..3 {
+			let mut stream = stream(attr(6 * BLOCK, 6 * BLOCK));
+			write(&mut stream, 2 * BLOCK);
+			client.playback_streams.insert(channel, stream);
+		}
+		assert_eq!(client.shares().held, 3 * 2 * BLOCK);
 	}
 
 	#[test]

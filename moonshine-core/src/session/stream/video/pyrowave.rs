@@ -376,11 +376,14 @@ mod tests {
 		// The compositor's capture buffers: the modifiers its EGL renderer
 		// advertises for the format that Vulkan imports, in one request.
 		let egl_formats = {
-			use smithay::backend::egl::{EGLContext, EGLDisplay};
+			use smithay::backend::egl::EGLDisplay;
 			let fd = std::fs::OpenOptions::new().read(true).write(true).open(&node).unwrap();
 			// SAFETY: the display owns its GBM device; both live for this block.
 			let display = unsafe { EGLDisplay::new(GbmDevice::new(fd).unwrap()) }.unwrap();
-			EGLContext::new(&display).unwrap().dmabuf_render_formats().clone()
+			crate::egl::context(&display, None)
+				.unwrap()
+				.dmabuf_render_formats()
+				.clone()
 		};
 		let compositor_modifiers = |fourcc: Fourcc| -> Vec<Modifier> {
 			egl_formats

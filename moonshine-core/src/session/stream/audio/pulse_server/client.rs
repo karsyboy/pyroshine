@@ -15,8 +15,11 @@ use super::{Error, commands};
 /// some have stopped reading; a stuck client is dropped rather than letting
 /// the buffers grow unboundedly, and the session survives.
 pub(super) const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
-/// What each client may leave unread, whatever the others do.
-const FAIR_OUTGOING_BUFFER: usize = 1024 * 1024;
+/// The most bytes that the server keeps for all clients: sound that is to be played, requests that are not
+/// complete, and the outgoing data.
+pub(super) const MAX_HELD: usize = 256 * 1024 * 1024;
+/// What each client may leave unread, or have kept, whatever the others do.
+const FAIR_SHARE: usize = 1024 * 1024;
 /// Bytes read from one client per dispatch before other clients, capture ticks
 /// and lifecycle commands get a turn. The client is rescheduled explicitly
 /// because its edge-triggered readiness does not fire again for unread data.
@@ -65,6 +68,8 @@ pub(super) struct Shares {
 	pub(super) streams: usize,
 	/// Bytes of outgoing data.
 	pub(super) unread: usize,
+	/// Bytes of everything that is kept for them.
+	pub(super) held: usize,
 }
 
 /// Outcome of attempting to flush a client's outgoing buffer.
@@ -93,15 +98,19 @@ impl Client {
 	}
 
 	pub(super) fn shares(&self) -> Shares {
+		let sound: usize = self.playback_streams.values().map(PlaybackStream::buffered_bytes).sum();
 		Shares {
 			streams: self.playback_streams.len() + self.record_streams.len(),
 			unread: self.outgoing.len(),
+			held: sound + self.incoming.len() + self.outgoing.len(),
 		}
 	}
 
-	/// Whether this client has to go because too much is unread.
+	/// Whether this client has to go because too much is unread, or kept for it.
 	pub(super) fn is_stuck(&self, others: Shares) -> bool {
-		self.outgoing.len() > FAIR_OUTGOING_BUFFER && self.outgoing.len() + others.unread > MAX_OUTGOING_BUFFER
+		let own = self.shares();
+		own.unread > FAIR_SHARE && own.unread + others.unread > MAX_OUTGOING_BUFFER
+			|| own.held > FAIR_SHARE && own.held + others.held > MAX_HELD
 	}
 
 	/// Write as much of the outgoing buffer to the socket as possible.
@@ -151,6 +160,16 @@ impl Client {
 		let mut budget = READ_BUDGET;
 		loop {
 			let missing = self.handle_buffered(server)?;
+			// What a client leaves unread or makes the server keep is bounded
+			// while it is being served, not only after its socket drains.
+			if self.is_stuck(server.others) {
+				return Err(format!(
+					"client {} is not reading its replies, or makes the server keep too much (more than \
+					 {MAX_OUTGOING_BUFFER} B or {MAX_HELD} B for all clients)",
+					self.id
+				)
+				.into());
+			}
 			if budget == 0 {
 				return Ok(Received::Budget);
 			}
@@ -223,15 +242,6 @@ impl Client {
 				};
 				self.incoming.advance(frame_len);
 				written?;
-			}
-			// Replies a client does not read are bounded while it is being
-			// served, not only after its socket drains.
-			if self.is_stuck(server.others) {
-				return Err(format!(
-					"client {} is not reading its replies (outgoing buffers exceed {MAX_OUTGOING_BUFFER} B)",
-					self.id
-				)
-				.into());
 			}
 		}
 	}

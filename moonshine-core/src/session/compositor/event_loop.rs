@@ -23,7 +23,8 @@ use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{CapturePacing, OutputMode};
 use crate::session::manager::SessionShutdownReason;
 
-type WaylandDispatcher<'a> = Dispatcher<'a, Generic<Display<MoonshineCompositor>, std::io::Error>, MoonshineCompositor>;
+pub(super) type WaylandDispatcher =
+	Dispatcher<'static, Generic<Display<MoonshineCompositor>, std::io::Error>, MoonshineCompositor>;
 
 /// Main compositor loop running on a dedicated thread.
 pub(super) fn run_compositor(
@@ -53,6 +54,7 @@ pub(super) fn run_compositor(
 		scaling_fit,
 	)?;
 	let display = serve_clients(&handle, display)?;
+	state.wayland = Some(display.clone());
 
 	// Sources that only serve a live session. Teardown removes them before
 	// it dispatches the loop to terminate XWayland.
@@ -117,12 +119,15 @@ pub(super) fn run_compositor(
 fn serve_clients(
 	handle: &LoopHandle<'static, MoonshineCompositor>,
 	display: Display<MoonshineCompositor>,
-) -> Result<WaylandDispatcher<'static>, String> {
+) -> Result<WaylandDispatcher, String> {
 	let dispatcher = Dispatcher::new(
 		Generic::new(display, Interest::READ, Mode::Level),
 		|_, display, state: &mut MoonshineCompositor| {
+			// Not again from within (`MoonshineCompositor::read_xwayland`).
+			let display_of_state = state.wayland.take();
 			// SAFETY: the Display is dropped only after the loop stops.
 			dispatch_wayland_clients(unsafe { display.get_mut() }, state);
+			state.wayland = display_of_state;
 			Ok(PostAction::Continue)
 		},
 	);
@@ -319,9 +324,11 @@ fn complete_captures_on_demand(
 fn tear_down(
 	mut event_loop: EventLoop<'static, MoonshineCompositor>,
 	mut state: MoonshineCompositor,
-	display: WaylandDispatcher<'static>,
+	display: WaylandDispatcher,
 	session_sources: Vec<RegistrationToken>,
 ) {
+	// Teardown dispatches XWayland itself, and drops the display at a known point.
+	state.wayland = None;
 	state.shutdown_session_processes();
 	for token in session_sources {
 		event_loop.handle().remove(token);

@@ -5,8 +5,7 @@ use std::path::PathBuf;
 
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
-use smithay::backend::egl::context::ContextPriority;
-use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::egl::EGLDisplay;
 use smithay::backend::renderer::gles::{Capability, GlesRenderer};
 
 use super::color_render::ColorShaders;
@@ -89,13 +88,7 @@ fn create_renderer(node: std::fs::File) -> Result<GlesRenderer, String> {
 	let device = GbmDevice::new(node).map_err(|e| format!("Failed to create GBM device for EGL: {e}"))?;
 	// SAFETY: the display owns the GBM device it is created from.
 	let display = unsafe { EGLDisplay::new(device) }.map_err(|e| format!("Failed to create EGL display: {e}"))?;
-	let context = match EGLContext::new_with_priority(&display, ContextPriority::High) {
-		Ok(context) => context,
-		Err(err) => {
-			tracing::debug!("High-priority EGL context unavailable ({err}); falling back to default priority");
-			EGLContext::new(&display).map_err(|e| format!("Failed to create EGL context: {e}"))?
-		},
-	};
+	let context = super::gl_context::create(&display)?;
 	// Use all supported capabilities except per-texture Fencing.
 	// Moonshine renders with a single non-shared EGL context and the
 	// frame-level EGLFence (ExportFence) already ensures all GPU work is

@@ -52,7 +52,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | --- | --- |
 | Root `src/` | `main.rs` (composition root), `cli.rs`, `daemon.rs` (the server process), `probe.rs` (isolated host probes), `services.rs` (server wiring), `shutdown.rs`, `restart.rs`, `runtime.rs`; subcommands in `commands.rs`, `pair.rs`, `diag.rs` and `web.rs` |
 | Root `src/tray/` | Desktop tray (`ksni`, notifications, browser launcher; no GUI toolkit), run by the server as a child process (`launcher.rs`) |
-| `config.rs`, `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host checks, encoder probing (`encoders.rs`) and capability bits (`codecs.rs`); capture/encode GPU identity |
+| `config.rs`, `healthcheck.rs`, `healthcheck/`, `gpu.rs`, `egl.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host checks, encoder probing (`encoders.rs`) and capability bits (`codecs.rs`); capture/encode GPU identity; the one place that creates OpenGL contexts |
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `clients/`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, permissions and stream settings (`settings.rs`), pairing links (`invitation.rs`), approval by other clients (`approval.rs`) and pairing over SPAKE2 (`pake.rs`), durable `state.toml`, atomic private writes, TLS identity, AES helpers |

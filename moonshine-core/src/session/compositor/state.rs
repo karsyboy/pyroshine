@@ -197,6 +197,8 @@ pub(crate) struct MoonshineCompositor {
 	pub space: Space<Window>,
 	pub popups: PopupManager,
 	pub(super) surfaces: super::handlers::limits::Surfaces,
+	/// The Wayland server, except while it is being dispatched.
+	pub(super) wayland: Option<super::event_loop::WaylandDispatcher>,
 	/// Metadata for each window, used for focus priority decisions.
 	/// Mirrors the fields from `steamcompmgr_win_t` in gamescope.
 	pub window_metadata: HashMap<Window, WindowMetadata>,
@@ -457,6 +459,7 @@ impl MoonshineCompositor {
 			space,
 			popups: Default::default(),
 			surfaces: Default::default(),
+			wayland: None,
 			window_metadata: HashMap::new(),
 			transient_children: HashMap::new(),
 			iconic_windows: HashSet::new(),

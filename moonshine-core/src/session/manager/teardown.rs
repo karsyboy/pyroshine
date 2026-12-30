@@ -217,6 +217,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				// application may still run: never report idle. Restarting the service
 				// is the only safe recovery.
 				guard.teardown_failed = true;
+				crate::kept::left_behind();
 				drop(guard);
 				tracing::error!(
 					%epoch,

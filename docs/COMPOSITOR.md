@@ -552,13 +552,17 @@ end of the session's teardown. So what an application can ask for is bounded:
 | 1,024 rectangles of an opaque region | The region is ignored; it is only a hint | `handlers/limits.rs` |
 | 4 million pixels of a pointer or notification that is copied for the encoder or the client | GLES draws it into the frame; the client shows its own arrow | `cursor.rs` |
 | 2,048 pixels on a side of a pointer that the client draws, before and after scaling | The client shows its own arrow | `client_cursor.rs` |
-| 16 clipboard transfers at once in each direction | The next paste gets nothing | `clipboard.rs` |
+| 16 clipboard transfers at once in each direction, and 16 requests to X11 applications for what they copied, until those answer | The next paste gets nothing | `clipboard.rs` |
+| 64 MiB, and five seconds, for what an X11 application pastes from a Wayland one | It gets nothing | `clipboard.rs` |
+| 2 GiB for all that X11 applications paste from Wayland ones and from the client during a session | They get nothing more | `clipboard.rs` |
 
 For subsurfaces it does not matter in which order a program builds the tree: the depth is counted upwards and downwards.
 For popups only the parents count. A program that makes the lowest surface a popup last can have a longer chain, which
 Smithay follows in a loop. Its tree of popups, which it walks by recursion, does not get deeper than the limit: closed
 popups are removed from it before a new one is added, and a program that makes a surface a popup twice at the same time is
-disconnected. Otherwise Smithay would place a new popup below the older popup of its parent's surface.
+disconnected. Otherwise Smithay would place a new popup below the older popup of its parent's surface. A
+program that makes a surface a window twice at the same time is disconnected, too: each time would add a window that no limit
+counts. Closing the window and making the surface one again is allowed.
 The compositor's thread has a stack of 16 MiB as a second guard.
 
 Xlib and Smithay each have a connection to the session's X server, and any X11 application can close
@@ -566,6 +570,21 @@ them with `XKillClient`. Xlib then ends the process, unless both its I/O error h
 exit handler do something else (`x11_focus/xlib.rs`). They only mark the connection as lost. Nothing uses it from then
 on, and the event loop ends the session, as it does when XWayland itself ends. The exit handler needs
 libX11 1.7 (2020); with an older one the server logs a warning and is not protected.
+
+Handling an X11 event asks the X server several things and waits for each answer. XWayland gives one only after
+5 ms while its Wayland socket is full, and nobody reads that meanwhile. So the compositor reads it whenever a window is
+mapped (`read_xwayland`, `state/processes.rs`). It must not do so in `XwmHandler::xwm_state`, which Smithay also calls
+while it has a window locked: a commit that is read there can wait for the same lock for good.
+
+A reset of the GPU loses the compositor's OpenGL context. Mesa's driver for AMD ends the process if a context did
+not ask to be told, so the compositor's asks for the notification (`gl_context.rs`), and the compositor looks for a
+loss after each frame that it composed. A loss ends the session; the server and its web interface go on. If the driver has no
+such notification, the context is an ordinary one, and the log has a warning.
+
+Smithay cannot ask for the notification, and it takes a context that it did not create for a shared one, which costs a fence for each
+texture. So Smithay creates the context, and `egl.rs` adds the notification to its call of `eglCreateContext`. The pointer that it
+replaces for that is Smithay's own, for the whole process and without a lock. Every context therefore comes from `egl.rs`, which
+replaces it once before the first one; `clippy.toml` refuses Smithay's own functions elsewhere.
 
 ## Validation and runtime checks
 
