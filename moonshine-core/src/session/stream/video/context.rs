@@ -324,7 +324,9 @@ impl VideoStreamContext {
 			refresh_rate: self.fps,
 			hdr: self.format.hdr,
 			output_luminance: self.output_luminance,
-			auto_hdr_output: Some((self.format, self.auto_hdr_permission)),
+			// Preserve the measured base used by Dolby Vision 8.4.
+			auto_hdr_output: (self.dolby_vision != Some(DolbyVisionProfile::Hlg))
+				.then_some((self.format, self.auto_hdr_permission)),
 			capture_pacing,
 		}
 	}

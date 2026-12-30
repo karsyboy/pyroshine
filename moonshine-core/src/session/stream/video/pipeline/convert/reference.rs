@@ -13,7 +13,8 @@
 //! may differ by one code where a value lies on a rounding boundary.
 
 use super::{ChromaSiting, ColorSpace, ConvertFormat};
-use crate::session::auto_hdr::AutoHdrParameters;
+use crate::session::auto_hdr::{AutoHdrParameters, HLG_REFERENCE_PEAK_NITS};
+use crate::session::capture::frame::FrameColorSpace;
 
 /// Color conversion parameters of one frame.
 #[derive(Clone, Copy, Debug)]
@@ -125,22 +126,36 @@ pub(super) fn auto_hdr_signal(rgb: [f64; 3], itm: AutoHdrParameters) -> [f64; 3]
 	inverse_tone_map(bt709_to_bt2020(rgb.map(srgb_to_linear)), itm).map(|nits| pq(nits / 10_000.0))
 }
 
-// CPU reference in absolute display light, then inverse BT.2100 OOTF and OETF.
-pub(super) fn hlg_signal(rgb: [f64; 3], source: crate::session::capture::frame::FrameColorSpace) -> [f64; 3] {
-	use crate::session::capture::frame::FrameColorSpace::*;
-	let nits = match source {
+fn sdr_linear(rgb: [f64; 3], source: FrameColorSpace) -> [f64; 3] {
+	use FrameColorSpace::*;
+	bt709_to_bt2020(match source {
+		Srgb => rgb.map(srgb_to_linear),
+		Gamma22 => rgb.map(|c| c.clamp(0.0, 1.0).powf(2.2)),
+		Bt1886 => rgb.map(|c| c.clamp(0.0, 1.0).powf(2.4)),
+		Bt2020Pq | ScrgbLinear => unreachable!("expected SDR source"),
+	})
+}
+
+pub(super) fn hlg_itm_display(rgb: [f64; 3], mut itm: AutoHdrParameters, source: FrameColorSpace) -> [f64; 3] {
+	itm.peak_nits = itm.peak_nits.min(HLG_REFERENCE_PEAK_NITS);
+	inverse_tone_map(sdr_linear(rgb, source), itm)
+}
+
+pub(super) fn hlg_source_display(rgb: [f64; 3], source: FrameColorSpace, white: f64) -> [f64; 3] {
+	use FrameColorSpace::*;
+	match source {
 		Bt2020Pq => rgb.map(|code| {
 			let p = code.clamp(0.0, 1.0).powf(1.0 / 78.84375);
 			10_000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
 		}),
 		ScrgbLinear => bt709_to_bt2020(rgb).map(|c| c * 80.0),
-		Srgb => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| c * 203.0),
-		Gamma22 | Bt1886 => {
-			let gamma = if source == Gamma22 { 2.2 } else { 2.4 };
-			bt709_to_bt2020(rgb.map(|c| c.clamp(0.0, 1.0).powf(gamma))).map(|c| c * 203.0)
-		},
+		Srgb | Gamma22 | Bt1886 => sdr_linear(rgb, source).map(|c| c * white),
 	}
-	.map(|c| c.max(0.0));
+}
+
+// CPU reference in absolute display light, then inverse BT.2100 OOTF and OETF.
+pub(super) fn display_to_hlg(nits: [f64; 3]) -> [f64; 3] {
+	let nits = nits.map(|c| c.max(0.0));
 	let y = 0.2627 * nits[0] + 0.6780 * nits[1] + 0.0593 * nits[2];
 	if y == 0.0 {
 		return [0.0; 3];
@@ -156,6 +171,44 @@ pub(super) fn hlg_signal(rgb: [f64; 3], source: crate::session::capture::frame::
 			A * (12.0 * scene - b).ln() + c
 		}
 	})
+}
+
+#[cfg(test)]
+pub(super) fn hlg_signal(rgb: [f64; 3], source: FrameColorSpace) -> [f64; 3] {
+	display_to_hlg(hlg_source_display(rgb, source, 203.0))
+}
+
+#[test]
+fn hlg_itm_respects_white_peak_and_coding_limits() {
+	use crate::session::auto_hdr::AutoHdrConfig;
+
+	let params = AutoHdrParameters {
+		sdr_white_nits: 160,
+		peak_nits: 4000,
+		..AutoHdrConfig::default().parameters()
+	};
+	let signal = |rgb, source| display_to_hlg(hlg_itm_display(rgb, params, source));
+	assert_eq!(signal([0.0; 3], FrameColorSpace::Srgb), [0.0; 3]);
+	assert!((signal([1.0; 3], FrameColorSpace::Bt1886)[0] - 1.0).abs() < 1e-7);
+	let white = signal([0.75_f64.powf(1.0 / 2.2); 3], FrameColorSpace::Gamma22);
+	assert!(
+		white
+			.into_iter()
+			.zip(display_to_hlg([160.0; 3]))
+			.all(|(a, b)| (a - b).abs() < 1e-8)
+	);
+	let saturated = signal([0.0, 0.0, 1.0], FrameColorSpace::Srgb);
+	assert!(saturated.into_iter().all(|c| (0.0..=1.0000001).contains(&c)));
+
+	let fixed = AutoHdrParameters {
+		intensity_percent: 0,
+		..params
+	};
+	let rgb = [0.9, 0.2, 0.4];
+	assert_eq!(
+		hlg_itm_display(rgb, fixed, FrameColorSpace::Srgb),
+		hlg_source_display(rgb, FrameColorSpace::Srgb, 160.0),
+	);
 }
 
 #[test]
@@ -189,7 +242,8 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 	let signal = match color.space {
 		ColorSpace::Bt709 | ColorSpace::Bt601 | ColorSpace::Bt2020 => rgb,
 		ColorSpace::AutoHdr(itm) => auto_hdr_signal(rgb, itm),
-		ColorSpace::Hlg(source) => hlg_signal(rgb, source),
+		ColorSpace::Hlg(source) => display_to_hlg(hlg_source_display(rgb, source, f64::from(color.sdr_white_nits))),
+		ColorSpace::AutoHdrHlg(itm, source) => display_to_hlg(hlg_itm_display(rgb, itm, source)),
 		ColorSpace::SrgbToBt2020Pq => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| pq(c * scale)),
 		ColorSpace::Bt709LinearToBt2020Pq => bt709_to_bt2020(rgb).map(|c| pq(c * scale)),
 		ColorSpace::Gamma22ToSrgb | ColorSpace::Gamma22ToSrgbBt601 => {
@@ -206,6 +260,7 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 		| ColorSpace::SrgbToBt2020Pq
 		| ColorSpace::Bt709LinearToBt2020Pq
 		| ColorSpace::AutoHdr(_)
+		| ColorSpace::AutoHdrHlg(..)
 		| ColorSpace::Hlg(_) => (0.2627, 0.0593),
 	};
 	let [r, g, b] = signal;
@@ -225,11 +280,20 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 /// the SDR reference white and premultiplied again.
 #[cfg(test)]
 pub(crate) fn layer_signal([r, g, b, a]: [f64; 4], color: Color) -> [f64; 4] {
-	if !matches!(color.space, ColorSpace::Bt2020 | ColorSpace::AutoHdr(_)) || a <= 0.0 {
+	if a <= 0.0 {
 		return [r, g, b, a];
 	}
-	let scale = f64::from(color.sdr_white_nits) / 10_000.0;
-	let [r, g, b] = bt709_to_bt2020([r / a, g / a, b / a].map(srgb_to_linear)).map(|c| pq(c * scale) * a);
+	let white = f64::from(color.sdr_white_nits);
+	let rgb = [r / a, g / a, b / a];
+	let [r, g, b] = match color.space {
+		ColorSpace::Bt2020 | ColorSpace::AutoHdr(_) => {
+			sdr_linear(rgb, FrameColorSpace::Srgb).map(|c| pq(c * (white / 10_000.0)) * a)
+		},
+		ColorSpace::Hlg(_) | ColorSpace::AutoHdrHlg(..) => {
+			hlg_source_display(rgb, FrameColorSpace::Srgb, white).map(|c| c * a)
+		},
+		_ => return [r, g, b, a],
+	};
 	[r, g, b, a]
 }
 

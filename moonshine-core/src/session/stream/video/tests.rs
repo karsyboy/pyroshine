@@ -1589,6 +1589,19 @@ fn compositor_output_mode_tracks_display_and_auto_hdr_inputs() {
 		base.auto_hdr_output
 	);
 
+	let mut hlg = VideoStreamContext {
+		format: NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited),
+		auto_hdr_permission: crate::session::auto_hdr::ClientPermission::Allow,
+		..active.clone()
+	};
+	let static_output = hlg.output_mode(CapturePacing::Fixed);
+	assert!(static_output.auto_hdr_output.is_some());
+	assert_eq!(static_output, hlg.clone().output_mode(CapturePacing::Fixed));
+	hlg.dolby_vision = Some(DolbyVisionProfile::Hlg);
+	assert!(hlg.output_mode(CapturePacing::Fixed).auto_hdr_output.is_none());
+	hlg.dolby_vision = None;
+	assert_eq!(hlg.output_mode(CapturePacing::Fixed), static_output);
+
 	let media_only = [
 		VideoStreamContext {
 			bitrate: 150_000_000,

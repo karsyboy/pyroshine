@@ -219,7 +219,7 @@
               "value": "auto"
             },
             {
-              "description": "Allows an unidentified primary application.",
+              "description": "Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
               "label": "Explicit SDR",
               "value": "explicit_sdr"
             }
@@ -3162,7 +3162,7 @@
                     "value": "auto"
                   },
                   {
-                    "description": "Allows an unidentified primary application.",
+                    "description": "Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
                     "label": "Explicit SDR",
                     "value": "explicit_sdr"
                   }
@@ -4231,7 +4231,7 @@
                     "value": "auto"
                   },
                   {
-                    "description": "Allows an unidentified primary application.",
+                    "description": "Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
                     "label": "Explicit SDR",
                     "value": "explicit_sdr"
                   }

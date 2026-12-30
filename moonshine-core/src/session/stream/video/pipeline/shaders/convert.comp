@@ -35,6 +35,7 @@ layout(push_constant) uniform PushConstants {
     uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
                          // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB, 6=Auto HDR
                          // 8–12=HLG from sRGB, PQ, scRGB, gamma 2.2, BT.1886
+                         // 13–15=HLG ITM from sRGB, gamma 2.2, BT.1886
                          // plus 16: the BT.601 matrix for modes 0, 4 and 5
     uint full_range;
     float sdr_white_nits;
@@ -83,7 +84,7 @@ const float BT601_KB = 0.114;
 const float BT2020_KR = 0.2627;
 const float BT2020_KB = 0.0593;
 
-// The conversion mode without the matrix choice in bit 3.
+// The conversion mode without the BT.601 flag in bit 4.
 uint color_mode() {
     return params.color_space & 15u;
 }
@@ -202,8 +203,10 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1, out vec3 hlg_scene) {
     }
     // Late composition happens in the source's encoding, exactly where the
     // GLES compositor blends these elements into its output buffer.
-    if (output_hlg()) rgb = source_to_hlg_display(rgb);
-    if (params.color_space == 6u) rgb = auto_hdr_to_pq(rgb);
+    if (output_hlg())
+        rgb = source_to_hlg_display(rgb);
+    else if (params.color_space == 6u)
+        rgb = linear_to_pq(auto_hdr_display(bt709_to_bt2020(srgb_to_linear(rgb))) / 10000.0);
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
     if (output_hlg()) return display_to_hlg(rgb, hlg_scene);

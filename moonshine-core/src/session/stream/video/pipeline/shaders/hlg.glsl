@@ -5,7 +5,7 @@ bool output_hlg() {
 }
 
 vec3 srgb_to_hlg_display(vec3 rgb) {
-    return bt709_to_bt2020(srgb_to_linear(rgb)) * (203.0 / 1000.0);
+    return bt709_to_bt2020(srgb_to_linear(rgb)) * (params.sdr_white_nits / 1000.0);
 }
 
 vec3 source_to_hlg_display(vec3 rgb) {
@@ -16,11 +16,18 @@ vec3 source_to_hlg_display(vec3 rgb) {
     }
     if (params.color_space == 10u)
         return bt709_to_bt2020(rgb) * (80.0 / 1000.0);
-    if (params.color_space == 11u || params.color_space == 12u) {
-        float gamma = params.color_space == 11u ? 2.2 : 2.4;
-        return bt709_to_bt2020(pow(clamp(rgb, 0.0, 1.0), vec3(gamma))) * (203.0 / 1000.0);
+    uint mode = color_mode();
+    vec3 linear;
+    if (mode == 11u || mode == 12u || mode >= 14u) {
+        float gamma = (mode == 11u || mode == 14u) ? 2.2 : 2.4;
+        linear = pow(clamp(rgb, 0.0, 1.0), vec3(gamma));
+    } else {
+        linear = srgb_to_linear(rgb);
     }
-    return srgb_to_hlg_display(rgb);
+    linear = bt709_to_bt2020(linear);
+    if (mode >= 13u)
+        return auto_hdr_display(linear) / 1000.0;
+    return linear * (params.sdr_white_nits / 1000.0);
 }
 
 vec3 display_to_hlg(vec3 rgb, out vec3 scene) {

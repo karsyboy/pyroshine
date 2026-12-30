@@ -141,6 +141,8 @@ pub(crate) enum ColorSpace {
 	Bt1886ToSrgbBt601,
 	/// Inverse tone mapping of a captured SDR base to BT.2020 PQ.
 	AutoHdr(AutoHdrParameters),
+	/// Inverse tone mapping of an SDR base in display light before HLG encoding.
+	AutoHdrHlg(AutoHdrParameters, crate::session::capture::frame::FrameColorSpace),
 	/// Convert the capture transfer to the fixed BT.2100 HLG output.
 	Hlg(crate::session::capture::frame::FrameColorSpace),
 }
@@ -154,7 +156,12 @@ impl ColorSpace {
 			Self::Bt709 | Self::Bt601 => Self::Bt601,
 			Self::Gamma22ToSrgb | Self::Gamma22ToSrgbBt601 => Self::Gamma22ToSrgbBt601,
 			Self::Bt1886ToSrgb | Self::Bt1886ToSrgbBt601 => Self::Bt1886ToSrgbBt601,
-			Self::Bt2020 | Self::SrgbToBt2020Pq | Self::Bt709LinearToBt2020Pq | Self::AutoHdr(_) | Self::Hlg(_) => self,
+			Self::Bt2020
+			| Self::SrgbToBt2020Pq
+			| Self::Bt709LinearToBt2020Pq
+			| Self::AutoHdr(_)
+			| Self::AutoHdrHlg(..)
+			| Self::Hlg(_) => self,
 		}
 	}
 }
@@ -174,6 +181,15 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Gamma22ToSrgbBt601 => 4 | BT601_MATRIX,
 		ColorSpace::Bt1886ToSrgbBt601 => 5 | BT601_MATRIX,
 		ColorSpace::AutoHdr(_) => 6,
+		ColorSpace::AutoHdrHlg(_, source) => {
+			use crate::session::capture::frame::FrameColorSpace::*;
+			match source {
+				Srgb => 13,
+				Gamma22 => 14,
+				Bt1886 => 15,
+				Bt2020Pq | ScrgbLinear => unreachable!("HLG ITM requires an SDR source"),
+			}
+		},
 		ColorSpace::Hlg(source) => {
 			use crate::session::capture::frame::FrameColorSpace::*;
 			match source {

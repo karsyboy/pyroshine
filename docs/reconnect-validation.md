@@ -107,6 +107,15 @@ or resize. After losing a frame, read from the next RPU-bearing IDR with an
 independent decoder. Repeat with Direct Surface absent and with a base-only
 resume to verify the fallbacks.
 
+For explicit SDR Auto HDR on HLG, compare disabled, Vulkan ITM and TrueHDR
+with the same SDR ramp, late overlays and a native HDR source. Verify the
+same HLG VUI across content changes, a fresh effect decision on resume and
+the reference white when the peer vetoes expansion. Include a separable
+overlay and an inseparable overlay, and resume between limited 4:2:0 and
+any other available HLG profile. With Dolby Vision 8.4, verify that the
+encoder continues to receive the unexpanded, measured base.
+
+
 For profile 8.4, offer mask 16 with HLG and Direct Surface. Verify HLG
 VUI and one RPU on the first IDR at launch and again on identical resume.
 Change the stream from 8.4 to 8.1 and back with matching offers, then

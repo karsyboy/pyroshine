@@ -964,7 +964,10 @@ fn auto_hdr_fields(section: &str, prefix: &str) -> Vec<FieldSpec> {
 					|mode| match mode {
 						AutoHdrMode::Off => ("Off", "Keep standard presentation."),
 						AutoHdrMode::Auto => ("Automatic", "Requires an identified game."),
-						AutoHdrMode::ExplicitSdr => ("Explicit SDR", "Allows an unidentified primary application."),
+						AutoHdrMode::ExplicitSdr => (
+							"Explicit SDR",
+							"Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
+						),
 					},
 				),
 				if prefix.is_empty() {

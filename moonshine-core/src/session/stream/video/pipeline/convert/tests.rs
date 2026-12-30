@@ -1352,6 +1352,10 @@ mod gpu {
 	fn composite(rgb: [f32; 3], (x, y): (u32, u32), layers: &[TestLayer], color: Color) -> [f32; 3] {
 		let mut dst = match color.space {
 			ColorSpace::AutoHdr(itm) => reference::auto_hdr_signal(rgb.map(f64::from), itm),
+			ColorSpace::AutoHdrHlg(itm, source) => reference::hlg_itm_display(rgb.map(f64::from), itm, source),
+			ColorSpace::Hlg(source) => {
+				reference::hlg_source_display(rgb.map(f64::from), source, f64::from(color.sdr_white_nits))
+			},
 			_ => rgb.map(f64::from),
 		};
 		for layer in layers {
@@ -1367,6 +1371,9 @@ mod gpu {
 			for c in 0..3 {
 				dst[c] = o[c] + dst[c] * (1.0 - o[3]);
 			}
+		}
+		if matches!(color.space, ColorSpace::AutoHdrHlg(..) | ColorSpace::Hlg(_)) {
+			dst = reference::display_to_hlg(dst);
 		}
 		dst.map(|c| c as f32)
 	}
@@ -1472,7 +1479,10 @@ mod gpu {
 			)
 		};
 		let row = rows(case.extent);
-		let comparison = if matches!(case.color.space, ColorSpace::AutoHdr(_)) {
+		let comparison = if matches!(
+			case.color.space,
+			ColorSpace::AutoHdr(_) | ColorSpace::AutoHdrHlg(..) | ColorSpace::Hlg(_)
+		) {
 			Color {
 				space: ColorSpace::Bt2020,
 				..case.color
@@ -3073,6 +3083,14 @@ mod gpu {
 					(0, hlg(FrameColorSpace::Bt2020Pq), false),
 					(8, hlg(FrameColorSpace::Bt2020Pq), false),
 					(7, hlg(FrameColorSpace::Srgb), false),
+					(
+						6,
+						Color {
+							space: ColorSpace::AutoHdrHlg(itm, FrameColorSpace::Srgb),
+							..pq
+						},
+						true,
+					),
 				] {
 					let rgb = |x, y| {
 						if index == 0 || (x != frame.0 - 1 && y < frame.1 / 2) {
@@ -3168,8 +3186,8 @@ mod gpu {
 								cpu_layers.as_slice(),
 								color,
 							);
-							let [r, g, b] = if let ColorSpace::Hlg(source) = color.space {
-								let scene = reference::hlg_signal(signal.map(f64::from), source).map(|v| {
+							let [r, g, b] = if matches!(color.space, ColorSpace::Hlg(_) | ColorSpace::AutoHdrHlg(..)) {
+								let scene = signal.map(f64::from).map(|v| {
 									if v <= 0.5 {
 										v * v / 3.0
 									} else {
@@ -3470,6 +3488,39 @@ mod gpu {
 				agreement.differing, agreement.compared
 			);
 			assert!(agreement.differing * 200 <= agreement.compared, "{label}");
+		}
+		use crate::session::capture::frame::FrameColorSpace;
+		for output in [ConvertFormat::P010, ConvertFormat::Yuv444P10] {
+			for full_range in [false, true] {
+				for (source_transfer, itm) in [
+					(FrameColorSpace::Srgb, standard),
+					(FrameColorSpace::Gamma22, lower_peak),
+					(FrameColorSpace::Bt1886, cases[3].1),
+				] {
+					let color = Color {
+						space: ColorSpace::AutoHdrHlg(itm, source_transfer),
+						sdr_white_nits: f32::from(itm.sdr_white_nits),
+						full_range,
+						..BT709_LIMITED
+					};
+					let agreement = check(
+						&context,
+						&Case {
+							format: output,
+							frame,
+							extent: tight_extent(output, frame),
+							color,
+							source_format: rgba,
+							source_extent: frame,
+						},
+						&source,
+						&bytes,
+						(&layers, &cpu_layers),
+					)
+					.unwrap();
+					eprintln!("HLG ITM {output:?} full={full_range} {source_transfer:?}: {agreement:?}");
+				}
+			}
 		}
 		// The compositor's HDR capture target can be RGB10 instead of the
 		// game's RGB8. Compare the same pattern with that intermediate rounding.

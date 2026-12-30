@@ -152,17 +152,21 @@ including SDR on an undeclared FP16 buffer. A separable SDR cursor or overlay
 remains outside the candidate game layer.
 
 The authenticated device can block expansion for its next launch or resume.
-Eligibility requires negotiated HEVC Main10 4:2:0 PQ. An opaque,
+Automatic expansion uses negotiated HEVC Main10 4:2:0 PQ. For the static
+HLG base, `explicit_sdr` also permits verified 10-bit HEVC in 4:2:0 or
+4:4:4, in limited or full range. An opaque,
 unscaled DMA-BUF that represents the whole game can go directly to the
 Vulkan input converter. When the game needs GLES composition, the converter
 applies the same curve to its sRGB base. Supported cursors and Steam
-notifications blend afterward in PQ at the configured SDR white. Auto HDR
+notifications blend afterward at the configured SDR white, in PQ for
+PQ output and in linear display light for HLG. Auto HDR
 uses GLES for scaled games so sampling matches composite capture.
 
 When a visible SDR layer cannot be separated from an otherwise eligible
-game, the composed image uses fixed-white PQ with the stream's fallback
-HDR10 metadata. This keeps the PQ signal during the scene change and replaces
-the peak declared by the expansion. Native HDR takes precedence and retains its own metadata.
+game, the composed image uses the base's SDR white. PQ uses the configured
+white and fallback HDR10 metadata. HLG uses its 203 cd/m² reference white
+and keeps the same VUI. Native HDR takes precedence and follows the base's
+native HDR conversion and metadata rules.
 Interactive Steam overlays, popups and surfaces that require color-aware
 composition follow the compositor's scene rules. An in-game HUD drawn in
 the game buffer follows the game's curve. Debug target `moonshine_core::auto_hdr`
@@ -182,10 +186,13 @@ the configured anchors take full effect.
 Saturation scales chroma around the mapped linear luminance. Its gain is
 limited to keep all RGB channels between black and the intensity-adjusted peak
 without moving luminance or changing the chroma direction. This keeps
-highlights within the BT.2020 gamut. The pipeline applies PQ once, then
-converts to HEVC luma and chroma. It signals the synthetic BT.2020/D65 target
-peak through static HDR10 mastering metadata. MaxCLL and MaxFALL remain
-unknown. Native HDR keeps its source metadata.
+highlights within the BT.2020 gamut. For PQ output, the pipeline applies
+PQ and signals the synthetic BT.2020/D65 target peak through static HDR10
+mastering metadata. MaxCLL and MaxFALL remain unknown. For HLG, the curve
+uses the configured white and limits the peak to 1,000 cd/m². The converter
+blends late layers in display light, inverts the reference OOTF and clips
+scene components to the representable range before applying the HLG OETF.
+The encoder keeps its negotiated HLG VUI through scene transitions.
 
 The Vulkan converter test compares a neutral ramp, saturated patches and
 translucent cursor against the CPU reference. It then encodes HEVC Main10
@@ -221,6 +228,9 @@ to `"true_hdr"` to require it, or use `"auto"` to try it with ITM fallback on
 initialization failure. For TrueHDR, choose a peak from 400 to 2000 nit and
 retain 100% intensity and the default middle gray. Contrast and saturation
 use the NVIDIA effect's scale. SDR white applies to separable SDR layers.
+For static HLG output the effect's peak is capped at 1,000 cd/m². The
+converter decodes its PQ result to display light before blending layers
+and encoding HLG.
 Check the `moonshine_core::auto_hdr` journal for the selected backend and any
 fallback. A processing failure with uncertain GPU ownership stops that stream.
 
@@ -340,8 +350,8 @@ base-only preference to compare HLG presentation on the client.
 
 The converter measures the display light represented by the clipped HLG
 scene components. This covers native PQ and scRGB input, and SDR at
-reference white while the stream stays in HLG. Auto HDR expansion requires
-a PQ destination and stays inactive here. The consumer appends the
+reference white while the stream stays in HLG. Dolby Vision 8.4 keeps
+Auto HDR inactive for the entire authorization. The consumer appends the
 single-layer RPU with the HLG-to-PQ polynomial and MMR reshaping from
 the Dolby Vision crate. It uses the 1,000 cd/m² HLG reference for
 the metadata template and refreshes the scene at random access points.
@@ -362,9 +372,8 @@ SDR service surfaces and late overlays use 203 cd/m² for reference
 white, about 75% HLG signal. HLG stays active across SDR and native
 HDR content in the same epoch. The epoch carries HLG VUI and no PQ
 mastering, content light or HDR10+ metadata. The Dolby Vision 8.4 path
-adds RPU when negotiated. Native HLG
-Wayland input and synthetic Auto HDR expansion into HLG are outside this
-path. See [client negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
+adds RPU when negotiated. Wayland input still uses the supported SDR,
+PQ and scRGB color descriptions. See [client negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
 
 ### HDR applications in an SDR stream
 

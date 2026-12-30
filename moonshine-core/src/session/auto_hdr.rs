@@ -64,6 +64,8 @@ pub(crate) struct AutoHdrParameters {
 	pub saturation_percent: u16,
 }
 
+pub(crate) const HLG_REFERENCE_PEAK_NITS: u16 = 1000;
+
 macro_rules! parameters {
 	($($field:ident, $key:ident, $label:literal, $min:literal, $max:literal, $default:literal, $unit:literal;)*) => {
 		impl AutoHdrConfig {
@@ -161,7 +163,8 @@ pub(crate) enum Exclusion {
 	UnidentifiedGame,
 	EightBit,
 	SdrDestination,
-	UnsupportedCodec,
+	UnsupportedProfile,
+	HlgRequiresExplicitSdr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +181,7 @@ pub(crate) enum SdrToHdr {
 		parameters: AutoHdrParameters,
 		fallback: bool,
 	},
-	/// A visible SDR layer could not be separated. Keep PQ at the configured white.
+	/// Keep the negotiated HDR transfer when a visible SDR layer cannot be separated.
 	ReferenceWhite(u16),
 }
 
@@ -250,8 +253,13 @@ fn decide_with_runtime(
 			},
 		) => UnidentifiedGame,
 		_ if format.bit_depth != BitDepth::Ten => EightBit,
-		_ if !format.hdr || format.transfer != TransferFunction::Pq => SdrDestination,
-		_ if format.codec != VideoCodec::Hevc || format.chroma != ChromaFormat::Yuv420 => UnsupportedCodec,
+		_ if !format.hdr || !matches!(format.transfer, TransferFunction::Pq | TransferFunction::Hlg) => SdrDestination,
+		_ if format.codec != VideoCodec::Hevc
+			|| (format.transfer == TransferFunction::Pq && format.chroma != ChromaFormat::Yuv420) =>
+		{
+			UnsupportedProfile
+		},
+		_ if format.transfer == TransferFunction::Hlg && mode != AutoHdrMode::ExplicitSdr => HlgRequiresExplicitSdr,
 		_ => {
 			let parameters = config.parameters();
 			let backend = config.auto_hdr_backend.unwrap_or_default();
@@ -308,7 +316,7 @@ mod tests {
 	}
 
 	#[test]
-	fn selection_matrix_keeps_native_color_and_requires_hevc_pq() {
+	fn selection_matrix_keeps_native_color_and_requires_supported_hevc() {
 		use Exclusion::*;
 		use FrameColorSpace::*;
 		use Primary::{Game, Missing, Unidentified};
@@ -362,7 +370,7 @@ mod tests {
 			(explicit, allow, pq(), Unidentified, Srgb, true, blocked(MixedScene)),
 			(explicit, allow, eight, Game, Srgb, false, blocked(EightBit)),
 			(explicit, allow, ten, Game, Srgb, false, blocked(SdrDestination)),
-			(explicit, allow, av1, Game, Srgb, false, blocked(UnsupportedCodec)),
+			(explicit, allow, av1, Game, Srgb, false, blocked(UnsupportedProfile)),
 		] {
 			let config = AutoHdrConfig {
 				auto_hdr_mode: Some(mode),
@@ -416,20 +424,58 @@ mod tests {
 		let yuv444 = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv444, ColorRange::Limited);
 		assert_eq!(
 			decide(config, yuv444, scene),
-			Expansion::Excluded(Exclusion::UnsupportedCodec)
+			Expansion::Excluded(Exclusion::UnsupportedProfile)
 		);
 		config.auto_hdr_backend = Some(AutoHdrBackend::TrueHdr);
 		assert!(matches!(
 			decide(config, format, scene),
 			Expansion::Convert(SdrToHdr::TrueHdr { fallback: false, .. })
 		));
-		let hlg = NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
-		for backend in [AutoHdrBackend::TrueHdr, AutoHdrBackend::VulkanItm] {
-			config.auto_hdr_backend = Some(backend);
-			assert_eq!(
-				decide(config, hlg, scene),
-				Expansion::Excluded(Exclusion::SdrDestination)
-			);
+		for chroma in [ChromaFormat::Yuv420, ChromaFormat::Yuv444] {
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				let hlg = NegotiatedVideoFormat::hlg(VideoCodec::Hevc, chroma, range);
+				for (backend, expected) in [
+					(AutoHdrBackend::VulkanItm, SdrToHdr::VulkanItm(config.parameters())),
+					(
+						AutoHdrBackend::TrueHdr,
+						SdrToHdr::TrueHdr {
+							parameters: config.parameters(),
+							fallback: false,
+						},
+					),
+				] {
+					config.auto_hdr_backend = Some(backend);
+					assert_eq!(decide(config, hlg, scene), Expansion::Convert(expected));
+					assert_eq!(
+						decide(
+							config,
+							hlg,
+							Scene {
+								source: FrameColorSpace::Bt2020Pq,
+								..scene
+							}
+						),
+						Expansion::Excluded(Exclusion::NativeHdr),
+					);
+					assert_eq!(
+						decide(
+							config,
+							hlg,
+							Scene {
+								inseparable_overlay: true,
+								..scene
+							}
+						),
+						Expansion::Convert(SdrToHdr::ReferenceWhite(config.parameters().sdr_white_nits)),
+					);
+				}
+				config.auto_hdr_mode = Some(AutoHdrMode::Auto);
+				assert_eq!(
+					decide(config, hlg, scene),
+					Expansion::Excluded(Exclusion::HlgRequiresExplicitSdr)
+				);
+				config.auto_hdr_mode = Some(AutoHdrMode::ExplicitSdr);
+			}
 		}
 		config.auto_hdr_backend = Some(AutoHdrBackend::Auto);
 		assert!(matches!(

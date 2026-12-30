@@ -33,7 +33,7 @@ use super::recovery::{LossAnswer, LossRecovery};
 use super::still::StillPicture;
 use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
-use crate::session::auto_hdr::SdrToHdr;
+use crate::session::auto_hdr::{HLG_REFERENCE_PEAK_NITS, SdrToHdr};
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
 use crate::session::capture::frame::{
 	CaptureOrigin, ExportedFrame, FrameColorSpace, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS,
@@ -1001,7 +1001,11 @@ impl<'a> ConventionalEpoch<'a> {
 		let selected = if frame.scale_to_stream {
 			Err("TrueHDR needs an output-sized game layer".into())
 		} else {
-			self.converter.enable_true_hdr(parameters, frame.color_space)
+			let mut effect = parameters;
+			if self.ctx.format.transfer == TransferFunction::Hlg && parameters.true_hdr_compatible() {
+				effect.peak_nits = effect.peak_nits.min(HLG_REFERENCE_PEAK_NITS);
+			}
+			self.converter.enable_true_hdr(effect, frame.color_space)
 		};
 		match selected {
 			Ok(()) => Ok(()),
@@ -1086,10 +1090,22 @@ impl<'a> ConventionalEpoch<'a> {
 		if self.ctx.format.transfer == TransferFunction::Hlg {
 			// The stream keeps HLG even over SDR launch screens so the decoder
 			// sees the same transfer until a new epoch is negotiated.
-			return Ok((
-				ColorSpace::Hlg(frame.color_space),
-				super::color::BT2408_SDR_REFERENCE_NITS,
-			));
+			return Ok(match frame.sdr_to_hdr {
+				Some(SdrToHdr::VulkanItm(itm)) => (
+					ColorSpace::AutoHdrHlg(itm, frame.color_space),
+					f32::from(itm.sdr_white_nits),
+				),
+				// Decode the effect's BT.2020 PQ output before blending
+				// SDR layers and applying the HLG transfer.
+				Some(SdrToHdr::TrueHdr { parameters, .. }) => (
+					ColorSpace::Hlg(FrameColorSpace::Bt2020Pq),
+					f32::from(parameters.sdr_white_nits),
+				),
+				_ => (
+					ColorSpace::Hlg(frame.color_space),
+					super::color::BT2408_SDR_REFERENCE_NITS,
+				),
+			});
 		}
 		let (space, description, white_nits) = frame_color(self.ctx.format, frame.color_space);
 		if !self.ctx.format.hdr {

@@ -1028,14 +1028,18 @@ impl InputConverter {
 		let mut itm_saturation = 1.0;
 		let mut sdr_white_nits = self.sdr_white_nits;
 		let mut scaled = source.scaled;
-		if let ColorSpace::AutoHdr(itm) = self.color_space {
+		if let ColorSpace::AutoHdr(itm) | ColorSpace::AutoHdrHlg(itm, _) = self.color_space {
 			// ITM receives an output-sized composited base. The unused viewport
 			// carries its curve within Vulkan's guaranteed 128-byte push range.
 			scaled = false;
 			sdr_white_nits = f32::from(itm.sdr_white_nits);
 			itm_saturation = f32::from(itm.saturation_percent) * 0.01;
 			viewport = [
-				f32::from(itm.peak_nits),
+				f32::from(if matches!(self.color_space, ColorSpace::AutoHdrHlg(..)) {
+					itm.peak_nits.min(crate::session::auto_hdr::HLG_REFERENCE_PEAK_NITS)
+				} else {
+					itm.peak_nits
+				}),
 				f32::from(itm.middle_gray_nits),
 				f32::from(itm.intensity_percent) * 0.01,
 				f32::from(itm.contrast_percent) * 0.01,
@@ -1107,6 +1111,7 @@ impl InputConverter {
 					| ColorSpace::SrgbToBt2020Pq
 					| ColorSpace::Bt709LinearToBt2020Pq
 					| ColorSpace::AutoHdr(_)
+					| ColorSpace::AutoHdrHlg(..)
 					| ColorSpace::Hlg(_)
 			)
 		});
