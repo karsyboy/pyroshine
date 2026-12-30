@@ -8,6 +8,7 @@
 //! 1. starts the sandbox's own systemd user manager, when Pyroshine asks for one (see
 //!    `user_manager.rs`), and waits until it is ready. When Pyroshine sends SIGTERM meanwhile, the
 //!    application does not start;
+//!    A console also gets a system bus of its own with nothing on it;
 //! 2. runs the application, and reaps every process that is orphaned in the namespace;
 //! 3. when the application exits, or Pyroshine sends SIGTERM: sends SIGTERM to every process in the
 //!    namespace (the user manager too), and SIGKILL after the stop timeout (`stop_timeout_secs` in
@@ -42,6 +43,10 @@ pub(super) struct InitSpec {
 	/// The sandbox's own systemd user manager, if it gets one.
 	#[serde(default)]
 	pub user_manager: Option<UserManagerSpec>,
+	/// Whether it gets a system bus of its own with nothing on it: a console, which does not get
+	/// the PC's.
+	#[serde(default)]
+	pub empty_system_bus: bool,
 }
 
 /// The exit status when the init itself fails.
@@ -73,11 +78,14 @@ pub(super) fn run(args: &[String]) -> i32 {
 		.user_manager
 		.as_ref()
 		.is_some_and(|manager| user_manager::start(manager, spawn, || init.signals.pending()));
-	let envs = if manager_ready {
+	let mut envs = if manager_ready {
 		Vec::new()
 	} else {
 		user_manager::standalone_bus(spawn, || init.signals.pending())
 	};
+	if spec.empty_system_bus {
+		envs.extend(user_manager::empty_system_bus(spawn, || init.signals.pending()));
+	}
 	if init.signals.pending() {
 		init.stopping = true;
 	}
@@ -283,6 +291,7 @@ mod tests {
 				runtime_dir: "/run/user/1000".into(),
 				cgroup: "/system.slice/moonshine@me.service/sandbox-moonshine-1-0".into(),
 			}),
+			empty_system_bus: true,
 		};
 		let json = serde_json::to_string(&spec).unwrap();
 		assert_eq!(serde_json::from_str::<InitSpec>(&json).unwrap(), spec);

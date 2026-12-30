@@ -582,6 +582,8 @@ async fn start_sandbox(
 		command: spec.command.clone(),
 		stop_timeout: spec.sandbox.stop_timeout(),
 		user_manager,
+		// In place of the PC's, which `view::keep_run_entries` keeps from it.
+		empty_system_bus: console,
 	})
 	.map_err(|e| format!("Cannot encode the init's spec: {e}"))?;
 	process.resources.uinput_proxy = start_uinput_proxy(spec).await;
@@ -786,7 +788,8 @@ fn bwrap_command(
 		crate::runtime::unix_address(&runtime_dir.join("bus")),
 	);
 	if spec.console {
-		// It has no system bus (see `view::keep_run_entries`).
+		// It does not get the PC's system bus (see `view::keep_run_entries`). Its init gives it
+		// an empty one of its own (`user_manager::empty_system_bus`).
 		command.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
 	}
 	for variable in [

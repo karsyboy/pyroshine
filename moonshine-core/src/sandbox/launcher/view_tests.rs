@@ -901,13 +901,14 @@ async fn a_console_cannot_freeze_or_kill_another_session() {
 /// Looks for the sockets only: a test must not talk to the real system bus.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_console_has_no_system_bus_and_a_profile_keeps_it() {
+async fn a_console_has_an_empty_system_bus_and_a_profile_keeps_the_pc_s() {
 	require_sandbox();
 	let script = "for path in /run/pyroshine-*; do [ -e $path ] && echo $path; done
 		cd /run; command ls -A | sort > ~/run; cd systemd; command ls -A > ~/systemd
 		[ -e /run/dbus ] && echo bus
 		group=$(sed -n s/^0:://p /proc/self/cgroup); [ -w /sys/fs/cgroup${group%%/sandbox-*}/cgroup.procs ] && echo groups
-		echo address=$DBUS_SYSTEM_BUS_ADDRESS";
+		echo address=${DBUS_SYSTEM_BUS_ADDRESS#unix:path=$XDG_RUNTIME_DIR/}
+		[ -S $XDG_RUNTIME_DIR/.moonshine-system-bus ] && echo own";
 	let run = |folder: &Path| -> Vec<String> {
 		let names = std::fs::read_dir(folder).unwrap().flatten();
 		names.map(|entry| entry.file_name().into_string().unwrap()).collect()
@@ -922,7 +923,7 @@ async fn a_console_has_no_system_bus_and_a_profile_keeps_it() {
 		let shown: Vec<&str> = shown.lines().collect();
 		let systemd = std::fs::read_to_string(files.path("home/systemd")).unwrap();
 		if console {
-			assert_eq!(output, "address=\n", "{kind}");
+			assert_eq!(output, "address=.moonshine-system-bus\nown\n", "{kind}");
 			assert!(
 				!systemd.contains("userdb") && !systemd.contains("io.systemd.") && systemd.contains("system\n"),
 				"{kind}: {systemd}"

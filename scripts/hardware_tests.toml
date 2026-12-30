@@ -141,7 +141,7 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_console_has_no_system_bus_and_a_profile_keeps_it"
+name = "sandbox::launcher::view_tests::a_console_has_an_empty_system_bus_and_a_profile_keeps_the_pc_s"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
