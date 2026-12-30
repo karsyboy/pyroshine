@@ -574,7 +574,8 @@ pub enum SharedGames {
 	Only(Vec<u32>),
 }
 
-/// What the operator sets for a console. A change names every field but `color`.
+/// What the operator sets for a console. A change names every field but `color` and
+/// `empties_itself`, which it clears if it does not name them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleSettings {
 	/// Shown to people: 1 to 40 characters, different from the other consoles'.
@@ -584,6 +585,10 @@ pub struct ConsoleSettings {
 	pub color: Option<String>,
 	pub view: ConsoleView,
 	pub shared_games: SharedGames,
+	/// After each session in it that ended, it is reset as `ResetConsole` does without the games.
+	/// Absent when it is not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub empties_itself: bool,
 }
 
 /// A console to create. Pyroshine makes its id from the name.
@@ -596,6 +601,8 @@ pub struct NewConsole {
 	pub view: ConsoleView,
 	#[serde(default = "NewConsole::shared_games")]
 	pub shared_games: SharedGames,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub empties_itself: bool,
 }
 
 impl NewConsole {
@@ -615,6 +622,7 @@ impl From<NewConsole> for ConsoleSettings {
 			color: new.color,
 			view: new.view,
 			shared_games: new.shared_games,
+			empties_itself: new.empties_itself,
 		}
 	}
 }

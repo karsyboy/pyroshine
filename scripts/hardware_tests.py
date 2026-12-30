@@ -43,6 +43,7 @@ REQUIREMENTS = (
     "pipewire",
     "systemd-user",
     "sandbox",
+    "btrfs",
     "kde-wayland",
     "desktop-takeover",
     "input-devices",
@@ -211,6 +212,10 @@ def probe(args):
                             f"{bwrap} nests" if nested.returncode == 0 else f"bwrap cannot nest: {nested.stderr.strip()}")
     else:
         found["sandbox"] = (False, "bubblewrap (bwrap) not installed")
+    btrfs = os.environ.get("MOONSHINE_TEST_BTRFS") or str(REGISTRY.parent)
+    kind = subprocess.run(["stat", "-f", "-c", "%T", btrfs], capture_output=True, text=True).stdout.strip()
+    found["btrfs"] = (kind == "btrfs" and bool(shutil.which("btrfs")), f"{btrfs} is on {kind or 'nothing'}"
+                      + ("" if shutil.which("btrfs") else "; the btrfs program is not installed"))
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
     display = os.environ.get("WAYLAND_DISPLAY", "")
     socket = display if os.path.isabs(display) else os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), display)
@@ -251,6 +256,8 @@ def probe(args):
         environment["MOONSHINE_RENDER_NODE"] = os.environ.get("MOONSHINE_RENDER_NODE", test_node)
     if nvidia:
         environment["MOONSHINE_TEST_NVML"] = nvidia
+    if found["btrfs"][0]:
+        environment["MOONSHINE_TEST_BTRFS"] = btrfs
     if library:
         environment["MOONSHINE_PYROWAVE_LIBRARY"] = library
     return found, environment

@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, SharedGamesSnapshot,
+	Console, ConsoleClient, ConsoleSettings, ConsoleSizes, ConsolesSnapshot, NewConsole, ServerEvent,
+	SharedGamesSnapshot,
 };
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, watch};
 
@@ -23,7 +24,7 @@ use super::Management;
 use super::hub::EventKind;
 use super::observers::json;
 use super::telemetry::unix_millis;
-use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles};
+use crate::consoles::{self, ConsoleError, ConsoleRecord, Consoles, Emptied};
 use crate::state::StateError;
 
 /// Older sizes are measured again when somebody asks for the consoles.
@@ -108,16 +109,25 @@ impl From<ConsoleError> for ManagementError {
 	}
 }
 
-/// Delete the files that earlier runs could not finish deleting.
-pub(super) fn delete_leftovers(consoles: &Consoles) {
-	for removed in consoles.leftovers() {
-		delete(removed);
+/// Delete the files that earlier runs could not finish deleting. The start of the server does not wait
+/// for that: how many files there are is up to the consoles.
+pub(super) async fn delete_leftovers(management: &Management) {
+	let registry = management.consoles.registry.clone();
+	let turn = registry.turn().await;
+	let leftovers = tokio::task::spawn_blocking(move || {
+		let _turn = turn;
+		registry.leftovers()
+	});
+	for mut removed in leftovers.await.unwrap_or_default() {
+		for left in removed.delete_inside() {
+			management.tell_left(left);
+		}
+		removed.delete_in_background();
 	}
-}
-
-fn delete(removed: crate::consoles::Removed) {
-	// Not a Tokio worker: the server's exit would wait for it.
-	std::thread::spawn(move || removed.delete());
+	// What did not get its turn meanwhile tries again.
+	if let Some(consoles) = management.sessions.consoles() {
+		consoles.consoles_changed();
+	}
 }
 
 impl Management {
@@ -286,10 +296,10 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let at_rest = self.console_at_rest(id).await?;
 		let registry = self.consoles.registry.clone();
-		self.remove_files(id, at_rest, move |id| registry.reset(id, remove_games))
-			.await?;
+		let work = move |id: &str| registry.reset(id, remove_games);
+		let left = self.remove_files(id, at_rest, work).await?;
 		tracing::info!(actor, console = id, remove_games, "Console reset");
-		Ok(())
+		self.answer(left)
 	}
 
 	/// Delete a console with its files. `clear_clients` also takes it out of the settings of
@@ -302,27 +312,29 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let at_rest = self.console_at_rest(id).await?;
 		let registry = self.consoles.registry.clone();
-		self.remove_files(id, at_rest, move |id| registry.remove(id, clear_clients))
-			.await?;
+		let work = move |id: &str| registry.remove(id, clear_clients);
+		let left = self.remove_files(id, at_rest, work).await?;
 		tracing::info!(actor, console = id, "Console deleted");
 		self.clients.announce_settings();
-		Ok(())
+		self.answer(left)
 	}
 
 	/// Run `work`, and delete what it moved out of the way. Both finish also if nobody waits for
-	/// the answer any more.
+	/// the answer any more. Nobody else waits for what has to be deleted before it. Returns what is
+	/// left, in sentences.
 	async fn remove_files(
 		&self,
 		id: &str,
 		at_rest: AtRest,
 		work: impl FnOnce(&str) -> Result<crate::consoles::Removed, ConsoleError> + Send + 'static,
-	) -> Result<(), ManagementError> {
+	) -> Result<Vec<String>, ManagementError> {
 		let console = id.to_string();
-		tokio::task::spawn_blocking(move || {
-			let removed = work(&console)?;
+		let left = tokio::task::spawn_blocking(move || {
+			let mut removed = work(&console)?;
 			drop(at_rest);
-			delete(removed);
-			Ok::<_, ConsoleError>(())
+			let left = removed.delete_inside();
+			removed.delete_in_background();
+			Ok::<_, ConsoleError>(left)
 		})
 		.await
 		.map_err(|error| ManagementError::Failed(format!("The operation was interrupted: {error}.")))??;
@@ -332,7 +344,30 @@ impl Management {
 		if let Some(consoles) = self.sessions.consoles() {
 			consoles.consoles_changed();
 		}
-		Ok(())
+		Ok(left)
+	}
+
+	/// The answer to an operation that is done, with what is `left`. That is an error, so that whoever
+	/// asked reads it.
+	fn answer(&self, left: Vec<String>) -> Result<(), ManagementError> {
+		if left.is_empty() {
+			return Ok(());
+		}
+		let message = format!("This is done, but: {}", left.join(" "));
+		left.into_iter().for_each(|left| self.tell_left(left));
+		Err(ManagementError::Failed(message))
+	}
+
+	/// Tell about files of a console that should be gone.
+	fn tell_left(&self, message: String) {
+		tracing::warn!("{message}");
+		self.publish_event(ServerEvent {
+			level: "warning".into(),
+			code: "console_files_left".into(),
+			message,
+			at_ms: unix_millis(SystemTime::now()),
+			hint: None,
+		});
 	}
 
 	/// The games that consoles can share: the ones installed in the shared Steam libraries.
@@ -388,6 +423,41 @@ pub(super) async fn follow_consoles(management: &Management) {
 			};
 			management.consoles.sizes.lock().unwrap().insert(id, sizes);
 			management.publish_consoles();
+		}
+		management.publish_consoles();
+	}
+}
+
+/// Tell about the consoles that were emptied after their use.
+pub(super) async fn follow_emptied(management: &Management) {
+	let Some(consoles) = management.sessions.consoles() else {
+		return;
+	};
+	loop {
+		for Emptied { console, name, failure } in consoles.emptied().await {
+			management.consoles.sizes.lock().unwrap().remove(&console);
+			let (level, code, message) = match &failure {
+				None => (
+					"info",
+					"console_emptied",
+					format!("The console \"{name}\" was emptied after its use."),
+				),
+				Some(failure) => (
+					"error",
+					"console_not_emptied",
+					format!(
+						"The console \"{name}\" could not be emptied after its use: {}",
+						failure.reason
+					),
+				),
+			};
+			management.publish_event(ServerEvent {
+				level: level.into(),
+				code: code.into(),
+				message,
+				at_ms: unix_millis(SystemTime::now()),
+				hint: failure.map(|failure| failure.hint),
+			});
 		}
 		management.publish_consoles();
 	}

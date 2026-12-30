@@ -25,6 +25,8 @@ pub(super) const STEAMOS_SESSION_SELECT: &str = include_str!("../../../../dist/s
 pub(in crate::sandbox) struct MountPlan {
 	/// The short view. `None` shows the whole disk.
 	pub short: Option<ShortView>,
+	/// The paths that the launch covers, under the application's own folders.
+	pub covers: Vec<Hidden>,
 	/// Folders of the application's own and the paths it sees them at: its [`OwnFolder`]s, then its
 	/// layers (whose mount is on their own folder).
 	///
@@ -78,6 +80,14 @@ impl Hidden {
 	fn path(&self) -> &Path {
 		match self {
 			Self::Folder(path) | Self::File(path) => path,
+		}
+	}
+
+	/// The arguments that mount nothing over it.
+	fn mount(&self) -> Vec<&dyn AsRef<std::ffi::OsStr>> {
+		match self {
+			Self::Folder(path) => vec![&"--tmpfs", path],
+			Self::File(path) => vec![&"--ro-bind", &"/dev/null", path],
 		}
 	}
 
@@ -201,6 +211,10 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			push(&[&bind_option(folder), &folder.path, &folder.path]);
 		}
 	}
+	// Before the application's own folders, which can be in one of them.
+	for covered in &plan.covers {
+		push(&covered.mount());
+	}
 	for (own, at) in &plan.folders {
 		push(&[&"--bind", own, at]);
 	}
@@ -243,10 +257,7 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 	// After every other mount, so that none shows a hidden path again.
 	for hidden in &plan.hidden {
-		match hidden {
-			Hidden::Folder(path) => push(&[&"--tmpfs", path]),
-			Hidden::File(path) => push(&[&"--ro-bind", &"/dev/null", path]),
-		}
+		push(&hidden.mount());
 	}
 	push(&[
 		&"--ro-bind-data",
@@ -332,7 +343,7 @@ impl ShortView {
 			};
 			if configured.iter().any(|hidden| shown.starts_with(hidden.path())) {
 				tracing::warn!(
-					"The application does not see the folder {}, because the sandbox's hide setting covers it.",
+					"The application does not see the folder {}, because it is in what the sandbox hides: the paths of its hide setting, and the files of the consoles.",
 					folder.path.display()
 				);
 				return false;
@@ -369,6 +380,7 @@ impl ShortView {
 pub(super) struct Sight {
 	pub short: Option<ShortView>,
 	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
+	pub covers: Vec<Hidden>,
 	pub folders: Vec<(PathBuf, PathBuf)>,
 	pub working_directory: Option<String>,
 	pub hidden: Vec<Hidden>,
@@ -384,6 +396,9 @@ impl Sight {
 				Some(ShortView::new(extra, home))
 			},
 		};
+		let covers = short.as_mut().map_or_else(Vec::new, |short| {
+			short.hide(hidden_paths(&spec.covered, home, false), spec, home, &run_entries)
+		});
 		let mut hidden = match &mut short {
 			Some(short) => {
 				let configured = hidden_paths(&spec.sandbox.hide, home, false);
@@ -400,7 +415,10 @@ impl Sight {
 			let directory = Path::new(directory);
 			let shown = short.as_ref().is_none_or(|short| {
 				let in_extra = |directory: &Path| short.extra.iter().any(|folder| directory.starts_with(&folder.path));
-				let covered = || hidden.iter().any(|hidden| directory.starts_with(hidden.path()));
+				let covered = || {
+					let mut paths = hidden.iter().chain(&covers);
+					paths.any(|hidden| directory.starts_with(hidden.path()))
+				};
 				directory.starts_with(home)
 					|| in_own_folders(spec, directory).is_some()
 					|| (in_extra(directory) && !covered())
@@ -425,6 +443,7 @@ impl Sight {
 		Self {
 			short,
 			run_entries,
+			covers,
 			folders,
 			working_directory,
 			hidden,

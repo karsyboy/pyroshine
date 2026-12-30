@@ -111,6 +111,9 @@ pub(crate) struct LaunchSpec {
 	pub profile_home: Option<PathBuf>,
 	/// How much of the computer's files the application sees.
 	pub view: View,
+	/// Paths that the short view does not show, wherever another folder has them. What the application
+	/// has of its own in them is on top.
+	pub covered: Vec<PathBuf>,
 	/// Folders of the application's own, shown at other paths. The layers are mounted after them.
 	pub folders: Vec<OwnFolder>,
 	/// Shared folders with a folder of the application's own on top.
@@ -597,6 +600,7 @@ async fn start_sandbox(
 	let sight = Sight::new(spec, home);
 	let mut args = bwrap_args(&MountPlan {
 		short: sight.short,
+		covers: sight.covers,
 		folders: sight.folders,
 		devices,
 		uinput: process
@@ -910,6 +914,7 @@ mod tests {
 			launch_timeout: Duration::ZERO,
 			profile_home: None,
 			view: View::Whole,
+			covered: Vec::new(),
 			folders: Vec::new(),
 			layers: Vec::new(),
 			seat_input: None,
