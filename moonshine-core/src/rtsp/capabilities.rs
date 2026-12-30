@@ -1,6 +1,6 @@
 //! What this host offers a client in DESCRIBE.
 
-use crate::extensions::{SessionOffers, describe_lines};
+use crate::extensions::{SessionOffers, describe_lines, hdr_format_offers};
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK};
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714, SurroundParams};
@@ -119,6 +119,9 @@ impl RtspServer {
 
 		if offers.game_mode {
 			result.push_str(&foundation::describe(supported_codecs));
+			if let Some(formats) = hdr_format_offers(supported_codecs) {
+				result.push_str(&format!("a=x-rl-video.hdrFormats:{formats}\r\n"));
+			}
 		}
 
 		// Emit surround-params for each Opus configuration.

@@ -334,7 +334,7 @@ mod negotiation_domains {
 			announce(&server, &grant, hlg).await,
 			(
 				415,
-				"HLG requires Game Mode, HDR enabled and verified 10-bit HEVC for the requested chroma".into()
+				"HLG requires Game Mode, HDR enabled and a verified 10-bit HDR profile for the requested codec and chroma".into()
 			)
 		);
 		let rejected = manager.client_observation_for_test().await.unwrap().announce.unwrap();
@@ -588,6 +588,15 @@ mod negotiation_domains {
 				.contains("x-ss-pyrowave.protocolVersion")
 		);
 
+		assert!(!describe.contains("a=x-rl-video.hdrFormats:"));
+		let record_hlg = [
+			("x-nv-vqos[0].bitStreamFormat", "3"),
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-ss-video[0].pyrowaveFeatures", "1"),
+			("x-rl-video[0].hdrFormat", "2"),
+		];
+		assert_eq!(announce(&server, &grant, sdp(&record_hlg)).await.0, 415);
+
 		let offer = [
 			("x-nv-vqos[0].bitStreamFormat", "65536"),
 			("x-nv-video[0].dynamicRangeMode", "1"),
@@ -630,6 +639,9 @@ mod negotiation_domains {
 		server.supported_codecs |= CODEC_PYROWAVE_EXTENDED_COLOR;
 		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
 		assert!(describe.contains("a=x-ss-pyrowave.capabilityFlags:1019\r\n"));
+		assert!(describe.contains("a=x-rl-video.hdrFormats:131\r\n"));
+		assert!(!server.description().contains("a=x-rl-video.hdrFormats:"));
+		assert_eq!(announce(&server, &grant, sdp(&record_hlg)).await.0, 500);
 		let sdr_mask = CODEC_PYROWAVE | CODEC_PYROWAVE_EXTENDED_COLOR;
 		assert!(
 			server
@@ -1442,7 +1454,7 @@ fn profile_axes_follow_dynamic_range_and_chroma() {
 			);
 			let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
 			assert_eq!(
-				negotiated_video_axes(&session, VideoCodec::Hevc, None, false).unwrap(),
+				negotiated_video_axes(&session, VideoCodec::Hevc, None, None).unwrap(),
 				(
 					VideoDynamicRange::try_from(hdr).unwrap(),
 					VideoChromaSampling::try_from(chroma).unwrap(),
@@ -1458,7 +1470,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
 	let session = sdp_types::Session::parse(base.as_bytes()).unwrap();
 	assert_eq!(
-		negotiated_video_axes(&session, VideoCodec::Hevc, None, false).unwrap(),
+		negotiated_video_axes(&session, VideoCodec::Hevc, None, None).unwrap(),
 		(VideoDynamicRange::Sdr, VideoChromaSampling::Yuv420, BitDepth::Eight)
 	);
 	for (attribute, value) in [
@@ -1469,7 +1481,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 	] {
 		let data = format!("{base}a={attribute}:{value}\r\n");
 		let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-		assert!(negotiated_video_axes(&session, VideoCodec::Hevc, None, false).is_err());
+		assert!(negotiated_video_axes(&session, VideoCodec::Hevc, None, None).is_err());
 	}
 }
 
@@ -1480,7 +1492,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 fn explicit_sdr_launch_turns_ten_bit_dynamic_range_into_sdr() {
 	let data = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=x-nv-video[0].dynamicRangeMode:1\r\n";
 	let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-	let axes = |codec, hdr_mode| negotiated_video_axes(&session, codec, hdr_mode, false).unwrap();
+	let axes = |codec, hdr_mode| negotiated_video_axes(&session, codec, hdr_mode, None).unwrap();
 	for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
 		assert_eq!(
 			axes(codec, Some(false)),

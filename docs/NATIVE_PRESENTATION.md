@@ -152,9 +152,13 @@ including SDR on an undeclared FP16 buffer. A separable SDR cursor or overlay
 remains outside the candidate game layer.
 
 The authenticated device can block expansion for its next launch or resume.
-Automatic expansion uses negotiated HEVC Main10 4:2:0 PQ. For the static
-HLG base, `explicit_sdr` also permits verified 10-bit HEVC in 4:2:0 or
-4:4:4, in limited or full range. An opaque,
+Automatic expansion supports negotiated 10-bit HEVC and AV1 PQ in native
+4:2:0 or 4:4:4, in limited or full range, after the encoder profile passes
+its probe. Nightjar packed PQ follows the probed 4:2:0 carrier profile.
+Static HLG on HEVC or AV1 requires `explicit_sdr` and the separate HLG
+probe. [PyroWave](PYROWAVE.md#auto-hdr-in-game-mode) supports PQ in both dialects
+and static HLG with Explicit SDR and an HLG-capable client offer. Hardware validation of AV1
+expansion is pending. An opaque,
 unscaled DMA-BUF that represents the whole game can go directly to the
 Vulkan input converter. When the game needs GLES composition, the converter
 applies the same curve to its sRGB base. Supported cursors and Steam
@@ -359,8 +363,9 @@ Each authorization starts with fresh samples and RPU state.
 
 ### HLG output
 
-Game Mode can produce BT.2020 HLG on 10-bit HEVC in 4:2:0 or 4:4:4 after
-the encoder and conversion probes for that chroma profile pass. The compositor keeps its native PQ and
+Game Mode can produce BT.2020 HLG on 10-bit HEVC and AV1 in 4:2:0 or
+4:4:4 after the encoder and conversion probes for that codec and chroma
+profile pass. The compositor keeps its native PQ and
 linear scRGB inputs. The converter applies the ST 2084 EOTF to PQ or
 maps scRGB at 80 cd/m² per unit, with a linear BT.709 to BT.2020 gamut
 conversion for scRGB. It composites late layers in display light.

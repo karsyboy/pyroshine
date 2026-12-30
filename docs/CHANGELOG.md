@@ -16,6 +16,9 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Auto HDR for PyroWave in Game Mode.** Record and Foundation streams support PQ and explicitly negotiated static HLG expansion at the negotiated chroma and range. The path uses Vulkan ITM or NVIDIA TrueHDR on GPUs that can share the conversion image with PyroWave. [PyroWave Auto HDR](PYROWAVE.md#auto-hdr-in-game-mode)
+- **Auto HDR for 10-bit AV1 in Game Mode.** PQ uses verified Main or High profiles, including the probed Nightjar PQ carrier. Static HLG uses Explicit SDR and a separate encoder and conversion probe. AV1 hardware validation is pending. [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility)
+- **Auto HDR on native HEVC 4:4:4 PQ in Game Mode.** Verified 10-bit encoder profiles support Vulkan ITM and NVIDIA TrueHDR in limited and full range. [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility)
 - **Auto HDR on static HLG in Game Mode.** Games set to explicit SDR can use Vulkan ITM or NVIDIA TrueHDR on verified 10-bit HEVC HLG output. The stream keeps HLG through SDR overlays and native HDR transitions. [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility)
 - **Experimental Foundation PyroWave in Game Mode.** Qt V+ builds with the AlkaidLab decoder can request 8-bit BT.709 SDR, 10-bit PQ or 10-bit HLG in full-range 4:2:0 via Foundation's PYRF transport. Pyroshine also accepts explicit 4:4:4 and limited-range requests from clients equipped to render them. [Setup and compatibility](PYROWAVE_COMPATIBILITY.md#foundation-pyrf-for-moonlight-qt-v)
 - **Local cursor for Moonlight Qt V+ in Game Mode.** Paired devices using the Qt V+ / Foundation profile can draw the game's cursor locally in SDR. HDR keeps the cursor in the video at the compositor's SDR reference white. [Client integration](CLIENT_INTEGRATION.md#moonlight-qt-v-local-cursor-in-game-mode)

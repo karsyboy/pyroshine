@@ -23,6 +23,34 @@ use crate::session::stream::video::adaptation::arrivals;
 use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::LossReport;
 
+// Rubylight's static HDR selection. The PyroWave bit is an offer flag.
+pub(crate) const HDR_FORMAT_PQ: u8 = 1;
+pub(crate) const HDR_FORMAT_HLG: u8 = 2;
+pub(crate) const HDR_FORMAT_PYROWAVE_HLG: u8 = 128;
+pub(crate) const HDR_FORMAT_ANNOUNCE: &str = "x-rl-video[0].hdrFormat";
+
+/// HLG is advertised only when a corresponding probed ten-bit profile exists.
+pub(crate) fn hdr_format_offers(capabilities: u32) -> Option<u8> {
+	use crate::healthcheck::supports_video_format;
+	use crate::session::stream::video::{ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
+
+	let supports_hlg = |codec| {
+		[ChromaFormat::Yuv420, ChromaFormat::Yuv444].into_iter().any(|chroma| {
+			supports_video_format(
+				capabilities,
+				NegotiatedVideoFormat::hlg(codec, chroma, ColorRange::Limited),
+			)
+		})
+	};
+	if supports_hlg(VideoCodec::PyroWave) {
+		Some(HDR_FORMAT_PQ | HDR_FORMAT_HLG | HDR_FORMAT_PYROWAVE_HLG)
+	} else if supports_hlg(VideoCodec::Hevc) || supports_hlg(VideoCodec::Av1) {
+		Some(HDR_FORMAT_PQ | HDR_FORMAT_HLG)
+	} else {
+		None
+	}
+}
+
 /// What depends on the session a DESCRIBE answers for.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SessionOffers {

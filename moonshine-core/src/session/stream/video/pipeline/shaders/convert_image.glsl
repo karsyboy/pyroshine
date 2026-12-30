@@ -58,7 +58,9 @@ layout(binding = 0) uniform sampler2D inputImage;
 // Vulkan Video's planes are written through integer views. The planes of a
 // VA-API surface are images of their own, which a driver may import only in
 // their normalized format; a code value then is `code / max`.
-#if CONVERT_NORMALIZED
+#ifdef CONVERT_RGB
+layout(binding = 1, rgba16f) uniform writeonly image2D outRgb;
+#elif CONVERT_NORMALIZED
 #if CONVERT_10BIT
 layout(binding = 1, r16) uniform writeonly image2D outLuma;
 layout(binding = 4, rg16) uniform writeonly image2D outChroma;
@@ -197,7 +199,15 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1, out vec3 hlg_scene) {
         rgb = linear_to_pq(auto_hdr_display(bt709_to_bt2020(srgb_to_linear(rgb))) / 10000.0);
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
-    if (output_hlg()) return display_to_hlg(rgb, hlg_scene);
+    if (output_hlg()) {
+#ifdef CONVERT_RGB
+        // HLG effects and layers are in display light. Hand that same light
+        // to PyroWave in PQ, before HLG OOTF inversion and quantization.
+        return linear_to_pq(rgb / 10.0);
+#else
+        return display_to_hlg(rgb, hlg_scene);
+#endif
+    }
     uint mode = color_mode();
     if (mode == 2u) {
         vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
@@ -214,6 +224,14 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1, out vec3 hlg_scene) {
     return rgb;
 }
 
+#ifdef CONVERT_RGB
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(coord, ivec2(params.width, params.height)))) return;
+    vec3 unused;
+    imageStore(outRgb, coord, vec4(read_rgb(coord, true, true, unused), 1.0));
+}
+#else
 vec3 rgb_to_yuv(vec3 rgb) {
     uint mode = color_mode();
     bool bt2020 = (mode >= 1u && mode <= 3u) || mode == 6u || output_hlg();
@@ -335,3 +353,5 @@ void main() {
     end_luminance();
 }
 #endif
+
+#endif // CONVERT_RGB

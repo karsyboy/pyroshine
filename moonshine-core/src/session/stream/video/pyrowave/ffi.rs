@@ -54,12 +54,18 @@ pub(super) struct SyncObjectCreateInfo {
 	pub(super) import_flags: vk::SemaphoreImportFlags,
 }
 
+#[repr(C)]
+pub(super) struct ExternalImage {
+	pub(super) image: ImageHandle,
+	pub(super) queue_family_index: u32,
+}
+
 /// `pyrowave_gpu_sync_operation` with its `pyrowave_sync_point`: what a
 /// submission waits for (acquire) or signals (release).
 #[repr(C)]
 pub(super) struct GpuSyncOperation {
-	/// Images whose queue family ownership moves; Pyroshine passes none.
-	images: *const c_void,
+	/// Images whose queue family ownership moves.
+	images: *const ExternalImage,
 	num_images: usize,
 	semaphore: vk::Semaphore,
 	/// Zero for a binary semaphore.
@@ -72,6 +78,15 @@ impl GpuSyncOperation {
 			images: ptr::null(),
 			num_images: 0,
 			semaphore,
+			value: 0,
+		}
+	}
+
+	pub(super) fn external(image: &ExternalImage) -> Self {
+		Self {
+			images: image,
+			num_images: 1,
+			semaphore: vk::Semaphore::null(),
 			value: 0,
 		}
 	}

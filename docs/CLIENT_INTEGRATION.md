@@ -62,7 +62,9 @@ carrier codec and bit depth as an ordinary stream.
    the padded height. At 1920×1080 this gives a 1920×2160 carrier.
 
 The source uses the requested sample range and the usual SDR or PQ transfer.
-HLG and dynamic HDR have separate negotiation. A packed request outside the
+Packed HEVC or AV1 PQ uses the carrier’s 10-bit 4:2:0 profile for
+[Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
+Packed HDR streams use static PQ metadata. A packed request outside the
 probed modes or coded size limits receives RTSP 400 with a packed-chroma
 reason phrase so Nightjar can retry with a conventional carrier. A resume
 that changes packing creates a new encoder epoch and starts with an IDR.
@@ -454,19 +456,26 @@ keys or SDP bodies. Identical RTSP retries reuse the current summary.
 Paired devices can set their family and compatibility mode in
 [Clients](MANAGEMENT.md#manage-clients). Each native Game Mode launch or
 resume snapshots the preferences of the verified certificate. A manual
-family takes precedence over HTTP hints. With Auto, missing or conflicting
+family takes precedence over HTTP hints. With Automatic, missing or conflicting
 hints leave the family unresolved. Later RTSP hints continue to appear in
 diagnostics and the snapshot stays fixed for that authorization.
 
-The profile is independent of the client offer and host capabilities.
-Standard compatibility uses ordinary format negotiation. Auto and Foundation
-accept explicit Game Mode dynamic HDR offers. The macOS Enhanced Foundation
-profile can also enable the [limited Game Mode announcement](#experimental-macos-live-controls).
+Automatic compatibility selects Foundation Sunshine for an explicitly selected
+Moonlight macOS Enhanced, Moonlight V+ for PC or VoidLink family. Standard
+compatibility uses ordinary format negotiation. Automatic and Foundation
+Sunshine accept explicit Game Mode dynamic HDR offers. The macOS Enhanced profile
+with Foundation Sunshine can also enable the
+[limited Game Mode announcement](#experimental-macos-live-controls).
+
+Selecting Nightjar uses its control HDR mode for an eligible record-framed
+PyroWave stream. The client still negotiates the codec, framing and HDR
+format with the host. Static HLG uses the stream's negotiated signal.
 
 ### Experimental macOS live controls
 
-On the paired device, set **Client family** to **macOS Enhanced** and
-**Compatibility** to **Foundation** before launch or resume. An encrypted
+On the paired device, set **Family** to **Moonlight macOS Enhanced** and
+leave **Compatibility** on **Automatic** or choose **Foundation Sunshine**
+before launch or resume. An encrypted
 Game Mode control peer can use the live commands after `StartB`.
 
 | Opcode | Body (little-endian 32-bit words) |
@@ -526,8 +535,15 @@ their own capability contracts.
 | `0` or absent | any | 8-bit SDR |
 | `1` | nonzero or absent | HDR10 (10-bit, BT.2020/PQ) |
 | `1` | `0` | 10-bit SDR (sRGB, BT.709 primaries), H.264/HEVC/AV1 only |
-| `2` | nonzero or absent | BT.2020 HLG, Game Mode with verified 10-bit HEVC 4:2:0 or 4:4:4 |
+| `2` | nonzero or absent | BT.2020 HLG, Game Mode with verified 10-bit HEVC or AV1 HLG in 4:2:0 or 4:4:4 |
 | `2` | `0` | Refused with `hlg_unsupported` |
+
+Rubylight clients can request static HLG with
+`a=x-rl-video[0].hdrFormat:2` and `dynamicRangeMode:1`. Game Mode advertises
+HLG in `HdrFormats` and `a=x-rl-video.hdrFormats` after the profile probe.
+Bit 128 also permits an explicit record PyroWave HLG request. Foundation PYRF
+selects HLG through its own capability flags and `dynamicRangeMode:2`.
+See [PyroWave Auto HDR](PYROWAVE.md#auto-hdr-in-game-mode).
 
 Moonlight clients send `hdrMode=1` with HDR and nothing otherwise. Sunshine
 reads `dynamicRangeMode=1` as 10-bit encoding and HDR as a separate launch
@@ -782,8 +798,8 @@ The features it unlocks, all served here:
   a virtual display. Desktop Mode keeps the fixed refresh clock.
 - The Moonlight V+ build that follows Foundation Sunshine uses local
   presentation settings and omits the VRR request. For its paired device,
-  select **Qt V+** family and **Foundation** compatibility to use
-  [host-controlled capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing).
+  select **Moonlight V+ for PC** with **Automatic** or **Foundation Sunshine**
+  compatibility for [host-controlled capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing).
   An explicit `clientVrrRequested=0` keeps fixed pacing. The original host VRR
   setting gates both client-requested and Foundation-compatible capture.
 - A virtual display request (`virtualDisplay=1&scaleFactor=`) is accepted and
@@ -1189,9 +1205,9 @@ shows no time on the PC for Pyroshine.
 
 ## Moonlight Qt V+ local cursor in Game Mode
 
-For a paired Qt V+ device, select **Qt V+** and **Foundation** under
-**Clients → Stream settings**. On the next launch or resume, DESCRIBE adds
-`0x40` to `x-ss-general.featureFlags`. The client requests video or local
+For a paired Qt V+ device, select **Moonlight V+ for PC** under
+**Clients → Settings**. Set **Compatibility** to **Automatic** or
+**Foundation Sunshine**. On the next launch or resume, DESCRIBE adds `0x40` to `x-ss-general.featureFlags`. The client requests video or local
 cursor mode with the version 1 `0x5509` message on encrypted control.
 
 In an SDR stream, **Absolute + local cursor** lets Qt draw the pointer. The

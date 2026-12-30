@@ -122,6 +122,7 @@ fn self_check_inner(
 		},
 		true,
 		packed,
+		false,
 	)?;
 	let pixels: Vec<u8> = (0..frame.1)
 		.flat_map(|y| (0..frame.0).flat_map(move |x| self_check_pixel(x, y)))

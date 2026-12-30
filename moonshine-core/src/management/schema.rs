@@ -957,7 +957,7 @@ fn auto_hdr_fields(section: &str, prefix: &str) -> Vec<FieldSpec> {
 			&format!("{prefix}auto_hdr_mode"),
 			section,
 			"Auto HDR",
-			"Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+			"Expand eligible Game Mode SDR content in supported 10-bit HEVC, AV1 or PyroWave HDR streams.",
 			optional(
 				choices(
 					&[AutoHdrMode::Off, AutoHdrMode::Auto, AutoHdrMode::ExplicitSdr],
@@ -966,7 +966,7 @@ fn auto_hdr_fields(section: &str, prefix: &str) -> Vec<FieldSpec> {
 						AutoHdrMode::Auto => ("Automatic", "Requires an identified game."),
 						AutoHdrMode::ExplicitSdr => (
 							"Explicit SDR",
-							"Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
+							"Allows an unidentified primary application and enables expansion on verified static HLG.",
 						),
 					},
 				),

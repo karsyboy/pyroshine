@@ -643,12 +643,15 @@ auto_hdr_mode = "auto"
 auto_hdr_peak_nits = 750
 ```
 
-On the paired client, select PQ with HEVC Main10 4:2:0. To try static HLG
-with a verified 10-bit HEVC 4:2:0 or 4:4:4 encoder, select HLG without
+On the paired client, select PQ with 10-bit HEVC or AV1, or select a supported
+[PyroWave HDR mode](PYROWAVE.md#auto-hdr-in-game-mode). Choose 4:2:0 or native
+4:4:4 according to the encoder probe and client capabilities. To try static HLG
+with a verified 10-bit HEVC, AV1 or PyroWave HLG profile, select HLG without
 Dolby Vision and set the game's mode to `"explicit_sdr"`. HLG caps the
 expansion peak at 1,000 nit and uses 203 nit on the base when expansion
-is inactive. In **Clients → Edit profile**, leave a tuning field blank to inherit the application's resolved
-value. Client tuning can override the six numeric controls. The application
+is inactive. In **Clients → Settings**, leave a tuning field blank to inherit
+the application's resolved value. Client tuning can override the six numeric
+controls. The application
 and global settings select the mode and backend. The client can veto expansion
 at the next launch or resume. If client tuning makes the effective gray,
 white and peak inconsistent, Pyroshine logs the invalid combination and uses

@@ -3522,6 +3522,34 @@ mod gpu {
 				}
 			}
 		}
+		for full_range in [false, true] {
+			for output in [ConvertFormat::Yuv444P10, ConvertFormat::Yuv444Planar10] {
+				let color = Color {
+					space: ColorSpace::AutoHdr(standard),
+					sdr_white_nits: f32::from(standard.sdr_white_nits),
+					full_range,
+					..BT709_LIMITED
+				};
+				let agreement = check(
+					&context,
+					&Case {
+						format: output,
+						frame,
+						extent: tight_extent(output, frame),
+						color,
+						source_format: rgba,
+						source_extent: frame,
+					},
+					&source,
+					&bytes,
+					(&layers, &cpu_layers),
+				)
+				.unwrap();
+				eprintln!("PQ ITM {output:?} full={full_range}: {agreement:?}");
+				assert!(agreement.differing * 200 <= agreement.compared);
+			}
+		}
+
 		// The compositor's HDR capture target can be RGB10 instead of the
 		// game's RGB8. Compare the same pattern with that intermediate rounding.
 		let packed = vk::Format::A2B10G10R10_UNORM_PACK32;
@@ -3653,7 +3681,6 @@ mod gpu {
 			.build()
 			.expect("a Vulkan HEVC encoder");
 		let params = AutoHdrConfig::default().parameters();
-		let case = CODEC_CASES[3];
 		let rgba = vk::Format::R8G8B8A8_UNORM;
 		let levels = [0, 16, 48, 96, 144, 192, 224, 255];
 		let mut first = None;
@@ -3668,17 +3695,30 @@ mod gpu {
 				.count()
 		};
 		let mut previous_fds = None;
-		for frame in [(1920, 1080), (960, 540), (1920, 1080)] {
+		for (frame, case, full_range) in [
+			((1920, 1080), CODEC_CASES[3], false),
+			((960, 540), CODEC_CASES[3], false),
+			((1920, 1080), CODEC_CASES[5], false),
+			((1920, 1080), CODEC_CASES[5], true),
+			((1920, 1080), CODEC_CASES[3], false),
+		] {
+			let encode_config = encoder_config(case, frame, false);
+			if case.pixel_format == PixelFormat::Yuv444 && EncoderCapabilities::query(&context, &encode_config).is_err()
+			{
+				eprintln!("HEVC 4:4:4 10-bit unavailable on this Vulkan device");
+				continue;
+			}
 			let extent = conversion_extent(case.codec, frame.0, frame.1).unwrap();
 			let bytes = (0..frame.1)
 				.flat_map(|_| (0..frame.0).flat_map(|x| [levels[(x * 8 / frame.0) as usize]; 4]))
 				.collect::<Vec<_>>();
 			let source = source_image(&context, frame, rgba, &bytes);
-			let description =
-				pixelforge::ColorDescription::bt2020_pq().with_chroma_location(pixelforge::ChromaLocation::Center);
+			let description = pixelforge::ColorDescription::bt2020_pq()
+				.with_full_range(full_range)
+				.with_chroma_location(pixelforge::ChromaLocation::Center);
 			let encoder = Encoder::new(
 				context.clone(),
-				encoder_config(case, frame, false).with_color(StreamColor::Other(description)),
+				encode_config.with_color(StreamColor::Other(description)),
 			)
 			.unwrap();
 			let mut encoder = ConventionalEncoder::Vulkan(VulkanEncoder::new(encoder));
@@ -3691,17 +3731,17 @@ mod gpu {
 					format: case.output,
 					row_alignment: 4,
 					color_space: ColorSpace::Bt2020,
-					full_range: false,
+					full_range,
 				},
 			)
 			.unwrap();
 			let target = encoder.input_target().unwrap();
 			for backend in ["Vulkan ITM", "NVIDIA TrueHDR"] {
 				if backend == "Vulkan ITM" {
-					converter.set_color(ColorSpace::AutoHdr(params), false, 203.0);
+					converter.set_color(ColorSpace::AutoHdr(params), full_range, 203.0);
 				} else {
 					converter.enable_true_hdr(params, FrameColorSpace::Gamma22).unwrap();
-					converter.set_color(ColorSpace::Bt2020, false, 203.0);
+					converter.set_color(ColorSpace::Bt2020, full_range, 203.0);
 				}
 				let mut times = Vec::new();
 				for index in 0..66 {
@@ -3715,8 +3755,8 @@ mod gpu {
 				}
 				times.sort_unstable();
 				eprintln!(
-					"{backend} {frame:?} wall-us p50={} p95={} p99={}",
-					times[25], times[47], times[49]
+					"{backend} {frame:?} {:?} full={full_range} wall-us p50={} p95={} p99={}",
+					case.pixel_format, times[25], times[47], times[49]
 				);
 			}
 			encoder.request_idr();
@@ -3729,10 +3769,17 @@ mod gpu {
 			let luma = &decoded[0][0];
 			let samples =
 				std::array::from_fn::<_, 8, _>(|i| luma[(w * (h / 2) + (2 * i as u32 + 1) * w / 16) as usize]);
-			eprintln!("TrueHDR {frame:?} decoded limited-range Y {samples:?}");
-			assert!(samples[0].abs_diff(64) <= 4 && samples[7].abs_diff(722) <= 8);
+			eprintln!(
+				"TrueHDR {frame:?} {:?} full={full_range} decoded Y {samples:?}",
+				case.pixel_format
+			);
+			let (black, peak, reference_white) = if full_range { (0, 769, 594) } else { (64, 722, 573) };
+			assert!(samples[0].abs_diff(black) <= 4 && samples[7].abs_diff(peak) <= 8);
+			for plane in &decoded[0][1..] {
+				assert!(plane.iter().all(|sample| sample.abs_diff(512) <= 4));
+			}
 			assert!(samples.windows(2).all(|pair| pair[0] <= pair[1]));
-			if frame == (1920, 1080) {
+			if frame == (1920, 1080) && case.pixel_format == PixelFormat::Yuv420 {
 				if let Some(previous) = first {
 					assert_eq!(samples, previous);
 				}
@@ -3762,11 +3809,12 @@ mod gpu {
 			let (w, _, decorated) = decode(&packet.data, case).unwrap();
 			let y = &decorated[0][0];
 			let overlay_y = y[(w * 48 + 48) as usize];
+			eprintln!("Overlay reference white code {overlay_y}");
 			assert!(
-				(560..=585).contains(&overlay_y),
+				overlay_y.abs_diff(reference_white) <= 13,
 				"overlay white should be about 203 nit: {overlay_y}"
 			);
-			assert!(y[(w * 96 + 48) as usize].abs_diff(64) <= 8);
+			assert!(y[(w * 96 + 48) as usize].abs_diff(black) <= 8);
 			drop(converter);
 			drop(encoder);
 			drop(source);

@@ -67,9 +67,10 @@ use self::self_check::self_check_external_planes;
 pub(super) use self::self_check::self_check_sources_destroyed;
 pub(crate) use self::self_check::{SelfCheckFailure, self_check};
 pub(crate) use self::stats::ConvertWindow;
+use super::super::format::TransferFunction;
 use super::dmabuf::DmaBufImport;
-use crate::session::auto_hdr::AutoHdrParameters;
-use crate::session::capture::frame::{FrameColorSpace, MAX_OVERLAYS, OverlayImage, fit_viewport};
+use crate::session::auto_hdr::{AutoHdrParameters, HLG_REFERENCE_PEAK_NITS, SdrToHdr};
+use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayImage, fit_viewport};
 use true_hdr::TrueHdr;
 
 /// Probe both SDR sample ranges and, at 10 bits, the PQ sample ranges.
@@ -279,6 +280,12 @@ enum Output {
 		count: usize,
 		views: [vk::ImageView; 2],
 	},
+	/// A PQ RGB image shared with the PyroWave Vulkan device.
+	ExternalRgb {
+		image: vk::Image,
+		view: vk::ImageView,
+		first_use: bool,
+	},
 	/// The buffer of a [`Target::Buffer`], written by the shader.
 	ExternalBuffer(vk::Buffer),
 	/// The output buffer, copied into the target.
@@ -381,7 +388,8 @@ impl InputConverter {
 		config: ConverterConfig,
 		packed: bool,
 	) -> Result<Self, ConverterError> {
-		let converter = Self::create_inner(context.clone(), config, false, packed).map_err(ConverterError::Create)?;
+		let converter =
+			Self::create_inner(context.clone(), config, false, packed, false).map_err(ConverterError::Create)?;
 		self_check::check(
 			&context,
 			config.queue,
@@ -396,7 +404,7 @@ impl InputConverter {
 	/// of an encoder's input.
 	#[cfg(test)]
 	fn create(context: VideoContext, config: ConverterConfig, readback: bool) -> Result<Self, String> {
-		Self::create_inner(context, config, readback, false)
+		Self::create_inner(context, config, readback, false, false)
 	}
 
 	fn create_inner(
@@ -404,6 +412,7 @@ impl InputConverter {
 		config: ConverterConfig,
 		readback: bool,
 		packed: bool,
+		rgb: bool,
 	) -> Result<Self, String> {
 		let ((width, height), extent) = (config.frame, config.extent);
 		if width == 0 || height == 0 || extent.0 < width || extent.1 < height {
@@ -413,7 +422,9 @@ impl InputConverter {
 			));
 		}
 		let layout = Layout::aligned(config.format, extent, config.row_alignment)?;
-		let blocks = if packed {
+		let blocks = if rgb {
+			(width, height)
+		} else if packed {
 			if !config.format.subsampled()
 				|| crate::session::stream::video::packed_chroma::coded_extent(width, height) != Some(extent)
 			{
@@ -456,7 +467,9 @@ impl InputConverter {
 			sdr_white_nits: 203.0,
 			chroma_siting: ChromaSiting::Center,
 			sampler: vk::Sampler::null(),
-			pipeline: if packed {
+			pipeline: if rgb {
+				ConvertPipeline::to_rgb(&context, blocks)?
+			} else if packed {
 				ConvertPipeline::to_packed_chroma(&context, blocks)?
 			} else {
 				ConvertPipeline::to_buffer(&context, blocks, false)?
@@ -489,7 +502,7 @@ impl InputConverter {
 		converter.create_resources(queue.timestamps)?;
 		if readback {
 			converter.ensure_output_buffer(true)?;
-		} else if !packed && layout.plane_count() == 2 {
+		} else if !packed && !rgb && layout.plane_count() == 2 {
 			let blocks = (
 				extent.0.div_ceil(DIRECT_BLOCK_SIZE),
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
@@ -511,6 +524,24 @@ impl InputConverter {
 				.push(LayerTexture::new(&converter.context, (1, 1))?);
 		}
 		Ok(converter)
+	}
+
+	pub(super) fn new_rgb(context: VideoContext, extent: (u32, u32)) -> Result<Self, String> {
+		Self::create_inner(
+			context,
+			ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame: extent,
+				extent,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: ColorSpace::Bt2020,
+				full_range: true,
+			},
+			false,
+			false,
+			true,
+		)
 	}
 
 	/// Install the diagnostic variants before the first conversion. On failure
@@ -779,6 +810,74 @@ impl InputConverter {
 		Ok(())
 	}
 
+	pub(super) fn select_auto_hdr(
+		&mut self,
+		frame: &mut ExportedFrame,
+		transfer: TransferFunction,
+		true_hdr_failed: &mut bool,
+	) -> Result<(), String> {
+		self.clear_true_hdr();
+		let Some(SdrToHdr::TrueHdr { parameters, fallback }) = frame.sdr_to_hdr else {
+			return Ok(());
+		};
+		if *true_hdr_failed && fallback {
+			frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+			return Ok(());
+		}
+		let selected = if frame.scale_to_stream {
+			Err("TrueHDR needs an output-sized game layer".into())
+		} else {
+			let mut effect = parameters;
+			if transfer == TransferFunction::Hlg && parameters.true_hdr_compatible() {
+				effect.peak_nits = effect.peak_nits.min(HLG_REFERENCE_PEAK_NITS);
+			}
+			self.enable_true_hdr(effect, frame.color_space)
+		};
+		match selected {
+			Ok(()) => Ok(()),
+			Err(error) if fallback => {
+				tracing::warn!(target: "moonshine_core::auto_hdr", %error, backend = "vulkan_itm", "TrueHDR unavailable, using Vulkan ITM");
+				*true_hdr_failed = true;
+				frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+				Ok(())
+			},
+			Err(error) => Err(format!("Requested TrueHDR is unavailable: {error}")),
+		}
+	}
+
+	/// Write the expanded BT.2020/PQ RGB base and late layers to the image
+	/// imported by PyroWave. The conversion and encode fences bracket ownership
+	/// of this image on the two devices.
+	pub(super) fn convert_to_external_rgb(
+		&mut self,
+		source: &DmaBufImport,
+		format: vk::Format,
+		layers: &Layers<'_>,
+		image: vk::Image,
+		view: vk::ImageView,
+		first_use: bool,
+	) -> Result<(), vk::Result> {
+		let view_source = self
+			.source_view(source, format)
+			.map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
+		let source = SourceBinding {
+			image: source.image(),
+			view: view_source,
+			extent: source.extent(),
+			scaled: false,
+			first_use: true,
+		};
+		let result = self.record_and_submit(&source, layers, Output::ExternalRgb { image, view, first_use });
+		if result.is_err() && self.true_hdr.as_ref().is_some_and(TrueHdr::pending) {
+			self.stalled = true;
+		}
+		if result.is_ok() {
+			self.wait()?;
+		}
+		self.release_transient_views();
+		result.map(|_| ())
+	}
+
 	pub(crate) fn convert(
 		&mut self,
 		source: &DmaBufImport,
@@ -840,6 +939,7 @@ impl InputConverter {
 					Output::ExternalPlanes { images, count, .. } => LastOutput::ExternalPlanes { images, count },
 					Output::ExternalBuffer(buffer) => LastOutput::ExternalBuffer(buffer),
 					Output::Copy(_) | Output::Host => LastOutput::Buffer,
+					Output::ExternalRgb { .. } => unreachable!(),
 				};
 			},
 			Err(_) => self.release_transient_views(),
@@ -1117,6 +1217,7 @@ impl InputConverter {
 		});
 
 		let (pipeline, output_views) = match (output, &mut self.direct, &mut self.external) {
+			(Output::ExternalRgb { view, .. }, _, _) => (&mut self.pipeline, Some([view, vk::ImageView::null()])),
 			(Output::Image { views, .. }, Some(direct), _) => (direct, Some(views)),
 			(Output::ExternalPlanes { views, .. }, _, Some(external)) => (external, Some(views)),
 			_ => (&mut self.pipeline, None),
@@ -1128,7 +1229,7 @@ impl InputConverter {
 			match output {
 				Output::ExternalBuffer(buffer) => pipeline.bind_output_buffer(device, buffer),
 				Output::Copy(_) | Output::Host => pipeline.bind_output_buffer(device, self.output_buffer),
-				Output::Image { .. } | Output::ExternalPlanes { .. } => {},
+				Output::Image { .. } | Output::ExternalPlanes { .. } | Output::ExternalRgb { .. } => {},
 			}
 		}
 
@@ -1182,6 +1283,24 @@ impl InputConverter {
 							Access::SHADER_WRITE,
 						));
 					}
+				},
+				Output::ExternalRgb { image, first_use, .. } => {
+					let barrier = if first_use {
+						transition(
+							image,
+							(Layout::UNDEFINED, Layout::GENERAL),
+							(Access::empty(), Access::SHADER_WRITE),
+						)
+					} else {
+						transition(
+							image,
+							(Layout::GENERAL, Layout::GENERAL),
+							(Access::empty(), Access::SHADER_WRITE),
+						)
+						.src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+						.dst_queue_family_index(self.queue_family)
+					};
+					acquire(barrier);
 				},
 				Output::ExternalBuffer(buffer) => {
 					buffer_acquire = Some(external_buffer_handoff(buffer, self.queue_family, Access::SHADER_WRITE)[0]);
@@ -1246,6 +1365,16 @@ impl InputConverter {
 					});
 					let [first, second] = release;
 					barrier(device, cmd, end, &[], &[release_source, first, second][..1 + count]);
+				},
+				Output::ExternalRgb { image, .. } => {
+					let release = transition(
+						image,
+						(Layout::GENERAL, Layout::GENERAL),
+						(Access::SHADER_WRITE, Access::empty()),
+					)
+					.src_queue_family_index(self.queue_family)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL);
+					barrier(device, cmd, end, &[], &[release_source, release]);
 				},
 				Output::ExternalBuffer(buffer) => {
 					let [_, release] = external_buffer_handoff(buffer, self.queue_family, Access::SHADER_WRITE);

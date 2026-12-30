@@ -27,6 +27,7 @@ mod timings;
 use self::codec::Codec;
 use self::device::Device;
 pub use self::device::PyroWaveQueueMode;
+pub(super) use self::device::SharedRgbInput;
 use self::encode::{BudgetWatch, FrameImports, LastMapped};
 use self::ffi::Api;
 #[cfg(test)]
@@ -158,7 +159,7 @@ impl PyroWaveEncoder {
 		})?;
 		let api = Api::load()?;
 		if matches!(format.transfer, TransferFunction::Bt709 | TransferFunction::Hlg) && !api.extended_color {
-			return Err("Foundation BT.709 and HLG require PyroWave 1.1.1".into());
+			return Err("BT.709 and HLG require PyroWave 1.1.1".into());
 		}
 		let device = Device::for_video_context(api, context, queue_mode, true)?;
 		let mut codec = Codec::create(device, width, height, format.chroma)?;
@@ -191,7 +192,7 @@ impl PyroWaveEncoder {
 	/// sits at the 203-nit reference white and looks dim beside the device's
 	/// SDR brightness.
 	pub(crate) fn set_sdr_content_as_sdr(&mut self, enabled: bool) {
-		self.sdr_content_as_sdr = enabled;
+		self.sdr_content_as_sdr = enabled && self.format.transfer == TransferFunction::Pq;
 	}
 
 	/// Whether `color_space` frames are encoded as HDR10 by this encoder.

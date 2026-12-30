@@ -85,6 +85,7 @@ pub(super) struct ConvertPipeline {
 	bound_layers: [Option<SampledView>; MAX_OVERLAYS],
 	bound_output: Option<[vk::ImageView; 2]>,
 	bound_buffer: vk::Buffer,
+	second_plane: bool,
 	/// Shader invocations per frame.
 	pub(super) blocks: (u32, u32),
 }
@@ -138,6 +139,17 @@ impl ConvertPipeline {
 		Self::new(context, &shader, blocks).map_err(|error| format!("packed full-chroma converter {error}"))
 	}
 
+	pub(super) fn to_rgb(context: &VideoContext, extent: (u32, u32)) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: include_bytes!("../shaders/convert_rgb.spv"),
+			luminance: false,
+			subsampled: None,
+			output: vk::DescriptorType::STORAGE_IMAGE,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, extent)
+	}
+
 	/// Writes two planes through `STORAGE` views of their images.
 	pub(super) fn to_image(
 		context: &VideoContext,
@@ -175,6 +187,7 @@ impl ConvertPipeline {
 			bound_layers: [None; MAX_OVERLAYS],
 			bound_output: None,
 			bound_buffer: vk::Buffer::null(),
+			second_plane: shader.output_bindings.contains(&SECOND_PLANE),
 			blocks,
 		};
 		match pipeline.create(context.device(), shader) {
@@ -396,7 +409,9 @@ impl ConvertPipeline {
 			&& self.bound_output != output
 		{
 			push(write(OUTPUT, vk::DescriptorType::STORAGE_IMAGE).image_info(&planes[0]));
-			push(write(SECOND_PLANE, vk::DescriptorType::STORAGE_IMAGE).image_info(&planes[1]));
+			if self.second_plane {
+				push(write(SECOND_PLANE, vk::DescriptorType::STORAGE_IMAGE).image_info(&planes[1]));
+			}
 		}
 		for (slot, info) in layer_infos.iter().enumerate() {
 			if self.bound_layers[slot] != Some(layers[slot]) {

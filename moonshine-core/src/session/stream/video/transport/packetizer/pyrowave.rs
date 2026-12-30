@@ -16,9 +16,13 @@ pub(crate) fn prepare_pyrowave_mapped(
 	sequence_number: &mut u32,
 	warnings: &mut FecWarnings,
 ) -> Result<PreparedFrame, PacketizeError> {
-	let critical_bytes = critical_prefix_bytes(mapped)?;
+	// Record decoders read the original sequence format. The client
+	// selects HLG in SDP; only PYRF carries the HLG sequence code.
+	let mut header = *mapped.header();
+	header[7] &= !0x03;
+	let critical_bytes = critical_prefix_bytes(mapped, &header)?;
 	let plan = FramePlan::new(frame, mapped.total_bytes(), Some(critical_bytes), warnings)?;
-	prepare_records(mapped, plan, critical_bytes, encrypt, shard_pool, sequence_number)
+	prepare_records(mapped, &header, plan, critical_bytes, encrypt, shard_pool, sequence_number)
 }
 
 /// Copy the native blocks straight into Foundation's inner data shards.
@@ -44,11 +48,8 @@ pub(crate) fn prepare_foundation_mapped(
 /// (`Encoder::Impl::validate_bitstream` checks it), and the coarse bands are
 /// the lowest block numbers, so this reads only the metadata, before the plan
 /// is made. [`prepare_records`] checks it against the records it writes.
-fn critical_prefix_bytes(mapped: &MappedPyroWaveFrame<'_>) -> Result<usize, PacketizeError> {
-	if mapped.header().len() < 8 {
-		return Err(PacketizeError::Records);
-	}
-	let coarse = coarse_blocks(mapped.header())?;
+fn critical_prefix_bytes(mapped: &MappedPyroWaveFrame<'_>, header: &[u8; 8]) -> Result<usize, PacketizeError> {
+	let coarse = coarse_blocks(header)?;
 	let meta = mapped.meta();
 	Ok(8 + meta[..coarse.min(meta.len())]
 		.iter()
@@ -62,6 +63,7 @@ fn critical_prefix_bytes(mapped: &MappedPyroWaveFrame<'_>) -> Result<usize, Pack
 /// records disagree is refused rather than sent with parity on the wrong data.
 fn prepare_records(
 	mapped: &MappedPyroWaveFrame<'_>,
+	header: &[u8; 8],
 	plan: FramePlan,
 	planned_critical_bytes: usize,
 	encrypt: bool,
@@ -71,12 +73,12 @@ fn prepare_records(
 	if mapped.total_bytes() < 8 || plan.payload_size < 16 {
 		return Err(PacketizeError::Records);
 	}
-	let coarse = coarse_blocks(mapped.header())?;
+	let coarse = coarse_blocks(header)?;
 	let mut critical_end = 8;
 	let mut prepared = PreparedFrame::write(plan, encrypt, shard_pool, sequence_number, |plan, writer| {
 		writer.mark_current_shard_record_start();
 		writer.write_slice(plan.header.as_bytes());
-		writer.write_slice(mapped.header());
+		writer.write_slice(header);
 		let mut offset = 8;
 		let mut detail_seen = false;
 		for block in active_blocks(mapped) {

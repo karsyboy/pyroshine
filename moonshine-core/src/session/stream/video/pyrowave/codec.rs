@@ -94,17 +94,19 @@ impl Codec {
 	}
 
 	/// Submit one encode of at most `maximum_frame_bytes`, which reads the source
-	/// only after `acquire`. On an error nothing was submitted.
+	/// only after `acquire`. The failure reports whether the source is still in use.
 	///
 	/// # Safety
 	///
-	/// The images behind the views in `scaling` and `layers` and the semaphore of
-	/// `acquire` must stay alive until [`Self::wait`] returned for this
+	/// The images behind the views in `scaling` and `layers` and the images and semaphores named by
+	/// `acquire` and `release` must stay alive until [`Self::wait`] returned for this
 	/// submission. The texels `layers` point to are copied during the call and
 	/// must be valid for it.
 	pub unsafe fn submit(
 		&mut self,
 		acquire: Option<&GpuSyncOperation>,
+		release: Option<&GpuSyncOperation>,
+		rendering: bool,
 		scaling: &ScaledEncodeInfo,
 		layers: &[OverlayLayer],
 		maximum_frame_bytes: usize,
@@ -112,19 +114,20 @@ impl Codec {
 		let rate = RateControl {
 			maximum_bitstream_size: maximum_frame_bytes,
 		};
-		self.device.select_queue_for(acquire.is_some());
+		self.device.select_queue_for(rendering);
 		let api = &self.device.api;
 		let acquire = acquire.map_or(ptr::null(), ptr::from_ref);
+		let release = release.map_or(ptr::null(), ptr::from_ref);
 		// SAFETY: the caller keeps the images alive; everything else is valid
 		// for the call. External DMA-BUF images are documented GENERAL.
 		let result = unsafe {
 			if layers.is_empty() {
-				(api.encode_scaled)(self.handle, acquire, ptr::null(), scaling, &rate)
+				(api.encode_scaled)(self.handle, acquire, release, scaling, &rate)
 			} else {
 				(api.encode_scaled_layers)(
 					self.handle,
 					acquire,
-					ptr::null(),
+					release,
 					scaling,
 					layers.as_ptr(),
 					layers.len() as u32,

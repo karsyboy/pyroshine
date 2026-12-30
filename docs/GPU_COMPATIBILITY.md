@@ -45,10 +45,10 @@ that encoder's input format; nothing is inferred from the GPU vendor or name.
 
 ## How profiles are probed
 
-Game Mode probes 10-bit HEVC HLG separately for 4:2:0 and 4:4:4, using
-the actual BT.2020 HLG description and checking the output in both sample
-ranges against known code values. Clients see the standard 10-bit HEVC
-capabilities and request HLG in SDP.
+Game Mode probes 10-bit HLG for each HEVC and AV1 profile in 4:2:0 and
+4:4:4. It uses the actual BT.2020 HLG description and checks the output
+in both sample ranges against known code values. Clients see the standard
+10-bit HEVC and AV1 capabilities and request HLG in SDP.
 
 The startup probe (`gpu.rs`, `healthcheck/encoders.rs` `check_codecs`) decides what
 the host advertises. Paths are relative to `moonshine-core/src/`.

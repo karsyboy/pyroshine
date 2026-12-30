@@ -11,18 +11,25 @@ pub const CODEC_HEVC: u32 = 0x00000100;
 
 pub const CODEC_HEVC_MAIN10: u32 = 0x00000200;
 
-/// Internal capabilities for the separate HEVC HLG probes.
+/// Internal capabilities for separate HLG probes.
 pub(crate) const CODEC_HEVC_MAIN10_HLG: u32 = 0x08000000;
 pub(crate) const CODEC_HEVC_REXT_10444_HLG: u32 = 0x80000000;
-const CODEC_HEVC_HLG_MASK: u32 = CODEC_HEVC_MAIN10_HLG | CODEC_HEVC_REXT_10444_HLG;
+pub(crate) const CODEC_AV1_MAIN10_HLG: u32 = 0x00000004;
+pub(crate) const CODEC_AV1_HIGH_10444_HLG: u32 = 0x00000008;
+pub(super) const HLG_PROFILES: [(u32, u32); 4] = [
+	(CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_MAIN10),
+	(CODEC_HEVC_REXT_10444_HLG, CODEC_HEVC_REXT_10444),
+	(CODEC_AV1_MAIN10_HLG, CODEC_AV1_MAIN10),
+	(CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_HIGH_10444),
+];
+const CODEC_HLG_MASK: u32 =
+	CODEC_HEVC_MAIN10_HLG | CODEC_HEVC_REXT_10444_HLG | CODEC_AV1_MAIN10_HLG | CODEC_AV1_HIGH_10444_HLG;
 
 /// The advertised profile needed along with a successful HLG probe.
-pub(super) const fn hlg_base_bit(bit: u32) -> Option<u32> {
-	match bit {
-		CODEC_HEVC_MAIN10_HLG => Some(CODEC_HEVC_MAIN10),
-		CODEC_HEVC_REXT_10444_HLG => Some(CODEC_HEVC_REXT_10444),
-		_ => None,
-	}
+pub(super) fn hlg_base_bit(bit: u32) -> Option<u32> {
+	HLG_PROFILES
+		.iter()
+		.find_map(|&(hlg, base)| (hlg == bit).then_some(base))
 }
 
 pub const CODEC_AV1_MAIN8: u32 = 0x00010000;
@@ -75,8 +82,10 @@ pub const CODEC_PROFILES: &[(u32, &str, &str)] = &[
 	(CODEC_HEVC_REXT_10444_HLG, "hevc_444_10_hlg", "HEVC 4:4:4 10-bit HLG"),
 	(CODEC_AV1_MAIN8, "av1", "AV1"),
 	(CODEC_AV1_MAIN10, "av1_main10", "AV1 10-bit"),
+	(CODEC_AV1_MAIN10_HLG, "av1_main10_hlg", "AV1 Main10 HLG"),
 	(CODEC_AV1_HIGH_8444, "av1_444", "AV1 4:4:4"),
 	(CODEC_AV1_HIGH_10444, "av1_444_10", "AV1 4:4:4 10-bit"),
+	(CODEC_AV1_HIGH_10444_HLG, "av1_444_10_hlg", "AV1 4:4:4 10-bit HLG"),
 	(CODEC_PYROWAVE, "pyrowave", "PyroWave"),
 	(CODEC_PYROWAVE_444, "pyrowave_444", "PyroWave 4:4:4"),
 	(CODEC_PYROWAVE_HDR, "pyrowave_hdr", "PyroWave HDR10"),
@@ -84,7 +93,7 @@ pub const CODEC_PROFILES: &[(u32, &str, &str)] = &[
 
 /// The `ServerCodecModeSupport` value for `capabilities`.
 pub fn server_codec_mode_support(capabilities: u32) -> u32 {
-	let capabilities = capabilities & !(CODEC_HEVC_HLG_MASK | CODEC_PYROWAVE_EXTENDED_COLOR);
+	let capabilities = capabilities & !(CODEC_HLG_MASK | CODEC_PYROWAVE_EXTENDED_COLOR);
 	const HDR_AND_444: u32 = CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
 	if capabilities & HDR_AND_444 == HDR_AND_444 {
 		capabilities | CODEC_PYROWAVE_HDR_444
@@ -131,11 +140,15 @@ pub fn supports_video_format(capabilities: u32, format: NegotiatedVideoFormat) -
 /// The [`CODEC_PROFILES`] bit of a conventional format, or `None` for
 /// PyroWave and unsupported combinations (H.264 10-bit).
 pub fn profile_bit(format: NegotiatedVideoFormat) -> Option<u32> {
-	if format.transfer == TransferFunction::Hlg && format.codec == VideoCodec::Hevc {
-		return format.validate().ok().map(|()| match format.chroma {
-			ChromaFormat::Yuv420 => CODEC_HEVC_MAIN10_HLG,
-			ChromaFormat::Yuv444 => CODEC_HEVC_REXT_10444_HLG,
-		});
+	if format.transfer == TransferFunction::Hlg {
+		format.validate().ok()?;
+		return match (format.codec, format.chroma) {
+			(VideoCodec::Hevc, ChromaFormat::Yuv420) => Some(CODEC_HEVC_MAIN10_HLG),
+			(VideoCodec::Hevc, ChromaFormat::Yuv444) => Some(CODEC_HEVC_REXT_10444_HLG),
+			(VideoCodec::Av1, ChromaFormat::Yuv420) => Some(CODEC_AV1_MAIN10_HLG),
+			(VideoCodec::Av1, ChromaFormat::Yuv444) => Some(CODEC_AV1_HIGH_10444_HLG),
+			_ => None,
+		};
 	}
 	Some(match (format.codec, format.chroma, format.bit_depth) {
 		(VideoCodec::H264, ChromaFormat::Yuv420, BitDepth::Eight) => CODEC_H264,

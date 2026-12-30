@@ -482,7 +482,7 @@ impl RtspServer {
 				Refusal::malformed()
 			})?
 		};
-		let (pyrowave, packet_size, foundation_offer) = if foundation {
+		let (mut pyrowave, packet_size, foundation_offer) = if foundation {
 			let mut offer = [None; 5];
 			for (field, name) in offer.iter_mut().zip(foundation::CLIENT_FIELDS) {
 				*field = unique_sdp_attribute(sdp, name).map_err(Refusal::pyrowave)?;
@@ -512,17 +512,23 @@ impl RtspServer {
 			.requested_hdr(grant)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		let axes = negotiated_video_axes(sdp, codec, hdr_request.hdr, foundation).map_err(|error| match error {
-			VideoAxesError::HlgUnavailable => hlg_unavailable(),
-			VideoAxesError::Invalid => {
-				tracing::warn!("Client requested malformed or unsupported video profile attributes");
-				Refusal::malformed().with_problem(
-					"video_profile_invalid",
-					"The client requested a malformed or unsupported video profile (dynamic range or chroma).",
-					"Reset the client's video settings, or update the client.",
-				)
-			},
-		})?;
+		let axes =
+			negotiated_video_axes(sdp, codec, hdr_request.hdr, pyrowave.dialect).map_err(|error| match error {
+				VideoAxesError::HlgUnavailable => hlg_unavailable(),
+				VideoAxesError::Invalid => {
+					tracing::warn!("Client requested malformed or unsupported video profile attributes");
+					Refusal::malformed().with_problem(
+						"video_profile_invalid",
+						"The client requested a malformed or unsupported video profile (dynamic range or chroma).",
+						"Reset the client's video settings, or update the client.",
+					)
+				},
+			})?;
+		// Record HLG is static, even for clients that use the control HDR mode
+		// to switch between PQ and SDR in their ordinary HDR sessions.
+		if axes.0 == VideoDynamicRange::Hlg {
+			pyrowave.sdr_as_sdr = false;
+		}
 		let max_reference_frames = reference_frames(
 			get_optional_sdp_attribute(sdp, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1),
 			output.fps,
@@ -1048,11 +1054,13 @@ fn requested_packing(sdp: &Session) -> Result<bool, Refusal> {
 
 fn hlg_unavailable() -> Refusal {
 	Refusal::status(StatusCode::UnsupportedMediaType)
-		.with_body("HLG requires Game Mode, HDR enabled and verified 10-bit HEVC for the requested chroma")
+		.with_body(
+			"HLG requires Game Mode, HDR enabled and a verified 10-bit HDR profile for the requested codec and chroma",
+		)
 		.with_problem(
 			"hlg_unsupported",
 			"The requested HLG transfer is unavailable for this session.",
-			"Choose a verified 10-bit HEVC profile with HDR enabled in Game Mode, or select PQ HDR or SDR.",
+			"Choose a verified 10-bit HDR profile with HDR enabled in Game Mode, or select PQ HDR or SDR.",
 		)
 }
 
@@ -1073,7 +1081,7 @@ pub(super) fn negotiated_video_axes(
 	session: &sdp_types::Session,
 	codec: VideoCodec,
 	requested_hdr_mode: Option<bool>,
-	foundation: bool,
+	dialect: Option<PyroWaveDialect>,
 ) -> Result<(VideoDynamicRange, VideoChromaSampling, BitDepth), VideoAxesError> {
 	fn optional_u32(session: &sdp_types::Session, name: &str) -> Result<Option<u32>, VideoAxesError> {
 		unique_sdp_attribute(session, name)
@@ -1082,7 +1090,20 @@ pub(super) fn negotiated_video_axes(
 			.transpose()
 	}
 	let dynamic_value = optional_u32(session, "x-nv-video[0].dynamicRangeMode")?.unwrap_or(0);
-	let dynamic = VideoDynamicRange::try_from(dynamic_value).map_err(|_| VideoAxesError::Invalid)?;
+	let mut dynamic = VideoDynamicRange::try_from(dynamic_value).map_err(|_| VideoAxesError::Invalid)?;
+	use crate::extensions::{HDR_FORMAT_ANNOUNCE, HDR_FORMAT_HLG, HDR_FORMAT_PQ};
+	let named_format = optional_u32(session, HDR_FORMAT_ANNOUNCE)?;
+	let named_hlg = named_format == Some(u32::from(HDR_FORMAT_HLG));
+	if named_format.is_some_and(|format| format != 0) {
+		if dynamic != VideoDynamicRange::Hdr || dialect == Some(PyroWaveDialect::Foundation) {
+			return Err(VideoAxesError::Invalid);
+		}
+		if named_hlg {
+			dynamic = VideoDynamicRange::Hlg;
+		} else if named_format != Some(u32::from(HDR_FORMAT_PQ)) {
+			return Err(VideoAxesError::Invalid);
+		}
+	}
 	let chroma = VideoChromaSampling::try_from(optional_u32(session, "x-ss-video[0].chromaSamplingType")?.unwrap_or(0))
 		.map_err(|_| VideoAxesError::Invalid)?;
 	let depth = match dynamic {
@@ -1093,7 +1114,18 @@ pub(super) fn negotiated_video_axes(
 			BitDepth::Ten
 		},
 		VideoDynamicRange::Hlg => {
-			if requested_hdr_mode == Some(false) || (codec != VideoCodec::Hevc && !foundation) {
+			let supported = match codec {
+				VideoCodec::Hevc | VideoCodec::Av1 => true,
+				VideoCodec::PyroWave => {
+					if named_hlg {
+						dialect == Some(PyroWaveDialect::RecordFramed)
+					} else {
+						dialect == Some(PyroWaveDialect::Foundation)
+					}
+				},
+				VideoCodec::H264 => false,
+			};
+			if requested_hdr_mode == Some(false) || !supported {
 				return Err(VideoAxesError::HlgUnavailable);
 			}
 			BitDepth::Ten
@@ -1235,9 +1267,39 @@ mod dynamic_hdr_tests {
 	}
 
 	#[test]
+	fn nightjar_hlg_requires_an_explicit_ten_bit_record_offer() {
+		let parse = |attributes| {
+			parse_sdp(format!("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n{attributes}").as_bytes()).unwrap()
+		};
+		let hlg = parse("a=x-nv-video[0].dynamicRangeMode:1\r\na=x-rl-video[0].hdrFormat:2\r\n");
+		let stock = parse("a=x-nv-video[0].dynamicRangeMode:1\r\n");
+		let mode2 = parse("a=x-nv-video[0].dynamicRangeMode:2\r\n");
+		let offer_flag = parse("a=x-nv-video[0].dynamicRangeMode:1\r\na=x-rl-video[0].hdrFormat:128\r\n");
+		let record = Some(PyroWaveDialect::RecordFramed);
+		let foundation = Some(PyroWaveDialect::Foundation);
+		let axes = |sdp, hdr, dialect| negotiated_video_axes(sdp, VideoCodec::PyroWave, hdr, dialect);
+		let hlg_axes = (VideoDynamicRange::Hlg, VideoChromaSampling::Yuv420, BitDepth::Ten);
+		assert_eq!(axes(&hlg, Some(true), record), Ok(hlg_axes));
+		assert_eq!(axes(&hlg, Some(false), record), Err(VideoAxesError::HlgUnavailable));
+		assert_eq!(axes(&hlg, None, None), Err(VideoAxesError::HlgUnavailable));
+		assert_eq!(axes(&hlg, None, foundation), Err(VideoAxesError::Invalid));
+		assert_eq!(axes(&mode2, None, record), Err(VideoAxesError::HlgUnavailable));
+		assert_eq!(axes(&offer_flag, None, record), Err(VideoAxesError::Invalid));
+		assert_eq!(axes(&mode2, None, foundation), Ok(hlg_axes));
+		assert_eq!(
+			axes(&stock, None, record),
+			Ok((VideoDynamicRange::Hdr, VideoChromaSampling::Yuv420, BitDepth::Ten))
+		);
+		for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+			assert_eq!(negotiated_video_axes(&hlg, codec, None, None), Ok(hlg_axes));
+		}
+	}
+
+	#[test]
 	fn hlg_uses_sdp_and_requires_a_separate_probe() {
 		use crate::healthcheck::{
-			CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444, CODEC_HEVC_REXT_10444_HLG,
+			CODEC_AV1_HIGH_10444, CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_MAIN10, CODEC_AV1_MAIN10_HLG, CODEC_HEVC_MAIN10,
+			CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444, CODEC_HEVC_REXT_10444_HLG,
 		};
 		let parse = |extra| {
 			parse_sdp(
@@ -1249,22 +1311,22 @@ mod dynamic_hdr_tests {
 			.unwrap()
 		};
 		let sdp = parse("");
-		let axes = negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(true), false).unwrap();
+		let axes = negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(true), None).unwrap();
 		assert_eq!(
 			axes,
 			(VideoDynamicRange::Hlg, VideoChromaSampling::Yuv420, BitDepth::Ten)
 		);
-		assert_eq!(negotiated_video_axes(&sdp, VideoCodec::Hevc, None, false), Ok(axes));
+		assert_eq!(negotiated_video_axes(&sdp, VideoCodec::Hevc, None, None), Ok(axes));
 		assert_eq!(
-			negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(false), false),
+			negotiated_video_axes(&sdp, VideoCodec::Hevc, Some(false), None),
 			Err(VideoAxesError::HlgUnavailable)
 		);
 		assert_eq!(
-			negotiated_video_axes(&sdp, VideoCodec::Av1, Some(true), false),
+			negotiated_video_axes(&sdp, VideoCodec::H264, Some(true), None),
 			Err(VideoAxesError::HlgUnavailable)
 		);
 		let yuv444 = parse("a=x-ss-video[0].chromaSamplingType:1\r\n");
-		let axes444 = negotiated_video_axes(&yuv444, VideoCodec::Hevc, Some(true), false).unwrap();
+		let axes444 = negotiated_video_axes(&yuv444, VideoCodec::Hevc, Some(true), None).unwrap();
 		assert_eq!(
 			axes444,
 			(VideoDynamicRange::Hlg, VideoChromaSampling::Yuv444, BitDepth::Ten)
@@ -1272,23 +1334,59 @@ mod dynamic_hdr_tests {
 		let offer = dynamic_hdr_offer(self::parse("a=x-ss-video[0].dynamicHdrCaps:1\r\n"))
 			.unwrap()
 			.unwrap();
-		let advertised = CODEC_HEVC_MAIN10 | CODEC_HEVC_REXT_10444;
-		for (axes, probe, other) in [
-			(axes, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444_HLG),
-			(axes444, CODEC_HEVC_REXT_10444_HLG, CODEC_HEVC_MAIN10_HLG),
+		for (codec, axes, base, probe, other) in [
+			(
+				VideoCodec::Hevc,
+				axes,
+				CODEC_HEVC_MAIN10,
+				CODEC_HEVC_MAIN10_HLG,
+				CODEC_HEVC_REXT_10444_HLG,
+			),
+			(
+				VideoCodec::Hevc,
+				axes444,
+				CODEC_HEVC_REXT_10444,
+				CODEC_HEVC_REXT_10444_HLG,
+				CODEC_HEVC_MAIN10_HLG,
+			),
+			(
+				VideoCodec::Av1,
+				axes,
+				CODEC_AV1_MAIN10,
+				CODEC_AV1_MAIN10_HLG,
+				CODEC_AV1_HIGH_10444_HLG,
+			),
+			(
+				VideoCodec::Av1,
+				axes444,
+				CODEC_AV1_HIGH_10444,
+				CODEC_AV1_HIGH_10444_HLG,
+				CODEC_AV1_MAIN10_HLG,
+			),
 		] {
+			let sdp = if axes.1 == VideoChromaSampling::Yuv444 {
+				&yuv444
+			} else {
+				&sdp
+			};
+			assert_eq!(negotiated_video_axes(sdp, codec, Some(true), None), Ok(axes));
+			assert_eq!(
+				negotiated_video_axes(sdp, codec, Some(false), None),
+				Err(VideoAxesError::HlgUnavailable)
+			);
 			for range in [ColorRange::Limited, ColorRange::Full] {
-				let select = |mask| {
-					RtspServer::supported_format(mask, VideoCodec::Hevc, axes, RequestedColor { range, rec601: false })
-				};
+				let select =
+					|mask| RtspServer::supported_format(mask, codec, axes, RequestedColor { range, rec601: false });
 				assert_eq!(
-					select(advertised | other).unwrap_err().status,
+					select(base | other).unwrap_err().status,
 					StatusCode::UnsupportedMediaType
 				);
-				let mask = advertised | probe;
-				assert_eq!(crate::healthcheck::server_codec_mode_support(mask), advertised);
+				assert_eq!(select(base).unwrap_err().status, StatusCode::UnsupportedMediaType);
+				assert_eq!(select(probe).unwrap_err().status, StatusCode::UnsupportedMediaType);
+				let mask = base | probe;
+				assert_eq!(crate::healthcheck::server_codec_mode_support(mask), base);
 				let format = select(mask).unwrap();
-				assert_eq!(format, NegotiatedVideoFormat::hlg(VideoCodec::Hevc, axes.1, range));
+				assert_eq!(format, NegotiatedVideoFormat::hlg(codec, axes.1, range));
 				let selection = offer.select(format.into(), Caps::HDR10_PLUS);
 				assert_eq!(selection.format, DynamicHdrFormat::Base);
 				assert_eq!(

@@ -10,10 +10,11 @@ use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, Source, Stre
 use std::time::Instant;
 
 use super::codecs::{
-	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_H264_HIGH_8444,
-	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444,
-	CODEC_HEVC_REXT_10444_HLG, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_EXTENDED_COLOR,
-	CODEC_PYROWAVE_HDR, codec_profile_labels, hlg_base_bit,
+	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10,
+	CODEC_AV1_MAIN10_HLG, CODEC_H264, CODEC_H264_HIGH_8444, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG,
+	CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444, CODEC_HEVC_REXT_10444_HLG, CODEC_PROFILES, CODEC_PYROWAVE,
+	CODEC_PYROWAVE_444, CODEC_PYROWAVE_EXTENDED_COLOR, CODEC_PYROWAVE_HDR, HLG_PROFILES, codec_profile_labels,
+	hlg_base_bit,
 };
 use super::report::{HealthReport, ProfileProbe};
 
@@ -88,7 +89,7 @@ fn probe_conventional(
 		let mut reasons = Vec::new();
 		let backend = preference.candidates().iter().copied().find(|&backend| {
 			let probe = match hlg_queue {
-				Some(queue) if hlg_base.is_some() => probe_hlg(context, backend, chroma, queue),
+				Some(queue) if hlg_base.is_some() => probe_hlg(context, backend, codec, chroma, queue),
 				_ => probe_profile(context, backend, codec, chroma, depth),
 			};
 			if let Err(error) = &probe {
@@ -213,7 +214,9 @@ pub(super) const CODEC_CONVENTIONAL_MASK: u32 = CODEC_H264
 	| CODEC_AV1_MAIN8
 	| CODEC_AV1_MAIN10
 	| CODEC_AV1_HIGH_8444
-	| CODEC_AV1_HIGH_10444;
+	| CODEC_AV1_HIGH_10444
+	| CODEC_AV1_MAIN10_HLG
+	| CODEC_AV1_HIGH_10444_HLG;
 
 /// Conventional profiles in probe order: codec, chroma, bit depth, capability
 /// bit, label.
@@ -290,6 +293,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 	),
 	(
 		VideoCodec::Av1,
+		ChromaFormat::Yuv420,
+		BitDepth::Ten,
+		CODEC_AV1_MAIN10_HLG,
+		"AV1 Main10 HLG",
+	),
+	(
+		VideoCodec::Av1,
 		ChromaFormat::Yuv444,
 		BitDepth::Eight,
 		CODEC_AV1_HIGH_8444,
@@ -301,6 +311,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 		BitDepth::Ten,
 		CODEC_AV1_HIGH_10444,
 		"AV1 4:4:4 10-bit",
+	),
+	(
+		VideoCodec::Av1,
+		ChromaFormat::Yuv444,
+		BitDepth::Ten,
+		CODEC_AV1_HIGH_10444_HLG,
+		"AV1 4:4:4 10-bit HLG",
 	),
 ];
 
@@ -317,8 +334,8 @@ fn probe_profile(
 	let limited_sdr = NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Limited);
 	probe_backend(ctx, backend, limited_sdr)?;
 	// The protocol uses one profile bit for both sample ranges and, at
-	// 10 bits, both SDR and PQ. Probe PQ explicitly for the AV1 Main10
-	// profile as well as HEVC before advertising it.
+	// 10 bits, both SDR and PQ. Probe both PQ ranges before advertising
+	// these HEVC and AV1 profiles.
 	if codec == VideoCodec::Hevc {
 		probe_backend(
 			ctx,
@@ -327,9 +344,7 @@ fn probe_profile(
 		)
 		.map_err(|error| format!("full-range SDR: {error}"))?;
 	}
-	if depth == BitDepth::Ten
-		&& (codec == VideoCodec::Hevc || (codec == VideoCodec::Av1 && chroma == ChromaFormat::Yuv420))
-	{
+	if depth == BitDepth::Ten && matches!(codec, VideoCodec::Hevc | VideoCodec::Av1) {
 		for range in [ColorRange::Limited, ColorRange::Full] {
 			probe_backend(ctx, backend, NegotiatedVideoFormat::hdr10(codec, chroma, range))
 				.map_err(|error| format!("{range:?}-range PQ: {error}"))?;
@@ -341,12 +356,13 @@ fn probe_profile(
 fn probe_hlg(
 	ctx: &VideoContext,
 	backend: EncoderBackend,
+	codec: VideoCodec,
 	chroma: ChromaFormat,
 	queue: ConversionQueueMode,
 ) -> Result<(), String> {
 	use crate::session::capture::frame::FrameColorSpace::Srgb;
 	for range in [ColorRange::Limited, ColorRange::Full] {
-		let format = NegotiatedVideoFormat::hlg(VideoCodec::Hevc, chroma, range);
+		let format = NegotiatedVideoFormat::hlg(codec, chroma, range);
 		probe_backend(ctx, backend, format).map_err(|error| format!("{range:?}-range HLG: {error}"))?;
 	}
 	let format = backend.convert_format(chroma, BitDepth::Ten)?;
@@ -598,8 +614,8 @@ pub(super) fn record_color_conversion(
 		}
 		return;
 	}
-	for hlg in [CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444_HLG] {
-		if hlg_base_bit(hlg).is_some_and(|base| withdrawn & base != 0) {
+	for (hlg, base) in HLG_PROFILES {
+		if withdrawn & base != 0 {
 			withdrawn |= report.supported_codecs & hlg;
 		}
 	}

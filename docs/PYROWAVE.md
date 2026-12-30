@@ -63,8 +63,8 @@ executable's directory (`/opt/pyroshine/lib` for the portable install,
 for `libpyrowave-shared.so.1` and `libpyrowave-shared.so`. Administrators and
 developers may set `MOONSHINE_PYROWAVE_LIBRARY` to one explicit library path
 for packaging tests or diagnostics. When set, no fallback path is attempted;
-the accepted C API revisions are 1.1.1 and 1.1.0. Foundation BT.709 and HLG
-require 1.1.1. Record streams and Foundation PQ also work with 1.1.0.
+the accepted C API revisions are 1.1.1 and 1.1.0. Foundation BT.709 and either dialect’s HLG
+require 1.1.1. Record SDR and PQ and Foundation PQ also work with 1.1.0.
 
 ## Capability and negotiation extension
 
@@ -138,6 +138,35 @@ are advertised by chroma and dynamic range only.
 PyroWave has floating-point decoded samples rather than a coded 8/10-bit
 profile. Pyroshine's bit-depth selection controls the scaler's R8 or R16
 intermediate planes; HDR10 always uses the R16 path with BT.2020/PQ metadata.
+
+## Auto HDR in Game Mode
+
+Auto HDR can expand eligible SDR in PQ on both Record Framed and Foundation
+streams. Both dialects support static HLG expansion in Explicit SDR mode
+when the client offers HLG for that dialect.
+Both use the negotiated 4:2:0 or 4:4:4 chroma and limited or full range.
+The profile, transfer and framing must already be supported by the client and
+the host's PyroWave probe. See [eligibility and tuning](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
+
+The Vulkan prepass applies ITM or NVIDIA TrueHDR and composites separable
+layers at SDR white. It exports a single FP16 RGB image in BT.2020/PQ
+on the capture GPU. PyroWave samples it in place, converts to the negotiated
+transfer and quantizes the YCbCr planes. The converter and encoder transfer
+ownership through explicit Vulkan image barriers. The converter waits before
+submitting the encode, and PyroWave's completion fence permits the next
+conversion to reuse the image. A failed setup leaves the negotiated base
+available. An uncertain GPU completion retains the resources in use.
+
+On a PQ session, record clients that follow HDR mode receive SDR for an
+ordinary SDR scene and PQ for expanded or native HDR. Static HLG keeps HLG
+across scene changes. Pyroshine advertises record HLG with bit 128 in
+`HdrFormats` and `x-rl-video.hdrFormats`. A record client selects HLG with
+`x-rl-video[0].hdrFormat:2` alongside `dynamicRangeMode:1`. Record HLG uses
+the original sequence code 0, with the transfer supplied by SDP. Foundation
+uses sequence code 1 and its own capability flags.
+Synthetic PQ mastering data travels on the HDR mode control path. PyroWave
+uses static HDR metadata. The prepass uses the pinned encoder ABI and
+the existing client bitstream.
 
 ## Bitrate and bandwidth
 

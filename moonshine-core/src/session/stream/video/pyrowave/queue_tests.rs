@@ -515,7 +515,12 @@ fn an_encode_waits_for_its_fence_on_gpu() {
 		let render = device.import_fence(fence.as_fd()).unwrap();
 		let acquire = waits.then(|| RenderFence::acquire(&render));
 		// SAFETY: the image and the semaphore live until the wait returned.
-		unsafe { encoder.codec.submit(acquire.as_ref(), &scaling, &[], 1 << 20) }.unwrap();
+		unsafe {
+			encoder
+				.codec
+				.submit(acquire.as_ref(), None, acquire.is_some(), &scaling, &[], 1 << 20)
+		}
+		.unwrap();
 		encoder.codec.wait().unwrap();
 		let render_finished = signals(&fence, 0);
 		drop((image, render));

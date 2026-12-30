@@ -205,7 +205,7 @@
         ],
         "caution": null,
         "heading": "Picture",
-        "help": "Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+        "help": "Expand eligible Game Mode SDR content in supported 10-bit HEVC, AV1 or PyroWave HDR streams.",
         "kind": {
           "options": [
             {
@@ -219,7 +219,7 @@
               "value": "auto"
             },
             {
-              "description": "Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
+              "description": "Allows an unidentified primary application and enables expansion on verified static HLG.",
               "label": "Explicit SDR",
               "value": "explicit_sdr"
             }
@@ -3148,7 +3148,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+              "help": "Expand eligible Game Mode SDR content in supported 10-bit HEVC, AV1 or PyroWave HDR streams.",
               "kind": {
                 "options": [
                   {
@@ -3162,7 +3162,7 @@
                     "value": "auto"
                   },
                   {
-                    "description": "Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
+                    "description": "Allows an unidentified primary application and enables expansion on verified static HLG.",
                     "label": "Explicit SDR",
                     "value": "explicit_sdr"
                   }
@@ -4217,7 +4217,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+              "help": "Expand eligible Game Mode SDR content in supported 10-bit HEVC, AV1 or PyroWave HDR streams.",
               "kind": {
                 "options": [
                   {
@@ -4231,7 +4231,7 @@
                     "value": "auto"
                   },
                   {
-                    "description": "Allows an unidentified primary application and enables expansion on verified static HEVC HLG.",
+                    "description": "Allows an unidentified primary application and enables expansion on verified static HLG.",
                     "label": "Explicit SDR",
                     "value": "explicit_sdr"
                   }

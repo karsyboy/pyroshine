@@ -267,11 +267,17 @@ impl VideoStreamContext {
 				));
 			},
 		}
-		if self.format.codec == VideoCodec::PyroWave
-			&& matches!(self.format.transfer, TransferFunction::Bt709 | TransferFunction::Hlg)
-			&& self.pyrowave_dialect != Some(pyrowave_protocol::PyroWaveDialect::Foundation)
-		{
-			return Err("PyroWave BT.709 and HLG require the Foundation dialect".into());
+		if self.format.codec == VideoCodec::PyroWave {
+			use pyrowave_protocol::PyroWaveDialect::{Foundation, RecordFramed};
+			match (self.format.transfer, self.pyrowave_dialect) {
+				(TransferFunction::Bt709, dialect) if dialect != Some(Foundation) => {
+					return Err("PyroWave BT.709 requires the Foundation dialect".into());
+				},
+				(TransferFunction::Hlg, dialect) if !matches!(dialect, Some(Foundation | RecordFramed)) => {
+					return Err("PyroWave HLG requires Foundation or an explicit record HLG offer".into());
+				},
+				_ => {},
+			}
 		}
 		if self.pyrowave_dialect == Some(pyrowave_protocol::PyroWaveDialect::Foundation) {
 			if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {

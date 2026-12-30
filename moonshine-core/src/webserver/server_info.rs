@@ -53,6 +53,13 @@ impl Webserver {
 			"ServerCodecModeSupport",
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
 		);
+		if session
+			.as_ref()
+			.is_none_or(|session| session.application.mode.is_game())
+			&& let Some(formats) = crate::extensions::hdr_format_offers(self.supported_codecs)
+		{
+			info.add("HdrFormats", formats);
+		}
 		info.add("Packed444Modes", self.packed_chroma_modes);
 		let settings = match caller.fingerprint.as_deref() {
 			Some(client) if paired => self.client_manager.settings(client),

@@ -266,8 +266,10 @@ impl NegotiatedVideoFormat {
 		if !self.hdr && matches!(self.transfer, TransferFunction::Pq | TransferFunction::Hlg) {
 			return Err("PQ and HLG transfers must be marked as HDR");
 		}
-		if self.transfer == TransferFunction::Hlg && !matches!(self.codec, VideoCodec::Hevc | VideoCodec::PyroWave) {
-			return Err("HLG requires 10-bit HEVC or Foundation PyroWave");
+		if self.transfer == TransferFunction::Hlg
+			&& !matches!(self.codec, VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::PyroWave)
+		{
+			return Err("HLG requires 10-bit HEVC, AV1 or PyroWave");
 		}
 		if self.transfer == TransferFunction::Bt709
 			&& (self.codec != VideoCodec::PyroWave

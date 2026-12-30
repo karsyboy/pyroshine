@@ -6,7 +6,6 @@
 //! encoding thread.
 
 use std::ops::ControlFlow;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock};
@@ -19,26 +18,23 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFuture};
-use super::color::{color_description_for, drm_fourcc_to_vk, frame_color, signaled};
+use super::color::{color_description_for, frame_color, signaled};
 use super::convert::{ColorSpace, InputConverter, LuminanceSample, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
-use super::dmabuf::{DmaBufImport, DmaBufImporter, DmaBufPlane, MAX_PLANES};
+use super::dmabuf::{DmaBufImport, DmaBufImporter};
 use super::epoch::{EpochActivation, LoopExit};
 use super::error::{LoopError, apply_failure, conversion_error, encoder_failure};
 use super::failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess};
 use super::io::{ConsumerOutputs, EncoderCommands, PipelineIo};
-use super::overlay::{OverlaySupport, import_overlay};
+use super::overlay::{LayerImports, OverlaySupport, import_layers, import_source, layers};
 use super::recovery::{LossAnswer, LossRecovery};
 use super::still::StillPicture;
 use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
-use crate::session::auto_hdr::{HLG_REFERENCE_PEAK_NITS, SdrToHdr};
+use crate::session::auto_hdr::SdrToHdr;
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
-use crate::session::capture::frame::{
-	CaptureOrigin, ExportedFrame, FrameColorSpace, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS,
-	OverlayContent,
-};
+use crate::session::capture::frame::{CaptureOrigin, ExportedFrame, FrameColorSpace, HdrMetadata, HdrModeState};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::handle::ReferenceReport;
@@ -936,23 +932,26 @@ impl<'a> ConventionalEpoch<'a> {
 		// Imported for this conversion only (see `DmaBufImporter`). A fresh import
 		// is in UNDEFINED layout and owned by the foreign producer; the conversion
 		// acquires it.
-		let (source, format) = match self.import_source(frame) {
+		let (source, format) = match import_source(&self.importer, frame) {
 			Ok(source) => source,
 			Err(message) => {
 				self.drop_capture(frame, &not_imported(message))?;
 				return Ok(None);
 			},
 		};
-		let layers = match self.import_layers(frame) {
+		let layers = match import_layers(&self.importer, frame) {
 			Ok(layers) => layers,
 			Err(message) => {
 				self.drop_capture(frame, &not_imported(message))?;
 				return Ok(None);
 			},
 		};
-		if let Err(error) = self.select_auto_hdr(frame) {
+		if let Err(error) = self
+			.converter
+			.select_auto_hdr(frame, self.ctx.format.transfer, &mut self.true_hdr_failed)
+		{
 			frame.consumed.store(true, Ordering::Release);
-			return Err(error);
+			return Err(error.into());
 		}
 		// Blocks until the readback of the frame submitted earlier into this slot
 		// has freed it (the encoder's pipeline depth).
@@ -989,36 +988,6 @@ impl<'a> ConventionalEpoch<'a> {
 		}))
 	}
 
-	fn select_auto_hdr(&mut self, frame: &mut ExportedFrame) -> Result<(), LoopError> {
-		self.converter.clear_true_hdr();
-		let Some(SdrToHdr::TrueHdr { parameters, fallback }) = frame.sdr_to_hdr else {
-			return Ok(());
-		};
-		if self.true_hdr_failed && fallback {
-			frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
-			return Ok(());
-		}
-		let selected = if frame.scale_to_stream {
-			Err("TrueHDR needs an output-sized game layer".into())
-		} else {
-			let mut effect = parameters;
-			if self.ctx.format.transfer == TransferFunction::Hlg && parameters.true_hdr_compatible() {
-				effect.peak_nits = effect.peak_nits.min(HLG_REFERENCE_PEAK_NITS);
-			}
-			self.converter.enable_true_hdr(effect, frame.color_space)
-		};
-		match selected {
-			Ok(()) => Ok(()),
-			Err(error) if fallback => {
-				tracing::warn!(target: "moonshine_core::auto_hdr", %error, backend = "vulkan_itm", "TrueHDR unavailable, using Vulkan ITM");
-				self.true_hdr_failed = true;
-				frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
-				Ok(())
-			},
-			Err(error) => Err(format!("Requested TrueHDR is unavailable: {error}").into()),
-		}
-	}
-
 	fn warn_backpressure(&mut self) {
 		if self
 			.last_drop_warning
@@ -1032,54 +1001,6 @@ impl<'a> ConventionalEpoch<'a> {
 			);
 			self.last_drop_warning = Some(Instant::now());
 		}
-	}
-
-	/// Import the capture's DMA-BUF. The raw descriptors are borrowed from the
-	/// frame's source lease, which `frame` holds for the whole conversion; the
-	/// importer duplicates what it keeps.
-	fn import_source(&self, frame: &ExportedFrame) -> Result<(DmaBufImport, vk::Format), String> {
-		let mut planes = [DmaBufPlane {
-			fd: 0,
-			offset: 0,
-			stride: 0,
-			modifier: 0,
-		}; MAX_PLANES];
-		let count = frame.planes().len().min(MAX_PLANES);
-		for (plane, exported) in planes.iter_mut().zip(frame.planes()) {
-			*plane = DmaBufPlane {
-				fd: exported.fd.as_raw_fd(),
-				offset: exported.offset,
-				stride: exported.stride,
-				modifier: frame.modifier,
-			};
-		}
-		if count == 0 {
-			return Err("compositor exported a DMA-BUF without planes".into());
-		}
-		let format = drm_fourcc_to_vk(frame.format)?;
-		let import = self
-			.importer
-			.import(frame.width, frame.height, format, &planes[..count])
-			.map_err(|e| format!("failed to import DMA-BUF: {e}"))?;
-		Ok((import, format))
-	}
-
-	/// DMA-BUF layers are imported for this conversion like the source.
-	fn import_layers(&self, frame: &ExportedFrame) -> Result<LayerImports, String> {
-		let mut imports = LayerImports::default();
-		for (import, layer) in imports.iter_mut().zip(&frame.overlays) {
-			if let Some(FrameOverlay {
-				content: OverlayContent::Dmabuf { dmabuf, .. },
-				..
-			}) = layer
-			{
-				*import = Some(
-					import_overlay(&self.importer, dmabuf)
-						.map_err(|e| format!("failed to import overlay DMA-BUF: {e}"))?,
-				);
-			}
-		}
-		Ok(imports)
 	}
 
 	/// Select the frame's conversion: its color space and the SDR reference
@@ -1348,31 +1269,4 @@ impl<'a> ConventionalEpoch<'a> {
 fn install_negotiated_rate(encoder: &mut ConventionalEncoder, ctx: &VideoStreamContext) -> Result<u32, LoopError> {
 	let bitrate = ctx.bitrate.try_into().map_err(|_| "bitrate exceeds u32")?;
 	Ok(encoder.set_bitrate(bitrate)?)
-}
-
-type LayerImports = [Option<DmaBufImport>; MAX_OVERLAYS];
-
-/// The frame's layers as the converter reads them, bottom to top.
-fn layers<'a>(frame: &'a ExportedFrame, imports: &'a LayerImports) -> convert::Layers<'a> {
-	std::array::from_fn(|slot| {
-		let layer = frame.overlays[slot].as_ref()?;
-		let input = match &layer.content {
-			OverlayContent::Pixels(image) => convert::LayerInput::Pixels(image),
-			OverlayContent::Dmabuf { dmabuf, opaque } => convert::LayerInput::Imported {
-				import: imports[slot].as_ref()?,
-				// Known: the import above accepted it.
-				format: drm_fourcc_to_vk(smithay::backend::allocator::Buffer::format(dmabuf).code as u32).ok()?,
-				first_use: true,
-				opaque: *opaque,
-			},
-		};
-		Some(convert::Layer {
-			input,
-			x: layer.x,
-			y: layer.y,
-			width: layer.width(),
-			height: layer.height(),
-			opacity: layer.opacity,
-		})
-	})
 }
