@@ -488,7 +488,7 @@ impl ControlLoop {
 				};
 				if current {
 					self.send_to_client(&notice.packet(), "resolution change");
-					self.host.flush().await?;
+					self.host.flush().await;
 				}
 				if let Some(sent) = notice.sent {
 					let _ = sent.send(());

@@ -525,6 +525,8 @@ pub struct ClientSettings {
 	pub profile_choices: Vec<String>,
 	/// Whether the client is offered Desktop Mode. Only a client that has the Main profile ever is.
 	pub desktop_mode: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub profile: Option<ClientProfile>,
 }
 
 impl Default for ClientSettings {
@@ -566,6 +568,7 @@ impl From<ReadClientSettings> for ClientSettings {
 			stream_profile: read.stream_profile,
 			profile_choices: read.profile_choices,
 			desktop_mode: read.desktop_mode.unwrap_or(true),
+			profile: read.profile,
 		};
 		if read.steam_profile.is_some() || read.profile_only.is_some() {
 			settings.profile = None;
@@ -809,8 +812,6 @@ pub struct SharedGame {
 	pub title: String,
 	/// The space it uses, once, for all profiles.
 	pub size_bytes: Option<u64>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub profile: Option<ClientProfile>,
 }
 
 /// How long the profiles were played, from the session history, sent by `GET profiles/played`.

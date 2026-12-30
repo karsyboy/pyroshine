@@ -136,7 +136,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
-
+- **Moonlight Enhanced can select the Desktop Mode entry with Connect** when the catalog offers one and the paired device uses the macOS Enhanced / Foundation profile. An unsupported AC-3 or E-AC-3 request now triggers Enhanced's Opus fallback on the next attempt. [Client integration](CLIENT_INTEGRATION.md#experimental-macos-live-controls)
+- **HEVC capability checks cover the actual sample ranges.** The server probes limited and full range for each HEVC profile, including PQ on 10-bit profiles. An ambiguous range request is refused. Dolby Vision selection requires a limited-range HEVC 4:2:0 base. [GPU compatibility](GPU_COMPATIBILITY.md#how-profiles-are-probed)
 - **The bitrate can be changed again after a short disconnect with PyroWave.** When a client came back to a running PyroWave stream with the same settings within a minute, every later change of the bitrate from the client's stream menu was refused, and so was each step of the automatic bitrate. Pyroshine also went on showing the bitrate of before the disconnect.
 - **The security log is written.** Failed sign-ins to the web interface, lockouts, wrong profile PINs and every change made there are logged under `pyroshine::audit`, but the packaged service's log setting (`MOONSHINE_LOG=moonshine=info`) left these lines out. They are now written whatever the setting says about other parts; `pyroshine=off` in it turns them off.
 - **Going back while a PIN is checked no longer ends in a wrong error.** Who typed the right PIN, went back at once and chose another profile read that the game did not start, while it ran in the first one. The number pad now waits for the check, which takes a moment.

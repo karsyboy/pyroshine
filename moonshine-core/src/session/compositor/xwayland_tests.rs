@@ -3084,6 +3084,8 @@ fn the_selection_of_a_profile_is_seen_steered_and_gives_way() {
 		.build()
 		.unwrap()
 		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
 			width: 1920,
 			height: 1080,
 			refresh_rate: 60,

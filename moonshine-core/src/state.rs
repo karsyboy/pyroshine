@@ -665,10 +665,13 @@ impl PersistentState {
 		Ok(data.settings_for(fingerprint))
 	}
 
-	/// Fails for an unknown certificate.
-	#[cfg(test)]
+	/// Replace the stream settings, preserving the profile when omitted by the caller.
 	pub(crate) fn set_client_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<bool, StateError> {
-		self.change_client_settings(fingerprint, |current| current.clone_from(settings))
+		self.change_client_settings(fingerprint, |current| {
+			let profile = settings.stream_profile.or(current.stream_profile);
+			current.clone_from(settings);
+			current.stream_profile = profile;
+		})
 	}
 
 	/// Change some of the settings without losing another change to them. Fails for an

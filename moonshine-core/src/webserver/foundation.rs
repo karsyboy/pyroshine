@@ -55,9 +55,14 @@ fn error(status: StatusCode, code: &str) -> Response<Full<Bytes>> {
 }
 
 impl Webserver {
-	pub(super) fn foundation_enabled(&self, client: &str) -> bool {
+	pub(super) async fn foundation_enabled(&self, client: &str) -> bool {
 		crate::clients::settings::mac_foundation(&self.client_manager.settings(client))
-			&& supports_catalog(&self.library.catalog())
+			&& supports_catalog(
+				&self
+					.client_list(Some(client), super::client_list::Read::Last)
+					.await
+					.catalog,
+			)
 	}
 
 	pub(super) async fn foundation_display(
@@ -109,7 +114,7 @@ impl Webserver {
 		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
 			return refusal;
 		}
-		if !self.foundation_enabled(client) {
+		if !self.foundation_enabled(client).await {
 			return error(StatusCode::NOT_FOUND, "display_not_found");
 		}
 		if list {

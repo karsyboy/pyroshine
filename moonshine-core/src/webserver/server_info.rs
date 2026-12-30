@@ -70,7 +70,10 @@ impl Webserver {
 			&& session
 				.as_ref()
 				.is_none_or(|session| session.application.mode.is_game())
-			&& super::foundation::supports_catalog(&self.library.catalog());
+			&& match caller.fingerprint.as_deref() {
+				Some(client) => self.foundation_enabled(client).await,
+				None => false,
+			};
 		if foundation {
 			info.add("FsCapabilityVersion", 1);
 			info.add("FsPlatform", "linux");

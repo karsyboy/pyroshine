@@ -636,6 +636,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 fn session_of(application: crate::session::application::ApplicationConfig) -> crate::session::SessionContext {
 	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 	crate::session::SessionContext {
+		output_luminance: None,
 		application,
 		application_id: 42,
 		launch_metadata: Default::default(),

@@ -485,11 +485,10 @@ impl ClientManager {
 
 	/// Store them for the client's next launch or resume.
 	pub(crate) fn set_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<(), StateError> {
-		self.change_settings(fingerprint, |current| {
-			let profile = settings.stream_profile.or(current.stream_profile);
-			current.clone_from(settings);
-			current.stream_profile = profile;
-		})
+		if self.state.set_client_settings(fingerprint, settings)? {
+			self.emit(PairingEvent::TrustChanged);
+		}
+		Ok(())
 	}
 
 	/// Change some of them, for example its profile, and leave the others as they are.
