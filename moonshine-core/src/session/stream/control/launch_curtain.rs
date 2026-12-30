@@ -373,6 +373,7 @@ mod tests {
 			self.foreground.send_replace(Some(ForegroundApplication {
 				title: title.into(),
 				steam,
+				app_id: 0,
 			}));
 		}
 

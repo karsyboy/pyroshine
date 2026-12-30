@@ -93,6 +93,11 @@ impl<B: SessionBackend> SessionCore<B> {
 		self.lock().await.live().and_then(|live| live.record.steam_game.clone())
 	}
 
+	pub(crate) async fn subscribe_pause(&self) -> Option<watch::Receiver<Option<crate::session::pause::Paused>>> {
+		let mut guard = self.lock().await;
+		guard.live()?.record.pause.as_ref().map(|pause| pause.subscribe())
+	}
+
 	/// Read-only view of the live session for status reporting.
 	pub(crate) async fn session_view(&self) -> Option<SessionView> {
 		let mut guard = self.lock().await;
@@ -107,6 +112,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				started_at: live.record.started_at,
 				application_title: context.application.title.clone(),
 				application_id: context.application_id,
+				starts_steam: crate::session::steam_instance::runs_steam(&context.application.command),
 				console: context.application.profile.clone(),
 				foreground_application: live.record.foreground.borrow().clone(),
 				steam_game: live.record.steam_game.as_ref().and_then(|state| state.borrow().clone()),

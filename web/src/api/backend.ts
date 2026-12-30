@@ -22,6 +22,7 @@ import type {
   LibrarySnapshot,
   NewConsole,
   NewConsoleCopy,
+  PlayTimesSnapshot,
   SharedGamesSnapshot,
   StreamToken,
   Overview,
@@ -112,6 +113,8 @@ export interface Backend {
   cancelConsoleCopy(): Promise<void>;
   /** The games that consoles can share. */
   sharedGames(): Promise<SharedGamesSnapshot>;
+  /** How long each console was played, up to now, and its most played games. */
+  playTimes(): Promise<PlayTimesSnapshot>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;
   validateConfig(values: ConfigValues): Promise<ValidationReport>;

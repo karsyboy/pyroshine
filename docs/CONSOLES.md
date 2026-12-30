@@ -550,6 +550,7 @@ transports have in common.
 | `CopyConsole(id, name, reset)` | `POST consoles/copy` `{id, name, reset}` | —; `ConsolesSnapshot::copy` tells how it goes |
 | `CancelConsoleCopy` | `POST consoles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
 | `GetSharedGames` | `GET consoles/games` | `SharedGamesSnapshot` |
+| — | `GET consoles/played` | `PlayTimesSnapshot` |
 | `ConsolesChanged` | event `consoles`; also `consoles` in the overview | `ConsolesSnapshot` |
 
 | Error | When |
@@ -567,7 +568,14 @@ administrator; the log has the technical one. The health check reports the same 
 
 The running session (`SessionDetails::console`) and the session history
 (`HistoryEntry::console`) name the console by id and by the name it had then. A settings backup
-holds the records but no console's files. A support bundle shows ids and names as
+holds the records but no console's files.
+
+`GET consoles/played` adds up the [play times](MANAGEMENT_ARCHITECTURE.md#play-times) of the
+consoles that exist, up to now. Like the rest of the history it is not on D-Bus. A console that is made
+again under the id of a deleted one starts at nothing: deleting a console takes its play times out
+of the history, and sessions from before the console was created do not count. A reset keeps them.
+
+A support bundle shows ids and names as
 `<console-N>` and `<console-name-N>`.
 
 ## Validation
@@ -587,6 +595,8 @@ holds the records but no console's files. A support bundle shows ids and names a
   paths in its home, IDs across consoles and restarts.
 - `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,
   a running session's console, backups with and without consoles.
+- `management/history/play.rs` and `management/history.rs`: what counts as play and in which period, the
+  bounds, a running session, a deleted console, and that a history without consoles is stored as before.
 - `web/src/api/consoles.fixture.json` is a document as the server sends it, for the web
   interface's tests; `the_ui_fixture_is_a_valid_document` checks it.
 - `consoles/sync_tests.rs`: every rule of the sync, and that a second one writes nothing. The

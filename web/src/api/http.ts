@@ -197,6 +197,7 @@ export const http: Backend = {
   copyConsole: (id, copy) => request("POST", "consoles/copy", { id, ...copy }),
   cancelConsoleCopy: () => request("POST", "consoles/copy/cancel", {}),
   sharedGames: () => json("consoles/games"),
+  playTimes: () => json("consoles/played"),
 
   loadConfig: () => json("config"),
   validateConfig: (values) => request("POST", "config/validate", { values }),

@@ -16,6 +16,7 @@ fn display_name<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Foregrou
 		.map(|title| ForegroundApplication {
 			title: title.to_owned(),
 			steam: false,
+			app_id: 0,
 		})
 }
 
@@ -61,9 +62,10 @@ impl MoonshineCompositor {
 					})
 			})
 			.and_then(|window| {
-				let steam = self.window_metadata.get(window).is_some_and(|meta| meta.is_steam());
+				let meta = self.window_metadata.get(window);
 				Some(ForegroundApplication {
-					steam,
+					steam: meta.is_some_and(|meta| meta.is_steam()),
+					app_id: meta.map_or(0, |meta| meta.app_id),
 					..window_application(window)?
 				})
 			});
