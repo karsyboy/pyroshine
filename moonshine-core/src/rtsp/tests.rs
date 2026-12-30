@@ -696,13 +696,22 @@ mod negotiation_domains {
 		let mut server = RtspServer::for_test(manager, RtspLimits::default());
 		server.supported_codecs = CODEC_HEVC;
 		server.encryption_policy = EncryptionPolicy::new(1, 1);
-		let (status, body) = announce(&server, &grant, sdp(&[("x-ml-audio.codec", "eac3")])).await;
-		assert_eq!(status, 400, "{body}");
-		assert!(body.contains("requested Foundation audio codec"));
-		assert_eq!(
-			announce(&server, &grant, sdp(&[("x-ml-audio.codec", "opus")])).await.0,
-			500
-		);
+		let codec = "x-ml-audio.codec";
+		for unsupported in ["pcm", "ac3", "eac3"] {
+			let (status, body) = announce(&server, &grant, sdp(&[(codec, unsupported)])).await;
+			assert_eq!(status, 415, "{body}");
+			assert!(body.contains("requested Foundation audio codec"));
+		}
+		let empty = sdp(&[(codec, "")]);
+		let duplicate = sdp(&[(codec, "opus")]) + "a=x-ml-audio.codec:ac3\r\n";
+		for malformed in [empty, duplicate] {
+			let (status, body) = announce(&server, &grant, malformed).await;
+			assert_eq!(status, 400, "{body}");
+		}
+		// With Opus the fixture reaches stream setup, which has no production backend.
+		for opus in [vec![], vec![(codec, "opus")]] {
+			assert_eq!(announce(&server, &grant, sdp(&opus)).await.0, 500);
+		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 

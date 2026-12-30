@@ -4,7 +4,7 @@ use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CO
 use crate::session::frame_limit::{FrameLimitConfig, FrameLimitMode};
 use crate::session::stream::video::transport::packet_size;
 use crate::webserver::Caller;
-use crate::webserver::responses::xml_document;
+use crate::webserver::responses::{xml_document, xml_response};
 use http_body_util::Full;
 use hyper::{Response, body::Bytes};
 use moonshine_management::dto::ClientPermissions;
@@ -54,13 +54,16 @@ impl Webserver {
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
 		);
 		info.add("Packed444Modes", self.packed_chroma_modes);
-		let foundation = caller.fingerprint.as_deref().is_some_and(|client| {
-			paired
-				&& session
-					.as_ref()
-					.is_none_or(|session| session.application.mode.is_game())
-				&& self.foundation_enabled(client)
-		});
+		let settings = match caller.fingerprint.as_deref() {
+			Some(client) if paired => self.client_manager.settings(client),
+			_ => Default::default(),
+		};
+		let mac_foundation = crate::clients::settings::mac_foundation(&settings);
+		let foundation = mac_foundation
+			&& session
+				.as_ref()
+				.is_none_or(|session| session.application.mode.is_game())
+			&& super::foundation::supports_catalog(&self.library.catalog());
 		if foundation {
 			info.add("FsCapabilityVersion", 1);
 			info.add("FsPlatform", "linux");
@@ -68,10 +71,6 @@ impl Webserver {
 		if paired {
 			self.add_paired_fields(&mut info, caller).await;
 		}
-		let settings = match caller.fingerprint.as_deref() {
-			Some(client) if paired => self.client_manager.settings(client),
-			_ => Default::default(),
-		};
 		info.0 += &frame_limiter_fields(&self.frame_limit.for_client(settings.frame_limit));
 		info.0 += &virtual_display_fields(self.supported_codecs);
 		info.0 += &crate::extensions::serverinfo_fields(self.offers);
@@ -88,14 +87,12 @@ impl Webserver {
 				"MOONSHINE_SERVER_FREE"
 			},
 		);
-		let mut response = xml_document(format!("<root status_code=\"200\">{}</root>", info.0));
-		if foundation {
-			response.headers_mut().insert(
-				hyper::header::CACHE_CONTROL,
-				hyper::header::HeaderValue::from_static("no-store"),
-			);
+		let xml = format!("<root status_code=\"200\">{}</root>", info.0);
+		if mac_foundation {
+			xml_response(xml)
+		} else {
+			xml_document(xml)
 		}
-		response
 	}
 
 	/// What only a paired client is told.

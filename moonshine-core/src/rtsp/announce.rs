@@ -757,14 +757,17 @@ impl RtspServer {
 		encryption: &Encryption,
 		options: &ClientOptions,
 	) -> Result<AudioStreamContext, Refusal> {
-		if crate::clients::settings::mac_foundation(&options.settings)
-			&& sdp.attributes.iter().any(|attribute| {
-				attribute.attribute == "x-ml-audio.codec" && attribute.value.as_deref() != Some("opus")
-			}) {
-			return Err(Refusal::audio(
-				"The requested Foundation audio codec is unavailable",
-				"Select Opus in Moonlight Enhanced.",
-			));
+		if crate::clients::settings::mac_foundation(&options.settings) {
+			let hint = "Select Opus in Moonlight Enhanced.";
+			let codec = unique_sdp_attribute(sdp, "x-ml-audio.codec").map_err(|reason| Refusal::audio(reason, hint))?;
+			if codec.is_some_and(|codec| codec != "opus") {
+				// Enhanced remembers a 415 with AC-3 or E-AC-3 requested and
+				// selects Opus on the next attempt.
+				return Err(Refusal {
+					status: StatusCode::UnsupportedMediaType,
+					..Refusal::audio("The requested Foundation audio codec is unavailable", hint)
+				});
+			}
 		}
 		let packet_duration_ms: u32 = required(sdp, "x-nv-aqos.packetDuration")?;
 		// Unsupported durations used to fall back to 5 ms silently.

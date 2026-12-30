@@ -489,10 +489,20 @@ profile when the offered catalog contains exactly one Game Mode entry named
 `Desktop` or `桌面`, and all offered entries use Game Mode. Use an isolated
 launcher or desktop application for that entry. Enhanced uses it for the
 **Connect** button. The paired app list marks that entry with `FsKind=desktop`.
-If a Desktop Mode session is active, Pyroshine suppresses
-the announcement. To use the experiment on an eligible host, select **Opus**
-in Enhanced and leave **Continuous Audio** off. Unsupported Foundation audio
-codecs fail negotiation with a hint to select Opus.
+When the catalog offers one actual Desktop Mode entry, it receives the role
+instead, keeping its configured title and application ID. Competing Game Mode
+entries with Desktop-like names stay in the app grid. When multiple Desktop
+Mode entries are offered, pick the intended entry in the app list.
+
+Enhanced decides whether to use its live controls from `/serverinfo` before
+selecting an application. Pyroshine omits the marker for a mixed catalog
+and while a Desktop Mode session is active. Both HTTPS discovery and the
+app list use `Cache-Control: no-store` for the opted-in device.
+
+Select **Opus** in Enhanced and leave **Continuous Audio** off. An explicit
+Foundation PCM, AC-3 or E-AC-3 request receives RTSP 415. Enhanced builds
+with the AC-3 and E-AC-3 rejection dialog remember the rejection and choose
+Opus on the next attempt. For PCM, select Opus manually before reconnecting.
 
 After PLAY, the paired owner of a conventional Game Mode stream can read the
 isolated output's scale and choices with `GET /display-scale-options`.

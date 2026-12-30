@@ -2778,8 +2778,8 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 		.unwrap();
 	let fingerprint = mac.fingerprint();
 
-	for (catalog, expected) in [
-		(vec![other_app.clone()], false),
+	for (catalog, expected, connect_title) in [
+		(vec![other_app.clone()], false, None),
 		(
 			vec![
 				desktop.clone(),
@@ -2789,18 +2789,21 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 				},
 			],
 			false,
+			None,
 		),
 		(
 			vec![
 				desktop.clone(),
 				ApplicationConfig {
 					mode: SessionMode::Desktop,
+					title: "Workstation".into(),
 					..other_app.clone()
 				},
 			],
 			false,
+			Some("Workstation"),
 		),
-		(vec![desktop, other_app], true),
+		(vec![desktop, other_app], true, Some("Desktop")),
 	] {
 		fixture.server.library = Library::fixed(&catalog);
 		// Prefer the actual XML response and caching policy to just the catalog predicate.
@@ -2810,10 +2813,30 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 			.server
 			.serve_paired("/serverinfo", Default::default(), &client, FamilyHint::Unknown)
 			.await;
-		assert_eq!(response.headers().get(hyper::header::CACHE_CONTROL).is_some(), expected);
+		assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
 		let body = body_text(response).await;
 		assert_eq!(body.contains("<FsCapabilityVersion>1</FsCapabilityVersion>"), expected);
 		assert!(!body.contains("VddCapabilityVersion") && !body.contains("FsFeatures"));
+		let response = fixture
+			.server
+			.serve_paired("/applist", Default::default(), &client, FamilyHint::Unknown)
+			.await;
+		assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
+		let body = body_text(response).await;
+		for entry in fixture.server.library.catalog().offered() {
+			let title = &entry.application.title;
+			let role = if connect_title == Some(title.as_str()) {
+				"<FsKind>desktop</FsKind>"
+			} else if connect_title == Some("Workstation") {
+				"<FsKind>game</FsKind>"
+			} else {
+				""
+			};
+			assert!(body.contains(&format!(
+				"<AppTitle>{title}</AppTitle><ID>{}</ID>{role}</App>",
+				entry.id
+			)));
+		}
 	}
 	let address = serve_https(&fixture.server).await;
 	let mac_tls = tls_client_with_identity(Some(&mac));
@@ -2861,6 +2884,14 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 			.contains("invalid_request")
 	);
 	assert!(post(r#"{"scale_percent":150}"#).await.contains("permission_denied"));
+	// A running Desktop can outlive a catalog update to Game Mode only.
+	let mut context = session_context(REMOTE.parse::<SocketAddr>().unwrap().ip());
+	context.application.mode = SessionMode::Desktop;
+	let _foreground = fixture.server.session_manager.reporting_session_for_test(context).await;
+	let (_, active_desktop) = tls_request(address, &mac_tls, "/serverinfo").await;
+	assert!(!active_desktop.contains("FsCapabilityVersion"));
+	let (_, no_desktop_scale) = tls_request(address, &mac_tls, "/display-scale-options").await;
+	assert!(no_desktop_scale.starts_with("HTTP/1.1 403"));
 	state
 		.set_client_settings(&fingerprint, &settings(ClientCompatibility::Standard))
 		.unwrap();

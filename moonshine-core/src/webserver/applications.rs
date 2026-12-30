@@ -10,19 +10,19 @@ use std::collections::HashMap;
 
 use super::Webserver;
 use super::client_list::Read;
-use super::responses::{bad_request, escape_xml, not_found_because};
+use super::responses::{bad_request, escape_xml, not_found_because, xml_document, xml_response};
+use crate::app_scanner::{CatalogEntry, CatalogSnapshot};
 
 impl Webserver {
 	pub(super) async fn app_list(&self, client: &str) -> Response<Full<Bytes>> {
 		let list = self.client_list(client, Read::Now).await;
-		let foundation = crate::clients::settings::mac_foundation(&self.client_manager.settings(client))
-			&& super::foundation::supports_catalog(&list.catalog);
+		let foundation = crate::clients::settings::mac_foundation(&self.client_manager.settings(client));
 		let response = app_list_xml(&list.catalog, self.hdr_supported, foundation);
-		let mut response = Response::new(Full::new(Bytes::from(response)));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-		response
+		if foundation {
+			xml_response(response)
+		} else {
+			xml_document(response)
+		}
 	}
 
 	pub(super) async fn app_asset(&self, mut params: HashMap<String, String>, client: &str) -> Response<Full<Bytes>> {
@@ -84,7 +84,8 @@ impl Webserver {
 
 /// The `/applist` document for `catalog`: Moonlight's fields for each offered
 /// entry. The list is only served to paired clients, like the titles themselves.
-fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bool, foundation: bool) -> String {
+fn app_list_xml(catalog: &CatalogSnapshot, hdr_supported: bool, foundation: bool) -> String {
+	let desktop = foundation.then(|| connect_desktop(catalog)).flatten();
 	let mut response = "<root status_code=\"200\">".to_string();
 	for entry in catalog.offered() {
 		response += "<App>";
@@ -96,8 +97,11 @@ fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bo
 		response += format!("<IsHdrSupported>{hdr_supported}</IsHdrSupported>").as_ref();
 		response += format!("<AppTitle>{}</AppTitle>", escape_xml(&entry.application.title)).as_ref();
 		response += format!("<ID>{}</ID>", entry.id).as_ref();
-		if foundation && super::foundation::is_isolated_desktop_title(&entry.application.title) {
+		if desktop.is_some_and(|desktop| desktop.id == entry.id) {
 			response += "<FsKind>desktop</FsKind>";
+		} else if desktop.is_some() && enhanced_matches_desktop_name(&entry.application.title) {
+			// Enhanced chooses the first Desktop match, including its legacy title heuristics.
+			response += "<FsKind>game</FsKind>";
 		}
 
 		response += "</App>";
@@ -105,6 +109,23 @@ fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bo
 
 	response += "</root>";
 	response
+}
+
+fn connect_desktop(catalog: &CatalogSnapshot) -> Option<&CatalogEntry> {
+	let mut desktops = catalog.offered().filter(|entry| !entry.application.mode.is_game());
+	if let Some(desktop) = desktops.next() {
+		return desktops.next().is_none().then_some(desktop);
+	}
+	if super::foundation::supports_catalog(catalog) {
+		return catalog
+			.offered()
+			.find(|entry| super::foundation::is_isolated_desktop_title(&entry.application.title));
+	}
+	None
+}
+
+fn enhanced_matches_desktop_name(title: &str) -> bool {
+	super::foundation::is_isolated_desktop_title(title) || title.to_ascii_lowercase().contains("remote desktop")
 }
 
 #[cfg(test)]
