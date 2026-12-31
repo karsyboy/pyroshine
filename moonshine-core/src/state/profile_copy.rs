@@ -154,8 +154,7 @@ impl StateData {
 	pub(super) fn prepare_copy(&mut self) -> Result<Option<String>, toml::ser::Error> {
 		let needed = self.needs_copy();
 		let mut clients = BTreeMap::new();
-		for (client, stored) in &mut self.client_settings {
-			settings::mark(stored, needed);
+		for (client, stored) in &self.client_settings {
 			if needed && self.paired_certs.contains(client) {
 				let about_profiles = settings::about_profiles(stored);
 				if !about_profiles.is_empty() {
@@ -307,13 +306,20 @@ mod tests {
 	}
 
 	#[test]
-	fn an_older_version_finds_the_profile_under_the_name_it_knows() {
+	fn the_state_file_and_the_copy_have_todays_names() {
 		let fixture = Fixture::new();
+		for path in [fixture.path(), fixture.copy()] {
+			let text = std::fs::read_to_string(path).unwrap();
+			assert!(
+				!text.contains("steam_profile") && !text.contains("profile_only"),
+				"{text}"
+			);
+		}
 		let state: toml::Table = std::fs::read_to_string(fixture.path()).unwrap().parse().unwrap();
 		for (client, profile) in [("tv", "alex"), ("phone", "sam")] {
 			let stored = state["client_settings"][client].as_table().unwrap();
-			assert_eq!(stored["steam_profile"].as_str(), Some(profile));
-			assert!(!stored.contains_key("profile"));
+			assert_eq!(stored["profile"].as_str(), Some(profile));
+			assert!(stored["profile_choices"].as_array().unwrap().contains(&profile.into()));
 		}
 	}
 
@@ -332,20 +338,20 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(fixture.copy()).unwrap(), copy);
 	}
 
+	/// UPGRADE: from the nightlies of 0.27, remove before 0.27.0. One of them that knows a client's
+	/// profile only as `steam_profile` sets it.
 	#[test]
 	fn the_profile_that_an_older_version_set_counts() {
 		let fixture = Fixture::new();
 		fixture.before_profiles(|settings| {
-			settings["tv"]["steam_profile"] = "robin".into();
-			settings["phone"]
-				.as_table_mut()
-				.unwrap()
-				.remove("steam_profile")
-				.unwrap();
-			settings["other"]
-				.as_table_mut()
-				.unwrap()
-				.insert("steam_profile".into(), "alex".into());
+			for (client, profile) in [("tv", "robin"), ("other", "alex")] {
+				let stored = settings[client].as_table_mut().unwrap();
+				stored.insert("steam_profile".into(), profile.into());
+			}
+			// It cannot clear what it does not know, only drop it. Then it comes back.
+			let phone = settings["phone"].as_table_mut().unwrap();
+			phone.remove("profile").unwrap();
+			phone.remove("profile_choices").unwrap();
 		});
 		let [tv, phone, other] = settings_of(&fixture.load());
 		let robin = ClientSettings {
@@ -353,8 +359,10 @@ mod tests {
 			..client(Some("robin"), &["alex", "sam"])
 		};
 		assert_eq!(tv, robin);
-		assert_eq!(phone, client(None, &[]), "it was cleared");
+		assert_eq!(phone, client(Some("sam"), &[]), "it was dropped");
 		assert_eq!(other, client(Some("alex"), &[]));
+		let text = std::fs::read_to_string(fixture.path()).unwrap();
+		assert!(!text.contains("steam_profile"), "{text}");
 		// Also if that version drops the names it does not know.
 		let fixture = Fixture::new();
 		fixture.before_profiles(|settings| {
@@ -436,12 +444,16 @@ mod tests {
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(!text.contains("profile"), "{text}");
 
-		// A device with a profile alone is what older versions know.
+		// Also a client with one profile needs the copy: 0.26 knows no settings of clients.
 		state.set_client_settings("tv", &client(Some("alex"), &[])).unwrap();
-		assert!(!fixture.copy().exists());
+		assert!(fixture.copy().exists());
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(
-			text.contains("steam_profile") && !text.contains("profile_") && !text.contains("profiles"),
+			text.contains("profile = \"alex\"") && text.contains("profile_choices = [\"alex\"]"),
+			"{text}"
+		);
+		assert!(
+			!text.contains("steam_profile") && !text.contains("profile_only"),
 			"{text}"
 		);
 	}

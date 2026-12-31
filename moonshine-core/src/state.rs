@@ -135,9 +135,7 @@ impl StateData {
 		if !self.paired_certs.contains(fingerprint) {
 			return Err(StateError::UnknownClient);
 		}
-		let mut before = self.client_settings.remove(fingerprint).unwrap_or_default();
-		// Writing the state marks them again, which is no change of theirs.
-		settings::mark(&mut before, false);
+		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
 		let mut settings = settings::read(Some(&before));
 		change(&mut settings);
 		settings.settle();
@@ -399,6 +397,16 @@ impl PersistentState {
 					profiles = recovered.profiles,
 					clients = recovered.clients,
 					"An older Pyroshine ran with this state and dropped settings of profiles and clients; they are back"
+				);
+			}
+			// UPGRADE: from the nightlies of 0.27, remove before 0.27.0. After the copy, which may hold
+			// their names too.
+			let converted = data.client_settings.values_mut().map(settings::convert);
+			let converted = converted.filter(|converted| *converted).count();
+			if converted > 0 {
+				tracing::info!(
+					clients = converted,
+					"Stored the profiles of clients under today's names"
 				);
 			}
 
@@ -1128,38 +1136,103 @@ mod tests {
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
 
-	/// Written by the versions before 0.27. Reading it changes nothing, neither what a client
-	/// gets nor the file.
+	/// UPGRADE: from the nightlies of 0.27, remove before 0.27.0. Their names for a client's
+	/// profiles are replaced at the start, and no client has more or less afterwards.
 	#[test]
-	fn a_state_file_from_before_profiles_stays_as_it_is() {
+	fn the_names_of_the_nightlies_are_replaced_at_the_start() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("state.toml");
 		let text = r#"unique_id = "u"
 clients = []
-paired_certs = ["a"]
+paired_certs = ["a", "b", "c", "d", "e"]
 
 [client_certs]
 
 [client_settings.a]
 max_bitrate_kbps = 20000
 steam_profile = "alex"
+
+[client_settings.b]
+profile_only = true
+
+[client_settings.c]
+steam_profile = "alex"
+profile_choices = ["alex", "@host"]
+profile_only = false
+desktop_mode = false
+
+[client_settings.d]
+night_mode = true
+profile_only = false
+
+[client_settings.e]
+steam_profile = "../alex"
 "#;
 		std::fs::write(&path, text).unwrap();
-		let state = PersistentState::load(path.clone()).unwrap();
-		assert_eq!(
-			state.client_settings("a").unwrap(),
+		let client = |profile: Option<&str>, choices: &[&str]| ClientSettings {
+			profile: profile.map(Into::into),
+			profile_choices: choices.iter().map(|choice| choice.to_string()).collect(),
+			..Default::default()
+		};
+		let expected = [
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
-				profile: Some("alex".into()),
-				profile_choices: vec!["alex".into()],
-				..Default::default()
-			}
-		);
-		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-		// Nor does a write of something else.
-		state.set_label("a", Some("TV".into())).unwrap();
-		state.set_label("a", None).unwrap();
-		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+				..client(Some("alex"), &["alex"])
+			},
+			client(None, &["@none"]),
+			ClientSettings {
+				desktop_mode: false,
+				..client(Some("alex"), &["alex", "@host"])
+			},
+			ClientSettings {
+				night_mode: Some(true),
+				..client(None, &[])
+			},
+			// What cannot be read never becomes the Main profile.
+			client(None, &["@none"]),
+		];
+		let converted: toml::Table = toml::from_str(
+			r#"
+[a]
+max_bitrate_kbps = 20000
+profile = "alex"
+profile_choices = ["alex"]
+
+[b]
+profile_choices = ["@none"]
+
+[c]
+desktop_mode = false
+profile = "alex"
+profile_choices = ["alex", "@host"]
+
+[d]
+night_mode = true
+
+[e]
+profile_choices = ["@none"]
+"#,
+		)
+		.unwrap();
+		let stored = || -> toml::Table {
+			let state: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+			state["client_settings"].as_table().unwrap().clone()
+		};
+		for _ in 0..2 {
+			let state = PersistentState::load(path.clone()).unwrap();
+			let settings = ["a", "b", "c", "d", "e"].map(|client| state.client_settings(client).unwrap());
+			assert_eq!(settings, expected);
+			assert_eq!(stored(), converted);
+			let copy = std::fs::read_to_string(dir.path().join("profiles.toml")).unwrap();
+			assert!(
+				!copy.contains("steam_profile") && !copy.contains("profile_only"),
+				"{copy}"
+			);
+			// Nor does a write of something else bring them back.
+			state.set_label("a", Some("TV".into())).unwrap();
+			state.set_label("a", None).unwrap();
+			assert_eq!(stored(), converted);
+		}
 	}
 
 	#[test]
