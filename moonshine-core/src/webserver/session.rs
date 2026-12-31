@@ -269,15 +269,16 @@ impl Webserver {
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
 		let list = self.client_list(client_identity.as_deref(), Read::Now).await;
-		let mut places = list.places(application_id);
-		let place = match places.len() {
-			0 => return Err(unknown_application(application_id).into()),
-			1 => places.remove(0),
-			// The player chooses in the stream. Until then it is the first one's, in no profile.
-			_ => Place {
-				profile: None,
-				entry: places[0].entry,
-			},
+		let places = list.places(application_id);
+		let Some(first) = places.first() else {
+			return Err(unknown_application(application_id).into());
+		};
+		// The player chooses in the stream, or types the PIN of the one profile there. Until then it
+		// is the first one's, in no profile.
+		let asks = self.asks(&places);
+		let place = Place {
+			profile: first.profile.clone().filter(|_| !asks),
+			entry: first.entry,
 		};
 		let entry = place.entry;
 		let mut application = entry.application.clone();
@@ -289,7 +290,7 @@ impl Webserver {
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 		let client = client_identity.clone().unwrap_or_default();
-		let selection = (places.len() > 1)
+		let selection = asks
 			.then(|| self.profile_selection(application.title.clone(), places))
 			.transpose()
 			.map_err(|error| {

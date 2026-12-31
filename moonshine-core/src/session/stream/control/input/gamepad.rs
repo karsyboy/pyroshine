@@ -355,7 +355,7 @@ impl ControllerIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GamepadInfo {
 	pub index: u8,
-	kind: GamepadKind,
+	pub(crate) kind: GamepadKind,
 	capabilities: u16,
 	supported_buttons: u32,
 	/// A model the client's controller identity named that no capability bit carries.
@@ -658,6 +658,17 @@ impl GamepadUpdate {
 	/// The left stick, to the right and up.
 	pub(crate) fn left_stick(&self) -> (i16, i16) {
 		self.left_stick
+	}
+
+	/// How far the left and the right trigger are pulled.
+	pub(crate) fn triggers(&self) -> (u8, u8) {
+		(self.left_trigger, self.right_trigger)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn with_triggers(mut self, left: u8, right: u8) -> Self {
+		(self.left_trigger, self.right_trigger) = (left, right);
+		self
 	}
 
 	#[cfg(test)]

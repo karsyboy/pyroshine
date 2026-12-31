@@ -206,6 +206,7 @@ export const http: Backend = {
   profileIcons: async () => (await json<{ icons: BuiltinIcon[] }>("profiles/icons")).icons,
   addProfileIcon: async (picture) => (await request<{ icon: string }>("POST", "profiles/icons", picture)).icon,
   setMainProfileIcon: (icon) => request("POST", "profiles/main-icon", { icon }),
+  setProfilePin: (id, pin) => request("POST", "profiles/pin", { id, pin }),
   copyProfile: (id, copy) => request("POST", "profiles/copy", { id, ...copy }),
   cancelProfileCopy: () => request("POST", "profiles/copy/cancel", {}),
   sharedGames: () => json("profiles/games"),

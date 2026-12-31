@@ -141,6 +141,21 @@ struct MainIconRequest {
 }
 
 #[derive(Deserialize)]
+struct ProfilePinRequest {
+	/// `@host` for the Main profile.
+	id: String,
+	/// Four digits, or `null` to take the PIN away. A request without it changes nothing: it is
+	/// refused, because it would open the profile.
+	#[serde(deserialize_with = "given")]
+	pin: Option<String>,
+}
+
+/// A field that has to be there, also when it is `null`.
+fn given<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+	Option::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
 struct CopyProfileRequest {
 	id: String,
 	#[serde(flatten)]
@@ -417,6 +432,7 @@ impl SignedIn<'_> {
 			(&Method::POST, "profiles/icons") => self.add_profile_icon(request).await,
 			(&Method::GET, "profiles/icon") => self.profile_icon(request.uri().query()).await,
 			(&Method::POST, "profiles/main-icon") => self.set_main_profile_icon(request).await,
+			(&Method::POST, "profiles/pin") => self.set_profile_pin(request).await,
 			(&Method::POST, "profiles") => self.create_profile(request).await,
 			(&Method::POST, "profiles/change") => self.change_profile(request).await,
 			(&Method::POST, "profiles/clients") => self.set_profile_clients(request).await,
@@ -686,6 +702,16 @@ impl SignedIn<'_> {
 		Ok(no_content())
 	}
 
+	async fn set_profile_pin(&self, request: Request<Incoming>) -> Answer {
+		let change: ProfilePinRequest = read_json(request, SMALL_BODY).await?;
+		// Never the PIN.
+		audit!(self, "set_profile_pin", profile = change.id, set = change.pin.is_some());
+		self.management
+			.op_set_profile_pin(&change.id, change.pin.as_deref(), &self.actor)
+			.await?;
+		Ok(no_content())
+	}
+
 	async fn reset_profile(&self, request: Request<Incoming>) -> Answer {
 		let reset: ResetProfileRequest = read_json(request, SMALL_BODY).await?;
 		audit!(
@@ -814,6 +840,7 @@ fn is_known(route: &str) -> bool {
 		"profiles/icon",
 		"profiles/icons",
 		"profiles/main-icon",
+		"profiles/pin",
 		"profiles/played",
 		"profiles/reset",
 		"config",

@@ -672,6 +672,84 @@ async fn the_selection_begins_with_the_profile_used_last() {
 	assert_eq!(names(&["alex", "sam"]).await, ["Sam (alex)", "Sam (sam)"]);
 }
 
+/// A profile with a PIN is asked for it in the stream, also when it is the only one of the client,
+/// and nothing starts in it without the PIN, whatever the window sends.
+#[tokio::test]
+async fn nothing_starts_in_a_profile_without_its_pin() {
+	use crate::profiles::pin::{Pin, stored};
+	use crate::session::profile_choice::{Answer, PinReply};
+
+	let (host, _folder) = host_with_profiles().await;
+	let server = &host.server;
+	let registry = &server.profiles.registry;
+	let (steam, desktop) = (host.id("Steam").await as i32, host.id("Desktop").await as i32);
+	let pin = |digits: &str| Pin::parse(digits).unwrap();
+	let set = |profile, digits: &str| registry.set_pin(profile, Some(stored(pin(digits)).unwrap())).unwrap();
+	let asks = async |profiles: &[&str], application| {
+		host.set(assigned(profiles));
+		let list = server.client_list(Some("tv"), Read::Now).await;
+		server.asks(&list.places(application))
+	};
+	assert!(!asks(&["alex"], steam).await && !asks(&["@host"], steam).await);
+	assert!(set(Some("alex"), "1234"));
+	assert!(asks(&["alex"], steam).await, "the only profile, with a PIN");
+	assert!(!asks(&["sam"], steam).await);
+	assert!(asks(&["sam", "alex"], steam).await);
+	assert!(set(None, "0000"));
+	assert!(asks(&["@host"], steam).await);
+	// Desktop Mode has no window of ours to ask in.
+	assert!(!asks(&["@host"], desktop).await);
+
+	host.set(assigned(&["alex", "sam"]));
+	let list = server.client_list(Some("tv"), Read::Now).await;
+	let selection = server.profile_selection("Steam".into(), list.places(steam)).unwrap();
+	let locked: Vec<_> = selection
+		.choices
+		.iter()
+		.map(|choice| (&*choice.name, choice.locked))
+		.collect();
+	assert_eq!(locked, [("Alex", true), ("Sam", false)]);
+	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+	context.application_id = steam;
+	context.client_identity = Some("tv".into());
+	context.launch_metadata.selection = Some(selection.clone());
+	let _foreground = server.session_manager.reporting_session_for_test(context).await;
+	let following = tokio::spawn(server.clone().follow_selection(selection.clone(), "tv".into(), steam));
+	let told = async |answer| {
+		selection.answer_for_test(answer);
+		loop {
+			let told = selection.pin_replies();
+			if !told.is_empty() {
+				break told;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+		}
+	};
+	// The window does as if there were no PIN, or guesses.
+	assert_eq!(told(Answer::Profile(0, None)).await, [Some(PinReply::Needed)]);
+	assert_eq!(
+		told(Answer::Profile(0, Some(pin("0000")))).await,
+		[Some(PinReply::Wrong)]
+	);
+	// With the PIN the start begins. This session has nothing to start in, which the window hears.
+	assert_eq!(told(Answer::Profile(0, Some(pin("1234")))).await, [None]);
+	// Sam has no PIN, and one that is typed for it does not matter.
+	assert_eq!(told(Answer::Profile(1, None)).await, [None]);
+	assert_eq!(told(Answer::Profile(1, Some(pin("9999")))).await, [None]);
+	// The fifth wrong one in a row costs a wait, and then the right one does not count either.
+	for _ in 0..4 {
+		assert_eq!(
+			told(Answer::Profile(0, Some(pin("0000")))).await,
+			[Some(PinReply::Wrong)]
+		);
+	}
+	let waits = |told: Vec<Option<PinReply>>| matches!(told[..], [Some(PinReply::Wait(_))]);
+	assert!(waits(told(Answer::Profile(0, Some(pin("0000")))).await));
+	assert!(waits(told(Answer::Profile(0, Some(pin("1234")))).await));
+	selection.answer_for_test(Answer::Leave);
+	following.await.unwrap();
+}
+
 /// Nothing runs yet. The device that started it may go on or start something else, and nobody can take
 /// it over.
 #[tokio::test]

@@ -775,6 +775,9 @@ pub struct Profile {
 	pub applications: Vec<String>,
 	/// A session runs in it. It can be neither reset nor deleted.
 	pub in_session: bool,
+	/// The player types a PIN before something starts in it. The PIN itself is never sent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub has_pin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,6 +816,9 @@ pub struct MainProfile {
 	/// As [`ProfileSettings::icon`].
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub icon: Option<String>,
+	/// As [`Profile::has_pin`].
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub has_pin: bool,
 }
 
 /// An icon that Pyroshine brings for profiles, sent by `GET profiles/icons`.

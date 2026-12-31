@@ -18,6 +18,7 @@ import ContentCopy from "@mui/icons-material/ContentCopy";
 import DevicesOutlined from "@mui/icons-material/DevicesOutlined";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
+import LockOutlined from "@mui/icons-material/LockOutlined";
 import RestartAlt from "@mui/icons-material/RestartAlt";
 import { api, errorMessage } from "../api/client";
 import { HOST_PROFILE, type Profile, type ProfileClient, type ProfileCopy, type MainProfile, type PairedClient, type PlayTimesSnapshot } from "../api/types";
@@ -27,6 +28,7 @@ import { DevicesDialog } from "../components/ProfileDevices";
 import { ProfileDialog } from "../components/ProfileDialog";
 import { DesktopDevicesCard } from "../components/DesktopDevices";
 import { MainIconDialog } from "../components/IconPicker";
+import { PinDialog } from "../components/ProfilePin";
 import { assignments, backToMain, comesWithMain, profileLabel, copyName, deviceName, freeColor, hasNothing, list, MAIN_PROFILE, MAX_NAME, nameProblem, playedTexts, playTime, sizeText } from "../state/profiles";
 import { useDaemon } from "../state/daemon";
 import { bytes } from "../util/format";
@@ -74,6 +76,19 @@ function Devices({ devices, clients, navigate }: { devices: ProfileClient[]; cli
   );
 }
 
+/// Says that the profile asks for a PIN.
+function PinChip({ on }: { on: boolean | undefined }) {
+  return on ? <Chip size="small" variant="outlined" icon={<LockOutlined />} label="PIN" /> : null;
+}
+
+function PinButton({ on, onClick }: { on: boolean | undefined; onClick: () => void }) {
+  return (
+    <Button size="small" startIcon={<LockOutlined />} onClick={onClick}>
+      {on ? "Change PIN" : "Set PIN"}
+    </Button>
+  );
+}
+
 function DevicesButton({ onClick }: { onClick: () => void }) {
   return (
     <Button size="small" variant="outlined" startIcon={<DevicesOutlined />} onClick={onClick}>
@@ -83,7 +98,22 @@ function DevicesButton({ onClick }: { onClick: () => void }) {
 }
 
 /// This PC's own account among the profiles.
-export function MainProfileCard({ main, clients, navigate, onDevices, onIcon }: { main: MainProfile; clients: PairedClient[]; navigate: (to: string) => void; onDevices: () => void; onIcon: () => void }) {
+export function MainProfileCard({
+  main,
+  clients,
+  navigate,
+  onDevices,
+  onIcon,
+  onPin,
+}: {
+  main: MainProfile;
+  clients: PairedClient[];
+  navigate: (to: string) => void;
+  onDevices: () => void;
+  onIcon: () => void;
+  /// Absent while there is no other profile: its PIN would lock nothing.
+  onPin?: () => void;
+}) {
   const byDefault = main.clients.filter((client) => client.by_default);
   const assigned = main.clients.filter((client) => !client.by_default);
   const rows: [string, ReactNode][] = [];
@@ -107,6 +137,7 @@ export function MainProfileCard({ main, clients, navigate, onDevices, onIcon }: 
           <Typography variant="h6" component="h2" sx={{ flex: 1, minWidth: 0 }}>
             {MAIN_PROFILE}
           </Typography>
+          <PinChip on={onPin && main.has_pin} />
           <OnChip on={main.in_session} />
         </Stack>
         <Typography variant="body2">This PC's own Steam, with your sign-in and saves, all other applications of this PC and Desktop Mode.</Typography>
@@ -116,6 +147,7 @@ export function MainProfileCard({ main, clients, navigate, onDevices, onIcon }: 
           <Button size="small" startIcon={<EditOutlined />} onClick={onIcon}>
             Change icon
           </Button>
+          {onPin && <PinButton on={main.has_pin} onClick={onPin} />}
         </Stack>
       </CardContent>
     </Card>
@@ -210,6 +242,7 @@ export function ProfileCard({
   navigate,
   onDevices,
   onEdit,
+  onPin,
   onCopy,
   onStopCopy,
   onReset,
@@ -228,6 +261,7 @@ export function ProfileCard({
   navigate: (to: string) => void;
   onDevices: () => void;
   onEdit: () => void;
+  onPin: () => void;
   onCopy: () => void;
   onStopCopy: () => void;
   onReset: () => void;
@@ -246,6 +280,7 @@ export function ProfileCard({
           <Typography variant="h6" component="h2" sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
             {label}
           </Typography>
+          <PinChip on={profile.has_pin} />
           <OnChip on={profile.in_session} />
         </Stack>
         <Facts
@@ -272,6 +307,7 @@ export function ProfileCard({
           <Button size="small" startIcon={<EditOutlined />} onClick={onEdit}>
             Change
           </Button>
+          <PinButton on={profile.has_pin} onClick={onPin} />
           <Button size="small" startIcon={<ContentCopy />} disabled={profile.in_session || copying} onClick={onCopy}>
             Copy
           </Button>
@@ -551,7 +587,7 @@ function DesktopSection() {
 
 export function ProfilesPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
-  const [dialog, setDialog] = useState<{ kind: "new" | "devices" | "icon" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "new" | "devices" | "icon" | "pin" | "change" | "copy" | "reset" | "delete"; id?: string } | null>(null);
   const profiles = daemon.profiles?.profiles ?? [];
   const copy = daemon.profiles?.copy ?? null;
   const playTimes = usePlayTimes(profiles);
@@ -616,7 +652,7 @@ export function ProfilesPage({ navigate }: { navigate: (to: string) => void }) {
         </Card>
       ) : (
         <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 360px), 1fr))", mb: 3 }}>
-          {main && <MainProfileCard main={main} clients={clients} navigate={navigate} onDevices={() => setDialog({ kind: "devices", id: HOST_PROFILE })} onIcon={() => setDialog({ kind: "icon" })} />}
+          {main && <MainProfileCard main={main} clients={clients} navigate={navigate} onDevices={() => setDialog({ kind: "devices", id: HOST_PROFILE })} onIcon={() => setDialog({ kind: "icon" })} onPin={profiles.length > 0 ? () => setDialog({ kind: "pin", id: HOST_PROFILE }) : undefined} />}
           {profiles.map((profile) => (
             <ProfileCard
               key={profile.id}
@@ -629,6 +665,7 @@ export function ProfilesPage({ navigate }: { navigate: (to: string) => void }) {
               navigate={navigate}
               onDevices={() => setDialog({ kind: "devices", id: profile.id })}
               onEdit={() => setDialog({ kind: "change", id: profile.id })}
+              onPin={() => setDialog({ kind: "pin", id: profile.id })}
               onCopy={() => setDialog({ kind: "copy", id: profile.id })}
               onStopCopy={endCopy}
               onReset={() => setDialog({ kind: "reset", id: profile.id })}
@@ -642,6 +679,8 @@ export function ProfilesPage({ navigate }: { navigate: (to: string) => void }) {
         <DevicesDialog id={dialog.id!} clients={clients} profiles={profiles} onClose={close} />
       )}
       {dialog?.kind === "icon" && main && <MainIconDialog current={main.icon} onClose={close} />}
+      {dialog?.kind === "pin" && dialog.id === HOST_PROFILE && main && <PinDialog id={HOST_PROFILE} label={`the ${MAIN_PROFILE}`} hasPin={main.has_pin === true} onClose={close} />}
+      {dialog?.kind === "pin" && chosen && <PinDialog id={chosen.id} label={profileLabel(chosen, profiles)} hasPin={chosen.has_pin === true} onClose={close} />}
       {(dialog?.kind === "new" || (dialog?.kind === "change" && chosen)) && (
         <ProfileDialog
           editing={chosen}

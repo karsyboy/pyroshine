@@ -9,8 +9,8 @@
 //! no interruption brings back what was deleted. A copy that cannot be brought up to date is
 //! deleted, or if that fails too, marked as out of date by a file beside it.
 //!
-//! There is no copy, and no mark, without a profile or a client that is limited to one or may
-//! switch between them.
+//! There is no copy, and no mark, without a profile, a PIN of the Main profile, or a client that is
+//! limited to a profile or may switch between them.
 
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
@@ -63,6 +63,10 @@ struct ProfileCopy {
 	/// By certificate fingerprint, the settings about profiles as the state file has them.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	clients: BTreeMap<String, toml::Table>,
+	/// The PIN of the Main profile, as the state file has it. Without it, an older version would
+	/// leave the Main profile open.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	main_profile_pin: Option<String>,
 }
 
 /// The copy that belongs to the state file at `state`, if there is one that can be read.
@@ -117,6 +121,7 @@ impl StateData {
 	/// Whether there is anything about profiles that an older version drops.
 	fn needs_copy(&self) -> bool {
 		!self.profiles.is_empty()
+			|| self.main_profile_pin.is_some()
 			|| self.client_settings.iter().any(|(client, stored)| {
 				self.paired_certs.contains(client) && settings::is_new_to_older_versions(stored)
 			})
@@ -142,6 +147,7 @@ impl StateData {
 		let copy = ProfileCopy {
 			profiles: self.profiles.clone(),
 			clients,
+			main_profile_pin: self.main_profile_pin.clone(),
 		};
 		Ok(Some(format!("{HEADER}{}", toml::to_string_pretty(&copy)?)))
 	}
@@ -190,6 +196,9 @@ impl StateData {
 				recovered.profiles += 1;
 				record
 			});
+		}
+		if self.main_profile_pin.is_none() {
+			self.main_profile_pin = copy.main_profile_pin;
 		}
 		for (client, saved) in copy.clients {
 			// One that was revoked meanwhile gets nothing back.

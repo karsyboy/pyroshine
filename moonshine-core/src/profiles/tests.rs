@@ -412,8 +412,14 @@ fn clients_get_only_profiles_that_exist() {
 fn a_reset_empties_the_home_and_keeps_the_games_unless_told() {
 	let fixture = fixture("", "");
 	fixture.profiles.create(named("Alex")).unwrap();
+	let stored = pin::stored(pin("1234")).unwrap();
+	fixture.profiles.set_pin(Some("alex"), Some(stored)).unwrap();
 	fixture.profiles.reset("alex", false).unwrap().delete();
 	assert!(!fixture.profiles.home("alex").exists(), "there was nothing to empty");
+	assert!(
+		fixture.profiles.has_pin(Some("alex")),
+		"a reset is no way around the PIN"
+	);
 
 	let save = fixture.folder("profiles/alex/.config").join("save");
 	let game = fixture
@@ -918,4 +924,96 @@ fn what_links_in_the_place_of_layers_lead_to_stays() {
 		assert!(!link.is_symlink() && !save.exists() && !own.exists());
 		assert_eq!(fixture.profiles.get("alex").unwrap(), None);
 	}
+}
+
+fn pin(text: &str) -> pin::Pin {
+	pin::Pin::parse(text).unwrap()
+}
+
+#[test]
+fn a_pin_is_asked_for_tried_and_taken_away() {
+	use pin::Tried;
+	let fixture = fixture("", "");
+	fixture.profiles.create(named("Alex")).unwrap();
+	let profiles = &fixture.profiles;
+	assert!(!profiles.has_pin(Some("alex")) && !profiles.has_pin(None));
+	assert_eq!(profiles.try_pin(Some("alex"), None).unwrap(), Tried::Open);
+	assert_eq!(profiles.try_pin(Some("alex"), Some(pin("1234"))).unwrap(), Tried::Open);
+
+	let stored = || Some(pin::stored(pin("1234")).unwrap());
+	assert!(profiles.set_pin(Some("alex"), stored()).unwrap());
+	assert!(profiles.set_pin(None, stored()).unwrap());
+	for profile in [Some("alex"), None] {
+		assert!(profiles.has_pin(profile));
+		assert_eq!(profiles.try_pin(profile, None).unwrap(), Tried::Needed);
+		assert_eq!(
+			profiles.try_pin(profile, Some(pin("4321"))).unwrap(),
+			Tried::Wrong(None)
+		);
+		assert_eq!(profiles.try_pin(profile, Some(pin("1234"))).unwrap(), Tried::Right);
+	}
+	let text = fixture.text();
+	assert!(text.contains("pbkdf2-sha256$") && !text.contains("1234"), "{text}");
+
+	// A change of its settings keeps it, and so does a restart.
+	let settings = profiles.get("alex").unwrap().unwrap().settings;
+	profiles.change("alex", settings).unwrap();
+	let again = Profiles::open(
+		&PersistentState::load(fixture.state.path().to_path_buf()).unwrap(),
+		&Config::default(),
+	);
+	assert!(again.has_pin(Some("alex")) && again.has_pin(None));
+
+	assert!(profiles.set_pin(Some("alex"), None).unwrap());
+	assert!(!profiles.set_pin(Some("alex"), None).unwrap(), "nothing changed");
+	assert!(!profiles.has_pin(Some("alex")) && profiles.has_pin(None));
+	assert!(!fixture.text().contains("[profiles.alex]\npin"));
+
+	let refused = profiles.set_pin(Some("alex"), Some("1234".into()));
+	assert!(
+		matches!(refused, Err(ProfileError::Invalid(_))),
+		"never the digits themselves"
+	);
+	assert!(matches!(
+		profiles.set_pin(Some("robin"), stored()),
+		Err(ProfileError::Unknown(_))
+	));
+}
+
+/// Without another profile, nothing shows the Main profile, so nothing could take its PIN away.
+#[test]
+fn the_main_profiles_pin_counts_only_while_there_are_other_profiles() {
+	let fixture = fixture("", "");
+	let stored = || Some(pin::stored(pin("1234")).unwrap());
+	let refused = fixture.profiles.set_pin(None, stored());
+	assert!(matches!(refused, Err(ProfileError::Invalid(_))));
+	fixture.profiles.create(named("Alex")).unwrap();
+	fixture.profiles.set_pin(None, stored()).unwrap();
+	assert!(fixture.profiles.has_pin(None));
+	fixture.profiles.remove("alex", false).unwrap().delete();
+	assert!(!fixture.profiles.has_pin(None));
+	assert_eq!(fixture.profiles.try_pin(None, None).unwrap(), pin::Tried::Open);
+	// Nobody would remember it when there is a profile again, maybe months later.
+	fixture.profiles.create(named("Sam")).unwrap();
+	assert!(!fixture.profiles.has_pin(None), "it went with the last profile");
+	assert_eq!(fixture.state.main_profile_pin().unwrap(), None);
+}
+
+/// A PIN that cannot be read opens nothing: the profile stays closed until the operator sets it again.
+#[test]
+fn a_damaged_pin_matches_nothing_and_a_new_id_with_a_pin_is_a_new_profile() {
+	let fixture = fixture(
+		"main_profile_pin = ''\n[profiles.alex]\nname = 'Alex'\npin = 'abc'\n[profiles.robin]\npin = 7\n",
+		"",
+	);
+	for profile in [Some("alex"), Some("robin"), None] {
+		assert!(fixture.profiles.has_pin(profile));
+		let tried = fixture.profiles.try_pin(profile, Some(pin("1234"))).unwrap();
+		assert_eq!(tried, pin::Tried::Wrong(None), "{profile:?}");
+	}
+	// Only a client names it so far.
+	fixture.state.set_client_settings("a", &uses("sam")).unwrap();
+	let stored = pin::stored(pin("1234")).unwrap();
+	fixture.profiles.set_pin(Some("sam"), Some(stored)).unwrap();
+	assert!(fixture.profiles.record_for_launch("sam").unwrap().is_kept_apart());
 }

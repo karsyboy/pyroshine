@@ -249,6 +249,7 @@ impl Management {
 				.collect(),
 			in_session: running.as_ref().is_some_and(Option::is_none),
 			icon: self.clients.persistent_state().main_profile_icon()?,
+			has_pin: registry.has_pin(None),
 		};
 		let session = running.flatten();
 		let profiles = profiles
@@ -275,6 +276,7 @@ impl Management {
 						.map(|pinned| pinned.application.clone())
 						.collect(),
 					in_session: session.as_ref().is_some_and(|session| session.id == id),
+					has_pin: registry.has_pin(Some(&id)),
 					id,
 				},
 			)
@@ -439,6 +441,43 @@ impl Management {
 	pub(crate) fn op_set_main_profile_icon(&self, icon: Option<String>, actor: &str) -> Result<(), ManagementError> {
 		if self.profiles.registry.set_main_icon(icon)? {
 			tracing::info!(actor, "Icon of the Main profile changed");
+			self.publish_profiles();
+		}
+		Ok(())
+	}
+
+	/// Give the profile `id`, or the Main profile with [`HOST_PROFILE`], the PIN `pin` of four digits,
+	/// or none. The player types it in the stream before something starts there. A session that runs
+	/// is not asked again.
+	pub(crate) async fn op_set_profile_pin(
+		&self,
+		id: &str,
+		pin: Option<&str>,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let pin = match pin {
+			Some(text) => {
+				let wrong = || ManagementError::Invalid("A PIN is four digits, 0 to 9.".into());
+				Some(profiles::pin::Pin::parse(text).ok_or_else(wrong)?)
+			},
+			None => None,
+		};
+		let stored = match pin {
+			// It takes a moment on purpose.
+			Some(pin) => Some(
+				tokio::task::spawn_blocking(move || profiles::pin::stored(pin))
+					.await
+					.map_err(|error| ManagementError::Failed(format!("Storing the PIN failed: {error}")))?
+					.map_err(|error| ManagementError::Failed(error.to_string()))?,
+			),
+			None => None,
+		};
+		let (set, profile) = (
+			stored.is_some(),
+			(id != moonshine_management::dto::HOST_PROFILE).then_some(id),
+		);
+		if self.profiles.registry.set_pin(profile, stored)? || set {
+			tracing::info!(actor, profile = id, set, "PIN of a profile changed");
 			self.publish_profiles();
 		}
 		Ok(())
