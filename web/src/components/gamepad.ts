@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-// Gamepad navigation for the Play page, like a profile's menu: the D-pad or left stick moves, A
+// Gamepad navigation for the Play page, like a console's menu: the D-pad or left stick moves, A
 // plays, B goes back and Y or Start opens the stream settings. Standard-mapping buttons only.
 
 export type PadAction = "left" | "right" | "up" | "down" | "accept" | "back" | "menu";

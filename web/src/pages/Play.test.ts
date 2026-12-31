@@ -68,7 +68,7 @@ describe("PyroWave bitrate", () => {
   });
 });
 
-describe("profile navigation", () => {
+describe("console navigation", () => {
   it("moves along a row and stops at the ends", () => {
     expect(moveSelection(0, 5, 3, -1, 0)).toBe(0);
     expect(moveSelection(1, 5, 3, 1, 0)).toBe(2);

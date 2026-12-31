@@ -79,7 +79,7 @@ pub(super) fn describe_exit(status: std::process::ExitStatus) -> String {
 
 /// Open an output stream to journald. The header is the one of journald's stdout protocol: the
 /// identifier, the unit (empty: journald takes it from the cgroup), the priority, and four flags
-/// (level prefix, forward to syslog, kmsg, profile).
+/// (level prefix, forward to syslog, kmsg, console).
 fn journal_stream(identifier: &str, priority: Priority) -> std::io::Result<std::os::unix::net::UnixStream> {
 	use std::io::Write;
 	let mut stream = std::os::unix::net::UnixStream::connect(JOURNAL_STREAM_SOCKET)?;

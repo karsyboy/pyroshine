@@ -250,14 +250,15 @@ impl Profiles {
 		self.turns.take().await
 	}
 
-	/// The profile `id` with its settings, or if nothing is recorded of it the ones of a
-	/// profile, whether it exists or not.
+	/// The profile `id` with its settings, or if nothing is recorded of it the ones of a sandbox
+	/// profile from before 0.27, whether it exists or not.
 	pub(crate) fn record(&self, id: &str) -> Result<ProfileRecord, StateError> {
 		Ok(read(id, self.state.profile(id)?.as_ref()))
 	}
 
 	/// [`Self::record`] for a launch in the profile, whose home folder is made after this. A new id
-	/// is recorded first: with the folder alone, the next launch would take it for a profile.
+	/// is recorded first: with the folder alone, the next launch would take it for a sandbox profile
+	/// from before 0.27.
 	pub(crate) fn record_for_launch(&self, id: &str) -> Result<ProfileRecord, ProfileError> {
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		let mut profile = self.record(id)?;
@@ -269,11 +270,12 @@ impl Profiles {
 	}
 
 	/// Whether this PC has nothing of `id` yet, though the configuration or a client may name it. It
-	/// is no profile of an earlier version then: that has a home folder.
+	/// is no sandbox profile of an earlier version then: that has a home folder.
 	///
 	/// Only a folder that is plainly not there counts. One that cannot be looked at, or whose
-	/// place is a link that leads nowhere (the disk with the profiles is away), may be a profile
-	/// of an earlier version, and recording that as a profile would take its rights for good.
+	/// place is a link that leads nowhere (the disk with the profiles is away), may be a sandbox
+	/// profile of an earlier version, and recording that as one of today's would take its rights
+	/// for good.
 	fn is_new(&self, id: &str) -> Result<bool, StateError> {
 		if self.state.profile(id)?.is_some() {
 			return Ok(false);

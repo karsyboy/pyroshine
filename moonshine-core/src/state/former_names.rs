@@ -50,10 +50,29 @@ fn rename_in_clients(clients: Option<&mut toml::Value>) -> bool {
 	renamed
 }
 
+/// The mark that the copy of the profiles' settings matches the state file, and the copy that a
+/// prerelease meant with it.
+const MARK: &str = "consoles_saved";
+const COPY: &str = "consoles.toml";
+
 /// Give `state`, the content of a state file, today's names. Returns whether it had a former one.
 pub(super) fn in_state(state: &mut toml::Table) -> bool {
 	let renamed = rename_all(state, &IN_STATE);
 	rename_in_clients(state.get_mut("client_settings")) || renamed
+}
+
+/// [`in_state`] for the state file in `folder`. The mark of a prerelease counts only for its own
+/// copy, which [`move_files`] gave today's name. Where that copy still has its former name, a copy
+/// of this version was there before it: the prerelease ran after this version, knew nothing of
+/// today's profiles, and its mark says nothing about their copy. They come back from it.
+pub(super) fn in_state_in(state: &mut toml::Table, folder: Option<&Path>) -> bool {
+	let apart = folder.is_some_and(|folder| std::fs::symlink_metadata(folder.join(COPY)).is_ok());
+	if apart && state.remove(MARK).is_some() {
+		tracing::info!(
+			"A prerelease ran after this version; reading the profiles that it did not know from their copy"
+		);
+	}
+	in_state(state)
 }
 
 /// The same for `copy`, the content of the copy of the profiles' settings.

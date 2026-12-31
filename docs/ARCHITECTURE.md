@@ -301,7 +301,7 @@ groups. So is one with a sandbox profile from before 0.27 (`LaunchSpec::kept_apa
 set, see `ProfileRecord::is_kept_apart`): it has its own home, `/tmp` and `/dev/shm`, and the rest like the
 host's.
 
-| Resource | A profile | An application of the host, and with a profile |
+| Resource | A profile | An application of the host, and with a sandbox profile from before 0.27 |
 | --- | --- | --- |
 | Other X servers: the desktop's, another Pyroshine's | Not shown. `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server | The same |
 | Other Wayland and sound sockets | Not shown. The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session and removed after it (`session/runtime_folder.rs`) | The same |

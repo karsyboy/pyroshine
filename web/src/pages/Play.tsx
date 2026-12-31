@@ -779,7 +779,7 @@ function Tile({
 /** The engine's reasons are clauses ("this display is not in HDR mode"); shown alone, a sentence. */
 const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
 
-/** A profile's button legend, for the gamepad when one is connected and for the keyboard. */
+/** A console's button legend, for the gamepad when one is connected and for the keyboard. */
 function ControlHints({ gamepad }: { gamepad: boolean }) {
   const hints: [string, string][] = gamepad
     ? [["A", "Play"], ["Y", "Stream settings"], ["✥", "Choose"]]

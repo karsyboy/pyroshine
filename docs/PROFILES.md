@@ -271,12 +271,19 @@ The prereleases of 0.27 called a profile a console. What they wrote is read unde
 | A backup | `consoles`, `main_console_icon`; `console`, `console_choices`, `console_only` of a client | `profiles`, `main_profile_icon`; `profile`, `profile_choices`, `profile_only` |
 | The session history | `console` in a session's record and in its play time | `profile` |
 
-The state file and the files beside it get today's names with the first start, and the
-configuration file with its first save through the management interface. The session history keeps
-what it has, and is read by both names. A prerelease that runs
-after that finds no profiles: it does not know the new names. `[consoles] layers_dir` keeps its
-value, so only the default folder `consoles/` is renamed. The management API, its D-Bus methods
-and its error codes only have today's names.
+The state file and the files beside it get today's names with the first start. In the
+configuration file, `[consoles]` gets its name with the first save through the management
+interface, and an application, scanner or override when it is changed there; `console` is read
+until then. The session history keeps what it has, and is read by both names. The management API,
+its D-Bus methods and its error codes only have today's names.
+
+`[consoles] layers_dir` keeps its value, so only the default folder `consoles/` is renamed. If
+you set `layers_dir` to that default folder yourself, set it to `profile-layers/` now.
+
+A prerelease that runs after that finds no profiles: it does not know the new names. The
+profiles are back with the next start of this version, together with the records of the consoles
+that were made in the prerelease. The files that the prerelease wrote under its names beside
+today's (`consoles.toml`, `consoles/`, `console-icons/`) stay where they are and are not read.
 
 ## What a client is offered
 

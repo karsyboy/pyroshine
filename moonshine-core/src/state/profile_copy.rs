@@ -92,7 +92,7 @@ fn read(state: &Path) -> Option<ProfileCopy> {
 pub(crate) fn profiles_in(state: &Path) -> BTreeMap<String, toml::Table> {
 	let text = std::fs::read_to_string(state).unwrap_or_default();
 	let mut state_file: toml::Table = text.parse().unwrap_or_default();
-	super::former_names::in_state(&mut state_file);
+	super::former_names::in_state_in(&mut state_file, state.parent());
 	let saved = state_file.contains_key("profiles_saved");
 	let mut profiles = if saved {
 		BTreeMap::new()
@@ -384,6 +384,48 @@ mod tests {
 			..settings
 		});
 		assert_eq!(settings_of(&state), settings);
+	}
+
+	/// A prerelease ran after this version. It did not know today's profiles and dropped them, and
+	/// made a console of its own, with its mark and its copy. Its mark says nothing about our copy.
+	#[test]
+	fn what_a_prerelease_dropped_after_this_version_comes_back_beside_what_it_made() {
+		let fixture = Fixture::new();
+		let state = fixture.load();
+		let (mut profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
+		drop(state);
+		let robin: toml::Table = toml::from_str("name = 'Robin'").unwrap();
+		fixture.edit(|state| {
+			for name in ["profiles", "profiles_saved", "client_settings"] {
+				state.remove(name).unwrap();
+			}
+			state.insert("consoles_saved".into(), true.into());
+			let consoles = toml::Table::from_iter([("robin".to_owned(), robin.clone().into())]);
+			state.insert("consoles".into(), consoles.into());
+		});
+		let folder = fixture.folder.path();
+		std::fs::write(folder.join("consoles.toml"), "[consoles.robin]\nname = 'Robin'\n").unwrap();
+
+		profiles.insert("robin".into(), robin);
+		assert_eq!(profiles_in(&fixture.path()), profiles, "also for who only reads");
+		let state = fixture.load();
+		assert_eq!(state.profiles().unwrap(), profiles);
+		let settings = settings.map(|settings| ClientSettings {
+			max_bitrate_kbps: None,
+			..settings
+		});
+		assert_eq!(settings_of(&state), settings);
+		assert!(state.data.read().unwrap().profiles_saved);
+		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
+		assert!(
+			copy.contains("[profiles.robin]") && copy.contains("[profiles.alex]"),
+			"{copy}"
+		);
+		drop(state);
+		// Today's mark is there now, and counts whatever the prerelease left.
+		assert!(folder.join("consoles.toml").exists());
+		fixture.load().remove_profile("robin").unwrap();
+		assert_eq!(fixture.load().profiles().unwrap().len(), 2);
 	}
 
 	#[test]

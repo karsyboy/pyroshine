@@ -63,7 +63,7 @@ fn a_pc_without_profiles_has_none_and_writes_nothing() {
 }
 
 #[test]
-fn profiles_are_profiles_that_work_as_before() {
+fn the_sandbox_profiles_of_earlier_versions_work_as_before() {
 	let fixture = fixture(
 		"[client_settings.a]\nsteam_profile = 'sam'\n",
 		"[[application]]\ntitle = 'Family'\ncommand = ['steam']\nprofile = 'family'\n",
@@ -101,7 +101,8 @@ fn profiles_are_profiles_that_work_as_before() {
 	let changed = fixture.profiles.get("alex").unwrap().unwrap();
 	assert_eq!((&changed.settings, changed.created_at), (&settings, None));
 
-	// It keeps what a profile sees of the PC until it is changed to what only profiles have.
+	// It keeps what a sandbox profile from before 0.27 sees of the PC until it is changed to what only
+	// today's profiles have.
 	assert!(!changed.is_kept_apart());
 	settings.view = ProfileView::Short;
 	assert!(fixture.profiles.change("alex", settings).unwrap().is_kept_apart());

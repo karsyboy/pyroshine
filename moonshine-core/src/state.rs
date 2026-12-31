@@ -151,10 +151,10 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 	Some(dirs::data_dir()?.join("moonshine").join("state.toml"))
 }
 
-/// The state in `text`, the content of a state file, whichever version wrote it.
-fn parse(text: &str) -> Result<StateData, toml::de::Error> {
+/// The state in `text`, the content of the state file at `path`, whichever version wrote it.
+fn parse(text: &str, path: &std::path::Path) -> Result<StateData, toml::de::Error> {
 	let mut state: toml::Table = toml::from_str(text)?;
-	former_names::in_state(&mut state);
+	former_names::in_state_in(&mut state, path.parent());
 	state.try_into()
 }
 
@@ -162,7 +162,7 @@ fn parse(text: &str) -> Result<StateData, toml::de::Error> {
 /// changing anything.
 fn read_only(path: &std::path::Path) -> Option<StateData> {
 	let text = std::fs::read_to_string(path).ok()?;
-	let mut data = parse(&text).ok()?;
+	let mut data = parse(&text, path).ok()?;
 	data.recover_profiles(path);
 	Some(data)
 }
@@ -311,7 +311,7 @@ impl PersistentState {
 			if let Some(folder) = path.parent() {
 				former_names::move_files(folder);
 			}
-			let mut data = parse(&serialized).map_err(|source| StateError::Parse {
+			let mut data = parse(&serialized, &path).map_err(|source| StateError::Parse {
 				path: path.clone(),
 				source: Box::new(source),
 			})?;
