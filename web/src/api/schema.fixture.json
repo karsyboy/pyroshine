@@ -40,7 +40,6 @@
       },
       "late_frame_callbacks": false,
       "steam_mode": true,
-      "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
     },
     "desktop": {
@@ -133,13 +132,11 @@
         "adaptive_bitrate": false,
         "conversion_queue": "auto",
         "encoder": "auto",
-        "encrypt": false,
         "fec_max_percentage": 25,
         "fec_min_percentage": 0,
         "fec_mode": "fixed",
         "fec_percentage": 20,
         "fec_threads": 0,
-        "log_frame_spikes": false,
         "log_stats": true,
         "max_packet_size": 0,
         "port": 47998,
@@ -1528,50 +1525,6 @@
         "section": "game_mode"
       },
       {
-        "advanced": true,
-        "applies_when": [
-          {
-            "path": "compositor.steam_mode",
-            "values": [
-              false
-            ]
-          }
-        ],
-        "caution": null,
-        "heading": "Windows",
-        "help": "Focus policy when Steam mode is off.",
-        "kind": {
-          "options": [
-            {
-              "description": "One focus across the output; the highest-priority window wins.",
-              "label": "Single application",
-              "value": "single_application"
-            },
-            {
-              "description": "Steam chooses the focused windows.",
-              "label": "Steam controlled",
-              "value": "steam_controlled"
-            },
-            {
-              "description": "Separate focus per application ID.",
-              "label": "Per app ID",
-              "value": "per_app_id"
-            },
-            {
-              "description": "Separate focus per window.",
-              "label": "Per window",
-              "value": "per_window"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "Window focus",
-        "path": "compositor.virtual_connector_strategy",
-        "required": false,
-        "section": "game_mode"
-      },
-      {
         "advanced": false,
         "applies_when": [],
         "caution": null,
@@ -2030,7 +1983,7 @@
         "applies_when": [],
         "caution": null,
         "heading": "Encryption",
-        "help": "Encryption for clients on your local network. Not set means Off, or When supported with the legacy option.",
+        "help": "Encryption for clients on your local network. Not set means Off, or When supported if an older configuration file has stream.video.encrypt = true.",
         "kind": {
           "options": [
             {
@@ -2086,27 +2039,6 @@
         },
         "label": "WAN encryption",
         "path": "stream.wan_encryption_mode",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": true,
-        "applies_when": [
-          {
-            "path": "stream.lan_encryption_mode",
-            "values": [
-              null
-            ]
-          }
-        ],
-        "caution": null,
-        "heading": "Encryption",
-        "help": "Used only while LAN encryption is not set. Prefer choosing LAN encryption above.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Legacy LAN video encryption",
-        "path": "stream.video.encrypt",
         "required": false,
         "section": "security"
       },
@@ -2404,23 +2336,6 @@
         "section": "web"
       },
       {
-        "advanced": true,
-        "applies_when": [],
-        "caution": null,
-        "heading": "Interface",
-        "help": "Directory holding this interface's files. Empty uses the packaged location.",
-        "kind": {
-          "directory": true,
-          "expands": true,
-          "optional": true,
-          "type": "path"
-        },
-        "label": "Interface files",
-        "path": "management.web_root",
-        "required": false,
-        "section": "web"
-      },
-      {
         "advanced": false,
         "applies_when": [],
         "caution": null,
@@ -2579,20 +2494,6 @@
         "section": "history"
       },
       {
-        "advanced": true,
-        "applies_when": [],
-        "caution": null,
-        "heading": "Logging",
-        "help": "Warn when one frame's encoding and packetization exceeds the frame budget.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Frame spike warnings",
-        "path": "stream.video.log_frame_spikes",
-        "required": false,
-        "section": "history"
-      },
-      {
         "advanced": false,
         "applies_when": [],
         "caution": null,
@@ -2745,7 +2646,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+              "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
               "kind": {
                 "type": "prep_command_list"
               },
@@ -3642,7 +3543,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+              "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
               "kind": {
                 "type": "prep_command_list"
               },
@@ -4382,7 +4283,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -4637,7 +4538,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -4893,7 +4794,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5171,7 +5072,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5446,7 +5347,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5715,7 +5616,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5979,7 +5880,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },

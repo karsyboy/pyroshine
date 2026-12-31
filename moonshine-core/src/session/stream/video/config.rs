@@ -34,14 +34,11 @@ pub struct VideoStreamConfig {
 	/// cannot carry it, and raise it again (`adaptation`).
 	pub adaptive_bitrate: bool,
 
-	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
-	#[serde(default)]
+	/// The switch for LAN encryption before 0.24, which `stream.lan_encryption_mode` replaced. Only
+	/// read from existing files: without a LAN policy, `true` still means encryption when supported.
+	/// Neither the web interface nor a new file has it.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub encrypt: bool,
-
-	/// Whether to emit a WARN log when a single frame takes longer to encode and
-	/// packetize than the frame budget.
-	#[serde(default)]
-	pub log_frame_spikes: bool,
 
 	/// Emit periodic capture, pipeline, transport, and runtime statistics.
 	/// Disabling this also skips diagnostic accumulation and process sampling;
@@ -165,7 +162,6 @@ impl Default for VideoStreamConfig {
 			// A client that is offered this turns its own control off.
 			adaptive_bitrate: false,
 			encrypt: false,
-			log_frame_spikes: false,
 			log_stats: true,
 			pyrowave_queue: pyrowave::PyroWaveQueueMode::Auto,
 			pyrowave_pacing: PyroWavePacing::Auto,

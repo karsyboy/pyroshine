@@ -81,8 +81,8 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
 
-	/// Paired preparation and rollback commands. Do follows the legacy pre list;
-	/// Undo of completed pairs precedes the legacy post list, in reverse order.
+	/// Paired preparation and rollback commands. Do follows the pre list;
+	/// Undo of completed pairs precedes the post list, in reverse order.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub prep_command: Vec<PrepCommand>,
 

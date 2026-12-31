@@ -37,8 +37,9 @@ describe("settings that depend on another", () => {
   });
 
   it("treat an unset setting as null", () => {
-    expect(applies(field("stream.video.encrypt"), defaults)).toBe(true);
-    expect(applies(field("stream.video.encrypt"), setPath(defaults, "stream.lan_encryption_mode", 0))).toBe(false);
+    const home = "stream.control.gamepad.home_button";
+    expect(applies(field(`${home}.hold_ms`), defaults)).toBe(true);
+    expect(applies(field(`${home}.hold_ms`), setPath(defaults, `${home}.trigger`, "disabled"))).toBe(false);
   });
 
   it("apply when one application uses them", () => {
@@ -110,7 +111,7 @@ describe("settings that depend on another", () => {
 
   it("say what makes them apply", () => {
     expect(conditionText(field("frame_limit.fps"), schema)).toContain("Applies when Frame limit is Custom");
-    expect(conditionText(field("compositor.virtual_connector_strategy"), schema)).toContain("Steam mode is Off");
+    expect(conditionText(field("desktop.disconnect_grace_secs"), schema)).toContain(" is On");
     expect(conditionText(field("name"), schema)).toBeNull();
     // Every condition names a setting of the page, so the note is never blank.
     for (const candidate of schema.fields.filter((candidate) => candidate.applies_when.length > 0)) {

@@ -284,7 +284,7 @@ It then reaps bwrap and releases the device helper, uinput proxy and cgroup on a
 blocking worker. The helper is stopped before joining the device thread; each
 host worker and helper has a 2 s termination bound. An empty cgroup that cannot
 be removed is a warning; a populated or unverifiable cgroup is a teardown failure.
-Undo commands for the completed Do prefix run in reverse order, then legacy
+Undo commands for the completed Do prefix run in reverse order, then the
 post commands in their configured order, only after termination and resource
 release are established. The owner records each successfully completed Do
 (including empty Do). A failed or cancelled Do is not recorded; it must undo
@@ -298,8 +298,8 @@ natural exit, and manager-cancelled Game Mode launch, the session's worker
 shutdown is deferred until cleanup. A worker that already failed (or a failed
 capture) cannot be kept available; other transition cancellation paths may
 also shut workers down first. A failed, cancelled or timed-out host command
-has its process group terminated before its leader is reaped. Commands that
-successfully start a background service retain their legacy behavior; a process
+has its process group terminated before its leader is reaped. Commands may
+start a background service and exit successfully; a process
 that escapes the command's group is outside this guarantee.
 
 **Deadlines.** Each host command retains its 90 s execution limit, with up to

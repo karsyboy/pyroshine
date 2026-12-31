@@ -17,6 +17,8 @@ use crate::session::stream::StreamConfig;
 use crate::session::stream::video::EncoderTable;
 use crate::webserver::WebserverConfig;
 
+pub(crate) mod removed;
+
 /// The configuration file: user-editable settings, not yet checked (see
 /// [`ValidatedConfig`] and [`RuntimeConfig`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,10 +98,12 @@ impl Config {
 			path: path.to_path_buf(),
 			source,
 		})?;
-		toml::from_str(&text).map_err(|source| ConfigError::Parse {
+		let config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
 			path: path.to_path_buf(),
 			source: Box::new(source),
-		})
+		})?;
+		removed::report(path, &text);
+		Ok(config)
 	}
 
 	/// Read the configuration file, writing a default one first if there is

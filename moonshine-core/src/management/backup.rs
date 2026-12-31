@@ -27,12 +27,11 @@ const FORMAT: &str = "pyroshine-settings";
 const VERSION: u32 = 1;
 
 /// Settings that belong to this PC, not to a backup.
-const KEPT: [&str; 5] = [
+const KEPT: [&str; 4] = [
 	"/webserver/certificate",
 	"/webserver/private_key",
 	"/management/certificate",
 	"/management/private_key",
-	"/management/web_root",
 ];
 
 /// How many automatic copies stay.
@@ -478,7 +477,7 @@ mod tests {
 		});
 		let other = json!({
 			"webserver": { "port": 9, "certificate": "/there/cert.pem", "private_key": "/there/key.pem" },
-			"management": { "port": 8, "certificate": "/there/web.pem", "web_root": "/there" },
+			"management": { "port": 8, "certificate": "/there/web.pem" },
 		});
 		let merged = Backup::parse(backup(other)).unwrap().config_for(&own);
 		assert_eq!(merged["webserver"]["port"], 9);

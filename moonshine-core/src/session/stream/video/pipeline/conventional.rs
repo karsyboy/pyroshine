@@ -634,7 +634,6 @@ impl<'a> ConventionalEpoch<'a> {
 					inject_hdr: self.signals_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
-					buffer_index: usize::MAX,
 				};
 				self.telemetry.rates.repeated();
 				self.still.repeated(now);
@@ -792,7 +791,6 @@ impl<'a> ConventionalEpoch<'a> {
 					inject_hdr: self.signals_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata,
-					buffer_index: frame.buffer_index,
 				};
 				if !self.hand_to_consumer(context, future, display_order) {
 					tracing::debug!("Packet consumer gone; stopping encoding loop.");

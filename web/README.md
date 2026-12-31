@@ -33,8 +33,8 @@ npm run build
 ```
 
 The output is `dist/`; packages install it as `/usr/share/pyroshine/web`. To run
-a locally built server against it, set `[management] web_root` (or
-`MOONSHINE_WEB_ROOT`) to the `dist/` directory. The build writes
+a locally built server against it, set the environment variable
+`MOONSHINE_WEB_ROOT` to the `dist/` directory. The build writes
 `dist/pyroshine-web.json` with the version from `package.json`; the server
 warns when it differs from its own.
 
