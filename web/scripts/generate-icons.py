@@ -99,8 +99,6 @@ def main() -> None:
         target = HICOLOR / f"{size}x{size}" / "apps" / "pyroshine.png"
         target.parent.mkdir(parents=True, exist_ok=True)
         logo.resize((size, size), Image.LANCZOS).save(target, optimize=True)
-    PUBLIC.mkdir(parents=True, exist_ok=True)
-    logo.resize((256, 256), Image.LANCZOS).save(PUBLIC / "logo.png", optimize=True)
     home_screen_icons(logo)
     menu_icons()
 

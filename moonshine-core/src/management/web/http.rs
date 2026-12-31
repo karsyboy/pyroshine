@@ -412,7 +412,9 @@ pub(crate) async fn handle(context: Arc<Context>, request: Request<Incoming>, pe
 	} else if api {
 		super::api::handle(&context, request, peer).await
 	} else {
-		context.assets.respond(request.method(), request.uri().path())
+		context
+			.assets
+			.respond(request.method(), request.uri().path(), request.headers())
 	};
 	secure(&mut response, api);
 	response

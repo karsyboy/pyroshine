@@ -38,6 +38,11 @@ a locally built server against it, set `[management] web_root` (or
 `dist/pyroshine-web.json` with the version from `package.json`; the server
 warns when it differs from its own.
 
+The last step of the build (`scripts/compress.mjs`) stores the scripts and
+style sheets as gzip, for example `assets/index-….js.gz`. The server sends such
+a file under its own name, and unpacks it for a browser that does not accept
+gzip. Other web servers do not do that, so `dist/` is made for Pyroshine only.
+
 The interface is versioned with the server. Do not edit the versions in
 `package.json` or `package-lock.json` by hand: `python3 scripts/changelog.py
 sync-versions` (also run by the release's `prepare`) copies the workspace
