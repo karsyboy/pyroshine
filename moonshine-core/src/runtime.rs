@@ -144,6 +144,22 @@ pub(crate) fn desktop_pipewire_remote() -> Option<String> {
 	(configured.is_some() || runtime.is_some() || socket.exists()).then(|| socket.to_string_lossy().into_owned())
 }
 
+/// The sound server of the user's desktop. The server's environment does not name it: this
+/// process has a runtime directory of its own.
+pub(crate) fn desktop_sound_socket() -> PathBuf {
+	desktop_runtime_dir().join("pulse/native")
+}
+
+/// What to show the desktop's sound server. PulseAudio lets the same user in without a cookie, or
+/// with a wrong one. PipeWire ignores what it says, but refuses one of another length.
+pub(crate) fn desktop_sound_cookie() -> Vec<u8> {
+	const BYTES: usize = 256;
+	pulseaudio::cookie_path_from_env()
+		.and_then(|path| std::fs::read(path).ok())
+		.filter(|cookie| cookie.len() == BYTES)
+		.unwrap_or_else(|| vec![0; BYTES])
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

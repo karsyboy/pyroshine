@@ -12,7 +12,7 @@ use super::pcm::{AudioCodec, PcmPacker};
 use super::pulse_server::AudioFrame;
 use super::redundancy::{Repeater, Repeats};
 use super::rtp::{MAX_OPUS_PAYLOAD_SIZE, NR_PARITY_SHARDS, RtpPacketizer, audio_iv};
-use super::speakers::{self, Speakers};
+use super::speakers::Speakers;
 use super::{
 	AudioEncoderReconfigure, AudioFrameReceiver, AudioPacketMessage, AudioStreamContext, DirectAudioTarget,
 	DirectSendOutcome, ListeningSwitches, OpusStreamConfig,
@@ -369,7 +369,7 @@ impl EncoderThread {
 		if !(context.sound_on_pc && self.link.has_own_server) {
 			self.speakers = None;
 		} else if self.speakers.as_ref().map(Speakers::channels) != Some(channels) {
-			self.speakers = Some(Speakers::start(channels, speakers::desktop_server()));
+			self.speakers = Some(Speakers::start(channels, crate::runtime::desktop_sound_socket()));
 		}
 	}
 

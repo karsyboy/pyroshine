@@ -137,7 +137,6 @@ overrides:
     depends:
       - libc6
       - libpipewire-0.3-0
-      - libpulse0
       - libopus0
       - libxkbcommon0
       - libgbm1
@@ -169,7 +168,6 @@ overrides:
     depends:
       - glibc
       - pipewire-libs
-      - pulseaudio-libs
       - opus
       - libxkbcommon
       - mesa-libgbm
@@ -202,7 +200,6 @@ overrides:
       - libxkbcommon
       - mesa
       - libpipewire
-      - libpulse
       - opus
       - vulkan-icd-loader
       - wayland
