@@ -60,6 +60,15 @@ pub(crate) enum StreamSetupError {
 	AudioSource(#[source] Box<dyn std::error::Error + Send + Sync>),
 	#[error("cannot {step} the Opus encoder: {source}")]
 	Opus { step: &'static str, source: opus::Error },
+	#[cfg(not(foundation_dolby))]
+	#[error("the {0} encoder is unavailable")]
+	DolbyUnavailable(super::stream::audio::dolby::DolbyCodec),
+	#[cfg(foundation_dolby)]
+	#[error("cannot start the {codec} encoder (FFmpeg error {code})")]
+	Dolby {
+		codec: super::stream::audio::dolby::DolbyCodec,
+		code: i32,
+	},
 	#[error("no capture to encode: {0}")]
 	Capture(String),
 	#[error("cannot start the {name} thread: {source}")]

@@ -2,7 +2,6 @@
 //! contexts to the session manager.
 
 use crate::healthcheck::{codec_profile_labels, profile_bit, supports_video_format};
-use crate::session::ClientOptions;
 use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
 use crate::session::client_observation::{AnnounceObservation, AnnounceOffer, Field, RtspObservation};
 use crate::session::dynamic_hdr::{AcceptedAnnounce, Caps, Format as DynamicHdrFormat, Offer, Preference, Selection};
@@ -12,6 +11,7 @@ use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioCodec;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::dolby::{self as dolby_audio, DOLBY_PACKET_MS, DolbyCodec, DolbyFraming};
 use crate::session::stream::audio::pcm;
 use crate::session::stream::cipher::{self, SessionCiphers};
 use crate::session::stream::encryption::{EncryptionMode, on_local_network};
@@ -330,7 +330,7 @@ impl RtspServer {
 		let mut video = self
 			.negotiate_video(sdp, &output, &encryption, grant, packed_chroma)
 			.await?;
-		let audio = self.negotiate_audio(sdp, &encryption, grant.options()).await?;
+		let audio = self.negotiate_audio(sdp, &encryption, grant).await?;
 		self.fit_conventional_bitrate(&mut video, &audio);
 
 		let client_features: u32 = get_optional_sdp_attribute(sdp, "x-ml-general.featureFlags").unwrap_or(0);
@@ -761,24 +761,50 @@ impl RtspServer {
 		&self,
 		sdp: &Session,
 		encryption: &Encryption,
-		options: &ClientOptions,
+		grant: &StreamAuthorization,
 	) -> Result<AudioStreamContext, Refusal> {
-		if crate::clients::settings::mac_foundation(&options.settings) {
-			let hint = "Select Opus in Moonlight Enhanced.";
-			let codec = unique_sdp_attribute(sdp, "x-ml-audio.codec").map_err(|reason| Refusal::audio(reason, hint))?;
-			if codec.is_some_and(|codec| codec != "opus") {
-				// Enhanced remembers a 415 with AC-3 or E-AC-3 requested and
-				// selects Opus on the next attempt.
-				return Err(Refusal {
-					status: StatusCode::UnsupportedMediaType,
-					..Refusal::audio("The requested Foundation audio codec is unavailable", hint)
-				});
-			}
+		let options = grant.options();
+		let hint = "Select Opus or choose a supported layout in the client.";
+		let unavailable = |reason| Refusal {
+			status: StatusCode::UnsupportedMediaType,
+			..Refusal::audio(reason, hint)
+		};
+		let attribute = |name| unique_sdp_attribute(sdp, name).map_err(|reason| Refusal::audio(reason, hint));
+		let foundation = attribute("x-ml-audio.codec")?.filter(|codec| *codec != "opus");
+		let rubylight = attribute(pcm::CODEC_ATTRIBUTE)?;
+		let pcm_format = attribute(pcm::PCM_FORMAT_ATTRIBUTE)?;
+		let redundancy = attribute(pcm::REDUNDANCY_ATTRIBUTE)?;
+		if foundation.is_some() && (rubylight.is_some() || pcm_format.is_some() || redundancy.is_some()) {
+			return Err(Refusal::audio("Mixed Foundation and Rubylight audio attributes", hint));
+		}
+		let rubylight_dolby = rubylight
+			.and_then(|bit| bit.parse().ok())
+			.and_then(DolbyCodec::from_rubylight_bit);
+		let dolby = match foundation {
+			Some("ac3") => Some((DolbyCodec::Ac3, DolbyFraming::Foundation)),
+			Some("eac3") => Some((DolbyCodec::Eac3, DolbyFraming::Foundation)),
+			Some("pcm" | "pcm_s16" | "s16") => None,
+			Some(_) => return Err(unavailable("The requested Foundation audio codec is unavailable")),
+			None => rubylight_dolby.map(|codec| (codec, DolbyFraming::Rubylight)),
+		};
+		if foundation.is_some()
+			&& options.settings.profile.is_some_and(|profile| {
+				profile.compatibility == moonshine_management::dto::ClientCompatibility::Standard
+			}) {
+			return Err(unavailable(
+				"Foundation audio is disabled by the client's Standard profile",
+			));
+		}
+		if (foundation.is_some() || dolby.is_some()) && !self.session_manager.offers().await.game_mode {
+			return Err(unavailable("The requested audio format requires Game Mode"));
 		}
 		let packet_duration_ms: u32 = required(sdp, "x-nv-aqos.packetDuration")?;
-		// Unsupported durations used to fall back to 5 ms silently.
-		negotiation::validate_audio_packet_duration(packet_duration_ms)
-			.map_err(|reason| Refusal::audio(&reason, "Reset the client's audio settings, or update the client."))?;
+		// 32 ms is a Dolby transport duration. Capture still runs at 5 ms.
+		if !(dolby.is_some() && packet_duration_ms == DOLBY_PACKET_MS) {
+			negotiation::validate_audio_packet_duration(packet_duration_ms).map_err(|reason| {
+				Refusal::audio(&reason, "Reset the client's audio settings, or update the client.")
+			})?;
+		}
 		let qos_type: String = required(sdp, "x-nv-aqos.qosTrafficType")?;
 		let quality_flag: u8 = get_optional_sdp_attribute(sdp, "x-nv-audio.surround.AudioQuality").unwrap_or(1);
 		let requested_layout = self.session_manager.requested_audio_layout().await;
@@ -790,20 +816,61 @@ impl RtspServer {
 			.with_surround_params(surround_params)
 			.with_quality(self.audio_config.quality);
 		audio_config.opus_complexity = self.audio_config.opus_complexity;
-		// The client does not wait for an answer to its choice, and would misread
-		// any other sound.
-		let attribute = |name| get_optional_sdp_attribute::<String>(sdp, name);
-		let choice = pcm::negotiate(
-			attribute(pcm::CODEC_ATTRIBUTE).as_deref(),
-			attribute(pcm::PCM_FORMAT_ATTRIBUTE).as_deref(),
-			attribute(pcm::REDUNDANCY_ATTRIBUTE).as_deref(),
-		)
-		.map_err(|reason| Refusal::audio(&reason, "Turn off PCM audio in the client, or update it."))?;
-		// PCM packets have sizes of their own, and the longer Opus packets would
-		// only add delay and bursts.
+		if (foundation.is_some() || dolby.is_some())
+			&& !matches!(channels, AudioChannels::Stereo | AudioChannels::Surround51)
+		{
+			return Err(unavailable("The requested audio codec supports stereo and 5.1"));
+		}
+		let foundation_bitrate = || {
+			attribute("x-ml-audio.bitrate")?
+				.map(str::parse::<u32>)
+				.transpose()
+				.map(|bitrate| bitrate.unwrap_or_default())
+				.map_err(|_| Refusal::audio("Invalid Foundation audio bitrate", hint))
+		};
+		// The client commits to its decoder when it sends ANNOUNCE.
+		let choice = match dolby {
+			Some((codec, framing)) => {
+				let bitrate = match framing {
+					DolbyFraming::Foundation => codec.foundation_bitrate(foundation_bitrate()?, channels),
+					DolbyFraming::Rubylight => {
+						if pcm_format.is_some() {
+							return Err(Refusal::audio("PCM format supplied with Dolby audio", hint));
+						}
+						// Chunks share timestamps. The client can recover CBC shards with its
+						// constant-step FEC header reconstruction, which would break AEAD.
+						if encryption.ciphers.audio_aead {
+							return Err(unavailable("Rubylight Dolby audio requires CBC or plaintext audio"));
+						}
+						codec.rubylight_bitrate(channels)
+					},
+				};
+				if !dolby_audio::available(codec) {
+					return Err(unavailable("The requested audio codec is unavailable in FFmpeg"));
+				}
+				pcm::AudioChoice {
+					codec: AudioCodec::Dolby {
+						codec,
+						bitrate,
+						framing,
+					},
+					redundancy: redundancy == Some("1"),
+				}
+			},
+			None if foundation.is_some() => {
+				foundation_bitrate()?;
+				pcm::AudioChoice {
+					codec: AudioCodec::Pcm(pcm::PcmFraming::Foundation),
+					redundancy: false,
+				}
+			},
+			None => pcm::negotiate(rubylight, pcm_format, redundancy)
+				.map_err(|reason| Refusal::audio(&reason, "Turn off PCM audio in the client, or update it."))?,
+		};
+		// LPCM and Dolby pack the short capture ticks according to their own wire clocks.
 		let packet_duration_ms = match choice.codec {
 			AudioCodec::Opus => packet_duration_ms,
-			AudioCodec::Pcm(_) => pcm::CAPTURE_MS,
+			AudioCodec::Pcm(_) | AudioCodec::Dolby { .. } => pcm::CAPTURE_MS,
 		};
 		tracing::info!(
 			channels = %audio_config.channels,

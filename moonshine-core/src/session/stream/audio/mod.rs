@@ -25,6 +25,7 @@ mod buffer;
 mod config;
 mod delivery;
 mod desktop;
+pub(crate) mod dolby;
 mod encoder;
 mod frame_queue;
 mod headphones;
@@ -820,6 +821,230 @@ mod tests {
 			);
 			drop(handle);
 		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn extended_audio_loopback_changes_codec_and_layout_on_resume() {
+		use self::dolby::{CHUNK_BYTES, CHUNK_HEADER_BYTES, CHUNK_PAYLOAD_BYTES, DolbyCodec, DolbyFraming};
+		use self::pcm::PcmFraming;
+		use crate::crypto::decrypt_cbc;
+		use crate::session::keys::{KeyLedger, RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+		use crate::session::stream::test_support::{construct_on_fixed_port, fixed_udp_port};
+
+		let stop = ShutdownManager::new();
+		let folder = tempfile::tempdir().unwrap();
+		let port = fixed_udp_port();
+		let audio = construct_on_fixed_port(port, async || {
+			AudioStream::new(
+				AudioStreamConfig {
+					port,
+					microphone: false,
+					..Default::default()
+				},
+				"127.0.0.1".into(),
+				AudioSource::Pulse,
+				Some(folder.path()),
+				stop.clone(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let server = ("127.0.0.1", port);
+		let sequence = |data: &[u8]| u16::from_be_bytes(data[2..4].try_into().unwrap());
+		let timestamp = |data: &[u8]| u32::from_be_bytes(data[4..8].try_into().unwrap());
+		let mut context = AudioStreamContext {
+			packet_duration_ms: 5,
+			encrypt_audio: true,
+			codec: AudioCodec::Pcm(PcmFraming::Foundation),
+			audio_config: AudioConfig::from_channels(AudioChannels::Surround51, 0x3f, true),
+			..Default::default()
+		};
+		let authorize = |epoch| {
+			let mut auth =
+				StreamAuthorization::new(AuthorizationGeneration::new(epoch), "127.0.0.1".parse().unwrap()).unwrap();
+			auth.require_session_id();
+			auth
+		};
+		let mut ledger = KeyLedger::default();
+		let mut keys_for = |epoch| {
+			ledger.publish(SessionKeyData::new(
+				RemoteInputKey::from_bytes([epoch as u8; 16]),
+				RemoteInputKeyId::new(epoch),
+			))
+		};
+		let mut auth = authorize(1);
+		let mut keys = keys_for(1);
+		let (authorizations, auth_rx) = watch::channel(auth.clone());
+		let (_keys, keys_rx) = watch::channel(keys.clone());
+		let handle = audio
+			.start(context.clone(), keys_rx, auth.generation(), auth_rx)
+			.unwrap();
+		let mut cases = vec![(context.codec, AudioChannels::Surround51, 2880, 5)];
+		for (codec, bitrate, channels, framing) in [
+			(
+				DolbyCodec::Ac3,
+				640_000,
+				AudioChannels::Surround51,
+				DolbyFraming::Foundation,
+			),
+			(
+				DolbyCodec::Eac3,
+				384_000,
+				AudioChannels::Stereo,
+				DolbyFraming::Foundation,
+			),
+			(
+				DolbyCodec::Ac3,
+				640_000,
+				AudioChannels::Surround51,
+				DolbyFraming::Rubylight,
+			),
+			(
+				DolbyCodec::Eac3,
+				256_000,
+				AudioChannels::Stereo,
+				DolbyFraming::Rubylight,
+			),
+			(
+				DolbyCodec::Eac3,
+				768_000,
+				AudioChannels::Surround51,
+				DolbyFraming::Rubylight,
+			),
+			(
+				DolbyCodec::Eac3,
+				768_000,
+				AudioChannels::Surround51,
+				DolbyFraming::Rubylight,
+			),
+		] {
+			if dolby::available(codec) {
+				cases.push((
+					AudioCodec::Dolby {
+						codec,
+						bitrate,
+						framing,
+					},
+					channels,
+					(bitrate / 250) as usize,
+					32,
+				));
+			}
+		}
+		cases.push((AudioCodec::Opus, AudioChannels::Surround714, 0, 5));
+		for (index, (codec, channels, payload_len, step)) in cases.into_iter().enumerate() {
+			let rubylight = matches!(
+				codec,
+				AudioCodec::Dolby {
+					framing: DolbyFraming::Rubylight,
+					..
+				}
+			);
+			let chunks = if rubylight {
+				payload_len.div_ceil(CHUNK_BYTES)
+			} else {
+				1
+			};
+
+			let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			if index == 0 {
+				handle.trigger();
+			} else {
+				let epoch = index as u32 + 1;
+				handle.pause_for_reconfigure().await.unwrap();
+				auth = authorize(u64::from(epoch));
+				keys = keys_for(epoch);
+				let changed_layout = context.audio_config.channels != channels;
+				context.codec = codec;
+				context.audio_config = AudioConfig::from_channels(channels, 0, true);
+				authorizations.send_replace(auth.clone());
+				handle
+					.reconfigure(context.clone(), changed_layout, auth.generation(), keys.clone())
+					.await
+					.unwrap();
+			}
+			let mut ping = auth.ping_payload(MediaStream::Audio).as_bytes().to_vec();
+			ping.extend(1u32.to_be_bytes());
+			client.send_to(&ping, server).await.unwrap();
+			tokio::time::timeout(Duration::from_secs(3), async {
+				let mut block = Vec::new();
+				let mut buf = [0; 4096];
+				while block.len() < 5 {
+					let size = client.recv(&mut buf).await.unwrap();
+					let packet = &buf[..size];
+					if block.is_empty() && (packet[1] != 97 || sequence(packet) % 4 != 0) {
+						continue;
+					}
+					block.push(packet.to_vec());
+				}
+				let base = sequence(&block[0]);
+				let padded = block[0].len() - 12;
+				for (index, packet) in block[..4].iter().enumerate() {
+					assert_eq!((packet[1], packet.len()), (97, 12 + padded), "{codec}");
+					assert_eq!(sequence(packet), base + index as u16);
+					assert_eq!(timestamp(packet), u32::from(base + index as u16) / chunks as u32 * step);
+				}
+				let repair = &block[4];
+				assert_eq!((repair[1], repair.len()), (127, 24 + padded));
+				assert_eq!(repair[12], 0);
+				assert_eq!(&repair[14..16], &base.to_be_bytes());
+				assert_eq!(&repair[16..20], &timestamp(&block[0]).to_be_bytes());
+
+				let mut shards: Vec<Option<Vec<u8>>> =
+					block[..4].iter().map(|packet| Some(packet[12..].to_vec())).collect();
+				shards.extend([Some(repair[24..].to_vec()), None]);
+				let lost = shards[1].take().unwrap();
+				let mut fec = fec_rs::ReedSolomon::new(4, 2).unwrap();
+				fec.set_parity_matrix(rtp::AUDIO_PARITY.as_flattened()).unwrap();
+				fec.reconstruct(&mut shards).unwrap();
+				let recovered = shards[1].as_deref().unwrap();
+				assert_eq!(recovered, lost);
+				for (index, shard) in shards.iter().take(4).enumerate() {
+					let seq = base + index as u16;
+					let payload = decrypt_cbc(
+						shard.as_deref().unwrap(),
+						keys.key().as_bytes(),
+						&rtp::audio_iv(keys.key_id(), seq),
+					)
+					.unwrap();
+					if rubylight {
+						assert_eq!(payload.len(), CHUNK_PAYLOAD_BYTES);
+						let chunk = usize::from(seq) % chunks;
+						let first = chunk == 0;
+						let last = chunk + 1 == chunks;
+						let frame = seq / chunks as u16;
+						let [low, high] = frame.to_le_bytes();
+						assert_eq!(
+							payload[..CHUNK_HEADER_BYTES],
+							[1, u8::from(first) | (u8::from(last) << 1), low, high]
+						);
+						if first {
+							assert_eq!(payload[CHUNK_HEADER_BYTES..][..2], [0x0b, 0x77]);
+						}
+						if last {
+							let tail = CHUNK_HEADER_BYTES + payload_len - chunk * CHUNK_BYTES;
+							assert!(payload[tail..].iter().all(|&byte| byte == 0));
+						}
+					} else {
+						if payload_len != 0 {
+							assert_eq!(payload.len(), payload_len, "{codec}");
+						}
+						match codec {
+							AudioCodec::Pcm(_) => assert!(payload.iter().all(|&sample| sample == 0)),
+							AudioCodec::Dolby { .. } => assert_eq!(&payload[..2], &[0x0b, 0x77]),
+							AudioCodec::Opus => assert!(!payload.is_empty()),
+						}
+					}
+				}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("missing audio or FEC for {codec}"));
+		}
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		tokio::time::timeout(Duration::from_secs(3), stop.wait_shutdown_complete())
+			.await
+			.unwrap();
 	}
 
 	/// Audio endpoint discovery accepts only the authorized client: a legacy

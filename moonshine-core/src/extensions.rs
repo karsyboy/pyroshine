@@ -125,6 +125,15 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	messages
 }
 
+fn audio_codecs(game_mode: bool) -> u8 {
+	pcm::BASE_CODECS
+		| if game_mode {
+			crate::session::stream::audio::dolby::rubylight_codecs()
+		} else {
+			0
+		}
+}
+
 /// The extension lines of a DESCRIBE answer, each ending in CRLF.
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// A client asks for positions only when the host's own message is listed too.
@@ -148,7 +157,7 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// that the host repeats audio packets when it is asked to.
 	lines += &format!(
 		"a=x-rl-audio.codecs:{}\r\na=x-rl-audio.pcmFormats:{}\r\n",
-		pcm::OFFERED_CODECS,
+		audio_codecs(offers.game_mode),
 		pcm::OFFERED_PCM_FORMAT
 	);
 	// 7.1.4 in normal and high quality; `surround-params` lists both, too.
@@ -207,7 +216,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>\
 		 <SessionCiphers>{}</SessionCiphers>{optional}",
-		pcm::OFFERED_CODECS,
+		audio_codecs(true),
 		pcm::HIRES_VERSION,
 		ControllerIdentity::VERSION,
 		cursor::VERSION,

@@ -410,6 +410,10 @@ fn audio_details(audio: AudioStreamContext) -> AudioDetails {
 			match audio.codec {
 				AudioCodec::Opus => "opus",
 				AudioCodec::Pcm(_) => "pcm",
+				AudioCodec::Dolby { codec, .. } => match codec {
+					crate::session::stream::audio::dolby::DolbyCodec::Ac3 => "ac3",
+					crate::session::stream::audio::dolby::DolbyCodec::Eac3 => "eac3",
+				},
 			}
 			.into(),
 		),

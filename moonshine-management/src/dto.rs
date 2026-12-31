@@ -250,7 +250,7 @@ pub struct AudioDetails {
 	pub channel_mask: u32,
 	/// GameStream high-quality surround layout (one mono Opus stream per channel).
 	pub high_quality: bool,
-	/// The bitrate encoded, after Opus's packet-size limit of the packet duration.
+	/// The encoded audio bitrate. The field name dates to Opus-only streams.
 	pub opus_bitrate_bps: u32,
 	pub packet_duration_ms: u32,
 	pub encrypted: bool,
@@ -261,7 +261,7 @@ pub struct AudioDetails {
 	pub opus_coupled_streams: u8,
 	/// Capture and encoding sample rate.
 	pub sample_rate_hz: u32,
-	/// `opus`, or `pcm` for lossless sound, without the Opus fields' meaning.
+	/// `opus`, lossless `pcm`, `ac3` or `eac3`.
 	pub codec: Option<String>,
 }
 

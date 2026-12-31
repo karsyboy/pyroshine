@@ -508,11 +508,6 @@ selecting an application. Pyroshine omits the marker for a mixed catalog
 and while a Desktop Mode session is active. Both HTTPS discovery and the
 app list use `Cache-Control: no-store` for the opted-in device.
 
-Select **Opus** in Enhanced and leave **Continuous Audio** off. An explicit
-Foundation PCM, AC-3 or E-AC-3 request receives RTSP 415. Enhanced builds
-with the AC-3 and E-AC-3 rejection dialog remember the rejection and choose
-Opus on the next attempt. For PCM, select Opus manually before reconnecting.
-
 After PLAY, the paired owner of a conventional Game Mode stream can read the
 isolated output's scale and choices with `GET /display-scale-options`.
 An attached control peer can apply a JSON `scale_percent` with
@@ -522,8 +517,40 @@ the logical geometry and input mapping while preserving the stream pixel
 dimensions, frame rate and encoder. A game that needs a larger logical output
 can temporarily lower the effective scale. A resume restores the application's
 configured scale. Enhanced's `/displays` query reports an empty list of
-selectable monitors. VDD, events, and Foundation-specific audio codecs have
-their own capability contracts.
+selectable monitors.
+
+## Foundation audio in Game Mode
+
+In Moonlight Enhanced, select PCM, AC-3 or E-AC-3 and choose stereo or 5.1.
+In Game Mode, any paired client can select Foundation audio with an explicit
+`x-ml-audio.codec` in ANNOUNCE when its compatibility profile permits
+extensions. The **Standard** profile disables Foundation audio. Opus also
+supports 7.1 and 7.1.4.
+
+| Codec | Audio in each packet | Payload |
+| --- | --- | --- |
+| Foundation PCM | 5 ms, 240 samples per channel | Interleaved 48 kHz signed 16-bit little-endian. Stereo is 960 bytes and 5.1 is 2,880 bytes. |
+| AC-3 | 32 ms, 1,536 samples per channel | One 48 kHz syncframe, up to 640 kbit/s. |
+| E-AC-3 | 32 ms, 1,536 samples per channel | One 48 kHz syncframe, up to 384 kbit/s. |
+
+All three use RTP payload type 97, a millisecond RTP clock, the negotiated
+audio encryption and two FEC repair packets per four data packets. A resume
+creates a fresh encoder and RTP/FEC block for its negotiated codec and layout.
+Datagrams can exceed the path MTU and need IP fragmentation and reassembly.
+Nightjar's negotiated PCM sizes and clocks are described under
+[Lossless sound](#lossless-sound).
+
+AC-3 and E-AC-3 require the host's FFmpeg encoders. Ubuntu 24.04 release builds
+can load `libavcodec.so.60` and `libavutil.so.58` from the distribution.
+For a host with a different FFmpeg major version, use a
+[local build](BUILDING.md#dependencies) against its development headers.
+Dolby codec bitrate requests are rounded down to a supported fixed frame size
+within the applicable range, starting at 96 kbit/s for stereo and 192 kbit/s
+for 5.1. The dashboard reports the effective bitrate.
+
+ANNOUNCE returns RTSP 415 for unavailable codecs or layouts. Enhanced builds
+with the AC-3 and E-AC-3 rejection dialog can choose Opus on their next attempt.
+If Enhanced cannot retry automatically, select **Opus** before reconnecting.
 
 ## Dynamic range and bit depth
 
@@ -712,24 +739,51 @@ channels are then mixed into the speakers below them on the same side.
 
 ### Lossless sound
 
-`<AudioCodecs>3` in `/serverinfo` and `a=x-rl-audio.codecs:3` in DESCRIBE offer PCM
-beside Opus. `x-rl-audio.codec:2` in ANNOUNCE picks it: 48 kHz, 16 bits, little
-endian, interleaved in Moonlight's channel order, with the FEC and encryption of
-Opus packets. Two framings exist:
+The low two bits of `<AudioCodecs>` in `/serverinfo` and
+`a=x-rl-audio.codecs` in DESCRIBE offer PCM beside Opus. Select it with
+`x-rl-audio.codec:2` in ANNOUNCE for interleaved 48 kHz signed 16-bit
+little-endian audio in Moonlight's channel order, with the FEC and encryption
+of Opus packets. Two framings exist:
 
 | ANNOUNCE | Stereo | 5.1 | 7.1 | 7.1.4 | RTP timestamp counts |
 | --- | --- | --- | --- | --- | --- |
 | `x-rl-audio.codec:2` | 5 ms | 2 ms | 1 ms | 1 ms | milliseconds |
 | and `x-rl-audio.pcmFormat:48000,16` | 300 samples | 100 | 75 | 50 | samples of a channel |
 
-`48000,16` is the only format that `a=x-rl-audio.pcmFormats` offers. The client does
-not wait for an answer, so a codec or format that was not offered fails ANNOUNCE
-with 400. 16-bit sound reaches the client bit for bit while one application plays at
-full volume without night mode.
+`48000,16` is the only format that `a=x-rl-audio.pcmFormats` offers. ANNOUNCE
+returns 400 for an unsupported PCM format. 16-bit sound reaches the client
+bit for bit while one application plays at full volume without night mode.
 
 With parity and packet headers, stereo takes about 2.4 Mbit/s, 7.1 about
 9.6 Mbit/s and 7.1.4 about 14.2 Mbit/s. The video encoder gives up as much, but at most a fifth of the client's
 bitrate, as for Opus.
+
+### Rubylight Dolby audio
+
+In Game Mode, Nightjar and other Rubylight clients can request AC-3 or E-AC-3
+in stereo or 5.1. The host sets each encoder's bit in `<AudioCodecs>` when its
+FFmpeg encoder is available. The DESCRIBE offer for the session determines
+which bits the client can select.
+
+| Codec | Bit and ANNOUNCE value for `x-rl-audio.codec` | Stereo | 5.1 |
+| --- | --- | --- | --- |
+| AC-3 | 4 | 192 kbit/s | 640 kbit/s |
+| E-AC-3 | 8 | 256 kbit/s | 768 kbit/s |
+
+Each 32 ms syncframe goes out on RTP payload type 97 in chunks of 1,024 bytes.
+A four-byte Rubylight header carries the version, first/last flags and a
+wrapping 16-bit frame index. The final chunk is padded to the same size.
+Chunks of a frame share a millisecond RTP timestamp. Every packet advances
+the RTP sequence, and each set of four packets has two FEC repair packets.
+Audio uses CBC when encrypted. The sender repeats a chunk with the next
+frame during loss if the client requested repeats and the bitrate allows it.
+A resume starts a fresh frame index, RTP clock and FEC block.
+
+The FFmpeg requirements are shared with [Foundation audio](#foundation-audio-in-game-mode).
+The inspected Nightjar Android app can select Dolby on outputs that report
+direct support. The shared Nightjar desktop and Apple frontend selects PCM
+when audio passthrough is enabled. The inspected Qt V+, Moonlight iOS,
+VoidLink and tvOS-Buildable apps use Opus.
 
 ### Repeated audio packets
 
@@ -835,7 +889,7 @@ them as follows:
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
-| `<AudioCodecs>3` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
+| `<AudioCodecs>` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound), [Rubylight Dolby audio](#rubylight-dolby-audio) and [repeated packets](#repeated-audio-packets) |
 | `<SessionCiphers>` in `/serverinfo`, `a=x-rl-cipher` in DESCRIBE | [ChaCha20-Poly1305](#session-cipher) instead of AES-128-GCM, and [authenticated audio and microphone packets](#authenticated-audio), for a client that asks for them |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |

@@ -583,6 +583,7 @@ function opusLayout(audio: AudioDetails): string {
 
 function AudioCard({ session }: { session: SessionDetails }) {
   const audio = session.audio;
+  const codecLabel = audio?.codec === "ac3" ? "AC-3" : audio?.codec === "eac3" ? "E-AC-3" : null;
   return (
     <Card sx={{ flex: "1 1 300px" }}>
       <CardContent>
@@ -596,6 +597,11 @@ function AudioCard({ session }: { session: SessionDetails }) {
               ...(audio.codec === "pcm"
                 ? ([
                     ["Quality", "Lossless (PCM)"],
+                    ["Bitrate", bitrate(audio.opus_bitrate_bps)],
+                  ] as [string, string][])
+                : codecLabel
+                ? ([
+                    ["Codec", codecLabel],
                     ["Bitrate", bitrate(audio.opus_bitrate_bps)],
                   ] as [string, string][])
                 : ([

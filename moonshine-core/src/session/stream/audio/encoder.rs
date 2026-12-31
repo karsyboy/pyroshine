@@ -1,4 +1,4 @@
-//! Encodes captured audio with Opus or as PCM, on its own thread.
+//! Encodes captured audio on its own thread.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +7,8 @@ use async_shutdown::ShutdownManager;
 use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use tokio::sync::mpsc;
 
+#[cfg(foundation_dolby)]
+use super::dolby::{CHUNK_BYTES, CHUNK_PAYLOAD_BYTES, DolbyEncoder, DolbyFraming, dolby_payload_bytes, write_chunk};
 use super::listening::Listener;
 use super::pcm::{AudioCodec, PcmPacker};
 use super::pulse_server::AudioFrame;
@@ -60,6 +62,8 @@ enum Payloads {
 	Opus(opus::MSEncoder),
 	/// Of a size of their own, across the frames.
 	Pcm(PcmPacker),
+	#[cfg(foundation_dolby)]
+	Dolby(DolbyEncoder, Option<RubylightChunks>),
 }
 
 impl Payloads {
@@ -67,6 +71,18 @@ impl Payloads {
 		Ok(match context.codec {
 			AudioCodec::Opus => Self::Opus(create_encoder(sample_rate, context)?),
 			AudioCodec::Pcm(framing) => Self::Pcm(PcmPacker::new(framing, context.audio_config.channels)),
+			#[cfg(foundation_dolby)]
+			AudioCodec::Dolby {
+				codec,
+				bitrate,
+				framing,
+			} => Self::Dolby(
+				DolbyEncoder::new(codec, context.audio_config.channels, bitrate)
+					.map_err(|code| StreamSetupError::Dolby { codec, code })?,
+				(framing == DolbyFraming::Rubylight).then(|| RubylightChunks::new(bitrate)),
+			),
+			#[cfg(not(foundation_dolby))]
+			AudioCodec::Dolby { codec, .. } => return Err(StreamSetupError::DolbyUnavailable(codec)),
 		})
 	}
 }
@@ -135,11 +151,15 @@ impl PacketWriter {
 	/// packets, and after it the repair packets of a block it completes. False
 	/// when the packet handler is gone.
 	fn send(&mut self, payload_len: usize, link: &AudioEncoder) -> bool {
+		self.send_packet(payload_len, true, link)
+	}
+
+	fn send_packet(&mut self, payload_len: usize, ends_audio_frame: bool, link: &AudioEncoder) -> bool {
 		let Some(payload_len) = self.protect(payload_len, &link.keys) else {
 			return true;
 		};
 		let send = |packet: &[u8]| link.packets.send(link.generation, packet);
-		let packet = self.rtp.finish(payload_len);
+		let packet = self.rtp.finish(payload_len, ends_audio_frame);
 		if let Some(repeater) = &mut self.repeater
 			&& let Some(repeat) = repeater.replace(packet, &link.repeats)
 			&& !send(repeat)
@@ -147,6 +167,39 @@ impl PacketWriter {
 			return false;
 		}
 		send(packet) && (0..NR_PARITY_SHARDS).all(|index| self.rtp.repair(index).is_none_or(send))
+	}
+}
+
+/// One encoded syncframe and its index. The index and RTP clock belong to the same epoch.
+#[cfg(foundation_dolby)]
+struct RubylightChunks {
+	frame: Box<[u8]>,
+	index: u16,
+}
+
+#[cfg(foundation_dolby)]
+impl RubylightChunks {
+	fn new(bitrate: u32) -> Self {
+		Self {
+			frame: vec![0; dolby_payload_bytes(bitrate)].into_boxed_slice(),
+			index: 0,
+		}
+	}
+
+	fn send_frame(&mut self, writer: &mut PacketWriter, link: &AudioEncoder) -> bool {
+		let mut pieces = self.frame.chunks(CHUNK_BYTES).peekable();
+		let mut first = true;
+		while let Some(piece) = pieces.next() {
+			let last = pieces.peek().is_none();
+			let payload = &mut writer.rtp.payload()[..CHUNK_PAYLOAD_BYTES];
+			write_chunk(payload, piece, self.index, first, last);
+			if !writer.send_packet(CHUNK_PAYLOAD_BYTES, last, link) {
+				return false;
+			}
+			first = false;
+		}
+		self.index = self.index.wrapping_add(1);
+		true
 	}
 }
 
@@ -288,7 +341,6 @@ impl EncoderThread {
 			let delivered = self.encode(&mut frame.buf);
 			self.recycle(frame.buf);
 			if !delivered {
-				tracing::debug!("The audio packet handler ended.");
 				return;
 			}
 		}
@@ -393,8 +445,7 @@ impl EncoderThread {
 		self.link.packets.begin_epoch(generation, qos)
 	}
 
-	/// Encode one frame and send the packets it completes. False when the packet
-	/// handler is gone.
+	/// Encode one frame and send the packets it completes. False when the worker must stop.
 	fn encode(&mut self, captured: &mut [f32]) -> bool {
 		if let Some(speakers) = &self.speakers {
 			speakers.play(captured);
@@ -411,6 +462,29 @@ impl EncoderThread {
 							tracing::warn!("Failed to reset Opus encoder state: {error}");
 						}
 						true
+					},
+				}
+			},
+			#[cfg(foundation_dolby)]
+			Payloads::Dolby(encoder, chunks) => loop {
+				let payload = match chunks {
+					Some(chunks) => &mut chunks.frame,
+					None => self.writer.rtp.payload(),
+				};
+				match encoder.fill(&mut samples, payload) {
+					Ok(Some(len)) => {
+						let sent = match chunks {
+							Some(chunks) => chunks.send_frame(&mut self.writer, &self.link),
+							None => self.writer.send(len, &self.link),
+						};
+						if !sent {
+							return false;
+						}
+					},
+					Ok(None) => return true,
+					Err(code) => {
+						tracing::warn!(codec = %self.link.context.codec, code, "FFmpeg audio encoding failed");
+						return false;
 					},
 				}
 			},
@@ -432,7 +506,7 @@ mod tests {
 	use crate::crypto::encrypt_cbc;
 	use crate::session::keys::RemoteInputKeyId;
 	use crate::session::stream::audio::config::OPUS_HIGH_STEREO;
-	use crate::session::stream::audio::rtp::{AUDIO_PARITY, MAX_PACKET_SIZE, MAX_SHARD_SIZE};
+	use crate::session::stream::audio::rtp::{AUDIO_PARITY, LEGACY_MAX_PACKET_SIZE, MAX_SHARD_SIZE};
 
 	#[test]
 	fn configured_opus_complexities_encode_audio_frames() {
@@ -600,7 +674,7 @@ mod tests {
 			let (mut data, mut again, mut parity) = (Vec::new(), Vec::new(), Vec::new());
 			for n in 0..12 {
 				for packet in send(&mut writer, &mut link, len, n) {
-					assert!(packet.len() <= MAX_PACKET_SIZE, "{audio_codec} {channels}");
+					assert!(packet.len() <= LEGACY_MAX_PACKET_SIZE, "{audio_codec} {channels}");
 					if packet[1] == 127 {
 						parity.push(packet);
 					} else if data.contains(&packet) {
@@ -979,7 +1053,7 @@ mod tests {
 					panic!("expected data");
 				};
 				assert_eq!(actual, AuthorizationGeneration::new(generation));
-				assert!(data.len() <= MAX_PACKET_SIZE);
+				assert!(data.len() <= LEGACY_MAX_PACKET_SIZE);
 				assert_eq!(data[1], 97);
 				assert_eq!(u16::from_be_bytes(data[2..4].try_into().unwrap()), sequence);
 				let size = reference.encode_float(&samples, &mut encoded).unwrap();
@@ -1010,7 +1084,7 @@ mod tests {
 					panic!("expected parity");
 				};
 				assert_eq!(actual, AuthorizationGeneration::new(generation));
-				assert!(data.len() <= MAX_PACKET_SIZE);
+				assert!(data.len() <= LEGACY_MAX_PACKET_SIZE);
 				assert_eq!(data[1], 127);
 				assert_eq!(data[12], parity);
 				let row = &block[4 + parity as usize];

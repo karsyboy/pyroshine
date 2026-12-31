@@ -123,7 +123,7 @@ export interface AudioDetails {
   opus_streams: number;
   opus_coupled_streams: number;
   sample_rate_hz: number;
-  codec: "opus" | "pcm";
+  codec: "opus" | "pcm" | "ac3" | "eac3";
 }
 
 export interface LastStop {

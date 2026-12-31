@@ -75,9 +75,9 @@ Negotiation invariants:
   disappeared before `StartB` can be resumed (unchanged or changed mode).
 - **Audio follows the same barrier.** Every reconnect, including unchanged
   settings, runs Pause → producer reset → begin epoch for audio as for video.
-  Opus and RTP/FEC state are recreated and Pulse discards queued PCM before
-  activation. Pulse client connections survive; a layout change rebuilds output
-  converters without closing application sockets.
+  The audio encoder, partial payload and RTP/FEC state are recreated. Pulse
+  discards queued PCM before activation. Pulse client connections stay open
+  during layout changes while the server rebuilds the output converters.
 
 ## Authorization and keys
 

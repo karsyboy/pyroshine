@@ -693,7 +693,8 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
-	async fn foundation_announce_refuses_an_unsupported_audio_codec_before_streaming() {
+	async fn foundation_announce_checks_audio_before_streaming() {
+		use crate::session::stream::audio::dolby::{self, DolbyCodec};
 		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
 		let shutdown = ShutdownManager::new();
 		let manager = SessionManager::for_test(shutdown.clone());
@@ -709,14 +710,36 @@ mod negotiation_domains {
 		server.supported_codecs = CODEC_HEVC;
 		server.encryption_policy = EncryptionPolicy::new(1, 1);
 		let codec = "x-ml-audio.codec";
-		for unsupported in ["pcm", "ac3", "eac3"] {
-			let (status, body) = announce(&server, &grant, sdp(&[(codec, unsupported)])).await;
-			assert_eq!(status, 415, "{body}");
-			assert!(body.contains("requested Foundation audio codec"));
+		let duration = "x-nv-aqos.packetDuration";
+		let channels = "x-nv-audio.surround.numChannels";
+		let bitrate = "x-ml-audio.bitrate";
+		for (name, available, packet_ms) in [
+			("pcm", true, "5"),
+			("pcm_s16", true, "5"),
+			("s16", true, "5"),
+			("ac3", dolby::available(DolbyCodec::Ac3), "32"),
+			("eac3", dolby::available(DolbyCodec::Eac3), "32"),
+			("mat-live", false, "1"),
+		] {
+			for channel_count in ["2", "6", "8", "12"] {
+				let offer = sdp(&[(codec, name), (duration, packet_ms), (channels, channel_count)]);
+				let (status, body) = announce(&server, &grant, offer).await;
+				let expected = if available && matches!(channel_count, "2" | "6") {
+					500
+				} else {
+					415
+				};
+				assert_eq!(status, expected, "{name} {channel_count}: {body}");
+			}
 		}
-		let empty = sdp(&[(codec, "")]);
-		let duplicate = sdp(&[(codec, "opus")]) + "a=x-ml-audio.codec:ac3\r\n";
-		for malformed in [empty, duplicate] {
+		for malformed in [
+			sdp(&[(codec, "")]),
+			sdp(&[(codec, "opus")]) + "a=x-ml-audio.codec:ac3\r\n",
+			sdp(&[(codec, "eac3"), (bitrate, "fast")]),
+			sdp(&[(codec, "ac3"), (bitrate, "384000")]) + "a=x-ml-audio.bitrate:192000\r\n",
+			sdp(&[(codec, "pcm"), ("x-rl-audio.codec", "2")]),
+			sdp(&[(codec, "opus"), (duration, "32")]),
+		] {
 			let (status, body) = announce(&server, &grant, malformed).await;
 			assert_eq!(status, 400, "{body}");
 		}
@@ -724,6 +747,64 @@ mod negotiation_domains {
 		for opus in [vec![], vec![(codec, "opus")]] {
 			assert_eq!(announce(&server, &grant, sdp(&opus)).await.0, 500);
 		}
+		// The requests are explicit and use the same contract with no family override.
+		let ordinary = grant.clone().with_options(Default::default());
+		assert_eq!(announce(&server, &ordinary, sdp(&[(codec, "pcm")])).await.0, 500);
+		let mut standard = grant.options().clone();
+		standard.settings.profile.as_mut().unwrap().compatibility = ClientCompatibility::Standard;
+		let standard = grant.clone().with_options(standard);
+		assert_eq!(announce(&server, &standard, sdp(&[(codec, "pcm")])).await.0, 415);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn rubylight_dolby_follows_the_describe_offer_and_cbc_contract() {
+		use crate::session::stream::audio::dolby::{self, DolbyCodec};
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		server.encryption_policy = EncryptionPolicy::new(1, 1);
+		let codec = "x-rl-audio.codec";
+		let channels = "x-nv-audio.surround.numChannels";
+		let game = crate::extensions::SessionOffers {
+			game_mode: true,
+			..Default::default()
+		};
+		let game_describe = server.description_for_codecs(peer, CODEC_HEVC, None, game);
+		let desktop_describe = server.description_for_codecs(peer, CODEC_HEVC, None, Default::default());
+		let mask = 3 | dolby::rubylight_codecs();
+		assert!(game_describe.contains(&format!("a=x-rl-audio.codecs:{mask}\r\n")));
+		assert!(
+			crate::extensions::serverinfo_fields(Default::default())
+				.contains(&format!("<AudioCodecs>{mask}</AudioCodecs>"))
+		);
+		assert!(desktop_describe.contains("a=x-rl-audio.codecs:3\r\n"));
+
+		for (bit, available) in [
+			("4", dolby::available(DolbyCodec::Ac3)),
+			("8", dolby::available(DolbyCodec::Eac3)),
+		] {
+			for layout in ["2", "6", "8", "12"] {
+				// Nightjar still sends the Opus QoS duration and opts into
+				// redundancy through the PCM format offer, even for Dolby.
+				let body = sdp(&[(codec, bit), (channels, layout), ("x-rl-audio.redundancy", "1")]);
+				let (status, body) = announce(&server, &grant, body).await;
+				let expected = if available && matches!(layout, "2" | "6") {
+					500
+				} else {
+					415
+				};
+				assert_eq!(status, expected, "{bit} {layout}: {body}");
+			}
+			let aead = sdp(&[(codec, bit), ("x-rl-audio.aead", "1")]);
+			assert_eq!(announce(&server, &grant, aead).await.0, 415);
+			let pcm = sdp(&[(codec, bit), ("x-rl-audio.pcmFormat", "48000,16")]);
+			assert_eq!(announce(&server, &grant, pcm).await.0, 400);
+		}
+		assert_eq!(announce(&server, &grant, sdp(&[(codec, "2")])).await.0, 500);
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
@@ -786,7 +867,7 @@ mod negotiation_domains {
 			(&[("x-ml-video.configuredBitrateKbps", "0")][..], "bitrate"),
 			(&[("x-ml-video.configuredBitrateKbps", "5000000")][..], "32-bit"),
 			(&[("x-nv-aqos.packetDuration", "20")][..], "audio packet duration"),
-			(&[("x-rl-audio.codec", "4")][..], "audio codec"),
+			(&[("x-rl-audio.codec", "16")][..], "audio codec"),
 			(
 				&[("x-rl-audio.codec", "2"), ("x-rl-audio.pcmFormat", "96000,24")][..],
 				"PCM format",

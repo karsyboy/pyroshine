@@ -217,10 +217,19 @@ For same-mode resume, repeat with unchanged keys and fresh keys. Play recognizab
 PCM before/after the disconnect. Verify silence after Pause acknowledgment even
 when PING discovers the next endpoint; the first new audio must use its current
 key, channel layout, 5/10 ms duration and restarted sequence/FEC group. Change
-quality, stereo/5.1/7.1/7.1.4, Opus/PCM and duration independently and together. Pulse application
-connections must remain open, with no application restart. Existing source streams
-are converted into the new sink layout; applications may choose a new source
-format when they next negotiate playback.
+quality, stereo/5.1/7.1/7.1.4, Opus/PCM and duration independently and together.
+For [Foundation audio](CLIENT_INTEGRATION.md#foundation-audio-in-game-mode),
+test stereo and 5.1, PCM at 5 ms and available AC-3/E-AC-3 at 32 ms. Resume with
+the same codec, switch codecs and layouts, then resume from a standard Opus
+client. Verify frame sizes, millisecond timestamps, CBC/FEC recovery and that
+the first packet uses the new epoch. Pulse application connections must remain
+open throughout. The sink converts existing source streams to the new layout.
+Applications may choose a new source format when they next negotiate playback.
+
+For [Rubylight Dolby audio](CLIENT_INTEGRATION.md#rubylight-dolby-audio), test
+a Nightjar output that offers AC-3 or E-AC-3. Verify CBC recovery with a
+missing chunk, a shared RTP timestamp across each frame's chunks and reset of
+the frame index on resume. Include a switch to PCM and a standard Opus peer.
 
 Disconnect while holding a key and modifier, mouse button, touch and pen contact,
 queued clipboard text, each stick/trigger and controller button. No input may remain

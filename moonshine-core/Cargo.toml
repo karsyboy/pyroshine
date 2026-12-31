@@ -111,3 +111,7 @@ tempfile = "3.27.0"
 x11rb = { version = "0.13.2", features = ["res", "xinput"] }
 # Paused virtual time for deterministic teardown-deadline tests.
 tokio = { version = "1.53.2", features = ["test-util"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

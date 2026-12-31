@@ -9,6 +9,7 @@
   libxkbcommon,
   libgbm,
   libopus,
+  ffmpeg,
   vulkan-loader,
   wayland,
   libglvnd,
@@ -79,6 +80,7 @@ rustPlatform.buildRustPackage {
     libxkbcommon
     libgbm # smithay's GPU buffer allocation (split out of mesa in nixpkgs)
     libopus
+    ffmpeg
     vulkan-loader
     wayland
     pyrowave
@@ -137,7 +139,8 @@ rustPlatform.buildRustPackage {
     # buildInputs RUNPATH doesn't cover them. The VA-API encoder opens
     # libva.so.2 the same way, and the focus of X11 windows libX11 and
     # libXRes. Add the Vulkan loader, glvnd dispatch, libva and the X11
-    # libraries explicitly, and /run/opengl-driver/lib (addDriverRunpath) so the
+    # libraries explicitly, plus FFmpeg for the optional audio codecs.
+    # Add /run/opengl-driver/lib (addDriverRunpath) so the
     # NVIDIA userspace driver (its Vulkan ICD, libcuda, libnvidia-encode)
     # resolves at runtime; libva finds VA drivers (hardware.graphics.
     # extraPackages, e.g. intel-media-driver) under /run/opengl-driver.
@@ -148,6 +151,7 @@ rustPlatform.buildRustPackage {
         libva
         libx11
         libxres
+        ffmpeg.lib
         pyrowave
       ]
     } $out/bin/moonshine
