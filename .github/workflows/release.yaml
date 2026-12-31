@@ -185,9 +185,6 @@ jobs:
         grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
         grep -q 'pyrowave-ffi: loaded' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
 
-    - name: Known defects
-      run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/validation/known-defects.json"
-
     - name: Record validation
       run: |
         python3 scripts/record_baseline.py --out "$RUNNER_TEMP/validation/provenance" --metadata-only
@@ -202,7 +199,6 @@ jobs:
             "runner": provenance["host"],
             "workspace_tests": [dict(zip(("result", "passed", "failed", "ignored"), t)) for t in tests],
             "pyrowave_ffi": "loaded and passed",
-            "known_defects": json.loads((root / "known-defects.json").read_text()),
             "hardware_acceptance": "not run by CI; approved through the 'release' environment for this sha",
         }
         (root / "release-validation.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -352,9 +348,11 @@ jobs:
 
     # Portable tarball with an FHS-ish layout (bin/, lib/, share/).
     - name: Package portable tarball
+      env:
+        TAG: ${{ needs.prepare.outputs.tag }}
       run: |
         STAGE="$RUNNER_TEMP/pyroshine"
-        mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/pyroshine"
+        mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/pyroshine" "$STAGE/share/icons"
         cp ./target/release/moonshine "$STAGE/bin/pyroshine"
         cp -R ./web/dist "$STAGE/share/pyroshine/web"
         cp ./target/release/libpyrowave-shared.so.1 "$STAGE/lib/"
@@ -364,12 +362,19 @@ jobs:
            ./dist/pyroshine-modules.conf ./dist/pyroshine-sysusers.conf \
            ./dist/pyroshine@.service ./dist/pyroshine-desktop-guard.service ./dist/pyroshine.desktop \
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"
+        cp -R ./dist/icons/hicolor "$STAGE/share/icons/hicolor"
         cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
-        cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
+        # The tarball has no docs/: the relative links of these two pages go to the release's files online.
+        for page in README.md CONTRIBUTING.md; do
+          sed -E \
+            -e "s#\]\(([A-Za-z][^):]*)\)#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/\1)#g" \
+            -e "s#src=\"(assets/[^\"]*)\"#src=\"https://github.com/${GITHUB_REPOSITORY}/raw/${TAG}/\1\"#g" \
+            "$page" > "$STAGE/$page"
+        done
+        cp LICENSE "$STAGE/"
         cp ./moonshine-core/assets/fonts/OFL.txt "$STAGE/NotoSans-OFL.txt"
-        cp -R docs "$STAGE/docs"
         # Level 19 instead of tar's level 3: a fifth smaller, and unpacked the same way.
-        tar -I 'zstd -19 -T0' -cf "./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst" \
+        tar -I 'zstd -19 -T0' -cf "./pyroshine-${TAG}-linux-amd64.tar.zst" \
           -C "$RUNNER_TEMP" pyroshine
 
     - name: Install nfpm

@@ -33,11 +33,11 @@ pub struct LutrisApplicationScannerConfig {
 	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
 	/// systemd StandardError value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
 	/// Seconds to wait for each scanned application to reach an active state after launch.

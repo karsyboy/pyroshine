@@ -67,7 +67,7 @@ struct ProfileCopy {
 	clients: BTreeMap<String, toml::Table>,
 	/// The PIN of the Main profile, as the state file has it. Without it, an older version would
 	/// leave the Main profile open.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 }
 

@@ -51,11 +51,11 @@ pub struct BottlesApplicationScannerConfig {
 	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
 	/// systemd StandardError value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
 	/// Seconds to wait for each scanned application to reach an active state after launch.
@@ -143,13 +143,10 @@ struct BottlesLibraryEntry {
 	/// The program's id inside its bottle.
 	id: Option<String>,
 
-	#[serde(default)]
 	bottle: Option<BottlesEntryBottle>,
 
-	#[serde(default)]
 	icon: Option<String>,
 
-	#[serde(default)]
 	thumbnail: Option<String>,
 
 	/// Entries Bottles launches through Steam carry this marker; Bottles
@@ -159,21 +156,17 @@ struct BottlesLibraryEntry {
 
 	/// `umu` for entries backed by Bottles' UMU integration. Older entries
 	/// have no `source` at all and are regular bottle entries.
-	#[serde(default)]
 	source: Option<String>,
 
-	#[serde(default)]
 	source_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct BottlesEntryBottle {
-	#[serde(default)]
 	name: Option<String>,
 
 	/// Bottle directory name inside `bottles/`, or an absolute path for
 	/// bottles created with a custom path.
-	#[serde(default)]
 	path: Option<String>,
 }
 
@@ -181,7 +174,6 @@ struct BottlesEntryBottle {
 /// (`draft`, `installing`, `ready`, `failed` or `stopped`).
 #[derive(Debug, Deserialize)]
 struct UmuGameConfig {
-	#[serde(default)]
 	state: Option<String>,
 }
 

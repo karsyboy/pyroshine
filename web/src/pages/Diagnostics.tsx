@@ -23,7 +23,7 @@ import ErrorIcon from "@mui/icons-material/Error";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import Refresh from "@mui/icons-material/Refresh";
 import Warning from "@mui/icons-material/Warning";
-import { api, download, errorKind, errorMessage } from "../api/client";
+import { api, download, errorMessage } from "../api/client";
 import type { HealthCheck, HealthReport, ServerEvent } from "../api/types";
 import { Facts, Hint, PageHeader } from "../components/common";
 import { RestartButton } from "../components/Restart";
@@ -187,10 +187,7 @@ export function DiagnosticsPage() {
       await api.runHealthCheck();
       notify("success", "Host checks finished.");
     } catch (error) {
-      notify(
-        "error",
-        errorKind(error) === "incompatible" ? "This version can't re-run checks. Restart Pyroshine instead." : errorMessage(error),
-      );
+      notify("error", errorMessage(error));
     } finally {
       setRunning(false);
     }
@@ -204,10 +201,7 @@ export function DiagnosticsPage() {
       download(bundle.blob, bundle.name);
       notify("success", `Support bundle ${bundle.name} downloaded. Personal details are removed, but look it over before sharing.`);
     } catch (error) {
-      notify(
-        "error",
-        errorKind(error) === "incompatible" ? "This version can't create support bundles. Update Pyroshine." : errorMessage(error),
-      );
+      notify("error", errorMessage(error));
     } finally {
       setSaving(false);
     }

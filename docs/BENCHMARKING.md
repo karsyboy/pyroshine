@@ -448,12 +448,3 @@ cargo test --release -p moonshine-core pyrowave_high_bitrate_packetizer_measurem
 prints time, allocations and a whole-batch fingerprint per frame size, FEC and
 encryption setting. Run measurements without concurrent compilation, keep the
 governor and diagnostics unchanged, and retain outliers.
-
-The GPU A/B helper `scripts/transport_gpu_measurements.py` records the exact argv,
-process CPU/RSS and system-wide GPU busy samples alongside each log. It refuses
-to compete with a running application sandbox or use an occupied video port.
-Finish active streaming before benchmarking and do not run compilation during
-measurement. The default matrix holds the scene and 750 Mbps configuration fixed;
-additional matched runs exercise encryption, FEC, no-GSO and 650/900 Mbps settings.
-Configured bitrate is not proof that a physical 1 Gbps link can carry the resulting
-FEC, encryption and link overhead.
