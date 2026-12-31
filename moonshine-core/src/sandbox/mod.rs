@@ -301,6 +301,9 @@ pub async fn run_test_sandbox(
 	let config = SandboxConfig::default();
 	let inherit = Some("inherit".to_string());
 	let registry_name = format!("test-{session_name}");
+	let own = (test.folders.iter().map(|folder| &folder.own))
+		.chain(test.layers.iter().flat_map(|layer| [&layer.own, &layer.work]));
+	let own_roots = own.filter_map(|own| Some(own.parent()?.to_path_buf())).collect();
 	let spec = LaunchSpec {
 		sandbox: config,
 		registry_name: registry_name.clone(),
@@ -326,6 +329,8 @@ pub async fn run_test_sandbox(
 		profile_home: test.home,
 		view: test.view,
 		covered: Vec::new(),
+		own_roots,
+		emptied: Vec::new(),
 		folders: test.folders,
 		layers: test.layers,
 		seat_input: None,

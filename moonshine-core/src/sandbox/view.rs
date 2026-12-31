@@ -53,7 +53,7 @@ impl ExtraFolder {
 }
 
 /// A folder of the application's own, shown at another path, in both views. It is made when it does
-/// not exist. For example the `steamapps` folder that a profile has for a shared library.
+/// not exist, and refused when it is a link or below one (see `LaunchSpec::own_roots`). For example the `steamapps` folder that a profile has for a shared library.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnFolder {
 	pub own: PathBuf,

@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::sync::real;
+
 /// Where a profile with the short folder list may write to an extra folder.
 const WRITABLE: &str = ":rw";
 
@@ -66,11 +68,26 @@ fn extra_folder(entry: &str) -> Result<ExtraFolder, String> {
 	Ok(ExtraFolder { path, writable })
 }
 
+/// Refuse `layers` in the folder with the profiles' `homes`: a program can change everything in the
+/// home of its profile, and these files are what it is started with.
+fn check_layers_dir(layers: &Path, homes: &Path) -> Result<(), String> {
+	if real(layers).starts_with(real(homes)) {
+		return Err(format!(
+			"profiles.layers_dir must not be in {}, where the home folders of the profiles are",
+			homes.display()
+		));
+	}
+	Ok(())
+}
+
 impl ProfilesConfig {
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		self.library_folders()?;
 		self.extra_folders()?;
-		self.layers_dir().map(|_| ())
+		match (self.layers_dir()?, crate::sandbox::profiles::profiles_dir()) {
+			(Some(layers), Some(homes)) => check_layers_dir(&layers, &homes),
+			_ => Ok(()),
+		}
 	}
 
 	/// The configured library folders, expanded. `None`: the ones Steam knows.
@@ -139,6 +156,38 @@ mod tests {
 			writable,
 		});
 		assert_eq!(folders, expected);
+	}
+
+	#[test]
+	fn the_changes_to_shared_games_are_in_no_profiles_home() {
+		let root = tempfile::tempdir().unwrap();
+		let path = |path: &str| root.path().join(path);
+		let homes = path("data/profiles");
+		let check = |layers: &str| check_layers_dir(&path(layers), &homes);
+		// Also before the first profile is made.
+		assert!(check("data/profiles/alex/layers").is_err());
+		std::fs::create_dir_all(homes.join("alex")).unwrap();
+		std::os::unix::fs::symlink(homes.join("alex"), path("link")).unwrap();
+		for layers in [
+			"data/profiles",
+			"data/profiles/alex",
+			"data/profiles/new/a",
+			"link",
+			"link/a",
+		] {
+			let error = check(layers).unwrap_err();
+			assert!(error.starts_with("profiles.layers_dir must not be in"), "{error}");
+		}
+		for layers in ["data/profile-layers", "data/profiles-of-games", "games"] {
+			assert_eq!(check(layers), Ok(()), "{layers}");
+		}
+
+		let homes = crate::sandbox::profiles::profiles_dir().unwrap();
+		let config = ProfilesConfig {
+			layers_dir: homes.join("alex").display().to_string(),
+			..Default::default()
+		};
+		assert!(config.validate().is_err());
 	}
 
 	#[test]

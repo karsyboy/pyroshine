@@ -38,6 +38,9 @@ pub(in crate::sandbox) struct MountPlan {
 	///
 	/// [`OwnFolder`]: crate::sandbox::view::OwnFolder
 	pub folders: Vec<(PathBuf, PathBuf)>,
+	/// Paths over which an empty tmpfs is mounted after these folders. Never a folder of the disk:
+	/// the application could have put something else in its place.
+	pub emptied: Vec<PathBuf>,
 	/// The entries of `/dev` (see [`hostdev`](crate::sandbox::hostdev)), and the configured extra devices.
 	pub devices: Vec<Entry>,
 	/// The session's uinput proxy, bound at `/dev/uinput`.
@@ -245,6 +248,9 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 	for (own, at) in &plan.folders {
 		push(&[&"--bind", own, at]);
+	}
+	for path in &plan.emptied {
+		push(&[&"--tmpfs", path]);
 	}
 	if let Some(runtime) = &plan.private_runtime {
 		push(&[&"--dir", &"/run/user"]);
@@ -476,7 +482,10 @@ impl Sight {
 
 /// Whether `directory` exists in the layer or the application's own folder that it is in. `None` when
 /// it is in none of them.
-fn in_own_folders(spec: &LaunchSpec, directory: &Path) -> Option<bool> {
+pub(super) fn in_own_folders(spec: &LaunchSpec, directory: &Path) -> Option<bool> {
+	if let Some(emptied) = spec.emptied.iter().find(|emptied| directory.starts_with(emptied)) {
+		return Some(directory == emptied);
+	}
 	let layer = spec.layers.iter().rev().find_map(|layer| {
 		let inside = directory.strip_prefix(&layer.at).ok()?;
 		Some(layer.own.join(inside).is_dir() || layer.shared.join(inside).is_dir())
@@ -867,6 +876,7 @@ mod tests {
 			("/data/own".into(), "/run/media/disk/steamapps".into()),
 			("/data/layer".into(), "/run/media/disk/steamapps/common".into()),
 		];
+		plan.emptied = vec!["/run/media/disk/work".into()];
 		let arguments = words(&plan);
 		let order = [
 			"--ro-bind-try /home /home",
@@ -879,6 +889,7 @@ mod tests {
 			"--bind-try /usr/local /usr/local",
 			"--bind /data/own /run/media/disk/steamapps",
 			"--bind /data/layer /run/media/disk/steamapps/common",
+			"--tmpfs /run/media/disk/work",
 			"--tmpfs /srv/a",
 		];
 		let places: Vec<usize> = order

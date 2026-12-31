@@ -331,7 +331,8 @@ pub(super) struct Synced {
 	/// The profile's own folders for the libraries outside of the home, each at the library's
 	/// path. Of these at least `steamapps` belongs at its place.
 	pub libraries: Vec<OwnFolder>,
-	pub folders: Vec<OwnFolder>,
+	/// Paths where the profile sees an empty folder.
+	pub emptied: Vec<PathBuf>,
 	pub layers: Vec<LayerMount>,
 	pub given: Given,
 	/// It did something, so that the layers may hold copies now.
@@ -1070,10 +1071,7 @@ impl ProfileFolders {
 		// Nothing may reach the kernel's folder while it is in use.
 		let in_home = self.home.join(WORK_IN_HOME);
 		if synced.layers.iter().any(|layer| layer.work.starts_with(&in_home)) {
-			synced.folders.push(OwnFolder {
-				own: self.layers.join(super::upkeep::EMPTY),
-				at: self.host_home.join(WORK_IN_HOME),
-			});
+			synced.emptied.push(self.host_home.join(WORK_IN_HOME));
 		}
 		Ok(synced)
 	}
@@ -1275,13 +1273,14 @@ fn refuse_links(base: &Path, path: &Path) -> Result<(), SyncError> {
 	Ok(())
 }
 
+/// `path` without links, as far as it exists.
+pub(super) fn real(path: &Path) -> PathBuf {
+	path.ancestors()
+		.find_map(|known| Some(known.canonicalize().ok()?.join(path.strip_prefix(known).ok()?)))
+		.unwrap_or_else(|| path.to_path_buf())
+}
+
 fn refuse_nested(own: &Path, shared: &Path) -> Result<(), SyncError> {
-	// As far as the path exists.
-	let real = |path: &Path| {
-		path.ancestors()
-			.find_map(|known| Some(known.canonicalize().ok()?.join(path.strip_prefix(known).ok()?)))
-			.unwrap_or_else(|| path.to_path_buf())
-	};
 	let (own, shared) = (real(own), real(shared));
 	if own.starts_with(&shared) || shared.starts_with(&own) {
 		return Err(SyncError::Nested { shared, own });

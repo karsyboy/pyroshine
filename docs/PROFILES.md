@@ -454,7 +454,10 @@ For a library in the host's home folder, the profile's own files are at the same
 another one they are in `profile-layers/<id>/layers/<library>/`, which the short view shows at `L`, so
 that Steam and Proton can write there too. In the whole view, or with an extra folder in it, `L`
 stays as it is and only its `steamapps` is the profile's. Where a profile's own files are on another file system than its layers, the
-kernel's folder is `.pyroshine-work` in the home, which the profile sees empty.
+kernel's folder is `.pyroshine-work` in the home, which the profile sees empty (`LaunchFolders::emptied`). In the
+whole view it also sees an empty folder in the place of `layers/work/<library>/`, if that is outside of the host's home.
+Both are an empty tmpfs. A folder of the disk would not do: a program could have put a link there, and `bwrap` binds
+what a link leads to.
 
 Pyroshine never writes to a shared library. A launch never falls back to a profile without its
 games: if they cannot be prepared or layered, it fails and says which setting to change. The
@@ -566,6 +569,8 @@ folders elsewhere. Code outside of the sandbox that reads or changes these files
 
 - `Folder` opens the home or the layers, which no program in the profile can replace, and goes from
   there name by name without following links. A path is never handed to the kernel as a whole.
+- `bwrap` takes paths. So a launch makes the profile's own folders through `Folder`, too, below the folders in
+  `LaunchFolders::own_roots`, and fails if one of them is a link or below one. The error names the folder.
 - Only regular files are read, opened without waiting, and up to a limit. A file that is
   something else or longer is skipped, with a line in the log.
 - Steam's files are read with the parsers in `profiles/steam_files.rs`, which end on any input.
@@ -784,7 +789,8 @@ would make a new home in that place; only the deleting is done in the background
 
 [`[profiles]`](CONFIGURATION.md#profiles) holds what all profiles share: `shared_libraries`,
 `extra_folders` and `layers_dir`. `ProfilesConfig::library_folders`, `extra_folders` and
-`layers_dir` return them expanded and checked.
+`layers_dir` return them expanded and checked. A `layers_dir` in the folder of the home folders is refused, also
+through a link: a profile's layers would be in a home that its programs can write to.
 
 ## Management contract
 
