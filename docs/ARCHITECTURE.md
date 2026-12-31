@@ -160,6 +160,16 @@ runs on dedicated threads that communicate through bounded channels:
 | `virtual-pad` thread, one per controller | The pad's uhid device: input reports, kernel requests (feature reports, rumble, LEDs) and feedback |
 | Manager-owned tasks | Session transitions and teardown |
 | `library` thread | Application discovery, change detection and catalog publication, at nice 10 and idle I/O priority |
+| `process-parent` thread | Starts bwrap and the private management bus, and lives as long as the server |
+
+Tokio's own threads end while the server runs: a thread of the blocking pool
+after 10 s without work, and a worker turns into such a thread when a task on it
+calls `block_in_place`, as a durable write does (`durable.rs`). The kernel sends
+a parent-death signal (`PR_SET_PDEATHSIG`, bwrap's `--die-with-parent`) when the
+thread that started the program ends, not the process. A program that asks for
+that signal is therefore started through `parent_thread::spawn`, never with
+`spawn()` on a runtime thread: it would be killed, with a running game, when
+that thread ends.
 
 Every session worker registers a `lifecycle::WorkerGuard` before it is spawned,
 so session completion means every worker has exited and released what it owns.
