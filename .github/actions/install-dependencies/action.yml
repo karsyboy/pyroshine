@@ -23,6 +23,7 @@ runs:
         apt() { sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=3 "$@"; }
         apt update
         apt install -y --no-install-recommends --download-only \
+          bubblewrap \
           build-essential \
           clang \
           cmake \

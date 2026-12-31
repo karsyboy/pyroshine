@@ -139,6 +139,10 @@ systemd-run --user --scope -p Delegate=yes env MOONSHINE_TEST_SANDBOX=1 \
   cargo test -p moonshine-core --all-features view_tests -- --ignored --test-threads 1
 ```
 
+CI runs every test that needs only the sandbox (`requires = ["sandbox"]` in the registry) on each
+pull request, in such a scope: they need bubblewrap and user namespaces and no GPU. The other
+hardware tests are listed as skipped there.
+
 `moonshine-sandbox-test` runs any command in a sandbox. `--home`, `--short`,
 `--extra`, `--folder` and `--layer` set what it sees, and `--check-layers` tells
 whether this computer can layer folders.
