@@ -8,8 +8,9 @@ commands manage a running server. Using them is described in
 ## Operations
 
 `management/` is the one control surface over the running server. Its
-operations (`management/ops.rs`) call the existing owners; two transports
-expose them, and the contract (`moonshine-management`) is shared by both:
+operations (`management/ops.rs`) call the existing owners. The web interface
+exposes nearly all of them, and D-Bus [the few](#d-bus-transport) that the tray and
+the commands need; the contract (`moonshine-management`) is shared by both:
 
 ```text
 browser (any device)                     pyroshine (service)
@@ -48,8 +49,8 @@ private keys cross either transport.
 
 The `follow_*` tasks (session, pairing, statistics, problems,
 library, profiles) and the history writer publish each change once to `management/hub.rs`,
-a bounded `broadcast`. The D-Bus service turns events into signals; each web
-event stream turns them into Server-Sent Events. A transport that lags loses
+a bounded `broadcast`. The D-Bus service turns the few that the tray and `pyroshine pair` follow into
+signals; each web event stream turns all of them into Server-Sent Events. A transport that lags loses
 events and resynchronizes from complete snapshots; no publisher waits for a
 consumer. The hub counts open web event streams: statistics and library
 progress are serialized only while a page watches them (the tray shows neither).
@@ -108,6 +109,24 @@ the address in the same variable. `pyroshine pair` pins the
 current unique bus owner and matches completion by client ID and request
 token; PIN submission alone never reports success. The tray's bus name (`io.github.karsyboy.PyroshineUi`) marks it
 present, which hands pairing notifications to it.
+
+The interface has only what something calls. Add a method or signal together with
+its caller; everything else belongs to the web interface.
+
+| Methods and signals | Used by |
+| --- | --- |
+| `GetServer`, `GetPairing`, `ApprovePairing`; `PairingResolved` | `pyroshine pair` |
+| `GetWebUrl`, `CreateWebSetupCode` | `pyroshine web` |
+| `GetSupportBundle` | `pyroshine diag` |
+| `ShowTray`, `GetWebUrl` | `pyroshine open` |
+| `GetSession`, `GetPairing`, `GetWebUrl`, `EndSession`; `SessionChanged`, `PairingChanged`, `ServerEvent` | The tray |
+| `GetClients`, `RevokeClient` | An administrator [without a browser](SECURITY_ADMINISTRATION.md#revoke-a-client) |
+
+`API_VERSION`, in `GetServer`, is raised when something is removed or changed, not
+when something is added. An update replaces the commands at once, but the server
+only when it is restarted, so the two can differ. `pyroshine pair` then
+stops before it asks for anything and says which one is older. `web`, `diag`,
+`open` and the tray do not compare versions: what they use is in both.
 
 ## Session status
 
@@ -266,8 +285,8 @@ negotiation rejections, which stock clients show only as a status code, and
 launch failures are reported through `SessionManager::report_problem`.
 Management keeps the last 50 problems and unexpected stops, and with the level
 `info` the profiles that were [emptied after a use](PROFILES.md#emptied-after-each-use), as `ServerEvent`s
-(`GetEvents`), emits each as `ServerEvent`, and includes them in
-`GetDiagnosticReport` with the server, health, session, latest statistics and
+(`GET events/recent`), publishes each as an event on both transports, and includes them in
+the diagnostic report (`GET diagnostics/report`) with the server, health, session, latest statistics and
 host facts (kernel, OS, CPU, memory, GPUs, service unit).
 
 ## Support bundles
@@ -283,14 +302,14 @@ runs. Everything passes through one `Redactor`: the home directory, user and
 host names, the configured server name, the server ID, client IDs and names,
 profile IDs and names from `state.toml`, fingerprints, UUIDs and IP addresses become placeholders,
 and the configuration is redacted by setting (unknown keys are blanked; the
-schema test guarantees every real setting is known). `GetDiagnosticReport` is
+schema test guarantees every real setting is known). The diagnostic report is
 redacted the same way.
 
 ## Health checks
 
-`GetServer` carries the startup report; each check has a
+The server information (`GET server`) carries the startup report; each check has a
 stable ID, the first line of its message, and the remaining lines (the remedy
-the command line prints indented) as its hint. `RunHealthCheck` runs
+the command line prints indented) as its hint. `POST health/run` runs
 `recheck_in_server`, which differs from the standalone check in two ways: it
 never binds the server's own TCP listeners (and the UDP stream ports only while
 idle), and while a session exists it repeats the previous GPU probe results
@@ -421,10 +440,8 @@ the running tray to open a page, or opens it directly.
 
 ## Desktop Mode operations
 
-The shared contract exposes `GetDesktop`, `AuthorizeDesktop` and
-`RestoreDesktop` on D-Bus, and `GET /api/v1/desktop`,
-`POST /api/v1/desktop/authorize` and `POST /api/v1/desktop/restore` over HTTP.
-The usual same-user D-Bus check and the web administrator session and CSRF
+The web interface has `GET /api/v1/desktop`, `POST /api/v1/desktop/authorize` and
+`POST /api/v1/desktop/restore`. The usual administrator session and CSRF
 protections apply. The status call probes native support; it does not take
 over displays. See [Desktop Mode](DESKTOP_MODE.md).
 

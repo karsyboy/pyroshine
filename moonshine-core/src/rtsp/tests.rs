@@ -1007,7 +1007,9 @@ fn negotiation_fixtures_and_conventional_isolation() {
 		"a=x-ss-pyrowave.version:1\r\n",
 		"a=x-ss-video[0].pyrowaveFeatures:1\r\na=x-ss-pyrowave.bitstream:unknown\r\n",
 		"a=x-ss-video[0].pyrowaveFeatures:1\r\na=x-ss-video[0].pyrowaveFeatures:1\r\n",
-		"a=x-ss-video[0].pyrowaveAdaptiveFec:2\r\n",
+		// Nonary's attribute decides only the colors of SDR frames, not the framing.
+		"a=x-ss-video[0].pyrowaveAdaptiveFec:0\r\n",
+		"a=x-ss-video[0].pyrowaveAdaptiveFec:1\r\n",
 	] {
 		let session = sdp_types::Session::parse(format!("{base}{attributes}").as_bytes()).unwrap();
 		assert!(negotiated_pyrowave_dialect(VideoCodec::PyroWave, &session).is_err());

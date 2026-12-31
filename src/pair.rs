@@ -1,5 +1,6 @@
 //! Terminal pairing through the same local, same-user interface as the GUI.
 
+use std::cmp::Ordering;
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Duration;
 
@@ -107,6 +108,25 @@ fn display(value: &str) -> String {
 	value.chars().filter(|character| !character.is_control()).collect()
 }
 
+/// Refuse a server with another version of the interface, as after an update without a restart,
+/// and say which of the two is older and what to do.
+fn check_version(server: u32) -> Result<(), String> {
+	match server.cmp(&API_VERSION) {
+		Ordering::Equal => Ok(()),
+		Ordering::Less => Err(
+			"The running Pyroshine server is older than this command. After an update, the old version runs \
+			 until you restart it (sudo systemctl restart \"pyroshine@$USER\"). A restart ends a running stream. \
+			 Then run pair again."
+				.into(),
+		),
+		Ordering::Greater => Err(
+			"This pyroshine command is older than the running server. Use the pyroshine command that was installed \
+			 with the server, or update this one, then run pair again."
+				.into(),
+		),
+	}
+}
+
 async fn pair(
 	proxy: &ManagementProxy<'_>,
 	name: &str,
@@ -115,9 +135,7 @@ async fn pair(
 	wait: Duration,
 ) -> Result<(), String> {
 	let server: ServerInfo = decode(&proxy.get_server().await.map_err(service_error)?)?;
-	if server.api_version != API_VERSION {
-		return Err("Incompatible management API. Update the server and command together.".into());
-	}
+	check_version(server.api_version)?;
 	// Subscribe before reading requests and before approval: a fast client can
 	// finish pairing before ApprovePairing returns. Tokens, not client IDs or
 	// pre-existing trusted certificates, identify completion of this attempt.

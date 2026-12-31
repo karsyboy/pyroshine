@@ -1,5 +1,5 @@
 //! The application library over the management interface: the catalog view
-//! for `GetLibrary` and library events, and its errors.
+//! (`LibrarySnapshot`) and its errors.
 
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use super::observers::json;
 use crate::app_scanner::service::LibraryError;
 use crate::app_scanner::{CatalogEntry, EntryState, LibraryView, Origin, SourceHealth};
 
-/// Changes closer together than this are sent as one signal.
+/// Changes closer together than this are sent as one event.
 const COALESCE: Duration = Duration::from_millis(250);
 
 impl From<LibraryError> for ManagementError {
