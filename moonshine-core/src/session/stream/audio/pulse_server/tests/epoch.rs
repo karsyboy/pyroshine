@@ -1,4 +1,5 @@
 use crate::session::stream::audio::pulse_server::*;
+use std::sync::Arc;
 use std::time::Duration;
 #[tokio::test]
 async fn same_mode_duration_and_layout_resumes_retain_pulse_connection() {
@@ -7,6 +8,7 @@ async fn same_mode_duration_and_layout_resumes_retain_pulse_connection() {
 	let path = dir.path().join("native");
 	let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
 	let (frame_tx, frame_rx) = crate::session::stream::audio::audio_frame_channel(3);
+	let frame_rx = Arc::new(frame_rx);
 	let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
 	let (commands, command_rx) = crossbeam_channel::unbounded();
 	let stop = ShutdownManager::new();
@@ -58,7 +60,7 @@ async fn same_mode_duration_and_layout_resumes_retain_pulse_connection() {
 		);
 		// The capture producer stamps its generation and negotiated frame size.
 		let frame = tokio::task::spawn_blocking({
-			let rx = frame_rx.clone();
+			let rx = Arc::clone(&frame_rx);
 			move || {
 				loop {
 					let f = rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -82,6 +84,7 @@ async fn pulse_skips_encoder_frames_when_media_demand_is_off() {
 	let path = dir.path().join("native");
 	let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
 	let (frame_tx, frame_rx) = crate::session::stream::audio::audio_frame_channel(3);
+	let frame_rx = Arc::new(frame_rx);
 	let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
 	let (_commands, command_rx) = crossbeam_channel::unbounded();
 	let stop = ShutdownManager::new();
@@ -104,7 +107,7 @@ async fn pulse_skips_encoder_frames_when_media_demand_is_off() {
 	)
 	.unwrap();
 	// Several 5 ms ticks pass with demand off: nothing should be pushed to the encoder.
-	let rx = frame_rx.clone();
+	let rx = Arc::clone(&frame_rx);
 	let skipped = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_millis(35)))
 		.await
 		.unwrap();

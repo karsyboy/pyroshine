@@ -62,7 +62,10 @@ progress are serialized only while a page watches them (the tray shows neither).
 `127.0.0.1:47990`), never on the GameStream ports, with bounded connections
 (`Ingress`), header and body deadlines and body limits. Files under
 `share/pyroshine/web` are read once at startup into a map; request paths are
-only keys into it. Every request passes, in order: the `Host` allow-list (IP
+only keys into it. Text files are held and sent as gzip: the build stores them
+as `name.gz`, a plain file is compressed when it is read, and a browser that
+does not accept gzip gets the file unpacked. A browser that already has a file
+(`If-None-Match`) gets `304`. Every request passes, in order: the `Host` allow-list (IP
 literals, `localhost`, the host's names on non-loopback listeners and
 `allowed_hosts`, defeating DNS rebinding); same-origin checks (`Origin` equal to
 `scheme://Host`, `Sec-Fetch-Site`); for changes a JSON content type; then the
@@ -101,7 +104,8 @@ own executor; work that needs Tokio is handed to the server runtime. The
 interface is optional: without a bus name the server and its web interface run
 unchanged. The `pyroshine pair`, `web` and `diag` commands discover the private
 socket, with `MOONSHINE_MANAGEMENT_BUS` taking precedence and the desktop bus
-as a legacy fallback when no private socket is found. `pyroshine pair` pins the
+as a legacy fallback when no private socket is found. The server gives its tray
+the address in the same variable. `pyroshine pair` pins the
 current unique bus owner and matches completion by client ID and request
 token; PIN submission alone never reports success. The tray's bus name (`io.github.karsyboy.PyroshineUi`) marks it
 present, which hands pairing notifications to it.

@@ -30,7 +30,7 @@ pub const CODEC_AV1_HIGH_10444: u32 = 0x00400000;
 /// HDR is set only when every advertised chroma mode passed its 10-bit probe.
 ///
 /// These are internal flags: `/serverinfo` sends the
-/// [client bits](legacy_pyrowave_modes) instead.
+/// client bits (`legacy_pyrowave_modes`) instead.
 pub const CODEC_PYROWAVE: u32 = 0x10000000;
 
 pub const CODEC_PYROWAVE_444: u32 = 0x20000000;
@@ -90,7 +90,7 @@ pub fn legacy_pyrowave_modes(capabilities: u32) -> u32 {
 }
 
 /// The `ServerCodecModeSupport` value for `capabilities`: the conventional
-/// codec bits plus [`legacy_pyrowave_modes`].
+/// codec bits plus `legacy_pyrowave_modes`.
 pub fn server_codec_mode_support(capabilities: u32) -> u32 {
 	(capabilities & !CODEC_PYROWAVE_MASK) | legacy_pyrowave_modes(capabilities)
 }

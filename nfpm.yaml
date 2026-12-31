@@ -90,8 +90,11 @@ contents:
     dst: /usr/share/icons/hicolor/128x128/apps/pyroshine.png
   - src: ./dist/icons/hicolor/256x256/apps/pyroshine.png
     dst: /usr/share/icons/hicolor/256x256/apps/pyroshine.png
-  - src: ./dist/icons/hicolor/512x512/apps/pyroshine.png
+  # The same picture as the web interface's largest icon, so the package holds it once. The link
+  # points this way because the server does not follow links in its web files.
+  - src: /usr/share/pyroshine/web/icons/icon-512.png
     dst: /usr/share/icons/hicolor/512x512/apps/pyroshine.png
+    type: symlink
   # License locations differ per distro.
   - src: ./LICENSE
     dst: /usr/share/licenses/pyroshine/LICENSE

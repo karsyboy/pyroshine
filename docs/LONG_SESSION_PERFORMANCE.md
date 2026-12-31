@@ -64,10 +64,13 @@ for GPU timestamp, composition and encoded/UDP/Ethernet measurement boundaries.
 | `WouldBlock`, rebases, packet occupancy or send lateness grow | Socket readiness, link/receiver capacity and pacing |
 | CPU approaches one core, runtime ticks are late, multiple stages stall | Worker starvation, especially raw-I/O retry loops |
 
-Raw quinn-udp sends bypass Tokio. After `WouldBlock`, retries must run through
-Tokio `async_io(WRITABLE, ...)` so repeated failures clear cached readiness;
-awaiting `writable()` alone can spin. Preserve the successful raw fast path and
-the cancellation/fallback behavior in `stream/video/transport/gso_socket.rs`.
+Raw sends bypass Tokio. After `WouldBlock`, video waits in `poll(POLLOUT)` on its
+own `video-tx` thread, which pauses for 100 µs when a writable socket still has
+no room for a GSO send. Audio and control sends on the runtime must retry
+through Tokio `async_io(WRITABLE, ...)` (`ReadableUdpSocket::async_write_io`) so
+repeated failures clear cached readiness; awaiting `writable()` alone can spin.
+Preserve the successful raw fast path and the interruption/fallback behavior in
+`stream/video/transport/gso_socket.rs`.
 
 ## Resource lifetimes
 

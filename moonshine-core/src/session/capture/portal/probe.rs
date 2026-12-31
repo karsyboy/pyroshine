@@ -231,7 +231,7 @@ pub fn run(options: ProbeOptions) -> Result<ProbeReport, String> {
 		height: ready.output.height,
 		fourcc: format!("{:?}", ready.capabilities.sdr_format),
 		hdr: ready.capabilities.hdr(),
-		input: ready.input.as_str().into(),
+		input: ready.input.into(),
 		consent: format!("{:?}", ready.consent),
 		frames: frames_received,
 		seconds,

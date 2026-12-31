@@ -201,7 +201,7 @@ impl VideoStream {
 
 		Ok(VideoStreamHandle {
 			rate_control,
-			adaptation: Some(adaptation),
+			adaptation,
 			start,
 			idr_tx,
 			reference_tx,

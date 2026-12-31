@@ -76,13 +76,16 @@ impl ManagementService {
 				let _ = shutdown.wrap_cancel(follow(&management)).await;
 			}
 		}));
-		if std::env::var_os("MOONSHINE_MANAGEMENT_BUS").is_some() {
-			// An explicit test bus must not claim the live desktop's name.
+		if let Ok(address) = std::env::var("MOONSHINE_MANAGEMENT_BUS") {
+			// A test instance beside the live service: it must not claim the live
+			// desktop's name.
+			tracing::info!(address, "Serving the management interface on MOONSHINE_MANAGEMENT_BUS");
 			tasks.push(tokio::spawn({
 				let management = management.clone();
 				let shutdown = shutdown.clone();
 				async move {
-					let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus)).await;
+					let bus = || zbus::connection::Builder::address(address.as_str());
+					let _ = shutdown.wrap_cancel(dbus::serve(management, bus)).await;
 				}
 			}));
 		} else {
@@ -120,17 +123,5 @@ impl ManagementService {
 			}));
 		}
 		Self { tasks, tray_requests }
-	}
-}
-
-/// An explicit management transport for a test instance beside the live
-/// service. The default private bus is started by `local_bus` instead.
-fn management_bus() -> zbus::Result<zbus::connection::Builder<'static>> {
-	match std::env::var("MOONSHINE_MANAGEMENT_BUS") {
-		Ok(address) => {
-			tracing::info!(address, "Serving the management interface on MOONSHINE_MANAGEMENT_BUS");
-			zbus::connection::Builder::address(address.as_str())
-		},
-		Err(_) => zbus::connection::Builder::session(),
 	}
 }
