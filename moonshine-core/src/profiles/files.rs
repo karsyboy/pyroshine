@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::ProfileError;
 use crate::untrusted::Folder;
@@ -30,13 +31,61 @@ pub(super) enum Fate {
 
 pub(super) type Fates = BTreeMap<PathBuf, Fate>;
 
+/// A name in an opened folder. Where `[profiles] layers_dir` is not in the home folder, a program that sees
+/// the whole disk can replace the folders in it at any time, so what is renamed or deleted there is
+/// never found by its path.
+#[derive(Clone, Debug)]
+pub(super) struct Spot {
+	folder: Arc<Folder>,
+	/// For people, and for the name.
+	path: PathBuf,
+}
+
+impl Spot {
+	/// `path` in its folder, which no program can replace. `None` when that folder is not there.
+	pub fn at(path: &Path) -> Result<Option<Self>, ProfileError> {
+		match Folder::open(crate::durable::directory(path)) {
+			Ok(folder) => Ok(Some(Self::new(&Arc::new(folder), path.into()))),
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+			Err(source) => Err(ProfileError::Files {
+				action: "open the folder of",
+				path: path.into(),
+				source,
+			}),
+		}
+	}
+
+	/// The last part of `path` in the opened `folder`.
+	pub fn new(folder: &Arc<Folder>, path: PathBuf) -> Self {
+		Self {
+			folder: folder.clone(),
+			path,
+		}
+	}
+
+	fn name(&self) -> &OsStr {
+		self.path.file_name().unwrap_or_default()
+	}
+
+	/// Another name in the same folder.
+	fn beside(&self, name: impl AsRef<OsStr>) -> Self {
+		Self::new(&self.folder, self.path.with_file_name(name.as_ref()))
+	}
+
+	/// What else is in the folder. What cannot be read is left out.
+	fn all_beside(&self) -> impl Iterator<Item = Self> {
+		let names = self.folder.names().into_iter().flatten().flatten();
+		names.map(|name| self.beside(name))
+	}
+}
+
 /// Folders on their way out. [`Self::delete`] takes them off the disk.
 #[derive(Debug, Default)]
 #[must_use = "the files stay on the disk until the next start"]
 pub(crate) struct Removed {
-	paths: Vec<PathBuf>,
+	paths: Vec<Spot>,
 	/// Folders that held them and go too if nothing else is in them.
-	holders: Vec<PathBuf>,
+	holders: Vec<Spot>,
 	/// Folders in what stays that go, too: where they are, as an opened folder and the name in it, and
 	/// their path for people.
 	inside: Vec<(Folder, OsString, PathBuf)>,
@@ -45,16 +94,16 @@ pub(crate) struct Removed {
 }
 
 impl Removed {
-	/// Rename `path`, if it is there, to a name in its own folder that is no profile's.
-	pub(super) fn set_aside(&mut self, path: &Path) -> Result<bool, ProfileError> {
-		self.set_aside_as(REMOVED, path)
+	/// Rename what is at `spot`, if it is there, to a name in its own folder that is no profile's.
+	pub(super) fn set_aside(&mut self, spot: &Spot) -> Result<bool, ProfileError> {
+		self.set_aside_as(REMOVED, spot)
 	}
 
 	/// The same, with a name that starts with `prefix`.
-	pub(super) fn set_aside_as(&mut self, prefix: &str, path: &Path) -> Result<bool, ProfileError> {
-		let target = rename_to(path, prefix).map_err(|source| ProfileError::Files {
+	pub(super) fn set_aside_as(&mut self, prefix: &str, spot: &Spot) -> Result<bool, ProfileError> {
+		let target = rename_to(spot, prefix).map_err(|source| ProfileError::Files {
 			action: "move",
-			path: path.to_path_buf(),
+			path: spot.path.clone(),
 			source,
 		})?;
 		let found = target.is_some();
@@ -65,18 +114,24 @@ impl Removed {
 	/// Make sure that the new names are on the disk, also after a power cut. Before the state says that
 	/// the files are gone: otherwise they could be back in their place, and nothing would take them away.
 	pub(super) fn sync(&self) -> Result<(), ProfileError> {
-		let folders: BTreeMap<_, _> = self.paths.iter().map(|path| (path.parent(), path)).collect();
-		for path in folders.into_values() {
-			crate::durable::sync_parent(path).map_err(|source| ProfileError::Files {
+		let mut synced = HashSet::new();
+		for spot in &self.paths {
+			let mut sync = || {
+				if synced.insert(spot.folder.identity()?) {
+					crate::durable::sync_folder(&spot.folder)?;
+				}
+				Ok(())
+			};
+			sync().map_err(|source| ProfileError::Files {
 				action: "save the new name of",
-				path: path.clone(),
+				path: spot.path.clone(),
 				source,
 			})?;
 		}
 		Ok(())
 	}
 
-	pub(super) fn also_if_empty(&mut self, holder: PathBuf) {
+	pub(super) fn also_if_empty(&mut self, holder: Spot) {
 		self.holders.push(holder);
 	}
 
@@ -110,54 +165,52 @@ impl Removed {
 	/// Delete them. Blocking, and slow for a home with many files.
 	pub(crate) fn delete(mut self) {
 		self.delete_inside();
-		for path in self.paths {
-			let name = path.file_name().unwrap_or_default();
-			let removed = Folder::open(crate::durable::directory(&path)).and_then(|folder| folder.remove_all(name));
-			if let Err(error) = removed {
-				tracing::warn!(path = %path.display(), %error, "Cannot delete a profile's old files; trying again at the next start");
+		for spot in self.paths {
+			if let Err(error) = spot.folder.remove_all(spot.name()) {
+				tracing::warn!(path = %spot.path.display(), %error, "Cannot delete a profile's old files; trying again at the next start");
 			}
 		}
 		for holder in self.holders {
-			let _ = std::fs::remove_dir(holder);
+			let _ = holder.folder.remove_empty(holder.name());
 		}
 	}
 
-	/// Also take off the disk what has a name of something to delete, at `path`.
-	pub(super) fn also(&mut self, path: PathBuf) {
-		self.paths.push(path);
+	/// Also take off the disk what is at `spot`, which has a name of something to delete.
+	pub(super) fn also(&mut self, spot: Spot) {
+		self.paths.push(spot);
 	}
 
-	/// What is in `folder` with a name that starts with `prefix`.
+	/// What is in `folder`, which no program can replace, with a name that starts with `prefix`.
 	pub(super) fn called(prefix: &str, folder: &Path) -> Self {
-		let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-		let is_one = |entry: &std::fs::DirEntry| entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes());
+		let any = Spot::at(&folder.join(prefix)).ok().flatten();
+		let is_one = |spot: &Spot| spot.name().as_encoded_bytes().starts_with(prefix.as_bytes());
 		Self {
-			paths: entries.filter(is_one).map(|entry| entry.path()).collect(),
+			paths: any.iter().flat_map(Spot::all_beside).filter(is_one).collect(),
 			..Self::default()
 		}
 	}
 
-	/// Take over what earlier attempts left of `path`: what they could not delete, and of the folders
+	/// Take over what earlier attempts left of `spot`: what they could not delete, and of the folders
 	/// that they could not empty the ones in which `is_needless` finds nothing to keep.
 	/// `known`: a profile has these files, so that somebody can reset or delete it.
-	pub(super) fn take_leftovers(&mut self, path: &Path, known: bool, is_needless: &dyn Fn(&Path) -> bool) {
-		for (old, kind) in leftovers_of(path) {
-			if self.paths.contains(&old) {
+	pub(super) fn take_leftovers(&mut self, spot: &Spot, known: bool, is_needless: &dyn Fn(&Path) -> bool) {
+		for (old, kind) in leftovers_of(spot) {
+			if self.paths.iter().any(|known| known.path == old.path) {
 				continue;
 			}
 			if kind == REMOVED {
 				self.paths.push(old);
-			} else if !is_needless(&old) {
+			} else if !is_needless(&old.path) {
 				let advice = match known {
 					true => "A reset together with the games, or deleting the profile, removes that folder.".into(),
 					false => format!(
 						"No profile has them now: rename the folder to {} to get the profile's files back, or delete it.",
-						path.display()
+						spot.path.display()
 					),
 				};
 				self.left.push(format!(
 					"Games that an earlier reset should have kept are still in {}, with the profile's former files. {advice}",
-					old.display()
+					old.path.display()
 				));
 			} else if let Err(error) = self.set_aside(&old) {
 				tracing::warn!("{error}");
@@ -174,16 +227,12 @@ pub(super) fn names_left_in(folder: &Path) -> BTreeSet<String> {
 		.collect()
 }
 
-/// What earlier attempts left of `path` beside it, each with the start of its name.
-fn leftovers_of(path: &Path) -> Vec<(PathBuf, &'static str)> {
-	let entries = std::fs::read_dir(crate::durable::directory(path)).into_iter();
-	entries
-		.flatten()
-		.flatten()
+/// What earlier attempts left of `spot` beside it, each with the start of its name.
+fn leftovers_of(spot: &Spot) -> Vec<(Spot, &'static str)> {
+	spot.all_beside()
 		.filter_map(|entry| {
-			let name = entry.file_name();
-			let (of, kind) = left_name(name.to_str()?)?;
-			(Some(of) == path.file_name()?.to_str()).then(|| (entry.path(), kind))
+			let (of, kind) = left_name(entry.name().to_str()?)?;
+			(Some(of) == spot.name().to_str()).then_some((entry, kind))
 		})
 		.collect()
 }
@@ -210,33 +259,47 @@ pub(super) fn is_set_aside(name: &OsStr) -> bool {
 	id.is_some_and(|id| id.len() == 32 && id.bytes().all(|digit| digit.is_ascii_hexdigit()))
 }
 
-/// Empty the folder at `path`, a home or the layers of a profile, but for what stays by `fates`, by
+/// Empty the folder at `spot`, a home or the layers of a profile, but for what stays by `fates`, by
 /// the paths in it.
 ///
 /// Until all of these are in the new folder, the old one has a name that nothing deletes while it has
 /// one of them. If one cannot be moved, the old folder keeps that name, and the error says where it is.
-pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result<(), ProfileError> {
-	refuse_link(path)?;
+pub(super) fn empty(spot: &Spot, fates: &Fates, removed: &mut Removed) -> Result<(), ProfileError> {
+	let path = spot.path.as_path();
 	let failed = |action, path: &Path, source| ProfileError::Files {
 		action,
 		path: path.to_path_buf(),
 		source,
 	};
+	let found = spot.folder.find(spot.name());
+	if found
+		.map_err(|error| failed("look at", path, error))?
+		.is_some_and(|found| found.is_link())
+	{
+		return Err(ProfileError::Linked(path.to_path_buf()));
+	}
+	// A new folder with the rights of its own: a program may have taken away those to the old one.
+	let make = || spot.folder.make_new(spot.name());
 	if fates.is_empty() {
-		return match removed.set_aside(path)? {
-			true => make(path).map_err(|error| failed("make", path, error)),
+		return match removed.set_aside(spot)? {
+			true => make().map(drop).map_err(|error| failed("make", path, error)),
 			false => Ok(()),
 		};
 	}
-	let Some(old) = rename_to(path, EMPTIED).map_err(|error| failed("move", path, error))? else {
+	let Some(old_spot) = rename_to(spot, EMPTIED).map_err(|error| failed("move", path, error))? else {
 		return Ok(());
 	};
 	let not_kept = |path: PathBuf, source| ProfileError::NotKept {
 		path,
-		old: old.clone(),
+		old: old_spot.path.clone(),
 		source,
 	};
-	make(path).map_err(|error| not_kept(path.to_path_buf(), error))?;
+	let open = || Ok((old_spot.folder.folder(old_spot.name())?, make()?));
+	let (old, new) = match open() {
+		Ok((Some(old), new)) => (old, new),
+		Ok((None, _)) => return Err(not_kept(path.into(), std::io::ErrorKind::NotADirectory.into())),
+		Err(error) => return Err(not_kept(path.into(), error)),
+	};
 	let mut result = Ok(());
 	// What should go and could only get another name where it was: its opened parent and that name.
 	let mut aside: Vec<(&Path, Folder, OsString)> = Vec::new();
@@ -246,12 +309,12 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 			.iter()
 			.rposition(|(place, ..)| *fate == Fate::Stays && moved.starts_with(place));
 		let (from, source, to) = match (fate, taken_from) {
-			(Fate::Goes, _) => (path, moved.clone(), old.as_path()),
-			(Fate::Stays, None) => (old.as_path(), moved.clone(), path),
+			(Fate::Goes, _) => (&new, moved.clone(), &old),
+			(Fate::Stays, None) => (&old, moved.clone(), &new),
 			(Fate::Stays, Some(index)) => {
-				let (place, _, new) = &aside[index];
+				let (place, _, name) = &aside[index];
 				let inside = moved.strip_prefix(place).unwrap_or(Path::new(""));
-				(path, place.with_file_name(new).join(inside), path)
+				(&new, place.with_file_name(name).join(inside), &new)
 			},
 		};
 		let mut renamed = None;
@@ -259,10 +322,10 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 			#[cfg(test)]
 			tests::fail_if_told()?;
 			// Neither way through a link.
-			let Some((from, name)) = Folder::open(from)?.parent_of(&source)? else {
+			let Some((from, name)) = from.parent_of(&source)? else {
 				return Ok(());
 			};
-			let to = Folder::open(to)?.make(moved.parent().unwrap_or(Path::new("")))?;
+			let to = to.make(moved.parent().unwrap_or(Path::new("")))?;
 			from.move_to(name, &to).or_else(|error| match fate {
 				Fate::Stays => Err(error),
 				// Out of a btrfs subvolume nothing moves, and one that nobody may read or change does
@@ -300,7 +363,7 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 		}
 	}
 	result?;
-	removed.set_aside(&old)?;
+	removed.set_aside(&old_spot)?;
 	// What stays is out of them now. The inner ones first.
 	let inside = aside.into_iter().rev().map(|(place, parent, name)| {
 		let path = path.join(place.with_file_name(&name));
@@ -310,24 +373,18 @@ pub(super) fn empty(path: &Path, fates: &Fates, removed: &mut Removed) -> Result
 	Ok(())
 }
 
-/// A new folder with the rights of its own: a program may have taken away those to the old one.
-fn make(path: &Path) -> std::io::Result<()> {
-	std::fs::DirBuilder::new().mode(0o700).create(path)
-}
-
-/// Rename `path`, if it is there, to a name in its own folder that starts with `prefix`.
-fn rename_to(path: &Path, prefix: &str) -> std::io::Result<Option<PathBuf>> {
-	if let Err(error) = std::fs::symlink_metadata(path) {
-		return match error.kind() {
-			std::io::ErrorKind::NotFound => Ok(None),
-			_ => Err(error),
-		};
+/// Rename what is at `spot`, if it is there, to a name in its own folder that starts with `prefix`.
+fn rename_to(spot: &Spot, prefix: &str) -> std::io::Result<Option<Spot>> {
+	#[cfg(test)]
+	tests::meanwhile();
+	if spot.folder.find(spot.name())?.is_none() {
+		return Ok(None);
 	}
-	let name = path.file_name().unwrap_or_default().to_string_lossy();
+	let name = spot.name().to_string_lossy();
 	// Not one prefix after the other.
 	let name = name.strip_prefix(EMPTIED).unwrap_or(&name);
-	let target = path.with_file_name(format!("{prefix}{name}-{}", uuid::Uuid::new_v4().simple()));
-	std::fs::rename(path, &target)?;
+	let target = spot.beside(format!("{prefix}{name}-{}", uuid::Uuid::new_v4().simple()));
+	spot.folder.rename(spot.name(), target.name())?;
 	Ok(Some(target))
 }
 
@@ -372,13 +429,26 @@ pub(super) fn disk_usage(paths: &[PathBuf], except: &HashSet<PathBuf>, cancelled
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::*;
 	use std::os::unix::fs::PermissionsExt;
 
 	thread_local! {
 		/// The move that fails, counted down.
 		static FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+	}
+
+	thread_local! {
+		/// What another program does between two steps of a reset or delete.
+		pub(crate) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+	}
+
+	pub(crate) fn meanwhile() {
+		MEANWHILE.with_borrow_mut(|other| {
+			if let Some(other) = other {
+				other();
+			}
+		});
 	}
 
 	pub(super) fn fail_if_told() -> std::io::Result<()> {
@@ -388,6 +458,10 @@ mod tests {
 			1 => Err(std::io::ErrorKind::StorageFull.into()),
 			_ => Ok(()),
 		}
+	}
+
+	fn at(path: &Path) -> Spot {
+		Spot::at(path).unwrap().unwrap()
 	}
 
 	fn write(path: &Path) {
@@ -408,15 +482,16 @@ mod tests {
 			.map(|path| (path.into(), Fate::Stays))
 			.into();
 		let mut removed = Removed::default();
-		empty(&home, &keep, &mut removed).unwrap();
+		empty(&at(&home), &keep, &mut removed).unwrap();
 		assert!(home.join("games/a/file").exists());
 		assert!(!home.join("games/b").exists() && !home.join("save").exists());
 		assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
 
 		// The rest is beside it until it is deleted, also by a later run.
 		let mut left = Removed::default();
-		left.take_leftovers(&home, true, &|_| true);
-		assert_eq!(left.paths, removed.paths);
+		left.take_leftovers(&at(&home), true, &|_| true);
+		let paths = |removed: &Removed| removed.paths.iter().map(|spot| spot.path.clone()).collect::<Vec<_>>();
+		assert_eq!(paths(&left), paths(&removed));
 		left.delete();
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
 		assert!(outside.join("file").exists());
@@ -424,7 +499,7 @@ mod tests {
 		// A home that is a link itself is left to its owner.
 		let link = folder.path().join("sam");
 		std::os::unix::fs::symlink(&outside, &link).unwrap();
-		let refused = empty(&link, &Fates::new(), &mut Removed::default());
+		let refused = empty(&at(&link), &Fates::new(), &mut Removed::default());
 		assert!(matches!(refused, Err(ProfileError::Linked(_))));
 		assert!(outside.join("file").exists());
 	}
@@ -443,7 +518,7 @@ mod tests {
 			.map(|path| (path.into(), Fate::Stays))
 			.into();
 		let mut removed = Removed::default();
-		empty(&home, &keep, &mut removed).unwrap();
+		empty(&at(&home), &keep, &mut removed).unwrap();
 		removed.delete();
 		assert!(home.join("tools/store/file").exists() && home.join("tools/zebra/file").exists());
 		assert_eq!(mode(home.join("tools/store")), 0o555, "as it was");
@@ -459,7 +534,7 @@ mod tests {
 		write(&home.join("save"));
 		std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
 		let mut removed = Removed::default();
-		empty(&home, &Fates::new(), &mut removed).unwrap();
+		empty(&at(&home), &Fates::new(), &mut removed).unwrap();
 		removed.delete();
 		write(&home.join("save"));
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
@@ -478,7 +553,7 @@ mod tests {
 			.into();
 		let mut removed = Removed::default();
 		FAIL.set(1);
-		let error = empty(&home, &keep, &mut removed).unwrap_err();
+		let error = empty(&at(&home), &keep, &mut removed).unwrap_err();
 		assert!(matches!(&error, ProfileError::NotKept { .. }), "{error}");
 		assert!(
 			home.join("b/game").exists() && home.join("c/game").exists(),
@@ -486,7 +561,7 @@ mod tests {
 		);
 		removed.delete();
 		let mut left = Removed::default();
-		left.take_leftovers(&home, true, &|_| false);
+		left.take_leftovers(&at(&home), true, &|_| false);
 		left.delete();
 		let old = std::fs::read_dir(folder.path())
 			.unwrap()
@@ -497,9 +572,9 @@ mod tests {
 		assert!(error.to_string().contains(old[0].to_str().unwrap()), "{error}");
 		assert_eq!(names_left_in(folder.path()), BTreeSet::from(["alex".into()]));
 		let mut left = Removed::default();
-		left.take_leftovers(&folder.path().join("al"), true, &|_| true);
+		left.take_leftovers(&at(&folder.path().join("al")), true, &|_| true);
 		assert!(left.paths.is_empty(), "another profile's");
-		left.take_leftovers(&home, true, &|_| true);
+		left.take_leftovers(&at(&home), true, &|_| true);
 		left.delete();
 		assert!(!old[0].exists());
 	}
@@ -527,7 +602,7 @@ mod tests {
 		];
 		let fates = fates.map(|(path, fate)| (path.into(), fate)).into();
 		FAIL.set(3);
-		let error = empty(&home, &fates, &mut Removed::default()).unwrap_err();
+		let error = empty(&at(&home), &fates, &mut Removed::default()).unwrap_err();
 		let ProfileError::NotKept { old, .. } = &error else {
 			panic!("{error}");
 		};
@@ -545,8 +620,8 @@ mod tests {
 		write(&home.join("runtime/locked/file"));
 		std::fs::set_permissions(home.join("runtime/locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
 		let mut removed = Removed::default();
-		assert!(removed.set_aside(&home).unwrap());
-		assert!(!removed.set_aside(&home).unwrap(), "nothing is there any more");
+		assert!(removed.set_aside(&at(&home)).unwrap());
+		assert!(!removed.set_aside(&at(&home)).unwrap(), "nothing is there any more");
 		removed.delete();
 		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
 	}

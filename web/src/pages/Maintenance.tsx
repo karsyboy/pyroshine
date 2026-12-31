@@ -185,6 +185,18 @@ export function RestoreSummary({ plan }: { plan: RestorePlan }) {
           These profiles are added or change: {profiles.join(", ")}. Their files are not in a backup.
         </Typography>
       )}
+      {plan.emptied_profiles.length > 0 && (
+        <Alert severity="warning" sx={{ overflowWrap: "anywhere" }}>
+          These profiles will empty themselves after each use again: {plan.emptied_profiles.join(", ")}. After the next use, the Steam sign-in, saves, settings and games
+          that are in them now are deleted. That cannot be undone.
+        </Alert>
+      )}
+      {plan.reassigned_clients.length > 0 && (
+        <Alert severity="warning" sx={{ overflowWrap: "anywhere" }}>
+          What these devices may use changes: {plan.reassigned_clients.join(", ")}. They get the profiles and Desktop Mode as in the backup, which can include this PC&apos;s
+          own applications and desktop.
+        </Alert>
+      )}
       {applications > 0 && (
         <Typography variant="body2">
           {applications === 1 ? "One application is" : `${applications} applications are`} hidden from clients or shown again.

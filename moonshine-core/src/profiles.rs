@@ -44,7 +44,7 @@ mod upkeep;
 pub use self::config::{ExtraFolder, ProfilesConfig, SharedLibraries};
 pub(crate) use self::copy::{Copied, Copy, Copying, LeftOut, NotCopied};
 pub(crate) use self::files::Removed;
-use self::files::{Fate, Fates};
+use self::files::{Fate, Fates, Spot};
 pub(crate) use self::icons::{IconError, MAX_UPLOAD, SIZE as ICON_SIZE, builtin as builtin_icons, is_icon};
 pub(crate) use self::libraries::STEAM_FOLDERS;
 pub(crate) use self::sync::{linked_layers, own_library};
@@ -135,6 +135,12 @@ pub(crate) enum ProfileError {
 		old: PathBuf,
 		source: std::io::Error,
 	},
+	#[error(
+		"Cannot tell which games to keep, because {} cannot be read: {source}. Nothing was deleted. Reset the profile \
+		 together with the games, or repair that first.",
+		path.display()
+	)]
+	GamesUnknown { path: PathBuf, source: std::io::Error },
 	#[error("The operation was interrupted: {0}.")]
 	Interrupted(String),
 	#[error("The profiles are unavailable: {0}.")]
@@ -493,16 +499,28 @@ impl Profiles {
 		self.existing(id)?;
 		let home = self.home(id);
 		files::refuse_link(&home)?;
-		self.unlock_files(id);
+		let own = self.own_files(id)?;
 		let folders = self.folders(id)?;
+		#[cfg(test)]
+		files::tests::meanwhile();
 		let mut removed = Removed::default();
+		let home = Spot::at(&home)?;
 		if remove_games {
-			files::empty(&home, &Fates::new(), &mut removed)?;
-			self.set_layers_aside(id, &mut removed)?;
+			if let Some(home) = &home {
+				files::empty(home, &Fates::new(), &mut removed)?;
+			}
+			self.set_layers_aside(id, own.as_ref(), &mut removed)?;
 		} else {
-			let games = folders.games_unlocked();
-			let emptied = files::empty(&home, &games.home, &mut removed);
-			files::empty(&self.layers(id), &games.layers, &mut removed)?;
+			let layers = own.as_ref().map(|own| own.folder(OsStr::new(LAYERS)));
+			let mut games = folders.games_unlocked(layers.transpose().map(Option::flatten));
+			if let Some((path, source)) = games.unread.pop() {
+				return Err(ProfileError::GamesUnknown { path, source });
+			}
+			let emptied = home.map_or(Ok(()), |home| files::empty(&home, &games.home, &mut removed));
+			if let Some(own) = &own {
+				let layers = Spot::new(own, self.layers(id));
+				files::empty(&layers, &games.layers, &mut removed)?;
+			}
 			emptied?;
 		}
 		self.take_leftovers(id, remove_games, &mut removed);
@@ -510,11 +528,26 @@ impl Profiles {
 		Ok(removed)
 	}
 
-	/// A program that saw the folder with the profile's layers may have locked it.
-	fn unlock_files(&self, id: &str) {
-		let folder = Folder::open(&self.files).and_then(|files| files.folder(OsStr::new(id)));
-		if let Ok(Some(folder)) = folder {
-			let _ = folder.make_writable();
+	/// The folder with the profile's other files, if it is there. A program that saw it may have locked it, and
+	/// may put a link in its place at any time. So whoever takes files away opens it once, and goes on from there.
+	fn own_files(&self, id: &str) -> Result<Option<Arc<Folder>>, ProfileError> {
+		let path = self.files.join(id);
+		let failed = |source| ProfileError::Files {
+			action: "open",
+			path: path.clone(),
+			source,
+		};
+		let Some(files) = opened(&self.files).map_err(failed)? else {
+			return Ok(None);
+		};
+		if let Some(own) = files.folder(OsStr::new(id)).map_err(failed)? {
+			let _ = own.make_writable();
+			return Ok(Some(Arc::new(own)));
+		}
+		match files.find(OsStr::new(id)).map_err(failed)? {
+			None => Ok(None),
+			Some(found) if found.is_link() => Err(ProfileError::Linked(path)),
+			Some(_) => Err(failed(std::io::ErrorKind::NotADirectory.into())),
 		}
 	}
 
@@ -537,11 +570,16 @@ impl Profiles {
 			with_games || old.is_some_and(|old| !old.has_games_in_layers())
 		};
 		let known = self.get(id).is_ok_and(|profile| profile.is_some());
-		removed.take_leftovers(&self.home(id), known, &is_needless_home);
+		if let Ok(Some(home)) = Spot::at(&self.home(id)) {
+			removed.take_leftovers(&home, known, &is_needless_home);
+		}
 		// Not what a link leads to.
-		if sync::linked_layers(&self.layers(id)).is_none() {
-			removed.take_leftovers(&self.layers(id), known, &are_needless_layers);
-			removed.take_leftovers(&self.sync_record(id), known, &|_| true);
+		if let Ok(Some(own)) = self.own_files(id)
+			&& sync::linked_layers(&self.layers(id)).is_none()
+		{
+			let (layers, record) = (self.layers(id), self.sync_record(id));
+			removed.take_leftovers(&Spot::new(&own, layers), known, &are_needless_layers);
+			removed.take_leftovers(&Spot::new(&own, record), known, &|_| true);
 		}
 	}
 
@@ -601,11 +639,13 @@ impl Profiles {
 		}
 		let home = self.home(id);
 		files::refuse_link(&home)?;
-		self.unlock_files(id);
-		let mut removed = Removed::default();
-		removed.set_aside(&home)?;
 		self.remove_linked_layers(id)?;
-		self.set_layers_aside(id, &mut removed)?;
+		let own = self.own_files(id)?;
+		let mut removed = Removed::default();
+		if let Some(home) = Spot::at(&home)? {
+			removed.set_aside(&home)?;
+		}
+		self.set_layers_aside(id, own.as_ref(), &mut removed)?;
 		self.take_leftovers(id, true, &mut removed);
 		removed.sync()?;
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -617,25 +657,42 @@ impl Profiles {
 	/// A program that saw the profile's folder for its layers may have replaced it. A link there goes
 	/// with the profile, and what it leads to stays.
 	fn remove_linked_layers(&self, id: &str) -> Result<(), ProfileError> {
-		let folder = self.files.join(id);
-		match std::fs::symlink_metadata(&folder) {
-			Ok(found) if !found.is_dir() => {},
-			_ => return Ok(()),
-		}
-		tracing::warn!(path = %folder.display(), "Removing what is in the place of a profile's folder");
-		std::fs::remove_file(&folder).map_err(|source| ProfileError::Files {
+		let path = self.files.join(id);
+		let remove = || {
+			let name = OsStr::new(id);
+			let Some(files) = opened(&self.files)? else {
+				return Ok(());
+			};
+			match files.find(name)? {
+				Some(found) if !found.is_folder() => {
+					tracing::warn!(path = %path.display(), "Removing what is in the place of a profile's folder");
+					files.remove_file(name)
+				},
+				_ => Ok(()),
+			}
+		};
+		remove().map_err(|source| ProfileError::Files {
 			action: "delete",
-			path: folder,
+			path: path.clone(),
 			source,
 		})
 	}
 
-	/// The caller has made sure that no link leads to them.
-	fn set_layers_aside(&self, id: &str, removed: &mut Removed) -> Result<(), ProfileError> {
-		removed.set_aside(&self.layers(id))?;
-		removed.set_aside(&self.sync_record(id))?;
-		removed.also_if_empty(self.files.join(id));
+	/// `own` is the folder that they are in, from [`Self::own_files`].
+	fn set_layers_aside(&self, id: &str, own: Option<&Arc<Folder>>, removed: &mut Removed) -> Result<(), ProfileError> {
+		if let Some(own) = own {
+			removed.set_aside(&Spot::new(own, self.layers(id)))?;
+			removed.set_aside(&Spot::new(own, self.sync_record(id)))?;
+		}
+		self.remove_if_empty(id, removed);
 		Ok(())
+	}
+
+	/// The folder with the profile's other files goes with `removed`, unless something else is in it.
+	fn remove_if_empty(&self, id: &str, removed: &mut Removed) {
+		if let Ok(Some(folder)) = Spot::at(&self.files.join(id)) {
+			removed.also_if_empty(folder);
+		}
 	}
 
 	/// The files that an earlier run could not finish deleting. Blocking, and to be called with the
@@ -653,7 +710,7 @@ impl Profiles {
 			let with_games = profile.is_some_and(|profile| profile.settings.empties_itself);
 			let mut removed = Removed::default();
 			self.take_leftovers(&id, with_games, &mut removed);
-			removed.also_if_empty(self.files.join(&id));
+			self.remove_if_empty(&id, &mut removed);
 			removed
 		};
 		let profiles = ids.into_iter().map(left_of);
@@ -756,6 +813,14 @@ impl Profiles {
 			.chain((2..).map(|number| format!("{base}-{number}")))
 			.find(free)
 			.expect("there is always another number"))
+	}
+}
+
+/// The folder at `path`, which no program can replace, if it is there.
+fn opened(path: &Path) -> std::io::Result<Option<Folder>> {
+	match Folder::open(path) {
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+		folder => folder.map(Some),
 	}
 }
 

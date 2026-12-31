@@ -361,11 +361,10 @@ impl Folder {
 		Ok(all)
 	}
 
-	/// Write everything that waits for the disk of the folder. Blocking, and nothing interrupts it.
-	pub fn write_out(&self) -> io::Result<()> {
+	/// The folder in the form that [`File::sync_all`] takes. Afterwards it does not matter who may read it.
+	pub fn for_sync(&self) -> io::Result<File> {
 		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-		let folder = rustix::fs::openat(&self.0, ".", flags, Mode::empty())?;
-		Ok(rustix::fs::syncfs(folder)?)
+		Ok(rustix::fs::openat(&self.0, ".", flags, Mode::empty())?.into())
 	}
 
 	/// Remove a file or link. Nothing there is fine.

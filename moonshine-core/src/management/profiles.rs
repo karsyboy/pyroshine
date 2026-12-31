@@ -171,6 +171,12 @@ impl ProfileManagement {
 		}
 	}
 
+	/// Whether something is in the profile, or nobody has looked yet.
+	pub(super) fn may_have_files(&self, id: &str) -> bool {
+		self.sizes(id)
+			.is_none_or(|sizes| sizes.home_bytes > 0 || sizes.games_bytes > 0)
+	}
+
 	fn sizes(&self, id: &str) -> Option<ProfileSizes> {
 		self.sizes.lock().unwrap().get(id).copied()
 	}
@@ -194,6 +200,7 @@ impl From<ProfileError> for ManagementError {
 			| ProfileError::UsedByConfiguration(_)
 			| ProfileError::Linked(_)
 			| ProfileError::CopiedLink(_)
+			| ProfileError::GamesUnknown { .. }
 			| ProfileError::BeingCopied
 			| ProfileError::ToBeEmptied
 			| ProfileError::CopyRuns => Self::Conflict(message),

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use moonshine_management::dto::ClientSettings;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -459,7 +460,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	state
 		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
 		.unwrap();
-	let settings = moonshine_management::dto::ClientSettings {
+	let settings = ClientSettings {
 		night_mode: Some(true),
 		profile: Some("alice".into()),
 		profile_choices: vec!["alice".into()],
@@ -1336,6 +1337,69 @@ async fn play_times_are_those_of_the_profiles_that_exist() {
 	browser.post("/api/v1/profiles", json!({ "name": "Alex" })).await;
 	assert_eq!(played(&mut browser).await, none);
 	assert_eq!(browser.get("/api/v1/history").await.json()["total"], 1);
+}
+
+/// A restore must not delete a person's files later, or open the PC to a device, without a word.
+#[tokio::test]
+async fn the_plan_of_a_restore_warns_of_lost_files_and_of_other_access() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let state = server.clients.persistent_state();
+	let (tablet, tv) = ("ab".repeat(32), "cd".repeat(32));
+	for (cert, fingerprint, name) in [("tablet", &tablet, "Tablet"), ("tv", &tv, "TV")] {
+		state
+			.pair_with_label(cert.into(), fingerprint.clone(), Some(name.into()))
+			.unwrap();
+	}
+	for name in ["Guest", "Alex", "Sam"] {
+		browser.post("/api/v1/profiles", json!({ "name": name })).await;
+	}
+	let mut backup = browser.get("/api/v1/backup").await.json();
+	let plan = async |browser: &mut Browser, backup: &Value| {
+		let checked = browser.post("/api/v1/backup/check", json!({ "backup": backup })).await;
+		assert_eq!(checked.status, 200, "{}", checked.body);
+		checked.json()
+	};
+	let same = plan(&mut browser, &backup).await;
+	assert_eq!(
+		(&same["emptied_profiles"], &same["reassigned_clients"]),
+		(&json!([]), &json!([]))
+	);
+
+	for id in ["guest", "new"] {
+		backup["profiles"][id] = json!({ "name": id, "view": "short", "shared_games": "all", "empties_itself": true });
+	}
+	backup["profiles"]["alex"]["color"] = json!("#3f7fd0");
+	backup["clients"][&tv]["settings"]["max_bitrate_kbps"] = json!(20_000);
+	let settings = |change: &dyn Fn(&mut ClientSettings)| {
+		let mut settings = ClientSettings::default();
+		change(&mut settings);
+		settings
+	};
+	state
+		.set_client_settings(&tablet, &settings(&|settings| settings.assign("alex", true)))
+		.unwrap();
+	let warned = plan(&mut browser, &backup).await;
+	assert_eq!(
+		warned["emptied_profiles"],
+		json!(["Guest"]),
+		"not a new one: it has no files"
+	);
+	assert_eq!(
+		warned["reassigned_clients"],
+		json!(["Tablet"]),
+		"not one with another bitrate"
+	);
+	assert_eq!(warned["clients"].as_array().unwrap().len(), 2);
+
+	// The last choice in the stream gives a device nothing.
+	backup["clients"][&tablet]["settings"]["desktop_mode"] = json!(false);
+	state.set_client_settings(&tablet, &ClientSettings::default()).unwrap();
+	assert_eq!(
+		plan(&mut browser, &backup).await["reassigned_clients"],
+		json!(["Tablet"])
+	);
 }
 
 #[tokio::test]

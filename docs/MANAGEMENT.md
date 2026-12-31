@@ -428,6 +428,9 @@ own games and saves are never touched. Both wait until the session in the profil
 ended. A profile that an application or launcher in the settings always uses can be
 deleted only after you change that entry under **Applications** and restart Pyroshine.
 
+If a reset says that it cannot tell which games to keep, Steam's list of libraries in that
+profile is damaged. Nothing was deleted. Tick the games as well to reset it anyway.
+
 ### Give a profile an icon
 
 1. Select **Change** on the profile's card, or **Change icon** on the card of the Main profile.
@@ -844,7 +847,9 @@ settings.
 1. Select **Settings → Maintenance → Save a backup**. The browser downloads
    `pyroshine-settings-<date>.json`.
 2. To go back, or to set up another PC, select **Restore from a file** and choose it.
-3. Check what changes, then select **Restore**.
+3. Check what changes, then select **Restore**. The page warns if a profile that is in use would
+   [empty itself](#a-profile-for-visitors) again, which deletes its sign-in, saves and games after its next use, and if a
+   device would get other profiles, or get or lose Desktop Mode.
 4. Select **Restart Pyroshine** if the page asks for it.
 
 A backup has no passwords, keys or certificates, so it pairs no devices: pair them with

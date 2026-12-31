@@ -291,6 +291,10 @@ export interface RestorePlan {
   clients: string[];
   /** Profiles that are added or change, by name. */
   profiles: string[];
+  /** Of these, by their present names, the ones whose files the next use would delete, because they begin to empty themselves. */
+  emptied_profiles: string[];
+  /** Of the clients, the ones that get other profiles, or get or lose Desktop Mode. */
+  reassigned_clients: string[];
   /** Clients in the backup that are not paired with this PC. */
   unknown_clients: number;
   /** Applications that become hidden or visible. */

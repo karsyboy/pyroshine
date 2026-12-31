@@ -61,6 +61,12 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
 	File::open(directory(path))?.sync_all()
 }
 
+/// [`sync_parent`] for a folder that is open.
+pub(crate) fn sync_folder(folder: &crate::untrusted::Folder) -> io::Result<()> {
+	checkpoint("dir_sync")?;
+	folder.for_sync()?.sync_all()
+}
+
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 	replace_with_mode(path, bytes, None)
 }

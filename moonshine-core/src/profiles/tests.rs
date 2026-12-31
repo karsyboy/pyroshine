@@ -1075,3 +1075,140 @@ fn the_state_changes_only_after_the_renames_are_on_the_disk() {
 	fixture.profiles.remove("alex", false).unwrap().delete();
 	assert!(fixture.ids().is_empty());
 }
+
+/// Steam's own list of libraries is all that tells of a second one in the home.
+#[test]
+fn a_reset_that_cannot_read_the_list_of_libraries_deletes_nothing() {
+	let fixture = fixture("[profiles.alex]\nname = 'Alex'\n", "");
+	let host = dirs::home_dir().unwrap();
+	let steamapps = fixture.folder("profiles/alex/.local/share/Steam/steamapps");
+	let list = steamapps.join("libraryfolders.vdf");
+	let game = fixture
+		.folder("profiles/alex/Games/steamapps/common/Harbor")
+		.join("game");
+	let save = fixture.folder("profiles/alex/.config").join("save");
+	let whole = format!(
+		"\"libraryfolders\"\n{{\n\"0\"\n{{\n\"path\" \"{}\"\n}}\n}}\n",
+		host.join("Games").display()
+	);
+	let make = |content: &[u8]| {
+		std::fs::create_dir_all(steamapps.parent().unwrap()).unwrap();
+		std::fs::create_dir_all(&steamapps).unwrap();
+		std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+		std::fs::write(&list, content).unwrap();
+		for file in [&game, &save] {
+			std::fs::write(file, "x").unwrap();
+		}
+	};
+	let zeros = vec![0; whole.len()];
+	for damaged in [&b""[..], &whole.as_bytes()[..whole.len() - 4], &zeros, b"\xff\xfe"] {
+		make(damaged);
+		let refused = fixture.profiles.reset("alex", false).unwrap_err().to_string();
+		assert!(refused.contains(list.to_str().unwrap()), "{refused}");
+		assert!(refused.contains("together with the games"), "{refused}");
+		assert!(
+			game.exists() && save.exists() && list.exists(),
+			"nothing happens halfway"
+		);
+		assert_eq!(std::fs::read_dir(fixture.folder("profiles")).unwrap().count(), 1);
+	}
+	fixture.profiles.reset("alex", true).unwrap().delete();
+	assert!(!game.exists() && !save.exists());
+
+	// One in a folder that a program locked can be read, and keeps the games.
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::create_dir_all(game.parent().unwrap()).unwrap();
+	make(whole.as_bytes());
+	std::fs::set_permissions(&steamapps, std::fs::Permissions::from_mode(0o000)).unwrap();
+	fixture.profiles.reset("alex", false).unwrap().delete();
+	assert!(game.exists() && !save.exists());
+}
+
+#[test]
+fn a_reset_keeps_the_games_in_layers_that_the_profile_locked() {
+	use std::os::unix::fs::PermissionsExt;
+	let fixture = fixture("[profiles.alex]\nname = 'Alex'\n", "");
+	fixture.folder("profiles/alex");
+	let game = fixture.folder("profile-layers/alex/layers/games-1/steamapps/common/Harbor");
+	let layers = fixture.profiles.layers("alex");
+	std::fs::set_permissions(&layers, std::fs::Permissions::from_mode(0o000)).unwrap();
+	fixture.profiles.reset("alex", false).unwrap().delete();
+	assert!(game.exists());
+}
+
+/// The same for what an interrupted reset left.
+#[test]
+fn leftovers_whose_list_of_libraries_cannot_be_read_stay() {
+	let fixture = fixture("[profiles.alex]\nname = 'Alex'\n", "");
+	fixture.folder("profiles/alex");
+	let old = "profiles/.pyroshine-emptied-alex-0123456789abcdef0123456789abcdef";
+	let game = fixture.folder(&format!("{old}/Games/steamapps/common/Harbor"));
+	let steamapps = fixture.folder(&format!("{old}/.local/share/Steam/steamapps"));
+	std::fs::write(steamapps.join("libraryfolders.vdf"), "\"libraryfolders\" {").unwrap();
+	fixture.profiles.leftovers().into_iter().for_each(Removed::delete);
+	assert!(game.exists());
+	std::fs::remove_dir_all(fixture.folder.path().join(old).join("Games")).unwrap();
+	std::fs::write(steamapps.join("libraryfolders.vdf"), "\"libraryfolders\" { }").unwrap();
+	fixture.profiles.leftovers().into_iter().for_each(Removed::delete);
+	assert!(!fixture.folder.path().join(old).exists());
+}
+
+/// While a reset or delete runs, a program in another profile that sees the whole disk puts a link to
+/// files of the host in the place of the profile's folder, or of the layers in it.
+#[test]
+fn what_replaces_a_profiles_folder_during_a_reset_is_never_followed() {
+	const FILES: [&str; 3] = [
+		"layers/games-1/steamapps/common/Harbor/game",
+		"layers/save",
+		"shared.toml",
+	];
+	const LEFT: &str = ".pyroshine-removed-layers-0123456789abcdef0123456789abcdef/save";
+	let mut replaced = 0;
+	for swapped in ["", "layers"] {
+		for action in ["reset", "reset with the games", "delete"] {
+			for moment in 0.. {
+				let host = tempfile::tempdir().unwrap();
+				let host = host.path();
+				let config = format!("[profiles]\nlayers_dir = '{}/profile-layers'\n", host.display());
+				let fixture = fixture("[profiles.alex]\nname = 'Alex'\n", &config);
+				std::fs::write(fixture.folder("profiles/alex").join("save"), "x").unwrap();
+				let (victim, own) = (host.join("victim"), host.join("profile-layers/alex"));
+				for file in FILES.into_iter().chain([LEFT]) {
+					for root in [&victim, &own] {
+						std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+						std::fs::write(root.join(file), "x").unwrap();
+					}
+				}
+				let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+				let other = {
+					let (asked, victim, stolen) = (asked.clone(), victim.join(swapped), host.join("stolen"));
+					let place: PathBuf = own.join(swapped).components().collect();
+					move || {
+						if asked.replace(asked.get() + 1) == moment && std::fs::rename(&place, &stolen).is_ok() {
+							std::os::unix::fs::symlink(&victim, &place).unwrap();
+						}
+					}
+				};
+				files::tests::MEANWHILE.set(Some(Box::new(other)));
+				let result = match action {
+					"delete" => fixture.profiles.remove("alex", false),
+					_ => fixture.profiles.reset("alex", action != "reset"),
+				};
+				files::tests::MEANWHILE.take();
+				let why = format!("{swapped:?} {action} {moment}: {result:?}");
+				if let Ok(removed) = result {
+					removed.delete();
+				}
+				fixture.profiles.leftovers().into_iter().for_each(Removed::delete);
+				for file in FILES.into_iter().chain([LEFT]) {
+					assert!(victim.join(file).exists(), "{file} {why}");
+				}
+				replaced += usize::from(host.join("stolen").exists());
+				if asked.get() <= moment {
+					break;
+				}
+			}
+		}
+	}
+	assert!(replaced > 10, "{replaced}");
+}
