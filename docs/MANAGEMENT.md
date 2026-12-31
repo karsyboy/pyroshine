@@ -367,6 +367,9 @@ on every Linux file system. A profile that you create has all of them unless you
 - Each person needs the games in their own Steam account, or through Steam Families.
 - Saves, settings and Proton prefixes are each profile's own. Your own are not touched, and
   neither are the installed games: what a profile changes is kept in the profile.
+- If you force a Proton version for a game in the PC's Steam, profiles use the same one from
+  their next start, unless the player chose another one there. The Proton version for all other games is not
+  passed on; each profile has its own.
 - Some old games keep saves or settings in their own folder. An update on the PC leaves a
   profile's version of such a file alone, unless the update itself changes that file: then the
   update's file replaces it, as Steam does on any PC. The profile's version also

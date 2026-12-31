@@ -17,6 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use moonshine_management::dto::SharedGames;
 use serde::{Deserialize, Serialize};
 
+use super::compat_tools;
 use super::files::{Fate, Fates, is_set_aside};
 use super::layer::{self, Changes};
 use super::libraries::{self, App, Apps, SharedLibrary, TOOLS, Version, digest};
@@ -94,6 +95,9 @@ struct Record {
 	/// something of a person's is in their folders.
 	#[serde(default)]
 	folders: BTreeMap<String, KnownFolders>,
+	/// The choices of a Proton version that the profile's Steam was given.
+	#[serde(default, skip_serializing_if = "compat_tools::Given::is_empty")]
+	compat_tools: compat_tools::Given,
 }
 
 /// Whose the folders in a library's `common` are, by their path in it. A manifest that is damaged
@@ -484,6 +488,11 @@ impl ProfileFolders {
 		record
 	}
 
+	fn write_record(&self, record: &Record) -> Result<(), SyncError> {
+		let text = toml::to_string(record).map_err(|error| failed("write", &self.record)(io::Error::other(error)))?;
+		crate::durable::replace(&self.record, text.as_bytes()).map_err(failed("write", &self.record))
+	}
+
 	fn write_changes(&self, changes: &AllChanges) -> Result<(), SyncError> {
 		let path = self.layers.join(CHANGES);
 		let write = || {
@@ -755,7 +764,7 @@ impl ProfileFolders {
 	/// the last sync.
 	pub fn sync(&self, shared: Option<Vec<SharedLibrary>>, games: &SharedGames) -> Result<Synced, SyncError> {
 		self.check()?;
-		let record = self.read_record();
+		let mut record = self.read_record();
 		let shared = shared.unwrap_or_else(|| {
 			let known = record.library.iter();
 			known
@@ -794,6 +803,11 @@ impl ProfileFolders {
 			.as_ref()
 			.is_some_and(|layers| !matches!(layers.find(OsStr::new(PLAYED)), Ok(None)));
 		if record.version == RECORD_VERSION && !played && record.state == state(&known) {
+			let compat_tools = self.carry_compat_tools(&places, &record.library, &record.compat_tools);
+			if compat_tools != record.compat_tools {
+				record.compat_tools = compat_tools;
+				self.write_record(&record)?;
+			}
 			let given = given(&record);
 			return self.mounts(&places, given, false);
 		}
@@ -811,17 +825,19 @@ impl ProfileFolders {
 		if changes != known {
 			self.write_changes(&changes)?;
 		}
+		// Before the state, which knows whether the folder of the settings is there.
+		let compat_tools = self.carry_compat_tools(&places, &library, &record.compat_tools);
 		let new = Record {
 			version: RECORD_VERSION,
 			state: state(&changes),
+			compat_tools,
 			library,
 			folders,
 		};
 		if new.library.is_empty() && new.folders.is_empty() && !any_chosen(games) {
 			remove(&self.record)?;
 		} else {
-			let text = toml::to_string(&new).map_err(|error| failed("write", &self.record)(io::Error::other(error)))?;
-			crate::durable::replace(&self.record, text.as_bytes()).map_err(failed("write", &self.record))?;
+			self.write_record(&new)?;
 		}
 		if let Some(layers) = layers {
 			layers
@@ -1033,6 +1049,36 @@ impl ProfileFolders {
 		Ok(())
 	}
 
+	/// Bring the choices of a Proton version in step with the PC's. In every sync, as no manifest
+	/// tells that one changed.
+	fn carry_compat_tools(
+		&self,
+		places: &[Place],
+		libraries: &[LibraryRecord],
+		known: &compat_tools::Given,
+	) -> compat_tools::Given {
+		let has_as_given = |app: &str| {
+			libraries.iter().any(|library| {
+				let place = places.iter().find(|place| place.library.path == library.path);
+				let mine = || place?.apps().remove(&app.parse().ok()?)?;
+				let given = library.apps.get(app);
+				given.is_some_and(|given| mine().is_some_and(|mine| mine.version == *given))
+			})
+		};
+		let profile = compat_tools::Profile {
+			home: &self.home,
+			host_home: &self.host_home,
+			steam: self.steam(),
+			tools: tools_place(places).map(|place| place.library.path.join(TOOLS)),
+			games: libraries
+				.iter()
+				.flat_map(|library| library.apps.keys().cloned())
+				.collect(),
+			has_as_given: &has_as_given,
+		};
+		profile.carry(known)
+	}
+
 	/// The folders and layers of a launch. Makes the folders, but for what is in them.
 	fn mounts(&self, places: &[Place], given: Given, changed: bool) -> Result<Synced, SyncError> {
 		let mut synced = Synced {
@@ -1040,8 +1086,7 @@ impl ProfileFolders {
 			changed,
 			..Default::default()
 		};
-		let available = places.iter().filter(|place| place.library.common().is_dir());
-		for place in available.clone() {
+		for place in places.iter().filter(|place| place.library.common().is_dir()) {
 			if !place.in_home {
 				synced.libraries.push(OwnFolder {
 					own: place.own(),
@@ -1055,10 +1100,7 @@ impl ProfileFolders {
 				at: place.at.join("steamapps/common"),
 			});
 		}
-		if let Some(place) = available
-			.into_iter()
-			.find(|place| libraries::has_tools(&place.library.path))
-		{
+		if let Some(place) = tools_place(places) {
 			let tools = self.steam().join(TOOLS);
 			let own = self.home.join(&tools);
 			synced.layers.push(LayerMount {
@@ -1237,6 +1279,13 @@ impl ProfileFolders {
 		}
 		replaced
 	}
+}
+
+/// The library whose custom Proton versions a profile sees.
+fn tools_place(places: &[Place]) -> Option<&Place> {
+	places
+		.iter()
+		.find(|place| place.library.common().is_dir() && libraries::has_tools(&place.library.path))
 }
 
 /// The files that tell the versions of the custom Proton versions in `folder`.

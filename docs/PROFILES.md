@@ -531,6 +531,39 @@ in the shared library, in the profile, and as `shared.toml` says the last sync g
 - A folder of the profile that is a link, or that holds the shared library or is in it, is
   refused: the files would not be the profile's.
 
+### The Proton version of a shared game
+
+If a person forces a compatibility tool for a game in the PC's Steam (**Properties → Compatibility**), Steam
+installs the files that go with it: the Windows files, also of a game that has a Linux version. The shared
+library has those. So the profile's Steam needs the same choice, or it replaces them with a download of the whole other version.
+`profiles/compat_tools.rs` carries the choices over in every sync. Both are in Steam's `config/config.vdf`, under
+`InstallConfigStore/Software/Valve/Steam/CompatToolMapping/<app>`.
+
+| Situation | Action |
+| --- | --- |
+| The PC has a choice for a shared game that the profile has as it was given | The profile gets it: `name`, `config` and `priority` |
+| The choice in the profile is the one that Pyroshine wrote | It follows the PC's, and goes when that one or the game goes |
+| The player made another choice, or removed Pyroshine's | It stays like that. `compat_tools` in `shared.toml` records what was written |
+| The profile's Steam has installed another version of the game | No new choice, because Steam would download the game once more to follow it |
+| The profile does not see the tool | It is not written, as the game could not start with it. The log says so once for each tool. A choice that Pyroshine wrote before stays while its tool is visible, because it goes with the same kind of files |
+
+- A profile sees Valve's own tools (`proton_9`, `proton_experimental`, `steamlinuxruntime_sniper` and so on), which Steam
+  installs itself; the ones in the layered `compatibilitytools.d` of the shared libraries; and the ones in
+  `/usr/share/steam/compatibilitytools.d` and `/usr/local/share/steam/compatibilitytools.d`. It does not see one in
+  a folder that `STEAM_EXTRA_COMPAT_TOOLS_PATHS` names, or behind a link that leads out of these folders. A tool's name is
+  the one in its `compatibilitytool.vdf`, not that of its folder.
+- The PC's default for all other games (the entry `0`) is not carried over, and neither is it written for single
+  games. Steam uses it only where it has no choice of its own: a game with a Linux version stays on that, and one
+  that Valve tested keeps Valve's version. A choice for one game counts for more than both, so it would make Steam
+  replace the Linux files of shared games. A Windows game without a Linux version has the same files with every
+  Proton, so nothing is downloaded again, but it may run with another Proton than on the PC.
+- The file is changed only while no session runs in the profile, because Steam writes it when it ends. All else in it
+  stays as it is. If either file cannot be read, for example because the PC's Steam is writing its own, nothing
+  changes until the next sync, and the launch goes on.
+- A profile whose Steam never ran has no such file, and the first start is when Steam would download the games. So
+  Pyroshine makes one that has only the choices. If Steam does not take it over, so that none of them is left, they are written
+  once more to the file that Steam made.
+
 `profiles/layer.rs` changes the layers on the disk. It knows the kernel's marks: whiteouts
 (character device 0:0) for what was deleted, and the attributes `user.overlay.opaque` for a
 folder that hides the shared one and `user.overlay.origin` for a file that began as a copy.
@@ -898,6 +931,8 @@ A support bundle shows ids and names as
   ignored tests do on real layers what Steam and games do: change, delete, replace, rename and
   link shared files, and remove a game and install it again. After each step, the shared library must be
   as before.
+- `profiles/compat_tools_tests.rs`: reading and changing Steam's choices of a Proton version, damaged and hostile files
+  too; whose choice wins; the default; tools that a profile does not see.
 - `profiles/upkeep.rs`: a profile from before 0.27 starts as it always did, and nothing is written
   for it; a new id is recorded with `created_at`.
 - `profiles/copy_tests.rs`: that a copy is the same and never leaves its folder, with and without
@@ -908,5 +943,8 @@ A support bundle shows ids and names as
 - By hand, with a signed-in Steam: whether Steam in a copy is still signed in.
 - By hand, with a signed-in Steam: shared games show as installed, start, and can be updated and
   removed in the profile.
+- By hand, with a signed-in Steam: force a Proton version in the PC's Steam for a shared game that has a Linux
+  version, and start Steam in a new profile. The game's properties there must show the same version, and no
+  download may start.
 - By hand, with a signed-in Steam: reset a profile that installed a game. Steam must ask for the
   sign-in again and then show the game as installed.

@@ -479,6 +479,53 @@ fn custom_proton_versions_come_with_the_games() {
 	assert_eq!(std::fs::read_to_string(own.join("Proton-X/version")).unwrap(), "3");
 }
 
+/// A game with a Linux version whose Windows files are in the shared library, because the PC's Steam
+/// is told to run it with Proton.
+#[test]
+fn the_profiles_steam_runs_a_shared_game_as_the_pcs_does() {
+	let pc = Pc::new();
+	pc.install(KITCHEN, "Star Kitchen", 3, &[("game", "v3")]);
+	let config = |tool: &str| {
+		let choice = |app, tool| format!("\"{app}\" {{ \"name\" \"{tool}\" \"config\" \"\" \"priority\" \"250\" }}");
+		format!(
+			"\"InstallConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \"CompatToolMapping\" {{ {} {} }} }} }} }} }}",
+			choice(RACER, tool),
+			choice(KITCHEN, "proton_9")
+		)
+	};
+	let theirs = pc.library.join("config/config.vdf");
+	let mine = pc.profile.home.join(STEAM).join("config/config.vdf");
+	write(&theirs, &config("proton_9"));
+	// Before the profile's Steam starts for the first time, and only for the games that it has.
+	pc.sync(&SharedGames::Only(vec![RACER]));
+	let first = std::fs::read_to_string(&mine).unwrap();
+	assert!(first.contains("\"10\"") && first.contains("\"proton_9\""), "{first}");
+	assert!(!first.contains("\"20\""), "{first}");
+	assert!(
+		!pc.sync(&SharedGames::Only(vec![RACER])).changed,
+		"nothing is left to do"
+	);
+
+	// Another choice on the PC changes no manifest.
+	write(&theirs, &config("proton_experimental"));
+	pc.sync(&SharedGames::Only(vec![RACER]));
+	let second = std::fs::read_to_string(&mine).unwrap();
+	assert_eq!(second, first.replace("proton_9", "proton_experimental"));
+
+	// Without the game its choice goes.
+	pc.sync(&SharedGames::None);
+	assert!(!std::fs::read_to_string(&mine).unwrap().contains("proton"));
+
+	// A link in the place of the file is not followed, and keeps nobody from playing.
+	let victim = pc.root.path().join("victim");
+	write(&victim, "Sam's");
+	std::fs::remove_file(&mine).unwrap();
+	symlink(&victim, &mine).unwrap();
+	pc.sync(&SharedGames::All);
+	assert_eq!(std::fs::read_to_string(&victim).unwrap(), "Sam's");
+	assert!(mine.is_symlink());
+}
+
 #[test]
 fn a_game_that_steam_is_working_on_waits() {
 	let pc = Pc::new();
