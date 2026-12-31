@@ -1127,7 +1127,7 @@ fn a_players_files_outlast_the_game() {
 /// The application list reads what the sync wrote.
 #[test]
 fn a_profile_is_offered_exactly_the_games_that_it_was_given() {
-	use crate::app_scanner::profile::ProfileFolders as Reader;
+	use crate::app_scanner::profile::{ProfileFolders as Reader, Scanner};
 	for (linked, whole) in [(false, false), (false, true), (true, false), (true, true)] {
 		let pc = Pc::with_library("disk/Games");
 		pc.install(KITCHEN, "Star Kitchen", 1, &[]);
@@ -1156,7 +1156,11 @@ fn a_profile_is_offered_exactly_the_games_that_it_was_given() {
 				shared,
 				visible: (!whole).then(Vec::new),
 			};
-			let found = reader.scan(&scanner, &[]).applications().into_iter();
+			let only = Scanner {
+				config: &scanner,
+				beside: &[&scanner],
+			};
+			let found = reader.scan(only, &[]).applications().into_iter();
 			let mut titles: Vec<_> = found.map(|game| game.title).collect();
 			titles.sort();
 			assert_eq!(titles, ["Meadow Racer", "Quiet Harbor"], "{linked} {whole}");

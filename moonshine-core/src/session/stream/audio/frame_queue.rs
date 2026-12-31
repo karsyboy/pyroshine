@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 pub(super) struct AudioFrameQueueInner {
 	buf: VecDeque<AudioFrame>,
 	capacity: usize,
-	senders: usize,
-	receivers: usize,
+	sender_gone: bool,
+	receiver_gone: bool,
 	recv_waiters: usize,
-	send_waiters: usize,
 }
 
 pub(crate) struct AudioFrameSender {
@@ -31,10 +30,9 @@ pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSender, AudioFr
 		Mutex::new(AudioFrameQueueInner {
 			buf: VecDeque::with_capacity(capacity),
 			capacity,
-			senders: 1,
-			receivers: 1,
+			sender_gone: false,
+			receiver_gone: false,
 			recv_waiters: 0,
-			send_waiters: 0,
 		}),
 		Condvar::new(),
 	));
@@ -46,32 +44,17 @@ pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSender, AudioFr
 	)
 }
 
-impl Clone for AudioFrameSender {
-	fn clone(&self) -> Self {
-		self.shared.0.lock().unwrap().senders += 1;
-		Self {
-			shared: Arc::clone(&self.shared),
-		}
-	}
-}
-
 impl Drop for AudioFrameSender {
 	fn drop(&mut self) {
-		let notify = {
-			let mut inner = self.shared.0.lock().unwrap();
-			inner.senders -= 1;
-			inner.senders == 0
-		};
-		if notify {
-			self.shared.1.notify_all();
-		}
+		self.shared.0.lock().unwrap().sender_gone = true;
+		self.shared.1.notify_all();
 	}
 }
 
 impl AudioFrameSender {
 	pub(crate) fn try_send(&self, frame: AudioFrame) -> Result<(), crossbeam_channel::TrySendError<AudioFrame>> {
 		let mut inner = self.shared.0.lock().unwrap();
-		if inner.receivers == 0 {
+		if inner.receiver_gone {
 			return Err(crossbeam_channel::TrySendError::Disconnected(frame));
 		}
 		if inner.buf.len() >= inner.capacity {
@@ -85,49 +68,11 @@ impl AudioFrameSender {
 		}
 		Ok(())
 	}
-
-	#[cfg(test)]
-	pub(crate) fn send(&self, frame: AudioFrame) -> Result<(), crossbeam_channel::SendError<AudioFrame>> {
-		let mut inner = self.shared.0.lock().unwrap();
-		loop {
-			if inner.receivers == 0 {
-				return Err(crossbeam_channel::SendError(frame));
-			}
-			if inner.buf.len() < inner.capacity {
-				inner.buf.push_back(frame);
-				let wake = inner.recv_waiters > 0;
-				drop(inner);
-				if wake {
-					self.shared.1.notify_one();
-				}
-				return Ok(());
-			}
-			inner.send_waiters += 1;
-			inner = self.shared.1.wait(inner).unwrap();
-			inner.send_waiters -= 1;
-		}
-	}
-}
-
-impl Clone for AudioFrameReceiver {
-	fn clone(&self) -> Self {
-		self.shared.0.lock().unwrap().receivers += 1;
-		Self {
-			shared: Arc::clone(&self.shared),
-		}
-	}
 }
 
 impl Drop for AudioFrameReceiver {
 	fn drop(&mut self) {
-		let notify = {
-			let mut inner = self.shared.0.lock().unwrap();
-			inner.receivers -= 1;
-			inner.receivers == 0
-		};
-		if notify {
-			self.shared.1.notify_all();
-		}
+		self.shared.0.lock().unwrap().receiver_gone = true;
 	}
 }
 
@@ -135,14 +80,9 @@ impl AudioFrameReceiver {
 	pub(crate) fn try_recv(&self) -> Result<AudioFrame, crossbeam_channel::TryRecvError> {
 		let mut inner = self.shared.0.lock().unwrap();
 		if let Some(frame) = inner.buf.pop_front() {
-			let wake = inner.send_waiters > 0;
-			drop(inner);
-			if wake {
-				self.shared.1.notify_one();
-			}
 			return Ok(frame);
 		}
-		if inner.senders == 0 {
+		if inner.sender_gone {
 			Err(crossbeam_channel::TryRecvError::Disconnected)
 		} else {
 			Err(crossbeam_channel::TryRecvError::Empty)
@@ -152,14 +92,9 @@ impl AudioFrameReceiver {
 	pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<AudioFrame, crossbeam_channel::RecvTimeoutError> {
 		let mut inner = self.shared.0.lock().unwrap();
 		if let Some(frame) = inner.buf.pop_front() {
-			let wake = inner.send_waiters > 0;
-			drop(inner);
-			if wake {
-				self.shared.1.notify_one();
-			}
 			return Ok(frame);
 		}
-		if inner.senders == 0 {
+		if inner.sender_gone {
 			return Err(crossbeam_channel::RecvTimeoutError::Disconnected);
 		}
 		let deadline = Instant::now() + timeout;
@@ -173,14 +108,9 @@ impl AudioFrameReceiver {
 			next.recv_waiters -= 1;
 			inner = next;
 			if let Some(frame) = inner.buf.pop_front() {
-				let wake = inner.send_waiters > 0;
-				drop(inner);
-				if wake {
-					self.shared.1.notify_one();
-				}
 				return Ok(frame);
 			}
-			if inner.senders == 0 {
+			if inner.sender_gone {
 				return Err(crossbeam_channel::RecvTimeoutError::Disconnected);
 			}
 		}

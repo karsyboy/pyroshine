@@ -275,6 +275,13 @@ impl MoonshineCompositor {
 	}
 
 	/// Build WindowMetadata from an X11 surface for focus priority decisions.
+	///
+	/// Every window with metadata is viewable and InputOutput, which gamescope
+	/// checks for each window: Smithay's XWM only surfaces InputOutput windows,
+	/// and a window only gets metadata when it is mapped into the space (map
+	/// requests and override-redirect mappings) and loses it with its unmap.
+	/// Smithay's `is_mapped()` tracks wl_surface association instead and is
+	/// still false at map time.
 	pub(super) fn x11_surface_metadata(&self, window: &X11Surface) -> WindowMetadata {
 		let window_id = window.window_id();
 		let pid = self.with_x11_focus(|xf| xf.get_window_pid(window_id));
@@ -313,14 +320,6 @@ impl MoonshineCompositor {
 			is_overlay: self.with_x11_focus(|xf| xf.get_steam_overlay_value(window_id)) != 0,
 			has_hwnd_style: hwnd_style != 0,
 			has_hwnd_style_ex: hwnd_style_ex != 0,
-			// Smithay's XWM only surfaces InputOutput windows, so every window
-			// here has c_class == InputOutput (matching gamescope's skip).
-			// A window only gets metadata when it is mapped into the space
-			// (map requests and override-redirect mappings), which is the same
-			// set gamescope's window list holds. Smithay's `is_mapped()` tracks
-			// wl_surface association instead and is still false at map time.
-			map_state_viewable: true,
-			class_input_output: true,
 			outdated_interactive_focus: false,
 			x11_window_id: Some(window_id),
 			pid,

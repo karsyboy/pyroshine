@@ -83,9 +83,7 @@ pub struct Config {
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
 
-	/// What the profiles, a home folder of its own per person, share. The prereleases of 0.27 called
-	/// the table `[consoles]`.
-	#[serde(alias = "consoles")]
+	/// What the profiles, a home folder of its own per person, share.
 	pub profiles: ProfilesConfig,
 }
 
@@ -760,50 +758,8 @@ key = "steam:1"
 		}
 	}
 
-	/// The prereleases of 0.27 called a profile a console: that of an application, a scanner and an
-	/// override, and the table of what profiles share.
 	#[test]
-	fn profiles_are_read_by_the_name_of_the_prereleases_too() {
-		let read = |name: &str| {
-			toml::from_str::<Config>(&format!(
-				r#"
-[[application]]
-title = "Steam"
-command = ["steam"]
-{name} = "alex"
-
-[[application_scanner]]
-type = "steam"
-library = "/games"
-command = ["steam"]
-{name} = "sam"
-
-[[application_override]]
-key = "steam:10"
-{name} = "alex"
-
-[[application_override]]
-key = "steam:20"
-clear = ["{name}"]
-"#
-			))
-			.unwrap()
-		};
-		let config = read("console");
-		assert_eq!(config.validate(), Ok(()));
-		assert_eq!(config.applications[0].profile.as_deref(), Some("alex"));
-		assert_eq!(config.application_scanners[0].profile(), Some("sam"));
-		assert_eq!(config.application_overrides[0].profile.as_deref(), Some("alex"));
-		let json = |config| serde_json::to_value::<Config>(config).unwrap();
-		assert_eq!(json(config), json(read("profile")));
-
-		let shared = |name: &str| {
-			let text = format!("[{name}]\nlayers_dir = '/srv/layers'\n");
-			toml::from_str::<Config>(&text).unwrap().profiles
-		};
-		assert_eq!(shared("consoles").layers_dir, "/srv/layers");
-		assert_eq!(shared("consoles"), shared("profiles"));
-
+	fn a_profile_of_an_application_needs_a_valid_id() {
 		for name in ["../alex", ""] {
 			let text = format!("[[application]]\ntitle = 'Steam'\ncommand = ['steam']\nprofile = '{name}'");
 			let error = toml::from_str::<Config>(&text).unwrap().validate().unwrap_err();

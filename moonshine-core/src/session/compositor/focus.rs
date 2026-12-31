@@ -145,12 +145,6 @@ pub(crate) struct WindowMetadata {
 	pub has_hwnd_style: bool,
 	pub has_hwnd_style_ex: bool,
 
-	/// X11 map_state == IsViewable.
-	pub map_state_viewable: bool,
-
-	/// X11 window c_class == InputOutput (false for InputOnly).
-	pub class_input_output: bool,
-
 	/// Set when the window was picked while it had no committed buffer, so the
 	/// real presenting focus can lag until it draws. Gamescope:
 	/// `steamcompmgr_win_t::outdatedInteractiveFocus`.

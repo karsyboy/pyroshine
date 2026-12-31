@@ -54,15 +54,14 @@ impl MoonshineCompositor {
 	/// overlays, external overlays, VR overlay targets, and the streaming
 	/// client video window; under Steam control only game, Steam UI, and
 	/// streaming-client windows qualify; finally requires a viewable
-	/// InputOutput window with non-zero opacity.
+	/// InputOutput window (every window with metadata is one) with non-zero
+	/// opacity.
 	fn build_candidates(&self, windows: &[Window]) -> Vec<Window> {
 		let qualifies = |meta: &WindowMetadata| {
 			!meta.excluded_from_primary_focus()
 				&& !meta
 					.flags
 					.intersects(WindowFlags::VR_OVERLAY_TARGET | WindowFlags::STREAMING_CLIENT_VIDEO)
-				&& meta.map_state_viewable
-				&& meta.class_input_output
 				&& (meta.opacity > 0 || meta.flags.contains(WindowFlags::STREAMING_CLIENT))
 		};
 		let mut candidates: Vec<(&Window, &WindowMetadata)> = windows
@@ -286,7 +285,7 @@ impl MoonshineCompositor {
 				{
 					return false;
 				}
-				if !meta.map_state_viewable || !meta.class_input_output || meta.opacity == 0 {
+				if meta.opacity == 0 {
 					return false;
 				}
 				let rect = meta.geometry;
@@ -323,9 +322,7 @@ impl MoonshineCompositor {
 			.get(underlay)
 			.zip(focus_meta)
 			.is_some_and(|(meta, focus_meta)| {
-				underlay.x11_surface().is_some()
-					&& meta.map_state_viewable
-					&& is_good_override_candidate(meta, focus_meta)
+				underlay.x11_surface().is_some() && is_good_override_candidate(meta, focus_meta)
 			});
 		(underlay == current || still_shown).then(|| underlay.clone())
 	}

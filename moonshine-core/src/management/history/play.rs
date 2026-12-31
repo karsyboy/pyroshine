@@ -101,8 +101,6 @@ struct Part(u64, Option<usize>, u64);
 /// What was played in one session of a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Play {
-	/// `console`: its name in what a prerelease of 0.27 stored.
-	#[serde(alias = "console")]
 	profile: String,
 	games: Vec<Game>,
 	/// By hour.
@@ -320,7 +318,7 @@ pub(super) fn forget(connection: &Connection, profile: &str) -> rusqlite::Result
 		connection.execute(
 			"UPDATE sessions SET play = NULL WHERE play IS NOT NULL
 			 AND CASE WHEN json_valid(play)
-			     THEN coalesce(json_extract(play, '$.profile'), json_extract(play, '$.console')) END = ?1",
+			     THEN json_extract(play, '$.profile') END = ?1",
 			params![profile],
 		)?;
 	}
@@ -506,14 +504,15 @@ mod tests {
 		assert_eq!(Game::new(1, " \n\t"), None);
 
 		let mut play = Play::new("alex");
-		for second in 0..40 * 24 * 3600 {
-			// Two games an hour, and many more in the last one.
-			let number = if second < 40 * 24 * 3600 - 3600 {
-				second / 1800 % 2
-			} else {
-				second
-			};
-			play.set_game(game(number + 1, &"é".repeat(200)));
+		// Two games an hour for forty days, five minutes at a time: only the hour of a part counts.
+		const LAST_HOUR: u32 = 40 * 24 * 3600 - 3600;
+		for second in (0..LAST_HOUR).step_by(300) {
+			play.set_game(game(second / 1800 % 2 + 1, &"é".repeat(200)));
+			play.add(NOW + u64::from(second) * 1000, 300_000);
+		}
+		// Another game every second in the last hour.
+		for second in LAST_HOUR..LAST_HOUR + 3600 {
+			play.set_game(game(second + 1, &"é".repeat(200)));
 			play.add(NOW + u64::from(second) * 1000, 1000);
 		}
 		assert_eq!(play.games.len(), MOST_GAMES);

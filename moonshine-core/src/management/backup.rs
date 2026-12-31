@@ -52,11 +52,11 @@ pub(crate) struct Backup {
 	/// By certificate fingerprint.
 	#[serde(default)]
 	clients: BTreeMap<String, ClientBackup>,
-	/// By id. The aliases here are the names in a backup of a prerelease of 0.27.
-	#[serde(default, alias = "consoles")]
+	/// By id.
+	#[serde(default)]
 	profiles: BTreeMap<String, ProfileBackup>,
 	/// Absent also in a backup of a version without icons, so that a restore leaves the icon then.
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "main_console_icon")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	main_profile_icon: Option<String>,
 }
 

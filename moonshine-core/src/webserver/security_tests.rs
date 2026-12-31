@@ -1095,8 +1095,8 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	let original = server.session_manager.session_view().await.unwrap();
 	for (corever, code) in [(None, 403), (Some("0"), 403), (Some("bad"), 400)] {
 		let params = launch_params(&[("appid", Some(&next)), ("corever", corever)]);
-		let launch = body_text(server.launch(params.clone(), None, wan, Some("client".into())).await).await;
-		let resume = body_text(server.resume(params, None, wan, Some("client".into())).await).await;
+		let launch = body_text(server.launch(params.clone(), None, wan, "client").await).await;
+		let resume = body_text(server.resume(params, None, wan, "client").await).await;
 		let status = format!("status_code=\"{code}\"");
 		assert!(launch.contains(&status), "{corever:?}: {launch}");
 		assert!(resume.contains(&status), "{corever:?}: {resume}");
@@ -1109,16 +1109,16 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 		("rikey", Some(key_hex)),
 		("rikeyid", Some("2")),
 	]);
-	let resume = body_text(server.resume(params.clone(), None, wan, Some("client".into())).await).await;
+	let resume = body_text(server.resume(params.clone(), None, wan, "client").await).await;
 	assert!(
 		resume.contains("status_code=\"400\"") && resume.contains("fresh session key"),
 		"{resume}"
 	);
 	// An initial replacement prompt changes no session state; a confirmed
 	// launch using the old key is rejected before the existing app is stopped.
-	let prompt = body_text(server.launch(params.clone(), None, wan, Some("client".into())).await).await;
+	let prompt = body_text(server.launch(params.clone(), None, wan, "client").await).await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
-	let launch = body_text(server.launch(params, None, wan, Some("client".into())).await).await;
+	let launch = body_text(server.launch(params, None, wan, "client").await).await;
 	assert!(
 		launch.contains("status_code=\"400\"") && launch.contains("fresh session key"),
 		"{launch}"
@@ -1128,7 +1128,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	// A fresh key is not consumed by the first replacement confirmation prompt.
 	let fresh = "08080808080808080808080808080808";
 	let params = launch_params(&[("appid", Some(&next)), ("corever", Some("1")), ("rikey", Some(fresh))]);
-	let prompt = body_text(server.launch(params, None, wan, Some("other-client".into())).await).await;
+	let prompt = body_text(server.launch(params, None, wan, "other-client").await).await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
 	let fresh = SessionKeyData::from_params(fresh, "3")
 		.unwrap()
@@ -1192,7 +1192,12 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 		("hdrMode", Some("yes")),
 		("surroundAudioInfo", Some("196611")),
 	] {
-		let response = body_text(server.resume(launch_params(&[(name, value)]), None, peer, None).await).await;
+		let response = body_text(
+			server
+				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.await,
+		)
+		.await;
 		assert!(response.contains("status_code=\"400\""), "{name}: {response}");
 		assert!(
 			!response.contains("Failed to update session keys") && !response.contains(NOTHING_TO_RESUME),
@@ -1235,11 +1240,13 @@ pub(super) fn session_context(client_ip: IpAddr) -> SessionContext {
 #[tokio::test]
 async fn resume_without_a_running_session_leaves_the_key_for_a_launch() {
 	let fixture = fixture(true, WebLimits::default());
+	let state = fixture.client_manager.persistent_state();
+	state.add_paired_cert("client".into()).unwrap();
 	let server = &fixture.server;
 	let peer: SocketAddr = REMOTE.parse().unwrap();
 	let resume = |key: &'static str| async move {
 		let params = launch_params(&[("corever", Some("1")), ("rikey", Some(key))]);
-		body_text(server.resume(params, None, peer, None).await).await
+		body_text(server.resume(params, None, peer, "client").await).await
 	};
 	let encrypted = |key| {
 		SessionKeyData::from_params(key, "1")
@@ -1272,6 +1279,26 @@ async fn resume_without_a_running_session_leaves_the_key_for_a_launch() {
 	server.session_manager.stop_session().await.unwrap();
 }
 
+/// Whose session it is depends on the certificate, so nothing happens without one.
+#[tokio::test]
+async fn a_request_without_a_certificate_neither_starts_nor_takes_nor_ends_a_session() {
+	let fixture = fixture(true, WebLimits::default());
+	let server = &fixture.server;
+	let peer: SocketAddr = REMOTE.parse().unwrap();
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(session_context(peer.ip()))
+		.await;
+	for path in ["/launch", "/resume", "/cancel"] {
+		let response = server
+			.serve_paired(path, launch_params(&[]), &caller(peer, None, true))
+			.await;
+		assert_eq!(response.status(), 401, "{path}");
+	}
+	assert!(server.session_manager.session_view().await.is_some());
+	server.session_manager.stop_session().await.unwrap();
+}
+
 /// Whether a session runs is told only to a client that may resume it: an
 /// unpaired client, and one the encryption policy refuses, get the same answer
 /// either way.
@@ -1290,7 +1317,7 @@ async fn refused_resume_does_not_tell_whether_a_session_runs() {
 		let response = server.serve_paired("/resume", params, &unpaired).await;
 		assert_eq!(response.status(), 401);
 		let unpaired = body_text(response).await;
-		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, None).await).await;
+		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, "client").await).await;
 		assert!(unencrypted.contains("status_code=\"403\""), "{unencrypted}");
 		(unpaired, unencrypted)
 	};
@@ -1314,7 +1341,7 @@ fn a_resume_asks_for_the_launch_curtain_with_1() {
 	] {
 		let mut params = launch_params(&[("rlLaunchCurtain", value)]);
 		let request =
-			super::parameters::resume_parameters(&mut params, None, crate::session::SessionScope::Any).unwrap();
+			super::parameters::resume_parameters(&mut params, "client", crate::session::SessionScope::Any).unwrap();
 		assert_eq!(request.options.launch_curtain, asked, "{value:?}");
 	}
 }
@@ -1328,7 +1355,7 @@ fn a_client_chooses_how_it_listens() {
 		(Some("1"), None),
 	] {
 		let mut params = launch_params(&[("audioNightMode", value), ("audioHeadphoneSurround", Some("on"))]);
-		let options = super::parameters::resume_parameters(&mut params, None, Default::default())
+		let options = super::parameters::resume_parameters(&mut params, "client", Default::default())
 			.unwrap()
 			.options;
 		assert_eq!(options.listening.night_mode, expected, "{value:?}");
@@ -1347,7 +1374,8 @@ fn a_client_chooses_its_error_correction() {
 		(Some("lots"), None),
 	] {
 		let mut params = launch_params(&[("rlFecPercentage", value), ("rlLtrAck", Some("1"))]);
-		let options = super::parameters::resume_parameters(&mut params, None, Default::default()).map(|r| r.options);
+		let options =
+			super::parameters::resume_parameters(&mut params, "client", Default::default()).map(|r| r.options);
 		assert_eq!(options.as_ref().ok().map(|options| options.fec), expected, "{value:?}");
 		assert!(options.is_err() || options.is_ok_and(|options| options.acknowledges_frames));
 	}
@@ -1359,13 +1387,13 @@ fn a_client_names_its_controllers_and_the_pad_for_them() {
 		("rlGamepad", Some("vhf_ds5")),
 		("rlControllers", Some("0:1:3:0,1:2:255:0")),
 	]);
-	let options = super::parameters::resume_parameters(&mut params, None, Default::default())
+	let options = super::parameters::resume_parameters(&mut params, "client", Default::default())
 		.unwrap()
 		.options;
 	assert!(options.gamepad.is_some());
 	assert_eq!(options.controllers.len(), 2);
 	let mut params = launch_params(&[("rlGamepad", Some("auto")), ("rlControllers", Some("nonsense"))]);
-	let options = super::parameters::resume_parameters(&mut params, None, Default::default())
+	let options = super::parameters::resume_parameters(&mut params, "client", Default::default())
 		.unwrap()
 		.options;
 	assert_eq!(options, Default::default());
@@ -1424,7 +1452,7 @@ fn a_client_hears_the_sound_on_the_pc_after_a_launch_and_a_resume() {
 		let launch = LaunchRequest::parse(&mut params, 1, display, false).unwrap();
 		assert_eq!((launch.options.sound_on_pc, launch.metadata.host_audio), (asked, asked));
 		let mut params = launch_params(&[("localAudioPlayMode", value)]);
-		let resume = resume_parameters(&mut params, None, Default::default()).unwrap();
+		let resume = resume_parameters(&mut params, "client", Default::default()).unwrap();
 		assert_eq!(resume.options.sound_on_pc, asked);
 	}
 }
@@ -1476,7 +1504,7 @@ async fn malformed_launch_metadata_does_not_refuse_the_launch() {
 		("appid", Some("987654")),
 		("corever", Some("1")),
 	]);
-	let launch = body_text(server.launch(params, None, peer, None).await).await;
+	let launch = body_text(server.launch(params, None, peer, "client").await).await;
 	assert!(!launch.contains("Invalid launch request"), "{launch}");
 	assert!(launch.contains("find application"), "{launch}");
 }
@@ -1495,14 +1523,13 @@ async fn launch_client_name_is_bound_to_the_authenticated_certificate() {
 		.unwrap();
 	state.pair("same-id".into(), "cert-C".into()).unwrap();
 	let server = &fixture.server;
-	assert_eq!(server.launch_client_name(Some("cert-A")), "Living room");
-	assert_eq!(server.launch_client_name(Some("cert-B")), "Phone");
-	assert_eq!(server.launch_client_name(Some("cert-C")), "");
-	assert_eq!(server.launch_client_name(Some("same-id")), "");
-	assert_eq!(server.launch_client_name(None), "");
-	state.revoke(None, Some("cert-A")).unwrap();
-	assert_eq!(server.launch_client_name(Some("cert-A")), "");
-	assert_eq!(server.launch_client_name(Some("cert-B")), "Phone");
+	assert_eq!(server.launch_client_name("cert-A"), "Living room");
+	assert_eq!(server.launch_client_name("cert-B"), "Phone");
+	assert_eq!(server.launch_client_name("cert-C"), "");
+	assert_eq!(server.launch_client_name("same-id"), "");
+	state.revoke("cert-A").unwrap();
+	assert_eq!(server.launch_client_name("cert-A"), "");
+	assert_eq!(server.launch_client_name("cert-B"), "Phone");
 }
 
 /// CFG-001/SEC-004: launch and resume reject malformed keys and numeric
@@ -1536,13 +1563,23 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		("clientVrrRequested", Some("yes")),
 	];
 	for (name, value) in malformed {
-		let launch = body_text(server.launch(launch_params(&[(name, value)]), None, peer, None).await).await;
+		let launch = body_text(
+			server
+				.launch(launch_params(&[(name, value)]), None, peer, "client")
+				.await,
+		)
+		.await;
 		assert!(launch.contains("status_code=\"400\""), "{name}={value:?}: {launch}");
 		assert!(
 			!launch.contains("application"),
 			"{name}={value:?} reached application lookup: {launch}"
 		);
-		let resume = body_text(server.resume(launch_params(&[(name, value)]), None, peer, None).await).await;
+		let resume = body_text(
+			server
+				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.await,
+		)
+		.await;
 		if name != "appid" {
 			assert!(resume.contains("status_code=\"400\""), "{name}={value:?}: {resume}");
 			assert!(
@@ -1566,9 +1603,19 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		("clientVrrRequested", Some("1")),
 		("clientVrrRequested", Some("0")),
 	] {
-		let launch = body_text(server.launch(launch_params(&[(name, value)]), None, peer, None).await).await;
+		let launch = body_text(
+			server
+				.launch(launch_params(&[(name, value)]), None, peer, "client")
+				.await,
+		)
+		.await;
 		assert!(launch.contains("find application"), "{launch}");
-		let resume = body_text(server.resume(launch_params(&[(name, value)]), None, peer, None).await).await;
+		let resume = body_text(
+			server
+				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.await,
+		)
+		.await;
 		assert!(resume.contains(NOTHING_TO_RESUME), "{resume}");
 	}
 
@@ -1610,7 +1657,7 @@ async fn authorized_revocation_survives_restart_and_blocks_https() {
 				&Some("cert-A".into()),
 				REMOTE.parse::<std::net::SocketAddr>().unwrap().ip()
 			)
-			.is_some()
+			.is_err()
 	);
 	assert!(
 		server
@@ -1618,7 +1665,7 @@ async fn authorized_revocation_survives_restart_and_blocks_https() {
 				&Some("cert-B".into()),
 				REMOTE.parse::<std::net::SocketAddr>().unwrap().ip()
 			)
-			.is_none()
+			.is_ok()
 	);
 	assert_eq!(
 		revoke().await,
@@ -2420,18 +2467,17 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 
 	let prompt = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, Some("a".into()))
+			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, "a")
 			.await,
 	)
 	.await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
 	assert!(prompt.contains(REPLACEMENT_CONFIRMATION), "{prompt}");
 
-	// The running application itself, and a request without a client
-	// certificate, keep the previous answer.
+	// The running application itself keeps the previous answer.
 	let same = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&portal))]), None, peer, Some("a".into()))
+			.launch(launch_params(&[("appid", Some(&portal))]), None, peer, "a")
 			.await,
 	)
 	.await;
@@ -2439,13 +2485,6 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 		!same.contains("status_code=\"410\"") && !same.contains("status_code=\"200\""),
 		"{same}"
 	);
-	let anonymous = body_text(
-		server
-			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, None)
-			.await,
-	)
-	.await;
-	assert!(!anonymous.contains("status_code=\"410\""), "{anonymous}");
 
 	let after = server.session_manager.session_view().await.unwrap();
 	assert_eq!(
@@ -2478,9 +2517,8 @@ async fn a_clients_settings_travel_with_its_request() {
 			.grant_options(Default::default(), client, Some(1))
 			.settings
 	};
-	assert_eq!(granted(Some("a")), settings);
-	assert_eq!(granted(Some("b")), ClientSettings::default());
-	assert_eq!(granted(None), ClientSettings::default());
+	assert_eq!(granted("a"), settings);
+	assert_eq!(granted("b"), ClientSettings::default());
 	fixture
 		.server
 		.shutdown
@@ -2528,21 +2566,16 @@ async fn a_client_can_have_a_steam_of_its_own() {
 			.map(|place| place.profile.unwrap_or("this PC".into()))
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(profile(&game, Some("a")).await, ["this PC", "alice"]);
-	assert_eq!(profile(&own, Some("a")).await, ["family"]);
-	assert_eq!(profile(&other, Some("a")).await, ["this PC"]);
-	assert_eq!(profile(&game, Some("b")).await, ["this PC"]);
-	assert_eq!(profile(&game, None).await, ["this PC"], "the web interface");
-	assert_eq!(
-		profile(&desktop, Some("a")).await,
-		["this PC"],
-		"the desktop's own Steam"
-	);
+	assert_eq!(profile(&game, "a").await, ["this PC", "alice"]);
+	assert_eq!(profile(&own, "a").await, ["family"]);
+	assert_eq!(profile(&other, "a").await, ["this PC"]);
+	assert_eq!(profile(&game, "b").await, ["this PC"]);
+	assert_eq!(profile(&desktop, "a").await, ["this PC"], "the desktop's own Steam");
 	clients
 		.change_settings("a", |settings| settings.assign("@host", false))
 		.unwrap();
-	assert_eq!(profile(&game, Some("a")).await, ["alice"]);
-	assert!(profile(&own, Some("a")).await.is_empty() && profile(&other, Some("a")).await.is_empty());
+	assert_eq!(profile(&game, "a").await, ["alice"]);
+	assert!(profile(&own, "a").await.is_empty() && profile(&other, "a").await.is_empty());
 
 	// The application, the profile it runs in, and whether each client is told.
 	for (application, running, told_a, told_b) in [
