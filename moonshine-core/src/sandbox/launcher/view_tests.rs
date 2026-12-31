@@ -422,7 +422,7 @@ async fn a_profile_does_not_reach_the_files_of_another_through_an_extra_folder()
 	let profiles = crate::profiles::ProfileUpkeep::open(&state, &toml::from_str(&config).unwrap());
 	let folders = profiles.prepare("guest").await.unwrap();
 	let script = format!(
-		"for at in {disk} {link}; do ls -A $at $at/profile-layers $at/data; done
+		"for at in {disk} {link}; do ls -A $at $at/data $at/profile-layers; done
 		for path in profile-layers/alex/layers/disk/steamapps/common profile-layers/evil data/profiles/alex data; do
 			mkdir -p {disk}/$path; echo evil > {disk}/$path/evil; done
 		cat '{game}/game'; echo mine > '{game}/save'; echo seen > {disk}/note; echo end",
@@ -438,7 +438,7 @@ async fn a_profile_does_not_reach_the_files_of_another_through_an_extra_folder()
 	spec.profile_home = Some(disk.join("data/profiles/guest"));
 	let list = |at: &Path| {
 		let at = at.display();
-		format!("{at}:\ndata\nprofile-layers\nsteamapps\n\n{at}/profile-layers:\n\n{at}/data:\n")
+		format!("{at}:\ndata\nprofile-layers\nsteamapps\n\n{at}/data:\n\n{at}/profile-layers:\n")
 	};
 	assert_eq!(
 		profile.finish(spec).await,
