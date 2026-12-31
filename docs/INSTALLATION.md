@@ -107,7 +107,7 @@ NixOS uses the [NixOS module](NIXOS.md) instead.
 | Debian, Ubuntu and derivatives | `deb` | The release `.deb` |
 | Fedora, RHEL and derivatives | `rpm` | The release `.rpm` |
 | Fedora Atomic (Bazzite, Silverblue, Kinoite) | `ostree` | The release `.rpm`, layered with `rpm-ostree`; **reboot to finish** |
-| SteamOS and other distributions | `opt` | The portable release in `/opt/pyroshine`, with its system files in `/etc` |
+| SteamOS and other distributions | `opt` | The portable release in `/opt/pyroshine`, with its system files in `/etc`, and its application-menu entry and icons in `/usr/local/share` |
 
 ### Run the script
 

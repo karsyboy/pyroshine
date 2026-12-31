@@ -356,7 +356,7 @@ jobs:
         TAG: ${{ needs.prepare.outputs.tag }}
       run: |
         STAGE="$RUNNER_TEMP/pyroshine"
-        mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/pyroshine"
+        mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/pyroshine" "$STAGE/share/icons"
         cp ./target/release/moonshine "$STAGE/bin/pyroshine"
         cp -R ./web/dist "$STAGE/share/pyroshine/web"
         cp ./target/release/libpyrowave-shared.so.1 "$STAGE/lib/"
@@ -366,6 +366,7 @@ jobs:
            ./dist/pyroshine-modules.conf ./dist/pyroshine-sysusers.conf \
            ./dist/pyroshine@.service ./dist/pyroshine-desktop-guard.service ./dist/pyroshine.desktop \
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"
+        cp -R ./dist/icons/hicolor "$STAGE/share/icons/hicolor"
         cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
         # The tarball has no docs/: the relative links of these two pages go to the release's files online.
         for page in README.md CONTRIBUTING.md; do
