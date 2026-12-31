@@ -54,7 +54,7 @@ pub(crate) enum EventKind {
 }
 
 impl EventKind {
-	/// Event name on the web event stream (`daemon://<name>` in the UI).
+	/// Event name on the web event stream.
 	pub(crate) fn name(self) -> &'static str {
 		match self {
 			Self::Session => "session",
