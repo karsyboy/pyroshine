@@ -28,6 +28,9 @@ struct StateData {
 	/// As [`moonshine_management::dto::ProfileSettings::icon`], for the Main profile, which has no record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	main_profile_icon: Option<String>,
+	/// What [`crate::profiles`] stores of the PIN of the Main profile, which has no record.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	main_profile_pin: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
 	client_certs: HashMap<String, HashSet<String>>,
@@ -101,6 +104,7 @@ impl StateData {
 			paired_certs: Default::default(),
 			profiles_saved: false,
 			main_profile_icon: None,
+			main_profile_pin: None,
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
@@ -580,6 +584,19 @@ impl PersistentState {
 		})
 	}
 
+	pub(crate) fn main_profile_pin(&self) -> Result<Option<String>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.main_profile_pin.clone())
+	}
+
+	pub(crate) fn set_main_profile_pin(&self, pin: Option<String>) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			let changed = data.main_profile_pin != pin;
+			data.main_profile_pin = pin;
+			Ok(changed)
+		})
+	}
+
 	/// What is recorded of each profile, by id.
 	pub(crate) fn profiles(&self) -> Result<BTreeMap<String, toml::Table>, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
@@ -611,6 +628,11 @@ impl PersistentState {
 	pub(crate) fn remove_profile(&self, id: &str) -> Result<bool, StateError> {
 		self.transaction(|data| {
 			let mut changed = data.profiles.remove(id).is_some();
+			// It counts only while there are other profiles, and nobody would remember it when
+			// there is one again.
+			if data.profiles.is_empty() {
+				changed |= data.main_profile_pin.take().is_some();
+			}
 			let naming: Vec<_> = data
 				.client_settings
 				.iter()

@@ -33,6 +33,7 @@ mod icons;
 mod layer;
 mod libraries;
 mod moment;
+pub(crate) mod pin;
 pub(crate) mod steam_files;
 mod sync;
 #[cfg(test)]
@@ -69,6 +70,9 @@ const FILES: &str = "profile-layers";
 const LAYERS: &str = "layers";
 /// In a profile's other files: what the last sync with the shared libraries did.
 const SYNC_RECORD: &str = "shared.toml";
+/// In a profile's record: what is stored of its PIN ([`pin::stored`]). No setting of
+/// [`ProfileSettings`], so that nothing that shows or changes those ever has it.
+const PIN: &str = "pin";
 /// In the record of a profile that empties itself: something ran in it since it was emptied. No
 /// program in a profile sees the state file.
 const TO_EMPTY: &str = "to_empty";
@@ -183,6 +187,8 @@ pub(crate) struct Profiles {
 	changes: Arc<Mutex<()>>,
 	/// To change files of a profile.
 	turns: Arc<upkeep::Turns>,
+	/// The wrong tries for the PINs.
+	attempts: Arc<pin::Attempts>,
 }
 
 impl Profiles {
@@ -202,6 +208,7 @@ impl Profiles {
 			pinned: pinned(config).into(),
 			changes: Default::default(),
 			turns: upkeep::Turns::of(data),
+			attempts: Default::default(),
 		}
 	}
 
@@ -351,6 +358,75 @@ impl Profiles {
 			self.existing(id)?;
 		}
 		Ok(self.state.set_profile_clients(id, clients)?)
+	}
+
+	/// What is stored of the PIN of the profile `profile`, or of the Main profile with `None`, if it
+	/// has one. The Main profile's only counts while there are other profiles: without them nothing
+	/// shows that there are profiles at all, and nothing could take the PIN away.
+	///
+	/// One that cannot be read is still a PIN, which nothing matches: the profile stays closed until
+	/// the operator sets the PIN again.
+	fn stored_pin(&self, profile: Option<&str>) -> Result<Option<String>, StateError> {
+		Ok(match profile {
+			Some(id) => {
+				let record = self.state.profile(id)?;
+				let stored = record.as_ref().and_then(|record| record.get(PIN));
+				stored.map(|stored| stored.as_str().unwrap_or_default().to_owned())
+			},
+			None => self
+				.state
+				.main_profile_pin()?
+				.filter(|_| !self.known().is_ok_and(|known| known.is_empty())),
+		})
+	}
+
+	/// Whether the player has to type a PIN before something starts in `profile`. Yes too if that
+	/// cannot be read.
+	pub(crate) fn has_pin(&self, profile: Option<&str>) -> bool {
+		self.stored_pin(profile).map_or(true, |stored| stored.is_some())
+	}
+
+	/// Try `pin` for `profile`. Takes a moment, as [`pin::matches`]: not for an async worker.
+	pub(crate) fn try_pin(&self, profile: Option<&str>, pin: Option<pin::Pin>) -> Result<pin::Tried, StateError> {
+		let Some(stored) = self.stored_pin(profile)? else {
+			return Ok(pin::Tried::Open);
+		};
+		Ok(match pin {
+			Some(pin) => self.attempts.try_pin(profile, &stored, pin, std::time::Instant::now()),
+			None => pin::Tried::Needed,
+		})
+	}
+
+	/// Give `profile` the PIN that `stored` was made from ([`pin::stored`]), or none. Returns whether
+	/// that changed anything. A session that runs is not asked again.
+	pub(crate) fn set_pin(&self, profile: Option<&str>, stored: Option<String>) -> Result<bool, ProfileError> {
+		if stored.as_deref().is_some_and(|stored| !pin::is_stored(stored)) {
+			return Err(ProfileError::Invalid(
+				"This is not a PIN as Pyroshine stores it.".into(),
+			));
+		}
+		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		let Some(id) = profile else {
+			if stored.is_some() && self.known()?.is_empty() {
+				return Err(ProfileError::Invalid(
+					"The Main profile can have a PIN once there is another profile.".into(),
+				));
+			}
+			return Ok(self.state.set_main_profile_pin(stored)?);
+		};
+		self.existing(id)?;
+		// As for any change: an id that only a client or the configuration names is recorded as new.
+		let created_at = if self.is_new(id)? { now() } else { None };
+		Ok(self.state.change_profile(id, |record| {
+			match stored {
+				Some(stored) => record.insert(PIN.into(), stored.into()),
+				None => record.remove(PIN),
+			};
+			if let Some(created_at) = created_at {
+				record.insert("created_at".into(), toml::Value::Integer(created_at as i64));
+			}
+			Ok(())
+		})?)
 	}
 
 	/// Add a profile. Its folder follows with its first launch.

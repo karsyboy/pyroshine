@@ -2,8 +2,9 @@
 
 use super::Choice;
 use super::icons::Icons;
-use super::screen::{Area, Layout, Screen, Target, View};
+use super::screen::{Area, Key, Layout, PinEntry, PinState, Screen, Target, View};
 use super::text::{Style, Text};
+use crate::profiles::pin::DIGITS;
 
 const TOP: [u8; 3] = [0x18, 0x1e, 0x2a];
 const BOTTOM: [u8; 3] = [0x0a, 0x0c, 0x12];
@@ -180,6 +181,7 @@ pub(super) fn draw(screen: &Screen, text: &mut Text, icons: &mut Icons) -> Canva
 	let mut canvas = Canvas::new(layout.width as usize, layout.height as usize);
 	match &screen.view {
 		View::Choices => draw_choices(&mut canvas, text, icons, screen),
+		View::Pin(entry) => draw_pin(&mut canvas, text, screen, entry),
 		View::Starting => draw_start(&mut canvas, text, icons, screen),
 		View::Failed(words) => draw_failure(&mut canvas, text, screen, words),
 	}
@@ -238,6 +240,16 @@ fn draw_choices(canvas: &mut Canvas, text: &mut Text, icons: &mut Icons, screen:
 			height: size,
 		};
 		draw_badge(canvas, (text, icons), choice, index, badge);
+		if choice.locked {
+			let size = 44.0 * unit;
+			let corner = Area {
+				x: badge.x + badge.width - size * 0.6,
+				y: badge.y + badge.height - size * 0.6,
+				width: size,
+				height: size,
+			};
+			draw_lock(canvas, corner, if selected { CARD_SELECTED } else { CARD });
+		}
 		let name = Area {
 			x: card.x + 12.0 * unit,
 			y: card.y + 164.0 * unit,
@@ -247,6 +259,107 @@ fn draw_choices(canvas: &mut Canvas, text: &mut Text, icons: &mut Icons, screen:
 		text.draw(canvas, name, &choice.name, style(33.0 * unit, true, TEXT, 2));
 	}
 	draw_more(canvas, screen);
+}
+
+/// A padlock on a round patch of `behind`, for a profile with a PIN.
+fn draw_lock(canvas: &mut Canvas, area: Area, behind: [u8; 3]) {
+	let unit = area.width / 44.0;
+	canvas.round(area, area.width / 2.0, behind);
+	let body = Area {
+		x: area.x + 12.0 * unit,
+		y: area.y + 20.0 * unit,
+		width: 20.0 * unit,
+		height: 15.0 * unit,
+	};
+	// The shackle: a ring whose lower half is behind the body.
+	let (middle, top, radius, thickness) = (area.x + 22.0 * unit, area.y + 20.0 * unit, 6.5 * unit, 3.0 * unit);
+	let around = Area {
+		x: middle - radius - thickness,
+		y: top - radius - thickness,
+		width: 2.0 * (radius + thickness),
+		height: radius + thickness,
+	};
+	canvas.fill(around, TEXT, |x, y| {
+		let from_middle = (x - middle).hypot(y - top);
+		(from_middle - radius - thickness / 2.0).abs() - thickness / 2.0
+	});
+	canvas.round(body, 3.0 * unit, TEXT);
+}
+
+/// The PIN of the selected profile: what was typed of it as dots, and the number pad. Each key
+/// names the button of the controller that types it.
+fn draw_pin(canvas: &mut Canvas, text: &mut Text, screen: &Screen, entry: &PinEntry) {
+	let layout = &screen.layout;
+	let (unit, top) = (layout.unit, layout.pin_top());
+	let choice = &screen.choices()[screen.selected];
+	let title = format!("Enter the PIN of {}", choice.name);
+	text.draw(
+		canvas,
+		line(layout, top + 28.0, 60.0),
+		&title,
+		style(40.0 * unit, true, TEXT, 1),
+	);
+	let below = match (entry.state, screen.pin_wait, screen.countdown) {
+		(_, Some(seconds), _) => format!("Too many wrong tries. Try again in {seconds} s."),
+		(PinState::Wrong, ..) => "That was not the PIN. Try again.".to_owned(),
+		(PinState::Checking, ..) => "Checking…".to_owned(),
+		(_, _, Some(seconds)) => format!("This ends in {seconds} s if nobody types."),
+		_ => screen.title().to_owned(),
+	};
+	let quiet = style(27.0 * unit, false, TEXT_QUIET, 1);
+	text.draw(canvas, line(layout, top + 88.0, 40.0), &below, quiet);
+
+	let (size, gap) = (26.0 * unit, 22.0 * unit);
+	let all = DIGITS as f32 * (size + gap) - gap;
+	for index in 0..DIGITS {
+		let dot = Area {
+			x: (layout.width - all) / 2.0 + index as f32 * (size + gap),
+			y: (top + 150.0) * unit,
+			width: size,
+			height: size,
+		};
+		if index < entry.digits.len() {
+			canvas.round(dot, size / 2.0, TEXT);
+		} else {
+			let inside = grown(dot, -3.0 * unit);
+			canvas.outline(inside, inside.width / 2.0, 3.0 * unit, TEXT_QUIET);
+		}
+	}
+
+	let names = screen.names();
+	let waits = screen.pin_wait.is_some();
+	for (row, keys) in Key::ROWS.iter().enumerate() {
+		for (column, key) in keys.iter().enumerate() {
+			let Some(key) = key else { continue };
+			let area = layout.key(row, column);
+			let at = *key == entry.key;
+			canvas.round(area, 14.0 * unit, if at { CARD_SELECTED } else { CARD });
+			if at {
+				canvas.outline(area, 14.0 * unit, 4.0 * unit, TEXT);
+			}
+			let (label, button) = match key {
+				Key::Digit(digit) => (digit.to_string(), names.of_digit(*digit)),
+				Key::Delete => ("Delete".to_owned(), names.back()),
+			};
+			let (size, from_top) = match key {
+				Key::Digit(_) => (38.0, 4.0),
+				Key::Delete => (26.0, 12.0),
+			};
+			let color = if waits { TEXT_QUIET } else { TEXT };
+			let upper = Area {
+				y: area.y + from_top * unit,
+				height: 50.0 * unit,
+				..area
+			};
+			text.draw(canvas, upper, &label, style(size * unit, true, color, 1));
+			let lower = Area {
+				y: area.y + 52.0 * unit,
+				height: 28.0 * unit,
+				..area
+			};
+			text.draw(canvas, lower, button, style(19.0 * unit, false, TEXT_QUIET, 1));
+		}
+	}
 }
 
 /// Arrows where there are more rows of cards.
@@ -324,7 +437,8 @@ fn draw_buttons(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
 		canvas.round(area, area.height / 2.0, CARD);
 		let label = match target {
 			Target::Leave => "B / Esc   Leave",
-			Target::Again | Target::Choice(_) => "A / Enter   Choose again",
+			Target::Back => "B / Esc   Back",
+			Target::Again | Target::Choice(_) | Target::Key(_) => "A / Enter   Choose again",
 		};
 		let words = Area {
 			y: area.y + 9.0 * unit,
@@ -338,11 +452,11 @@ fn draw_buttons(canvas: &mut Canvas, text: &mut Text, screen: &Screen) {
 #[cfg(test)]
 mod tests {
 	use std::io::Cursor;
-	use std::time::Instant;
+	use std::time::{Duration, Instant};
 
 	use image::{ImageFormat, Rgba, RgbaImage};
 
-	use super::super::tests::{choice, selection};
+	use super::super::tests::{choice, locked_selection, selection};
 	use super::super::{Action, Message, ProfileSelection, registry_icons};
 	use super::*;
 	use crate::config::Config;
@@ -434,11 +548,22 @@ mod tests {
 		for size in [(1920, 1080), (1080, 2400), (320, 180), (200, 2000), (2000, 200), (1, 1)] {
 			let mut screen = screen(&["Alex", "Sam", "Robin"], size);
 			let now = Instant::now();
+			let pin = |digits: &[u8], state| {
+				View::Pin(PinEntry {
+					digits: digits.to_vec(),
+					key: Key::Delete,
+					state,
+				})
+			};
 			for view in [
 				View::Choices,
 				View::Starting,
 				View::Failed("Short."),
 				View::Failed(long),
+				pin(&[], PinState::Typing),
+				pin(&[1, 2, 3, 4], PinState::Checking),
+				pin(&[], PinState::Wrong),
+				pin(&[], PinState::Waiting(now + Duration::from_secs(60))),
 			] {
 				screen.view = view;
 				let canvas = drawn(&screen);
@@ -447,6 +572,52 @@ mod tests {
 			screen.hear(Message::Starting, now);
 			assert_eq!(screen.view, View::Starting);
 		}
+	}
+
+	/// What was typed is seen as dots, never as digits, and the key that the directions are at stands out.
+	#[test]
+	fn the_number_pad_shows_how_many_digits_are_typed_and_where_the_directions_are() {
+		let now = Instant::now();
+		let mut screen = Screen::new(locked_selection(&["Alex", "Sam"]), now);
+		screen.resize(1280, 720);
+		// The lock on the card of the profile with a PIN.
+		let cards = |screen: &Screen| [0, 1].map(|index| screen.layout.card(index, 0, 2).unwrap());
+		let [alex, sam] = cards(&screen);
+		let canvas = drawn(&screen);
+		let white = |area| colors(&canvas, area).get(&TEXT).copied().unwrap_or(0);
+		let lower = |card: Area| Area {
+			y: card.y + card.height * 0.4,
+			height: card.height * 0.25,
+			x: card.x + card.width * 0.55,
+			width: card.width * 0.3,
+		};
+		assert!(white(lower(alex)) > 100 && white(lower(sam)) == 0);
+
+		screen.act(Action::Confirm, now);
+		let key = |screen: &Screen, key: Key| {
+			let (row, column) = key.place();
+			screen.layout.key(row, column)
+		};
+		let dots = Area {
+			x: 0.0,
+			y: 140.0 * screen.layout.unit,
+			width: 1280.0,
+			height: 50.0 * screen.layout.unit,
+		};
+		let filled = |screen: &Screen| colors(&drawn(screen), dots).get(&TEXT).copied().unwrap_or(0);
+		let selected = |screen: &Screen, at: Key| colors(&drawn(screen), key(screen, at)).contains_key(&CARD_SELECTED);
+		let empty = filled(&screen);
+		assert!(selected(&screen, Key::Digit(5)) && !selected(&screen, Key::Digit(3)));
+		screen.act(Action::Digit(3), now);
+		let one = filled(&screen);
+		screen.act(Action::Digit(3), now);
+		let two = filled(&screen);
+		assert!(empty < one && one < two, "{empty} {one} {two}");
+		assert!(selected(&screen, Key::Digit(3)) && !selected(&screen, Key::Digit(5)));
+		// The same digit twice looks like any two digits.
+		screen.act(Action::Delete, now);
+		screen.act(Action::Digit(8), now);
+		assert_eq!(filled(&screen), two);
 	}
 
 	#[test]

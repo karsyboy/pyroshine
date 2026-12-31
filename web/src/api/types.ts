@@ -347,6 +347,8 @@ export interface Profile extends ProfileSettings {
   applications: string[];
   /** A session runs in it: it can be neither reset nor deleted. */
   in_session: boolean;
+  /** The player types a PIN before something starts in it. Absent when not. The PIN is never sent. */
+  has_pin?: boolean;
 }
 
 export interface ProfileSizes {
@@ -403,6 +405,8 @@ export interface MainProfile {
   in_session: boolean;
   /** As `ProfileSettings.icon`. */
   icon?: string;
+  /** As `Profile.has_pin`. It counts while there are other profiles. */
+  has_pin?: boolean;
 }
 
 /// An icon that the server brings.

@@ -2888,7 +2888,7 @@ fn the_selection_of_a_profile_is_seen_steered_and_gives_way() {
 		send(CaptureInputEvent::KeyDown { keycode });
 		send(CaptureInputEvent::KeyUp { keycode });
 	}
-	assert_eq!(answer(), Answer::Profile(1));
+	assert_eq!(answer(), Answer::Profile(1, None));
 	selection.failed(&crate::session::failure::SessionFailure::new(
 		"test",
 		"It did not start.",
@@ -2937,7 +2937,7 @@ fn the_selection_of_a_profile_is_seen_steered_and_gives_way() {
 		y: 0.6,
 	});
 	send(CaptureInputEvent::TouchUp { slot: 0 });
-	assert_eq!(answer(), Answer::Profile(0));
+	assert_eq!(answer(), Answer::Profile(0, None));
 	selection.starting();
 	let steam = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 769)]);
 	assert!(

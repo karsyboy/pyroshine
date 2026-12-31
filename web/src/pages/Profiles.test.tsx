@@ -126,6 +126,17 @@ describe("Main profile card", () => {
     expect(card()).toContain("Change icon");
     expect(card()).not.toMatch(/Change(?! icon)/);
   });
+
+  it("can have a PIN while there are other profiles", () => {
+    const withPin = (has_pin: boolean, others: boolean) =>
+      text(renderToStaticMarkup(<MainProfileCard main={{ ...main, has_pin }} clients={paired} navigate={() => {}} onDevices={() => {}} onIcon={() => {}} onPin={others ? () => {} : undefined} />));
+    expect(withPin(false, true)).toContain("Set PIN");
+    expect(withPin(true, true)).toMatch(/Main profilePIN.*Change PIN/);
+    // Alone, its PIN locks nothing, whatever was set before the other profiles went.
+    expect(withPin(true, false)).not.toContain("PIN");
+    expect(text(page(fixture))).toContain("Set PIN");
+    expect(text(page({ profiles: [], shared_games_unavailable: null, main_profile: { ...main, has_pin: true } }))).not.toContain("PIN");
+  });
 });
 
 describe("profile card", () => {
@@ -141,6 +152,7 @@ describe("profile card", () => {
         navigate={() => {}}
         onDevices={() => {}}
         onEdit={() => {}}
+        onPin={() => {}}
         onCopy={() => {}}
         onStopCopy={() => {}}
         onReset={() => {}}
@@ -149,6 +161,15 @@ describe("profile card", () => {
     );
   const disabled = (html: string) =>
     [...html.matchAll(/<button([^>]*)>(.*?)<\/button>/g)].filter(([, attributes]) => attributes.includes("disabled=")).map(([, , content]) => text(content));
+
+  it("says whether it asks for a PIN, and lets the operator set or change it", () => {
+    expect(alex.has_pin).toBe(true);
+    expect(text(card(alex))).toMatch(/AlexPIN.*Change PIN/);
+    expect(text(card(sam))).toContain("Set PIN");
+    expect(text(card(sam))).not.toMatch(/SamPIN|Change PIN/);
+    // Also while it is played: the session that runs is not asked.
+    expect(disabled(card(alex))).not.toContain("Change PIN");
+  });
 
   it("shows its devices, games and space", () => {
     const shown = text(card(alex));

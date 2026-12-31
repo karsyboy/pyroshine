@@ -304,7 +304,49 @@ down the last minute. If the device disconnects, you have 10 seconds to come bac
 the web interface says **Choosing a profile** meanwhile.
 
 Applications of the PC, Desktop Mode, and applications that the settings always run
-in one profile start without a selection. So does a game that you continue.
+in one profile start without a selection. So does a game that you continue. A profile with a
+[PIN](#protect-a-profile-with-a-pin) still asks for it before an application starts in it.
+
+### Protect a profile with a PIN
+
+A PIN of four digits keeps the people of your household out of each other's profiles, for example on a TV that
+has a profile for each of them.
+
+1. In **Profiles**, select **Set PIN** on the profile's card.
+2. Enter four digits. Tick **Show the PIN** to see them, and the controller buttons that type them.
+3. Select **Set PIN**. The card now shows **PIN**.
+
+From then on, whoever starts something in the profile sees a number pad in the stream first, also on a
+device that has only this profile:
+
+| | Type a digit | Take a digit back | Go back |
+| --- | --- | --- | --- |
+| Controller | Move with the D-pad or left stick and press **A**, or press the digit's own button | **B** | **B** when nothing is typed |
+| Keyboard | The digit keys | **Backspace** | **Escape** |
+| Mouse or touch | Click or tap the key | Click or tap **Delete** | Click or tap **Back** |
+
+Each key of the pad shows the controller button that types its digit, so a PIN can be typed without moving
+over the pad:
+
+| Digit | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Xbox | X | Y | LB | RB | LT | RT | LS | RS | View | Menu |
+| PlayStation | Square | Triangle | L1 | R1 | L2 | R2 | L3 | R3 | Create | Options |
+
+The game starts with the fourth digit if the PIN is right. After five wrong PINs in a row, every further try has to
+wait a minute; the screen counts it down.
+
+- To change or remove the PIN, select **Change PIN** on the card. You do not need the old one: whoever can sign in
+  to the web interface manages the PINs. So a forgotten PIN is no problem.
+- The **Main profile** can have a PIN once there is another profile. Its PIN is not asked for
+  [Desktop Mode](#choose-who-sees-desktop-mode), nor on the **Play** page of the web interface. It is removed
+  when you delete the last other profile.
+- A game that already runs is not asked for the PIN again when its device comes back, or when another device
+  of the profile continues it. End the session when you leave if that matters.
+- A copy of a profile has no PIN, and a [backup](#back-up-and-restore-the-settings) has none: set them again after
+  a restore on a new PC.
+- A PIN has only 10,000 possibilities. It stops family members, not somebody who has the device for days. To keep
+  a device out of a profile for good, [take the profile from the device](#choose-the-devices-of-a-profile).
 
 ### Choose who sees Desktop Mode
 

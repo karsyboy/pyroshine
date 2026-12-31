@@ -414,6 +414,14 @@ fn key_action(key: u32) -> Option<Action> {
 		105 => Action::Left,
 		106 => Action::Right,
 		108 => Action::Down,
+		// For a PIN: the digits above the letters, 1 to 9 and then 0, and those of the number block.
+		2..=10 => Action::Digit((key - 1) as u8),
+		11 | 82 => Action::Digit(0),
+		79..=81 => Action::Digit((key - 78) as u8),
+		75..=77 => Action::Digit((key - 71) as u8),
+		71..=73 => Action::Digit((key - 64) as u8),
+		// Backspace and Delete.
+		14 | 111 => Action::Delete,
 		_ => return None,
 	})
 }

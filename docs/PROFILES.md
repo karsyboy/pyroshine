@@ -121,7 +121,8 @@ has a single place by its configuration. Resuming never asks: the session has it
 A launch that has several profiles makes the session and its stream like any other, but starts no
 application. The stream shows the profiles, with the one used last first and selected, then the Main
 profile, then the others by name. The application starts in the same session after the choice. So this works with
-every client.
+every client. A launch in a single profile that has a [PIN](#the-pin-of-a-profile) is a selection too, with that one
+choice: it begins with the number pad.
 
 | Part | Where |
 | --- | --- |
@@ -142,6 +143,10 @@ that started the stream.
 | Controller | D-pad or left stick | A | B |
 | Keyboard | Arrows | Enter or Space | Escape |
 | Mouse, touch | Point | Click or tap | **Leave** |
+
+On the number pad of a PIN the same inputs move over the keys and press them, and B or Escape takes the last digit
+back, then leaves the pad. Ten more buttons of a controller type a digit each (`Held::ACTIONS`), and so do the
+digits of a keyboard; see [the PIN of a profile](#the-pin-of-a-profile).
 
 **After the choice.** The web server decides again, with the authorization gate that every launch takes: it makes the
 client's list, and only what that still offers in this profile starts. The operator may have
@@ -172,6 +177,77 @@ them. A subset of Noto Sans (`moonshine-core/assets/fonts`, SIL Open Font Licens
 Greek and Cyrillic. For other scripts the fonts of the PC are read, which takes some 100 ms; without a font that has them
 the letters are boxes. The subset was made with `pyftsubset --no-hinting --layout-features=kern,mark,mkmk,ccmp,locl
 --name-IDs='*'` for the ranges in `text.rs` (`is_built_in`).
+
+## The PIN of a profile
+
+A profile, and the Main profile while there are other profiles, can have a PIN of four digits. The operator sets it
+in the web interface; the player types it in the stream before something starts in the profile. It keeps the people
+of a household out of each other's profiles on a device that several of them use. It is no protection against
+somebody with time: four digits are 10,000 PINs.
+
+| Part | Where |
+| --- | --- |
+| The PIN, how it is stored and compared, the count of wrong tries | `profiles/pin.rs` |
+| Which profile has one, setting and trying it: `Profiles::has_pin`, `set_pin`, `try_pin` | `profiles.rs` |
+| The number pad: keys, digits, what the player is told | `profile_choice/screen.rs` (`View::Pin`), `picture.rs` |
+| The buttons of a controller that are digits, and their names | `profile_choice.rs` (`Held::ACTIONS`, `Names`) |
+| When a launch asks, and the check after each answer | `webserver/choosing.rs` (`asks`, `follow_selection`) |
+
+**Stored.** `pin` in the profile's record, and `main_profile_pin` in `state.toml` for the Main profile, are
+`pbkdf2-sha256$<iterations>$<salt>$<hash>`: PBKDF2-HMAC-SHA256 with 600,000 iterations and a random salt of 16
+bytes. The PIN itself is stored nowhere and never logged. A value that cannot be read still counts as a PIN that
+nothing matches, so a damaged state file opens no profile; the operator sets the PIN again. `pin` is not part of
+`ProfileSettings`: a change of the profile and a reset keep it, a copy of the profile has none, and a backup has
+none. Deleting the profile deletes it. The Main profile's PIN counts only while there are other profiles, and
+cannot be set without one: alone it would stand before everything on this PC, with no profile that shows there is
+one to take away. It is deleted with the last other profile. Both are in
+[the copy for older versions](#running-an-older-version), which brings them back after a stable version ran. A
+prerelease of 0.27 from before the PINs keeps that copy itself and does not know the Main profile's PIN, so that one
+is gone after it ran; the PINs of the other profiles stay.
+
+**Asked.** `Webserver::asks` decides for a launch: several profiles, or one profile with a PIN and an application
+of Game Mode. The window shows a lock on each profile that had a PIN when the selection was made, and opens the
+number pad instead of answering when one is chosen. It only collects digits. The fourth digit is the answer,
+`Answer::Profile(index, Some(pin))`, and `follow_selection` tries it (`Profiles::try_pin`, off the async workers,
+because it takes a moment on purpose) before anything else of the start. Whatever the window knew or sends, a profile
+that has a PIN at that moment starts nothing without it: an answer without a PIN gets `PinReply::Needed`, and the
+window opens the pad.
+
+| Not asked | Why |
+| --- | --- |
+| A session that runs, when its client comes back or another client of the profile continues it | Nothing starts, and no window of ours is on the screen |
+| Desktop Mode | There is no compositor of ours to show a window in. The operator chooses per device who has Desktop Mode |
+| The Play page of the web interface | Whoever is signed in there can set and remove every PIN |
+
+**Wrong tries** are counted for each profile, for all clients together, in memory. After the fifth wrong PIN in a
+row, every further try needs a wait of 60 seconds first, during which nothing is compared, the right PIN neither.
+The right PIN, 15 minutes without a try, a new PIN or a restart forget the count. The window shows the wait and
+takes no digits meanwhile; the player can go back and choose another profile. The wait is logged for the operator
+(`pyroshine::audit`).
+
+**The number pad.** Each key shows its digit and the button that types it, by the names of the controller that
+arrived last (`ProfileSelection::controller_arrived`); a PlayStation controller gets its own. The triggers count
+from 160 of 255 and release below 96. Typed digits are shown as dots, and the fourth one is sent at once. The Guide
+button is left out, because clients keep it for themselves; paddles, the touchpad and the other extra buttons are
+left out because not every controller has them. After a wrong PIN the pad starts anew, and a press of A only takes
+the words away, so that it does not type a digit that nobody sees. What the web server says of a PIN names the choice
+that it was sent for, and the pad takes it only while it waits for that answer.
+
+| Digit | Xbox | PlayStation |
+| --- | --- | --- |
+| 1 | X | Square |
+| 2 | Y | Triangle |
+| 3 | LB | L1 |
+| 4 | RB | R1 |
+| 5 | LT | L2 |
+| 6 | RT | R2 |
+| 7 | LS (left stick click) | L3 |
+| 8 | RS (right stick click) | R3 |
+| 9 | View | Create |
+| 0 | Menu | Options |
+
+`web/src/components/ProfilePin.tsx` shows the same table to the operator; `DIGIT_BUTTONS` there and
+`Held::ACTIONS` must stay the same.
 
 ## The profiles of a client
 
@@ -729,13 +805,17 @@ transports have in common.
 | `CancelProfileCopy` | `POST profiles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
 | `GetSharedGames` | `GET profiles/games` | `SharedGamesSnapshot` |
 | — | `GET profiles/played` | `PlayTimesSnapshot` |
+| — | `POST profiles/pin` `{id, pin}` | —; four digits, or `null` for none, and never left out. `@host` is the Main profile. See [the PIN of a profile](#the-pin-of-a-profile) |
 | `ProfilesChanged` | event `profiles`; also `profiles` in the overview | `ProfilesSnapshot` |
 
 | Error | When |
 | --- | --- |
-| `invalid` | An unusable name, color or list; a client setting that names an unknown profile; a client with more than 32 profiles; what is no fingerprint |
+| `invalid` | An unusable name, color or list; a client setting that names an unknown profile; a client with more than 32 profiles; what is no fingerprint; a PIN that is not four digits, or one for the Main profile while there is no other profile |
 | `not_found` | No such profile, or no such paired client. Then nothing has changed |
 | `conflict` | The name is taken; a session, a client, the configuration or a copy uses the profile; a profile to copy is still to be emptied; its home folder is a link; another copy runs |
+
+`Profile::has_pin` and `MainProfile::has_pin` say that a PIN is set, and no document has the PIN or what is stored
+of it. Like the icons, the PIN is set on the web only.
 
 `Profile::clients` lists the clients that are assigned to a profile; `current` marks those that used it last.
 `ProfilesSnapshot::main_profile` has the same for the Main profile and is absent while there is no other. Its list
@@ -785,7 +865,12 @@ A support bundle shows ids and names as
   `lifecycle_tests::choosing`: the start after the choice, failures, a stop at every moment, a client that leaves.
   `xwayland_tests::the_selection_of_a_profile_…`: the real window in the compositor, with input, another
   size, HDR and an application's window over it.
-- By hand or in the end-to-end harness: the selection with a real client and a controller.
+- `profiles/pin.rs`, `profiles/tests.rs`: what a PIN is, that it is stored unreadable, damaged values, the count of
+  wrong tries and what forgets it, the Main profile's PIN with and without other profiles.
+  `profile_choice.rs` and `screen.rs`: every digit's button, the triggers, the pad at every size with every input,
+  the wait. `webserver/client_list_tests.rs`: when a launch asks, and that nothing starts without the PIN whatever the
+  window sends. `management/web/tests.rs`: the operation, and that no answer, state file line or backup has the PIN.
+- By hand or in the end-to-end harness: the selection with a real client and a controller, with and without a PIN.
 - `app_scanner/profile_tests.rs`, `app_scanner/service_tests.rs`: which games a profile has, links and
   paths in its home, IDs across profiles and restarts.
 - `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,

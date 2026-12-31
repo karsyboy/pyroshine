@@ -290,6 +290,9 @@ impl InputHandler {
 			mut gamepad_event => {
 				match &mut gamepad_event {
 					InputEvent::GamepadInfo(info) => {
+						if let Some(selection) = &self.selection {
+							selection.controller_arrived(info.kind);
+						}
 						if let Some(buttons) = &mut self.buttons {
 							buttons.arrival(info);
 						}

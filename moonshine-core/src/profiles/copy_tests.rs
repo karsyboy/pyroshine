@@ -11,8 +11,8 @@ use moonshine_management::dto::{ClientSettings, ProfileView, SharedGames};
 
 use super::*;
 use crate::config::Config;
-use crate::profiles::TO_EMPTY;
 use crate::profiles::libraries::SharedLibrary;
+use crate::profiles::{TO_EMPTY, pin};
 use crate::sandbox::layers::run_in;
 use crate::state::PersistentState;
 
@@ -216,10 +216,14 @@ fn a_copy_is_a_profile_of_its_own() {
 		NO_SHARING.set(!sharing);
 		let pc = Pc::with_files();
 		let before = snapshot(&pc.home());
+		let stored = pin::stored(pin::Pin::parse("1234").unwrap()).unwrap();
+		pc.profiles.set_pin(Some("alex"), Some(stored)).unwrap();
 		let (copied, removed) = pc.copy();
 		removed.delete();
 		let copied = copied.unwrap();
 		assert_eq!((copied.id.as_str(), copied.left_out.entries), ("alex-copy", 0));
+		// The copy is for somebody else, who gets a PIN of their own.
+		assert!(pc.profiles.has_pin(Some("alex")) && !pc.profiles.has_pin(Some("alex-copy")));
 		assert_eq!(pc.ids(), ["alex", "alex-copy"]);
 		assert_eq!(pc.others(), ["alex-copy", "alex-copy"], "nothing else is there");
 

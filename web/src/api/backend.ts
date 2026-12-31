@@ -121,6 +121,8 @@ export interface Backend {
   addProfileIcon(picture: Blob): Promise<string>;
   /** `null` is the letter. */
   setMainProfileIcon(icon: string | null): Promise<void>;
+  /** Give the profile, or with `HOST_PROFILE` the Main profile, a PIN of four digits, or with `null` none. */
+  setProfilePin(id: string, pin: string | null): Promise<void>;
   /** Begin to copy it. `profiles.copy` tells how it goes. */
   copyProfile(id: string, copy: NewProfileCopy): Promise<void>;
   /** Stop the copy that runs. Without one, forget how the last one ended. */

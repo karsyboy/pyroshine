@@ -27,7 +27,8 @@
         }
       ],
       "applications": [],
-      "in_session": true
+      "in_session": true,
+      "has_pin": true
     },
     {
       "id": "family",

@@ -817,6 +817,95 @@ async fn upload(browser: &Browser, file: &[u8], kind: &str, headers: &[(&str, St
 	reply(&exchange(browser.address, &[head.as_bytes(), b"\r\n", file].concat()).await)
 }
 
+/// The operator sets, changes and removes the PIN of a profile. It is stored so that nobody reads
+/// it, and no answer, event or backup has it.
+#[tokio::test]
+async fn a_profile_gets_a_pin_that_nothing_gives_away() {
+	use crate::profiles::pin::{Pin, Tried};
+
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	let path = "/api/v1/profiles/pin";
+	let pin = |id: &str, pin: Option<&str>| json!({ "id": id, "pin": pin });
+	assert_eq!(browser.post(path, pin("alex", Some("1904"))).await.status, 401);
+	browser.sign_in(&server).await;
+	let forged = browser
+		.send("POST", path, &[], Some("{\"id\":\"alex\",\"pin\":\"1904\"}"))
+		.await;
+	assert_eq!(forged.status, 403);
+
+	// The Main profile's would lock nothing while there is no other profile.
+	let alone = browser.post(path, pin("@host", Some("1904"))).await;
+	assert_eq!((alone.status, alone.kind().as_str()), (422, "invalid"));
+	assert_eq!(browser.post(path, pin("alex", Some("1904"))).await.status, 404);
+	let created = browser.post("/api/v1/profiles", json!({ "name": "Alex" })).await;
+	assert_eq!(created.status, 200, "{}", created.body);
+	assert!(created.json().get("has_pin").is_none());
+	for wrong in ["", "123", "12345", "12a4", " 1234"] {
+		let refused = browser.post(path, pin("alex", Some(wrong))).await;
+		assert_eq!((refused.status, refused.kind().as_str()), (422, "invalid"), "{wrong:?}");
+		assert!(refused.body.contains("four digits"), "{}", refused.body);
+	}
+
+	let has = async |browser: &mut Browser| {
+		let profiles = browser.get("/api/v1/profiles").await;
+		assert!(
+			!profiles.body.contains("1904") && !profiles.body.contains("pbkdf2"),
+			"{}",
+			profiles.body
+		);
+		let profiles = profiles.json();
+		let has = |profile: &Value| profile.get("has_pin").is_some_and(|has| has == true);
+		(has(&profiles["profiles"][0]), has(&profiles["main_profile"]))
+	};
+	assert_eq!(has(&mut browser).await, (false, false));
+	assert_eq!(browser.post(path, pin("alex", Some("1904"))).await.status, 204);
+	assert_eq!(browser.post(path, pin("@host", Some("0042"))).await.status, 204);
+	assert_eq!(has(&mut browser).await, (true, true));
+	// A request that forgot the PIN, or misspelled it, opens nothing.
+	for forgot in [json!({ "id": "alex" }), json!({ "id": "alex", "PIN": null })] {
+		let refused = browser.post(path, forgot).await;
+		assert!(
+			(400..500).contains(&refused.status),
+			"{} {}",
+			refused.status,
+			refused.body
+		);
+	}
+	assert_eq!(has(&mut browser).await, (true, true));
+
+	let state = server.clients.persistent_state();
+	let text = std::fs::read_to_string(state.path()).unwrap();
+	assert!(!text.contains("1904") && !text.contains("0042"), "{text}");
+	assert_eq!(text.matches("pbkdf2-sha256$").count(), 2, "{text}");
+	let profiles = crate::profiles::Profiles::open(state, &Default::default());
+	let tried = |profile, digits: &str| profiles.try_pin(profile, Pin::parse(digits)).unwrap();
+	assert_eq!(tried(Some("alex"), "1904"), Tried::Right);
+	assert_eq!(tried(Some("alex"), "0042"), Tried::Wrong(None));
+	assert_eq!(tried(None, "0042"), Tried::Right);
+
+	// A change of the profile keeps it, and a backup does not have it.
+	let settings = json!({ "name": "Alexandra", "color": null, "view": "short", "shared_games": "all" });
+	let changed = browser
+		.post("/api/v1/profiles/change", json!({ "id": "alex", "settings": settings }))
+		.await;
+	assert_eq!(changed.status, 200, "{}", changed.body);
+	assert_eq!(has(&mut browser).await, (true, true));
+	let backup = browser.get("/api/v1/backup").await.body;
+	assert!(!backup.contains("pbkdf2") && !backup.contains("pin"), "{backup}");
+
+	// Another PIN, and none.
+	assert_eq!(browser.post(path, pin("alex", Some("2222"))).await.status, 204);
+	assert_eq!(tried(Some("alex"), "1904"), Tried::Wrong(None));
+	assert_eq!(tried(Some("alex"), "2222"), Tried::Right);
+	for id in ["alex", "@host", "alex"] {
+		assert_eq!(browser.post(path, pin(id, None)).await.status, 204, "{id}");
+	}
+	assert_eq!(has(&mut browser).await, (false, false));
+	assert_eq!(tried(Some("alex"), "2222"), Tried::Open);
+	assert!(!std::fs::read_to_string(state.path()).unwrap().contains("pbkdf2"));
+}
+
 #[tokio::test]
 async fn a_profile_gets_a_built_in_or_an_uploaded_icon() {
 	const FILE: &str = "application/octet-stream";

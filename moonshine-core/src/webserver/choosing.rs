@@ -1,5 +1,8 @@
-//! What the player chooses in the stream, when a launch has several profiles
-//! (`session::profile_choice`).
+//! What the player chooses in the stream, when a launch has several profiles or its profile has a
+//! PIN (`session::profile_choice`).
+//!
+//! The PIN is checked here, when the player has chosen, and nothing starts in a profile with a PIN
+//! without it, whatever the window knew or sent.
 //!
 //! Deciding what may start stays here, as for every launch: when the player has chosen, the client's
 //! list is made again, and only what it still offers in that profile starts. The operator may
@@ -9,10 +12,22 @@ use std::sync::Arc;
 
 use super::Webserver;
 use super::client_list::{Place, Read};
+use crate::profiles::pin::{Pin, Tried};
 use crate::session::failure::{Problem, SessionFailure};
 use crate::session::profile_choice::{Answer, Choice, ProfileSelection, registry_icons};
 
 impl Webserver {
+	/// A launch with these places begins with the selection in the stream: the player chooses one
+	/// of several profiles, or types the PIN of the only one. Desktop Mode has no window of ours to
+	/// ask in, so the PIN of the Main profile does not stand before it.
+	pub(super) fn asks(&self, places: &[Place]) -> bool {
+		match places {
+			[] => false,
+			[only] => only.entry.application.mode.is_game() && self.profiles.registry.has_pin(only.profile.as_deref()),
+			_ => true,
+		}
+	}
+
 	/// The selection of one of `places`, in which the client may start the application called `title`.
 	/// The one that it used last is first, then the Main profile, then the others by name.
 	pub(super) fn profile_selection(
@@ -25,6 +40,7 @@ impl Webserver {
 			.map(|Place { profile, .. }| Choice {
 				name: self.profiles.name(profile.as_deref()),
 				color: profile.as_deref().and_then(|id| self.profiles.color(id)),
+				locked: self.profiles.registry.has_pin(profile.as_deref()),
 				profile,
 			})
 			.collect();
@@ -51,8 +67,8 @@ impl Webserver {
 		let sessions = &self.session_manager;
 		let mut answer = sessions.await_answer(&selection).await;
 		loop {
-			let chosen = match answer {
-				Some(Answer::Profile(index)) => &selection.choices[index],
+			let (index, chosen, pin) = match answer {
+				Some(Answer::Profile(index, pin)) => (index, &selection.choices[index], pin),
 				Some(Answer::Leave) => {
 					tracing::info!("The player left the selection of a profile");
 					let cause = "The player left the selection of a profile.";
@@ -64,6 +80,23 @@ impl Webserver {
 				},
 				None => return,
 			};
+			let tried = self.try_pin(chosen.profile.clone(), pin).await;
+			if !tried.lets_in() {
+				match tried {
+					Tried::Wrong(None) => tracing::info!(profile = chosen.profile, "The player typed a wrong PIN"),
+					Tried::Wrong(Some(wait)) => tracing::warn!(
+						target: "pyroshine::audit",
+						profile = chosen.profile,
+						client,
+						wait_s = wait.as_secs(),
+						"Too many wrong PINs for a profile"
+					),
+					_ => {},
+				}
+				selection.pin_tried(index, tried);
+				answer = sessions.await_answer(&selection).await;
+				continue;
+			}
 			let mut start = std::pin::pin!(self.start_chosen(&selection, chosen, &client, id));
 			let started = tokio::select! {
 				biased;
@@ -93,6 +126,23 @@ impl Webserver {
 				},
 			}
 			answer = sessions.await_answer(&selection).await;
+		}
+	}
+
+	/// Try `pin` for `profile`, off the async workers. What cannot be checked lets nobody in.
+	async fn try_pin(&self, profile: Option<String>, pin: Option<Pin>) -> Tried {
+		let registry = self.profiles.registry.clone();
+		let tried = tokio::task::spawn_blocking(move || registry.try_pin(profile.as_deref(), pin)).await;
+		match tried {
+			Ok(Ok(tried)) => tried,
+			Ok(Err(error)) => {
+				tracing::error!(%error, "Cannot read the PIN of a profile");
+				Tried::Wrong(None)
+			},
+			Err(error) => {
+				tracing::error!(%error, "Checking the PIN of a profile failed");
+				Tried::Wrong(None)
+			},
 		}
 	}
 
