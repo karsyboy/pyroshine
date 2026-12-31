@@ -11,7 +11,8 @@
 //! - `web`: the browser management interface (HTTP API, event stream and the
 //!   frontend's files) with its own administrator authentication (`auth`).
 //! - `dbus`: [`moonshine_management::INTERFACE`] on the daemon's private bus
-//!   and optional desktop bridge, restricted to the user running Pyroshine.
+//!   and optional desktop bridge, restricted to the user running Pyroshine:
+//!   the few operations that the tray and the commands need.
 //!
 //! Nothing here is on a media path. Session state arrives through `watch`
 //! channels published on lifecycle and peer-ownership changes; pairing events
@@ -85,7 +86,7 @@ pub struct ServerFacts {
 	pub health: Option<healthcheck::HealthReport>,
 }
 
-/// Events kept for `GetEvents` and the diagnostic report.
+/// Events kept for the web interface and the diagnostic report.
 const EVENT_LOG: usize = 50;
 /// Statistics windows kept for support bundles: two minutes.
 const STATS_HISTORY: usize = 120;
@@ -107,13 +108,13 @@ pub(crate) struct Management {
 	clients: ClientManager,
 	config: ConfigStore,
 	profiles: profiles::ProfileManagement,
-	/// `health` is replaced by `RunHealthCheck`; the rest is fixed at startup.
+	/// `health` is replaced by `op_run_health_check`; the rest is fixed at startup.
 	server: Mutex<ServerInfo>,
 	/// The running configuration, for re-running the health check.
 	running_config: Config,
-	/// The latest health check, from startup or `RunHealthCheck`.
+	/// The latest health check, from startup or `op_run_health_check`.
 	health: Mutex<Option<healthcheck::HealthReport>>,
-	/// Serializes `RunHealthCheck`: GPU probes must not run concurrently.
+	/// Serializes `op_run_health_check`: GPU probes must not run concurrently.
 	health_running: tokio::sync::Mutex<()>,
 	/// Recent operator-relevant events, oldest first.
 	events: Mutex<VecDeque<ServerEvent>>,
@@ -206,7 +207,7 @@ impl Management {
 		self.server.lock().unwrap().clone()
 	}
 
-	/// Keep `event` for `GetEvents` and publish it.
+	/// Keep `event` for `op_events` and publish it.
 	fn publish_event(&self, event: ServerEvent) {
 		{
 			let mut events = self.events.lock().unwrap();

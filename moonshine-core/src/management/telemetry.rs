@@ -571,7 +571,7 @@ pub(crate) async fn aggregate(
 				due
 			};
 			// Between idle samples the last reading stands in, so published
-			// stats (GetStats, diagnostics, history) keep their GPU fields.
+			// stats (web interface, diagnostics, history) keep their GPU fields.
 			let gpu = if sample_now {
 				last_gpu = sample_gpu(&mut gpu).await;
 				last_gpu.clone()
