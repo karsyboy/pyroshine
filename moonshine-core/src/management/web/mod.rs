@@ -78,9 +78,6 @@ pub struct ManagementConfig {
 	/// example `streambox.lan` or a reverse proxy's name (`name` or
 	/// `name:port`). Loopback names and IP addresses are always accepted.
 	pub allowed_hosts: Vec<String>,
-	/// Directory with the web UI's files. Defaults to the packaged location.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub web_root: Option<PathBuf>,
 	/// Show the desktop tray (status icon and pairing notifications) while
 	/// the user's desktop session runs. Headless hosts never start it.
 	pub tray: bool,
@@ -99,7 +96,6 @@ impl Default for ManagementConfig {
 			certificate: None,
 			private_key: None,
 			allowed_hosts: Vec::new(),
-			web_root: None,
 			tray: true,
 			browser_streaming: true,
 		}
@@ -221,7 +217,8 @@ impl WebServer {
 		};
 		let url = format!("{scheme}://{}/", SocketAddr::new(local, config.port));
 		let hosts = Hosts::new(config.port, ip, &config.allowed_hosts);
-		let assets = Assets::load(config.web_root.as_deref());
+		let web_root = std::env::var_os("MOONSHINE_WEB_ROOT").map(PathBuf::from);
+		let assets = Assets::load(web_root.as_deref());
 		if remote(ip) {
 			tracing::warn!(
 				%address,

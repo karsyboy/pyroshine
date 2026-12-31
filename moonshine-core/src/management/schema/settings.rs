@@ -513,30 +513,12 @@ fn game_mode() -> Section {
 	)
 	.part(
 		"Windows",
-		vec![
-			setting(
-				"compositor.steam_mode",
-				"Steam mode",
-				"Steam window filtering and Steam-controlled focus, like Gamescope's -e.",
-				FieldKind::Bool,
-			),
-			setting(
-				"compositor.virtual_connector_strategy",
-				"Window focus",
-				"Focus policy when Steam mode is off.",
-				choices(
-					&[
-						VirtualConnectorStrategy::SingleApplication,
-						VirtualConnectorStrategy::SteamControlled,
-						VirtualConnectorStrategy::PerAppId,
-						VirtualConnectorStrategy::PerWindow,
-					],
-					connector_strategy,
-				),
-			)
-			.advanced()
-			.applies_when("compositor.steam_mode", &[json!(false)]),
-		],
+		vec![setting(
+			"compositor.steam_mode",
+			"Steam mode",
+			"Steam window filtering and Steam-controlled focus, like Gamescope's -e.",
+			FieldKind::Bool,
+		)],
 	)
 	.part(
 		"Frame rate",
@@ -769,7 +751,8 @@ fn security() -> Section {
 			setting(
 				"stream.lan_encryption_mode",
 				"LAN encryption",
-				"Encryption for clients on your local network. Not set means Off, or When supported with the legacy option.",
+				"Encryption for clients on your local network. Not set means Off, or When supported \
+				 if an older configuration file has stream.video.encrypt = true.",
 				encryption_policy(),
 			),
 			setting(
@@ -778,14 +761,6 @@ fn security() -> Section {
 				"Encryption for clients that connect over the internet. Not set means When supported.",
 				encryption_policy(),
 			),
-			setting(
-				"stream.video.encrypt",
-				"Legacy LAN video encryption",
-				"Used only while LAN encryption is not set. Prefer choosing LAN encryption above.",
-				FieldKind::Bool,
-			)
-			.advanced()
-			.applies_when("stream.lan_encryption_mode", &[Value::Null]),
 		],
 	)
 	.part(
@@ -914,22 +889,13 @@ fn web() -> Section {
 	)
 	.part(
 		"Interface",
-		vec![
-			setting(
-				"management.browser_streaming",
-				"Stream to the browser",
-				"Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. \
+		vec![setting(
+			"management.browser_streaming",
+			"Stream to the browser",
+			"Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. \
 				 Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
-				FieldKind::Bool,
-			),
-			setting(
-				"management.web_root",
-				"Interface files",
-				"Directory holding this interface's files. Empty uses the packaged location.",
-				path(true, true, true),
-			)
-			.advanced(),
-		],
+			FieldKind::Bool,
+		)],
 	)
 }
 
@@ -1020,22 +986,13 @@ fn history() -> Section {
 	)
 	.part(
 		"Logging",
-		vec![
-			setting(
-				"stream.video.log_stats",
-				"Periodic statistics",
-				"Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their \
+		vec![setting(
+			"stream.video.log_stats",
+			"Periodic statistics",
+			"Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their \
 				 collection.",
-				FieldKind::Bool,
-			),
-			setting(
-				"stream.video.log_frame_spikes",
-				"Frame spike warnings",
-				"Warn when one frame's encoding and packetization exceeds the frame budget.",
-				FieldKind::Bool,
-			)
-			.advanced(),
-		],
+			FieldKind::Bool,
+		)],
 	)
 }
 

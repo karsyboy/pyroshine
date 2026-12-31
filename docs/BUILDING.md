@@ -48,7 +48,7 @@ MOONSHINE_PYROWAVE_LIBRARY=/tmp/pyrowave-install/lib/libpyrowave-shared.so.1 \
   ./target/release/moonshine healthcheck
 ```
 
-To start it with your web files, also set `MOONSHINE_WEB_ROOT="$PWD/web/dist"`.
+To start it with your web files, also set `MOONSHINE_WEB_ROOT="$PWD/web/dist"`. A file there may be stored as gzip under `name.gz`, as the build does; it is served as `name`.
 Streaming needs the device rules and the service from the next section.
 
 ## Install your build

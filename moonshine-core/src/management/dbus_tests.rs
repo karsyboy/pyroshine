@@ -9,14 +9,14 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use moonshine_management::dto::{
-	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome,
-	PairingResolution, PairingSnapshot, PendingPairing, Profile, ProfilesSnapshot, SaveOutcome, ServerInfo,
-	SessionPhase, SessionSnapshot,
+	ClientsSnapshot, PairingOutcome, PairingResolution, PairingSnapshot, PendingPairing, ServerInfo, SessionPhase,
+	SessionSnapshot,
 };
 use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use super::hub::EventKind;
 use super::observers::follow;
 use super::{Management, ServerFacts};
 use crate::clients::{ClientManager, PendingClient, new_approval_token};
@@ -104,14 +104,15 @@ impl Drop for PrivateBus {
 	}
 }
 
-const CONFIG: &str = "# Comment kept by saves.\nname = \"Test host\"\n";
+const CONFIG: &str = "name = \"Test host\"\n";
 
 struct Harness {
 	bus: PrivateBus,
 	sessions: SessionManager,
 	clients: ClientManager,
 	proxy: ManagementProxy<'static>,
-	config_path: std::path::PathBuf,
+	/// For what is on the web interface only.
+	management: Arc<Management>,
 	tray_requests: Arc<Notify>,
 	_directory: tempfile::TempDir,
 	_server: tokio::task::JoinHandle<()>,
@@ -139,7 +140,7 @@ impl Harness {
 		config.stream.timeout = 60;
 		let facts = ServerFacts {
 			version: "test".into(),
-			config_path: config_path.clone(),
+			config_path,
 			host: HostCapabilities {
 				supported_codecs: crate::healthcheck::CODEC_H264 | crate::healthcheck::CODEC_PYROWAVE,
 				dma_buf: true,
@@ -170,8 +171,11 @@ impl Harness {
 			}
 			zbus::connection::Builder::address(address.as_str())
 		};
-		let server = tokio::spawn(async move {
-			tokio::join!(follow(&management), super::dbus::serve(management.clone(), builder));
+		let server = tokio::spawn({
+			let management = management.clone();
+			async move {
+				tokio::join!(follow(&management), super::dbus::serve(management.clone(), builder));
+			}
 		});
 		let connection = bus.connect().await;
 		let proxy = ManagementProxy::new(&connection).await.unwrap();
@@ -186,11 +190,24 @@ impl Harness {
 			sessions,
 			clients,
 			proxy,
-			config_path,
+			management,
 			tray_requests,
 			_directory: directory,
 			_server: server,
 		}
+	}
+
+	/// The documents of the events of this kind from now on, also of one that has no signal.
+	fn events(&self, kind: EventKind) -> impl futures_util::Stream<Item = String> + Unpin + use<> {
+		let events = self.management.hub.subscribe();
+		Box::pin(futures_util::stream::unfold(events, move |mut events| async move {
+			loop {
+				let event = events.recv().await.ok()?;
+				if event.kind == kind {
+					return Some((event.json.to_string(), events));
+				}
+			}
+		}))
 	}
 
 	/// What `/pair?phrase=getservercert` registers for a Moonlight client.
@@ -263,7 +280,7 @@ async fn server_session_and_capabilities_are_reported() {
 	assert!(session.session.is_none());
 	// Ending a session that does not exist is a no-op, not an error.
 	harness.proxy.end_session().await.unwrap();
-	assert_eq!(harness.proxy.get_stats().await.unwrap(), "null");
+	assert_eq!(harness.management.op_stats(), None);
 }
 
 #[tokio::test]
@@ -416,11 +433,7 @@ async fn authorization_changes_emit_current_client_address() {
 async fn pairing_approval_is_bound_to_the_displayed_request() {
 	let harness = Harness::start().await;
 	let proxy = &harness.proxy;
-	let mut requested = proxy
-		.receive_pairing_requested()
-		.await
-		.unwrap()
-		.map(|signal| signal.args().unwrap().request().clone());
+	let mut requested = harness.events(EventKind::PairingRequested);
 	let mut resolved = proxy
 		.receive_pairing_resolved()
 		.await
@@ -471,18 +484,18 @@ async fn pairing_approval_is_bound_to_the_displayed_request() {
 	// Rejection resolves exactly the named request.
 	let other = harness.request_pairing("other-client");
 	let _: PendingPairing = next(&mut requested).await;
-	proxy.reject_pairing("other-client", &other).await.unwrap();
+	let reject = || harness.management.op_reject_pairing("other-client", &other, "test");
+	reject().unwrap();
 	let rejected: PairingResolution = next(&mut resolved).await;
 	assert_eq!(
 		(rejected.request.as_str(), rejected.outcome),
 		(other.as_str(), PairingOutcome::Rejected)
 	);
-	let missing = proxy.reject_pairing("other-client", &other).await.unwrap_err();
-	assert_eq!(error_kind(missing), "not_found");
+	assert_eq!(reject().unwrap_err().kind(), "not_found");
 }
 
 #[tokio::test]
-async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
+async fn paired_clients_are_listed_and_revoked_through_trust_state() {
 	let harness = Harness::start().await;
 	let proxy = &harness.proxy;
 	let fingerprint = "ab".repeat(32);
@@ -504,87 +517,7 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	assert_eq!(client.last_address.as_deref(), Some("192.0.2.9"));
 	assert!(client.paired_at_ms.is_some());
 
-	let mut changed = proxy
-		.receive_clients_changed()
-		.await
-		.unwrap()
-		.map(|signal| signal.args().unwrap().snapshot().clone());
-	proxy.rename_client(&fingerprint, "  Steam Deck ").await.unwrap();
-	let renamed: ClientsSnapshot = next(&mut changed).await;
-	let client = renamed
-		.clients
-		.iter()
-		.find(|client| client.fingerprint == fingerprint)
-		.unwrap();
-	assert_eq!(client.label.as_deref(), Some("Steam Deck"));
-	assert_eq!(
-		error_kind(proxy.rename_client(&fingerprint, &"x".repeat(65)).await.unwrap_err()),
-		"invalid"
-	);
-
-	// Permissions reach the listing; a document that omits one is refused.
-	assert_eq!(client.permissions, ClientPermissions::default());
-	let restricted = ClientPermissions {
-		launch: false,
-		..ClientPermissions::ALL
-	};
-	proxy
-		.set_client_permissions(&fingerprint, &serde_json::to_string(&restricted).unwrap())
-		.await
-		.unwrap();
-	let changed_permissions: ClientsSnapshot = next(&mut changed).await;
-	let client = changed_permissions
-		.clients
-		.iter()
-		.find(|client| client.fingerprint == fingerprint)
-		.unwrap();
-	assert_eq!(client.permissions, restricted);
-	assert_eq!(
-		error_kind(
-			proxy
-				.set_client_permissions(&fingerprint, "{\"launch\":true}")
-				.await
-				.unwrap_err()
-		),
-		"invalid"
-	);
-
-	// So do its stream settings, which only name what differs.
-	assert_eq!(client.settings, ClientSettings::default());
-	let limited = ClientSettings {
-		max_bitrate_kbps: Some(20_000),
-		frame_limit: Some(ClientFrameLimit::Fps(60)),
-		..Default::default()
-	};
-	proxy
-		.set_client_settings(
-			&fingerprint,
-			"{\"max_bitrate_kbps\":20000,\"frame_limit\":{\"fps\":60}}",
-		)
-		.await
-		.unwrap();
-	let changed_settings: ClientsSnapshot = next(&mut changed).await;
-	assert!(
-		changed_settings
-			.clients
-			.iter()
-			.any(|client| client.fingerprint == fingerprint && client.settings == limited)
-	);
-	for refused in [
-		"{\"max_bitrate_kbps\":1}",
-		"{\"frame_limit\":\"sometimes\"}",
-		"{\"profile\":\"\"}",
-		"{\"profile\":\"a\\u0000\"}",
-		"{\"profile\":\"../../etc\"}",
-		"{\"profile\":\"nobody\"}",
-		"{\"profile_choices\":[\"nobody\"]}",
-	] {
-		assert_eq!(
-			error_kind(proxy.set_client_settings(&fingerprint, refused).await.unwrap_err()),
-			"invalid"
-		);
-	}
-
+	let mut changed = harness.events(EventKind::Clients);
 	// Revocation by fingerprint keeps the other certificate that shares the
 	// (common) Moonlight client ID.
 	proxy.revoke_client(&fingerprint.to_uppercase()).await.unwrap();
@@ -653,168 +586,6 @@ async fn revocation_ends_the_revoked_clients_session() {
 }
 
 #[tokio::test]
-async fn profiles_are_managed_and_announced() {
-	let harness = Harness::start().await;
-	let proxy = &harness.proxy;
-	let mut changed = proxy
-		.receive_profiles_changed()
-		.await
-		.unwrap()
-		.map(|signal| signal.args().unwrap().snapshot().clone());
-	let list = async || serde_json::from_str::<ProfilesSnapshot>(&proxy.get_profiles().await.unwrap()).unwrap();
-	assert_eq!(list().await, ProfilesSnapshot::default());
-
-	let alex: Profile = serde_json::from_str(&proxy.create_profile("{\"name\":\"Alex\"}").await.unwrap()).unwrap();
-	assert_eq!(alex.id, "alex");
-	assert_eq!(
-		next::<ProfilesSnapshot>(&mut changed).await.profiles,
-		vec![alex.clone()]
-	);
-	// Asking for the profiles measures them.
-	assert_eq!(list().await.profiles, [alex]);
-	let measured: ProfilesSnapshot = next(&mut changed).await;
-	assert_eq!(measured.profiles[0].sizes.unwrap().home_bytes, 0);
-
-	let settings = "{\"name\":\"Sam\",\"view\":\"whole\",\"shared_games\":\"none\"}";
-	let sam: Profile = serde_json::from_str(&proxy.change_profile("alex", settings).await.unwrap()).unwrap();
-	assert_eq!((sam.id.as_str(), sam.settings.name.as_str()), ("alex", "Sam"));
-	assert_eq!(next::<ProfilesSnapshot>(&mut changed).await.profiles, [sam]);
-	assert_eq!(
-		error_kind(proxy.change_profile("alex", "{\"name\":\"Sam\"}").await.unwrap_err()),
-		"invalid"
-	);
-	assert_eq!(
-		error_kind(proxy.create_profile("{\"name\":\"sam\"}").await.unwrap_err()),
-		"conflict"
-	);
-	assert_eq!(
-		error_kind(proxy.reset_profile("nobody", false).await.unwrap_err()),
-		"not_found"
-	);
-	assert_eq!(proxy.get_shared_games().await.unwrap(), "{\"games\":[]}");
-
-	assert_eq!(
-		error_kind(proxy.copy_profile("nobody", "{\"name\":\"Alex\"}").await.unwrap_err()),
-		"not_found"
-	);
-	proxy
-		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
-		.await
-		.unwrap();
-	// Until the copy is a profile. A copy ends with a sync of the whole file system, which takes as
-	// long as everything else that is being written to the disk, so this waits longer than for a
-	// signal. When no word of it comes, say where the copy stands instead of only that.
-	let started = std::time::Instant::now();
-	loop {
-		let word = tokio::time::timeout(Duration::from_secs(60), changed.next()).await;
-		let Ok(Some(word)) = word else {
-			panic!("no word of the copy after {:?}: {:?}", started.elapsed(), list().await);
-		};
-		let now: ProfilesSnapshot = serde_json::from_str(&word).unwrap();
-		if now.profiles.len() >= 2 {
-			break;
-		}
-		assert_eq!(now.copy.and_then(|copy| copy.error), None, "the copy failed");
-	}
-	assert_eq!(
-		list().await.copy.unwrap().id.as_deref(),
-		Some("alex-2"),
-		"the first name of the other one is its id"
-	);
-	proxy.cancel_profile_copy().await.unwrap();
-	assert_eq!(list().await.copy, None);
-	proxy.delete_profile("alex-2", false).await.unwrap();
-
-	let tv = "ab".repeat(32);
-	let state = harness.clients.persistent_state();
-	state.pair("0123456789ABCDEF".into(), tv.clone()).unwrap();
-	let clients = [tv.clone()];
-	proxy.set_profile_clients("alex", &clients).await.unwrap();
-	assert_eq!(list().await.profiles[0].clients[0].fingerprint, tv);
-	assert_eq!(
-		error_kind(proxy.set_profile_clients("nobody", &clients).await.unwrap_err()),
-		"not_found"
-	);
-	proxy.allow_desktop_mode(&tv, false).await.unwrap();
-	let settings = state.client_settings(&tv).unwrap();
-	assert_eq!(
-		(&settings.profile_choices[..], settings.desktop_mode),
-		(&["alex".to_string()][..], false)
-	);
-	proxy.set_profile_clients("alex", &[]).await.unwrap();
-
-	proxy.reset_profile("alex", true).await.unwrap();
-	proxy.delete_profile("alex", false).await.unwrap();
-	let gone = async { while !next::<ProfilesSnapshot>(&mut changed).await.profiles.is_empty() {} };
-	tokio::time::timeout(Duration::from_secs(5), gone).await.unwrap();
-	assert_eq!(
-		error_kind(proxy.delete_profile("alex", false).await.unwrap_err()),
-		"not_found"
-	);
-}
-
-#[tokio::test]
-async fn configuration_saves_are_validated_conflict_checked_and_announced() {
-	let harness = Harness::start().await;
-	let proxy = &harness.proxy;
-	let document: ConfigDocument = serde_json::from_str(&proxy.get_config().await.unwrap()).unwrap();
-	assert!(document.writable && !document.restart_required);
-	assert_eq!(document.values["name"], "Test host");
-	let schema: moonshine_management::dto::ConfigSchema =
-		serde_json::from_str(&proxy.get_config_schema().await.unwrap()).unwrap();
-	assert!(schema.fields.iter().any(|field| field.path == "stream.video.fec_mode"));
-
-	let mut values = document.values.clone();
-	values["stream"]["video"]["fec_mode"] = "auto".into();
-	let report: moonshine_management::dto::ValidationReport =
-		serde_json::from_str(&proxy.validate_config(&values.to_string()).await.unwrap()).unwrap();
-	assert!(report.valid && report.restart_required);
-	assert_eq!(report.changed_paths, ["stream.video.fec_mode"]);
-	assert_eq!(
-		std::fs::read_to_string(&harness.config_path).unwrap(),
-		CONFIG,
-		"validation writes nothing"
-	);
-
-	let mut invalid = values.clone();
-	invalid["stream"]["video"]["port"] = invalid["stream"]["audio"]["port"].clone();
-	let error = proxy
-		.save_config(&invalid.to_string(), &document.revision)
-		.await
-		.unwrap_err();
-	assert_eq!(error_kind(error), "invalid");
-
-	let mut saved_signal = proxy
-		.receive_config_saved()
-		.await
-		.unwrap()
-		.map(|signal| signal.args().unwrap().saved().clone());
-	let outcome: SaveOutcome = serde_json::from_str(
-		&proxy
-			.save_config(&values.to_string(), &document.revision)
-			.await
-			.unwrap(),
-	)
-	.unwrap();
-	assert!(outcome.restart_required);
-	let saved: ConfigSaved = next(&mut saved_signal).await;
-	assert_eq!(saved.revision, outcome.revision);
-	let text = std::fs::read_to_string(&harness.config_path).unwrap();
-	assert!(
-		text.starts_with("# Comment kept by saves.\nname = \"Test host\"\n"),
-		"{text}"
-	);
-	assert!(text.contains("fec_mode = \"auto\""));
-
-	// The first revision is stale now.
-	let conflict = proxy
-		.save_config(&values.to_string(), &document.revision)
-		.await
-		.unwrap_err();
-	assert_eq!(error_kind(conflict), "conflict");
-}
-
-#[tokio::test]
 async fn the_desktop_ui_name_suppresses_fallback_notifications() {
 	let harness = Harness::start().await;
 	assert!(!harness.clients.operator_ui_present());
@@ -840,7 +611,7 @@ async fn the_desktop_ui_name_suppresses_fallback_notifications() {
 }
 
 /// Rejected launches and negotiations reach the management clients as events with
-/// their cause and hint, are kept for `GetEvents`, and appear in the
+/// their cause and hint, are kept, and appear in the
 /// diagnostic report.
 #[tokio::test]
 async fn reported_problems_are_signalled_kept_and_included_in_the_report() {
@@ -854,8 +625,7 @@ async fn reported_problems_are_signalled_kept_and_included_in_the_report() {
 		.await
 		.unwrap()
 		.map(|signal| signal.args().unwrap().event().clone());
-	let events_before: Vec<ServerEvent> = serde_json::from_str(&harness.proxy.get_events().await.unwrap()).unwrap();
-	assert!(events_before.is_empty());
+	assert!(harness.management.op_events().is_empty());
 
 	harness.sessions.report_problem(Problem::new(
 		"codec_unsupported",
@@ -870,9 +640,9 @@ async fn reported_problems_are_signalled_kept_and_included_in_the_report() {
 		Some("Choose a verified profile in the client: H.264, PyroWave.")
 	);
 
-	let kept: Vec<ServerEvent> = serde_json::from_str(&harness.proxy.get_events().await.unwrap()).unwrap();
+	let kept = harness.management.op_events();
 	assert_eq!(kept, std::slice::from_ref(&event));
-	let report: DiagnosticReport = serde_json::from_str(&harness.proxy.get_diagnostic_report().await.unwrap()).unwrap();
+	let report: DiagnosticReport = serde_json::from_str(&harness.management.op_diagnostic_report().await).unwrap();
 	assert_eq!(report.events, [event]);
 	assert_eq!(report.server.capabilities.gpu, "Test GPU");
 	assert_eq!(report.session.phase, SessionPhase::Idle);
@@ -909,7 +679,7 @@ async fn support_bundles_and_diagnostic_reports_are_redacted() {
 	assert!(file("README.txt").contains("report.json"));
 	assert!(file("host.json").contains("\"kernel\""));
 
-	let report: DiagnosticReport = serde_json::from_str(&harness.proxy.get_diagnostic_report().await.unwrap()).unwrap();
+	let report: DiagnosticReport = serde_json::from_str(&harness.management.op_diagnostic_report().await).unwrap();
 	assert!(report.host.is_some_and(|host| !host.kernel.is_empty()));
 }
 
@@ -941,7 +711,7 @@ async fn the_event_log_is_bounded() {
 		// Paced by the signal so the bounded problem channel never lags.
 		let _: ServerEvent = next(&mut events).await;
 	}
-	let kept: Vec<ServerEvent> = serde_json::from_str(&harness.proxy.get_events().await.unwrap()).unwrap();
+	let kept = harness.management.op_events();
 	assert_eq!(kept.len(), super::EVENT_LOG);
 	assert_eq!(kept[0].message, "problem 5");
 	assert_eq!(

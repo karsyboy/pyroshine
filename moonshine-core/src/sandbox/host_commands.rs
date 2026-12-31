@@ -104,7 +104,7 @@ impl HostCommands {
 		Ok(())
 	}
 
-	/// Undo only completed Do operations, in reverse order, then run legacy post commands.
+	/// Undo only completed Do operations, in reverse order, then run the post commands.
 	/// Both stages share the same absolute deadline.
 	///
 	/// A command that exits non-zero, or that is killed at the deadline and confirmed gone, is
@@ -200,7 +200,7 @@ impl HostCommands {
 		let failed = matches!(&outcome, Some(Ok(false)));
 		match outcome {
 			Some(Ok(true)) => {
-				// The leader has exited successfully; preserve legacy commands that
+				// The leader has exited successfully; preserve commands that
 				// intentionally start a background service on success.
 				return match child.wait().await {
 					Ok(status) if status.success() => Ok(()),

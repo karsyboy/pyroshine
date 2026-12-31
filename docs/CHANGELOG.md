@@ -14,6 +14,11 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
+### Removed
+
+- **PyroWave clients must announce the feature bit.** Until now Pyroshine also accepted a client that sent only the adaptive error correction attribute of Nonary's Moonlight fork (`pyrowaveAdaptiveFec`). Nightjar sends the bit (`pyrowaveFeatures`), and nothing changes for it, Moonlight or the browser. HDR streams to builds of Nonary's fork that send both keep their colors.
+- **One log summary less for H.264, HEVC and AV1.** The debug log no longer has the line "Frame enqueue latency summary" every five seconds. "Video pipeline summary" already gives the average and the maximum of the same steps, and the Dashboard shows the median and the 95th percentile of each step while a stream runs. 99th percentiles are now only in the benchmark tool's reports, for the whole pipeline, the encoder and handing it a picture.
+
 ### Added
 
 - **The web interface works like an app on a phone.** Added to the home screen, it has Pyroshine's icon and opens without the browser's bars (on Android, only with a certificate the phone trusts). The pages have a navigation bar at the bottom and keep clear of the notch. See [add it to a phone's home screen](MANAGEMENT.md#add-it-to-a-phones-home-screen).
@@ -93,14 +98,20 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Steadier streams beside a game that uses the whole processor** (Linux 6.12 or later). The parts of Pyroshine that capture, encode and send the picture now wait less for a busy game, and so does your input. The game keeps its share of the processor, and there is nothing to set.
 - **The deb and rpm packages suggest MangoHud**, which the optional [`mangohud` frame limiter](CONFIGURATION.md#frame_limit) needs. Nothing is installed by itself.
 - **Smaller downloads.** The packages are compressed harder: about 15.5 MiB instead of 19.5 MiB for the tarball and the Arch package, and about 17.4 MiB instead of 20.5 to 21 MiB for the deb and rpm packages. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
-- **The web interface loads faster.** Its files are now sent compressed, about a third of the size, and the browser no longer loads again what it already has. They also take about 0.9 MiB less room on disk. A directory of your own for `web_root` works as before.
+- **The web interface loads faster.** Its files are now sent compressed, about a third of the size, and the browser no longer loads again what it already has. They also take about 0.9 MiB less room on disk. A directory of your own in `MOONSHINE_WEB_ROOT` works as before.
 - **The tarball no longer contains the documents** (0.3 MiB less to download). The install script never used them. The links in the tarball's `README.md` and `CONTRIBUTING.md` open the documents of that release on GitHub.
 - **The Nix package contains only the server**, like the other packages. `moonshine-bench` and four more developer tools are no longer in it; see [how to run them from a checkout](NIXOS.md#package-only-builds-and-development).
+
 - **Pyroshine no longer needs PulseAudio's library** (`libpulse`), and the packages no longer install it. For the desktop's sound, Desktop Mode now talks to PipeWire or PulseAudio itself, through the sound server's socket on this PC. It no longer works with a sound server on another computer (`PULSE_SERVER=tcp:…`) and does not read PulseAudio's `client.conf`; with `[desktop].audio = false`, Desktop Mode leaves the sound alone.
 
 ### Deprecated
 
 - **These go in 0.28.** The installer's `--linger` and `--no-linger` options, which Pyroshine does not need; the NixOS option `services.moonshine.uid`, which nothing reads any more; and `start-pyroshine.sh`, the start wrapper that the service has not used since 0.25.0. Remove them from your own scripts and configuration. Nothing changes in this release.
+
+### Removed
+
+- **Most D-Bus methods of the management interface.** Nothing in Pyroshine used them. This matters only if you call them from a script of your own, for example with `busctl`. What the methods did is on the web interface: use its page, or its API under `/api/v1/`, which needs the administrator's sign-in. Listing and revoking paired devices still works over D-Bus, with `GetClients` and `RevokeClient`: see [revoke a client](SECURITY_ADMINISTRATION.md#revoke-a-client). These methods of 0.26.0 are gone: `GetDesktop`, `AuthorizeDesktop`, `RestoreDesktop`, `Restart`, `RejectPairing`, `RenameClient`, `GetConfig`, `GetConfigSchema`, `ValidateConfig`, `SaveConfig`, `GetStats`, `GetEvents`, `RunHealthCheck`, `GetDiagnosticReport`, `GetLibrary`, `RescanLibrary` and `SetApplicationHidden`; and these signals: `PairingRequested`, `ClientsChanged`, `ConfigSaved`, `StatsUpdated`, `HealthChanged` and `LibraryChanged`. The `pyroshine` commands and the tray work as before, but restart Pyroshine after the update before you use `pyroshine pair`.
+- **Settings that did nothing useful.** A configuration file that still has one keeps working: the setting is ignored, and the log names it. `compositor.virtual_connector_strategy` is gone, and `compositor.steam_mode` alone decides whether Steam chooses the focused window. `stream.video.log_frame_spikes` is gone; `log_stats` still logs how long the frames take. `management.web_root` is gone; the environment variable `MOONSHINE_WEB_ROOT` still does the same. `stream.video.encrypt` is no longer in the web interface, because **LAN encryption** replaced it, but a file with `encrypt = true` still encrypts as before. The environment variables `MOONSHINE_UPSCALE_SCALER`, `MOONSHINE_DISABLE_READY_LATCH` and `MOONSHINE_WAYLAND_DEBUG` have no effect any more.
 
 ### Fixed
 

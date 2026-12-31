@@ -76,7 +76,7 @@ impl Default for StreamConfig {
 }
 
 impl StreamConfig {
-	/// Explicit policies take precedence over the legacy video encryption opt-in.
+	/// Explicit policies take precedence over the older `video.encrypt`.
 	pub fn encryption_policy(&self) -> encryption::EncryptionPolicy {
 		encryption::EncryptionPolicy::new(
 			self.lan_encryption_mode.unwrap_or(u8::from(self.video.encrypt)),

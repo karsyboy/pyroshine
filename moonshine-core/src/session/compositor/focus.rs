@@ -485,21 +485,6 @@ pub(crate) fn get_window_priority_key(
 	)
 }
 
-/// Returns `true` if the window is treated as its own "connector" under the
-/// given strategy, in which case transient links are not followed for focus.
-/// Gamescope: `win_treat_as_per_window()`.
-pub(crate) fn win_treat_as_per_window(
-	meta: &WindowMetadata,
-	strategy: crate::session::compositor::VirtualConnectorStrategy,
-) -> bool {
-	use crate::session::compositor::VirtualConnectorStrategy;
-	match strategy {
-		VirtualConnectorStrategy::PerWindow => true,
-		VirtualConnectorStrategy::PerAppId => meta.app_id == 0,
-		VirtualConnectorStrategy::SingleApplication | VirtualConnectorStrategy::SteamControlled => false,
-	}
-}
-
 /// Returns `true` if two windows belong to the same app (by app id or Steam
 /// game id).
 pub(crate) fn windows_share_app(a: &WindowMetadata, b: &WindowMetadata) -> bool {
@@ -710,12 +695,11 @@ pub(crate) fn focusable_window(meta: &WindowMetadata) -> [u32; 3] {
 /// stale request kept a native game above Steam's own UI after Steam moved
 /// the base layer to itself.
 pub(crate) fn activation_may_choose_focus(
-	strategy: crate::session::compositor::VirtualConnectorStrategy,
+	steam_mode: bool,
 	focus_control_window: Option<u32>,
 	app_ids: &[u32],
 ) -> bool {
-	strategy != crate::session::compositor::VirtualConnectorStrategy::SteamControlled
-		|| (focus_control_window.is_none() && app_ids.is_empty())
+	!steam_mode || (focus_control_window.is_none() && app_ids.is_empty())
 }
 
 /// Clear every role `window` holds in `roles` and `decorations`.
@@ -1176,18 +1160,12 @@ mod tests {
 
 	#[test]
 	fn steam_base_layer_control_overrides_wayland_activation() {
-		use crate::session::compositor::VirtualConnectorStrategy::*;
 		// Steam names its own UI (controller settings) or a game: it decides.
-		assert!(!activation_may_choose_focus(
-			SteamControlled,
-			None,
-			&[413091, 769, 1371980]
-		));
-		assert!(!activation_may_choose_focus(SteamControlled, Some(0x2000035), &[]));
+		assert!(!activation_may_choose_focus(true, None, &[413091, 769, 1371980]));
+		assert!(!activation_may_choose_focus(true, Some(0x2000035), &[]));
 		// Without Steam's control (a desktop session) activation still works.
-		assert!(activation_may_choose_focus(SteamControlled, None, &[]));
-		assert!(activation_may_choose_focus(SingleApplication, None, &[]));
-		assert!(activation_may_choose_focus(PerWindow, None, &[769]));
+		assert!(activation_may_choose_focus(true, None, &[]));
+		assert!(activation_may_choose_focus(false, None, &[]));
 	}
 
 	fn make_meta(fields: &[(&str, &str)]) -> WindowMetadata {
@@ -1503,17 +1481,5 @@ mod tests {
 			..Default::default()
 		};
 		assert!(!m.is_disabled());
-	}
-
-	#[test]
-	fn test_per_window_strategy_treats_every_window_as_its_own_connector() {
-		use crate::session::compositor::VirtualConnectorStrategy;
-		let m = make_meta(&[("app_id", "12345"), ("map_sequence", "7")]);
-		assert!(win_treat_as_per_window(&m, VirtualConnectorStrategy::PerWindow));
-		assert!(!win_treat_as_per_window(&m, VirtualConnectorStrategy::SteamControlled));
-		assert!(!win_treat_as_per_window(
-			&m,
-			VirtualConnectorStrategy::SingleApplication
-		));
 	}
 }
