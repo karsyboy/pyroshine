@@ -400,7 +400,7 @@ mod tests {
 		let state_path = directory.path().join("state.toml");
 		std::fs::write(
 			&state_path,
-			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nsteam_profile = \"alice\"\n\n[profiles.quentin]\nname = \"Quentin's profile\"\n",
+			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nprofile = \"alice\"\n\n[profiles.quentin]\nname = \"Quentin's profile\"\n",
 		)
 		.unwrap();
 		std::fs::create_dir_all(directory.path().join("profiles/robin")).unwrap();

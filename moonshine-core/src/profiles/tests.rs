@@ -65,7 +65,7 @@ fn a_pc_without_profiles_has_none_and_writes_nothing() {
 #[test]
 fn the_sandbox_profiles_of_earlier_versions_work_as_before() {
 	let fixture = fixture(
-		"[client_settings.a]\nsteam_profile = 'sam'\n",
+		"[client_settings.a]\nprofile = 'sam'\nprofile_choices = ['sam']\n",
 		"[[application]]\ntitle = 'Family'\ncommand = ['steam']\nprofile = 'family'\n",
 	);
 	let before = fixture.text();
@@ -387,7 +387,7 @@ fn clients_get_only_profiles_that_exist() {
 	let host = ClientSettings::default();
 	check(&host, &host).unwrap();
 	check(&uses("alex"), &host).unwrap();
-	let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
+	let nothing: ClientSettings = toml::from_str("profile_choices = ['@none']").unwrap();
 	check(&nothing, &host).unwrap();
 	let choices = |ids: &[&str]| ClientSettings {
 		profile_choices: ids.iter().map(|id| id.to_string()).collect(),
