@@ -860,7 +860,7 @@ async fn a_profile_gets_a_pin_that_nothing_gives_away() {
 	let has = async |browser: &mut Browser| {
 		let profiles = browser.get("/api/v1/profiles").await;
 		assert!(
-			!profiles.body.contains("1904") && !profiles.body.contains("pbkdf2"),
+			!profiles.body.contains("\"1904\"") && !profiles.body.contains("pbkdf2"),
 			"{}",
 			profiles.body
 		);
@@ -886,7 +886,12 @@ async fn a_profile_gets_a_pin_that_nothing_gives_away() {
 
 	let state = server.clients.persistent_state();
 	let text = std::fs::read_to_string(state.path()).unwrap();
-	assert!(!text.contains("1904") && !text.contains("0042"), "{text}");
+	// No value of the file is a PIN. Its digits in a row may be part of an ID, a salt or a hash.
+	let holds = |pin: &str| {
+		text.split(|c: char| !c.is_ascii_alphanumeric())
+			.any(|value| value == pin)
+	};
+	assert!(!holds("1904") && !holds("0042"), "{text}");
 	assert_eq!(text.matches("pbkdf2-sha256$").count(), 2, "{text}");
 	let profiles = crate::profiles::Profiles::open(state, &Default::default());
 	let tried = |profile, digits: &str| profiles.try_pin(profile, Pin::parse(digits)).unwrap();
