@@ -299,6 +299,7 @@ impl Library {
 	/// Start the worker. The first catalog with discovered applications is
 	/// published when the initial scan finishes ([`Self::ready`]); until then
 	/// the catalog holds the manual entries.
+	#[cfg(test)]
 	pub fn start(
 		manual: Vec<ApplicationConfig>,
 		scanners: Vec<ApplicationScannerConfig>,
@@ -384,6 +385,7 @@ impl Library {
 	}
 
 	/// A catalog of `applications` that never changes (no worker).
+	#[cfg(test)]
 	pub fn fixed(applications: &[ApplicationConfig]) -> Self {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;

@@ -41,7 +41,6 @@ mod speakers;
 pub(crate) use self::config::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 pub use self::config::{
 	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig, SurroundParams,
-	SurroundParamsError,
 };
 use self::delivery::PacketHandler;
 pub(crate) use self::delivery::{AudioPacketMessage, AudioWait, DirectAudioTarget, DirectSendOutcome};

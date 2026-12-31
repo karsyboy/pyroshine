@@ -231,14 +231,6 @@ impl NegotiatedVideoFormat {
 		self
 	}
 
-	pub const fn dynamic_range(self) -> VideoDynamicRange {
-		if self.hdr {
-			VideoDynamicRange::Hdr
-		} else {
-			VideoDynamicRange::Sdr
-		}
-	}
-
 	/// Reject internally contradictory formats before GPU initialization.
 	pub fn validate(self) -> Result<(), &'static str> {
 		if self.hdr
