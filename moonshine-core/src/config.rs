@@ -463,7 +463,7 @@ xbox_fallback = "xbox_elite"
 playstation_fallback = "dualsense_edge"
 touchpad_mode = "both"
 touchpad_sensitivity = 160
-touchpad_options_switch = "options"
+touchpad_options_switch = "on"
 
 [[application]]
 title = "Inherit"
@@ -477,7 +477,7 @@ gamepad_xbox_fallback = "xbox"
 gamepad_playstation_fallback = "dualsense"
 gamepad_sony_transport = "usb"
 touchpad_mode = "native"
-touchpad_options_switch = "disabled"
+touchpad_options_switch = "off"
 
 [[application_override]]
 key = "lutris:game"
