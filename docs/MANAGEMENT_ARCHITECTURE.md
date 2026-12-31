@@ -156,9 +156,12 @@ Pyroshine never rewrites `config.toml` on its own, so
 the file is user-authored. A save deserializes the submitted values into
 `Config`, runs `Config::validate` plus schema range checks on changed settings,
 and edits the user's TOML document with `toml_edit`: only settings whose typed
-value changed are touched, unchanged applications and scanners keep their
-original tables and comments, an emptied list is written as `[]` (an omitted
-one means the defaults), and a created `[webserver]` table is written complete.
+value changed are touched, unchanged entries of a list of tables (applications,
+scanners, overrides, PC commands) keep their original tables and comments, an
+emptied list is written as `[]` (an omitted one means the defaults), and a
+created `[webserver]` table is written complete. A list keeps the form it has in
+the file, `[[header]]` tables or an array of inline tables; a new one gets
+headers unless its parent is an inline table or written with dotted keys.
 The edited document must parse back into exactly the submitted configuration
 or nothing is written. Saves are serialized, rejected when the file's content
 revision changed since it was read, and replaced atomically with the previous
