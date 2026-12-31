@@ -170,6 +170,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Security
 
+- **A program on the PC can no longer cut Pyroshine off from D-Bus.** The library that Pyroshine uses for D-Bus (`zbus` 5.19.2, `zvariant` 5.15.2) had three published faults: one unusual message could end its connection to a bus, use up its memory, or stop it with an error. Pyroshine uses D-Bus for the tray, the `pyroshine` commands, sleep and shutdown, and Desktop Mode. Any program that can reach the same bus could send such a message, also a game in the Main profile.
 - **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
 - **Other programs cannot take over a stream's input.** A program of the same account on the PC could take the control connection of a running stream, which cut off its keyboard, mouse and controllers.
 - **A game or program on this PC can no longer unpair your devices.** Any program could send `POST /unpair` to Pyroshine's HTTP port, which removed every Moonlight device at once and ended the stream. That request is gone. To remove a device, use **Clients → Revoke** in the web interface, or [the command for a terminal](SECURITY_ADMINISTRATION.md#revoke-a-client).
