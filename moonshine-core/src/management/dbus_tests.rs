@@ -701,7 +701,17 @@ async fn profiles_are_managed_and_announced() {
 		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
 		.await
 		.unwrap();
-	let copied = async { while next::<ProfilesSnapshot>(&mut changed).await.profiles.len() < 2 {} };
+	let copied = async {
+		loop {
+			let now: ProfilesSnapshot = next(&mut changed).await;
+			if now.profiles.len() >= 2 {
+				break;
+			}
+			// Say why, instead of waiting for a signal that never comes.
+			let error = now.copy.and_then(|copy| copy.error);
+			assert_eq!(error, None, "the copy failed");
+		}
+	};
 	tokio::time::timeout(Duration::from_secs(5), copied).await.unwrap();
 	assert_eq!(
 		list().await.copy.unwrap().id.as_deref(),
