@@ -37,8 +37,9 @@ describe("settings that depend on another", () => {
   });
 
   it("treat an unset setting as null", () => {
-    expect(applies(field("stream.video.encrypt"), defaults)).toBe(true);
-    expect(applies(field("stream.video.encrypt"), setPath(defaults, "stream.lan_encryption_mode", 0))).toBe(false);
+    const home = "stream.control.gamepad.home_button";
+    expect(applies(field(`${home}.hold_ms`), defaults)).toBe(true);
+    expect(applies(field(`${home}.hold_ms`), setPath(defaults, `${home}.trigger`, "disabled"))).toBe(false);
   });
 
   it("apply when one application uses them", () => {

@@ -132,7 +132,6 @@
         "adaptive_bitrate": false,
         "conversion_queue": "auto",
         "encoder": "auto",
-        "encrypt": false,
         "fec_max_percentage": 25,
         "fec_min_percentage": 0,
         "fec_mode": "fixed",
@@ -1984,7 +1983,7 @@
         "applies_when": [],
         "caution": null,
         "heading": "Encryption",
-        "help": "Encryption for clients on your local network. Not set means Off, or When supported with the legacy option.",
+        "help": "Encryption for clients on your local network. Not set means Off, or When supported if an older configuration file has stream.video.encrypt = true.",
         "kind": {
           "options": [
             {
@@ -2040,27 +2039,6 @@
         },
         "label": "WAN encryption",
         "path": "stream.wan_encryption_mode",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": true,
-        "applies_when": [
-          {
-            "path": "stream.lan_encryption_mode",
-            "values": [
-              null
-            ]
-          }
-        ],
-        "caution": null,
-        "heading": "Encryption",
-        "help": "Used only while LAN encryption is not set. Prefer choosing LAN encryption above.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Legacy LAN video encryption",
-        "path": "stream.video.encrypt",
         "required": false,
         "section": "security"
       },

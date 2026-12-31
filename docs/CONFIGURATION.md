@@ -215,7 +215,7 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `port` | integer, `48010` | RTSP negotiation listener port (TCP). |
-| `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy; `1` when the legacy `video.encrypt` opt-in is true and no explicit LAN policy is set. |
+| `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy. |
 | `wan_encryption_mode` | integer 0–2, unset (effective `1`) | WAN encryption policy. |
 | `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running until a resume or an explicit quit, unless one of the next two settings is on. |
 | `pause_after_disconnect_secs` | integer from 0 to 86400, `0` | Seconds after the client disconnected until the application is [paused](CLIENT_INTEGRATION.md#pausing-the-game); it runs again for the next stream. `0` never pauses it. Works with every client. A lost connection counts as a disconnect only after `timeout`. A paused application uses no CPU or GPU time, but online games lose their connection and downloads stop, also Steam's. Game Mode only, and it needs a delegated cgroup, as the packaged service has. |
@@ -241,16 +241,15 @@ PyroWave packet). Other addresses are WAN. A NAT or VPN can make a remote
 client appear local.
 The browser transport is separate and is not changed by these options.
 
-To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. The old
-`video.encrypt = true` enables opportunistic LAN video encryption when no
-explicit LAN mode exists; the new default for WAN is opportunistic even if an
-old configuration contains `video.encrypt = false`. To preserve disabled video
-encryption everywhere, explicitly set both modes to `0`. A new remote input
-key is required for every encrypted RTSP handshake, including resume. Reusing
-an already admitted AES key is rejected before the session changes, even with
-a different `rikeyid`. Client RTSP counters are checked after authentication;
-host nonce allocation remains monotonic. See [Security](SECURITY_ADMINISTRATION.md#stream-encryption)
-for the bounded key history and the limits of these protections.
+To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. To disable
+video encryption everywhere, set both modes to `0`. A configuration from before
+0.24 that has `video.encrypt = true` and no LAN mode still gets LAN mode `1`. A
+new remote input key is required for every encrypted RTSP handshake, including
+resume. Reusing an already admitted AES key is rejected before the session
+changes, even with a different `rikeyid`. Client RTSP counters are checked
+after authentication; host nonce allocation remains monotonic. See
+[Security](SECURITY_ADMINISTRATION.md#stream-encryption) for the bounded key
+history and the limits of these protections.
 
 Do not expose Pyroshine directly to the public internet. Use a VPN and restrict
 the firewall to trusted networks: encryption does not remove the risks of
@@ -273,7 +272,6 @@ encrypted or authenticated.
 | `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Both send at the pace that Nightjar's **PyroWave pace calibration** measured, once you ran it. If a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames, they slow down to its speed by themselves; `"bitrate"` avoids the few damaged pictures until then. H.264, HEVC and AV1 frames are sent at 80% of the slower link, too, when both ends report wired Ethernet on the same local network and the client reports a receive buffer of at least 1 MiB; `"bitrate"` turns that off, and they then always go at a multiple of the bitrate. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics) and [the other codecs](PIPELINE_OPTIMIZATION.md#pace-of-h264-hevc-and-av1-on-a-known-link). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. Desktop Mode has its own setting, [`desktop.encoder`](#desktop). See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
-| `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
 | `log_stats` | boolean, `true` | Emit five-second capture, pipeline, transport, DMA-BUF, runtime/CPU/memory/fd summaries. `false` skips diagnostic accumulation and process sampling; benchmark statistics and operational warnings/errors remain available. |
 | `max_packet_size` | nonnegative integer, `0` | Cap the client-requested stream packet size in bytes. `0` disables the cap; caps below `200` are ignored with a warning. Smaller client requests are honored. With video encryption the cap also covers the 32-byte encryption prefix, keeping the same on-wire size. A cap also limits [jumbo packets](CLIENT_INTEGRATION.md#jumbo-packets); at 1400 or less there are none. |
 | `fec_threads` | nonnegative integer, `0` | Threads that compute error-correction parity for large video frames, per stream. `0` uses a quarter of the host's CPU threads (as limited by affinity and cgroups), at least 1 and at most 4. A larger value is capped at the host's thread count. Takes effect on the next stream. More threads shorten packetization of high-bitrate 4K frames but wake more cores; on a 16-thread CPU four were as fast as sixteen at half the CPU time. |

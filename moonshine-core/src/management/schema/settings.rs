@@ -751,7 +751,8 @@ fn security() -> Section {
 			setting(
 				"stream.lan_encryption_mode",
 				"LAN encryption",
-				"Encryption for clients on your local network. Not set means Off, or When supported with the legacy option.",
+				"Encryption for clients on your local network. Not set means Off, or When supported \
+				 if an older configuration file has stream.video.encrypt = true.",
 				encryption_policy(),
 			),
 			setting(
@@ -760,14 +761,6 @@ fn security() -> Section {
 				"Encryption for clients that connect over the internet. Not set means When supported.",
 				encryption_policy(),
 			),
-			setting(
-				"stream.video.encrypt",
-				"Legacy LAN video encryption",
-				"Used only while LAN encryption is not set. Prefer choosing LAN encryption above.",
-				FieldKind::Bool,
-			)
-			.advanced()
-			.applies_when("stream.lan_encryption_mode", &[Value::Null]),
 		],
 	)
 	.part(

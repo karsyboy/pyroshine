@@ -34,8 +34,10 @@ pub struct VideoStreamConfig {
 	/// cannot carry it, and raise it again (`adaptation`).
 	pub adaptive_bitrate: bool,
 
-	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
-	#[serde(default)]
+	/// The switch for LAN encryption before 0.24, which `stream.lan_encryption_mode` replaced. Only
+	/// read from existing files: without a LAN policy, `true` still means encryption when supported.
+	/// Neither the web interface nor a new file has it.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub encrypt: bool,
 
 	/// Emit periodic capture, pipeline, transport, and runtime statistics.

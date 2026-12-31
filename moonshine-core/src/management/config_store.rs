@@ -725,6 +725,7 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
+	use crate::session::stream::encryption::EncryptionMode;
 
 	const COMMENTED: &str = r#"# Pyroshine on the living-room PC.
 name = "Den" # shown in Moonlight
@@ -1108,6 +1109,26 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 			assert_eq!(saved.changed_paths, ["name"], "{setting}");
 			assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("Den", "Saved"));
 		}
+	}
+
+	#[test]
+	fn a_save_keeps_the_lan_encryption_of_an_older_file() {
+		let lan = "192.168.1.2".parse().unwrap();
+		let mode = |text: &str| parse(text).unwrap().stream.encryption_policy().mode_for(lan);
+		let text = "name = \"Den\"\n\n[stream.video]\nencrypt = true # since 0.18\n";
+		assert_eq!(mode(text), EncryptionMode::Opportunistic);
+		let renamed = edit(text, |values| values["name"] = json!("Saved")).unwrap().text;
+		assert_eq!(renamed, text.replace("Den", "Saved"));
+		assert_eq!(mode(&renamed), EncryptionMode::Opportunistic);
+		// The setting that replaced it wins.
+		let off = edit(text, |values| values["stream"]["lan_encryption_mode"] = json!(0)).unwrap();
+		assert_eq!(mode(&off.text), EncryptionMode::Never);
+		// A file that turns it off needs no conversion, and a new one does not have it.
+		let text = text.replace("true", "false");
+		assert_eq!(edit(&text, |_| {}).unwrap().text, text);
+		assert_eq!(mode(&text), EncryptionMode::Never);
+		let defaults = config_json(&Config::default());
+		assert!(defaults["stream"]["video"].get("encrypt").is_none());
 	}
 
 	#[tokio::test]
