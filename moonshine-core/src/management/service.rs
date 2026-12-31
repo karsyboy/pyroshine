@@ -86,8 +86,10 @@ impl ManagementService {
 				}
 			}));
 		} else {
-			// CLI works on the private bus before login. The desktop bridge
-			// exposes the same operations for older clients and tracks tray presence.
+			// The commands and the tray use the private bus, which works before login.
+			// The desktop's session bus shows whether the tray runs. The same operations
+			// are there for `busctl --user`, and for the commands when there is no private
+			// bus, for example without `dbus-daemon`.
 			// The private bus task owns a shutdown delay token and reaps its
 			// daemon before an in-place restart; do not abort it in Drop.
 			local_bus::spawn(management.clone(), shutdown.clone());

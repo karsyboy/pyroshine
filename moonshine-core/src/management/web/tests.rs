@@ -1464,7 +1464,8 @@ async fn a_backup_brings_profiles_back_and_an_old_one_still_works() {
 	let config = browser.get("/api/v1/config").await.json();
 	assert_eq!(config["document"]["values"]["application"][0]["profile"], "alex");
 
-	// From before 0.27, with a profile that this PC does not have.
+	// From a prerelease of 0.27 whose backups had no profiles yet, with a profile that this PC
+	// does not have.
 	let mut old = backup.clone();
 	old.as_object_mut().unwrap().remove("profiles");
 	old["clients"][&fingerprint]["settings"] = json!({
