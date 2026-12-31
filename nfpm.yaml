@@ -113,6 +113,13 @@ contents:
     dst: /usr/share/licenses/pyroshine/NotoSans-OFL.txt
     packager: archlinux
 
+# gzip is nfpm's default for both; zstd at level 19 makes the packages a seventh smaller.
+# dpkg reads it from Ubuntu 21.10 and Debian 12, rpm from Fedora 28 and RHEL 8.
+deb:
+  compression: zstd:19
+rpm:
+  compression: zstd:19
+
 scripts:
   postinstall: ./dist/nfpm/pyroshine-postinstall.sh
   postremove: ./dist/nfpm/pyroshine-postremove.sh

@@ -292,6 +292,7 @@ jobs:
         mkdir -p "$RUNNER_TEMP/binaries"
         cp ./target/release/moonshine "$RUNNER_TEMP/binaries/"
         cp -L "$RUNNER_TEMP/pyrowave-install/lib/libpyrowave-shared.so.1" "$RUNNER_TEMP/binaries/"
+        strip --strip-unneeded "$RUNNER_TEMP/binaries/libpyrowave-shared.so.1"
 
     - uses: actions/upload-artifact@v7
       with:
@@ -367,7 +368,8 @@ jobs:
         cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
         cp ./moonshine-core/assets/fonts/OFL.txt "$STAGE/NotoSans-OFL.txt"
         cp -R docs "$STAGE/docs"
-        tar --zstd -cf "./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst" \
+        # Level 19 instead of tar's level 3: a fifth smaller, and unpacked the same way.
+        tar -I 'zstd -19 -T0' -cf "./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst" \
           -C "$RUNNER_TEMP" pyroshine
 
     - name: Install nfpm
@@ -387,6 +389,12 @@ jobs:
         export VERSION="${{ needs.prepare.outputs.version }}"
         for fmt in deb rpm archlinux; do
           nfpm package --config nfpm.yaml --packager "$fmt" --target .
+        done
+        # nfpm has no setting for the Arch package's compression and uses a low level.
+        # The package is a zstd-compressed tar, so compressing it again changes no file in it.
+        for file in pyroshine-*.pkg.tar.zst; do
+          zstd -dc "$file" | zstd -19 -T0 -q -o "$file.new"
+          mv "$file.new" "$file"
         done
         # A prerelease's .deb and .rpm are named with a `~`, which GitHub publishes as `.`.
         # Use the published names, so SHA256SUMS and the install script find the files.
