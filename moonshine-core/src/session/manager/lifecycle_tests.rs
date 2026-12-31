@@ -308,13 +308,7 @@ impl SessionBackend for FakeBackend {
 		Ok((active, vec![latch]))
 	}
 
-	fn pause(
-		&self,
-		_session: &FakeSession,
-		video: bool,
-		audio: bool,
-	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
-		assert!(video && audio, "every reconnect pauses both media epochs");
+	fn pause(&self, _session: &FakeSession) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
 		let gate = (
 			self.gates[&Op::Pause].entered.clone(),
 			self.gates[&Op::Pause].released.subscribe(),

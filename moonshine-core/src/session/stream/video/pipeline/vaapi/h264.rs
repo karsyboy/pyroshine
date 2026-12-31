@@ -173,15 +173,15 @@ impl H264 {
 		w.ue(0); // num_ref_idx_l1_default_active_minus1
 		w.flag(false); // weighted_pred_flag
 		w.u(2, 0); // weighted_bipred_idc
-		w.se(0); // pic_init_qp_minus26
-		w.se(0); // pic_init_qs_minus26
-		w.se(0); // chroma_qp_index_offset
+		w.ue(0); // pic_init_qp_minus26, se(v)
+		w.ue(0); // pic_init_qs_minus26, se(v)
+		w.ue(0); // chroma_qp_index_offset, se(v)
 		w.flag(true); // deblocking_filter_control_present_flag
 		w.flag(false); // constrained_intra_pred_flag
 		w.flag(false); // redundant_pic_cnt_present_flag
 		w.flag(true); // transform_8x8_mode_flag
 		w.flag(false); // pic_scaling_matrix_present_flag
-		w.se(0); // second_chroma_qp_index_offset
+		w.ue(0); // second_chroma_qp_index_offset, se(v)
 		w.trailing_bits();
 		nal_unit(&[0x68], &w.into_bytes())
 	}
@@ -200,7 +200,7 @@ impl H264 {
 			// dec_ref_pic_marking(): no_output_of_prior_pics_flag, long_term_reference_flag
 			w.flag(false);
 			w.flag(false);
-			w.se(0); // slice_qp_delta
+			w.ue(0); // slice_qp_delta, se(v)
 		} else {
 			w.flag(false); // num_ref_idx_active_override_flag: one reference
 			let older = frame
@@ -215,11 +215,11 @@ impl H264 {
 			}
 			w.flag(false); // dec_ref_pic_marking(): adaptive_ref_pic_marking_mode_flag
 			w.ue(0); // cabac_init_idc
-			w.se(0); // slice_qp_delta
+			w.ue(0); // slice_qp_delta, se(v)
 		}
 		w.ue(0); // disable_deblocking_filter_idc
-		w.se(0); // slice_alpha_c0_offset_div2
-		w.se(0); // slice_beta_offset_div2
+		w.ue(0); // slice_alpha_c0_offset_div2, se(v)
+		w.ue(0); // slice_beta_offset_div2, se(v)
 		let (rbsp, padding) = w.into_padded_bytes();
 		// nal_ref_idc 3 (IDR) or 2 (reference P frame).
 		let nal = nal_unit(&[if frame.idr { 0x65 } else { 0x41 }], &rbsp);

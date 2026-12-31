@@ -2,6 +2,7 @@
 //! stops writing must not trap the server's single thread. Each case is judged
 //! by whether the server still serves reconfiguration, capture ticks and stop.
 
+use crate::session::stream::audio::AudioFrameReceiver;
 use crate::session::stream::audio::pulse_server::client::MAX_HELD;
 use crate::session::stream::audio::pulse_server::playback::write_request_message;
 use crate::session::stream::audio::pulse_server::server_state::sink_channel_map_names;
@@ -10,13 +11,14 @@ use bytes::BytesMut;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
 struct Server {
 	_dir: tempfile::TempDir,
 	path: PathBuf,
-	frames: crate::session::stream::audio::AudioFrameReceiver,
+	frames: Arc<AudioFrameReceiver>,
 	_recycle: crossbeam_channel::Sender<AudioFrame>,
 	commands: crossbeam_channel::Sender<PulseReconfigure>,
 	stop: ShutdownManager<SessionShutdownReason>,
@@ -51,7 +53,7 @@ impl Server {
 		Self {
 			_dir: dir,
 			path,
-			frames,
+			frames: Arc::new(frames),
 			_recycle: recycle,
 			commands,
 			stop,
@@ -505,7 +507,6 @@ async fn mutated_client_streams_cannot_stall_the_server() {
 /// again. The stream stayed silent until the next reconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chromium_like_client_is_audible_after_every_resume() {
-	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	const BUFFER: usize = 512 * 2 * 4; // 512 frames, f32 stereo
@@ -602,7 +603,7 @@ async fn chromium_like_client_is_audible_after_every_resume() {
 		}
 	});
 
-	let audible = |generation: AuthorizationGeneration, frames: crate::session::stream::audio::AudioFrameReceiver| {
+	let audible = |generation: AuthorizationGeneration, frames: Arc<AudioFrameReceiver>| {
 		let deadline = Instant::now() + Duration::from_secs(1);
 		while let Some(left) = deadline.checked_duration_since(Instant::now()) {
 			match frames.recv_timeout(left) {
@@ -759,7 +760,6 @@ async fn sdl_prebuffer_shortfall_is_refilled_to_a_mix_buffer() {
 /// playback starts, and the client is told so once, after the reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_buffer_shrunk_while_it_fills_starts_playing() {
-	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	const WRITTEN: u32 = 3840;
@@ -866,7 +866,6 @@ async fn a_buffer_shrunk_while_it_fills_starts_playing() {
 /// a stream with a drain pending answers that drain with an error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drains_finish_short_tails_and_keep_the_stream() {
-	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 	let server = Server::spawn();
@@ -1058,6 +1057,7 @@ async fn real_pulse_clients_play_every_layout_and_may_vanish() {
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
 		let (frame_tx, frames) = crate::session::stream::audio::audio_frame_channel(3);
+		let frames = Arc::new(frames);
 		let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 		let (_commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -1113,7 +1113,7 @@ async fn real_pulse_clients_play_every_layout_and_may_vanish() {
 		let (mut victim, _victim_writer) = pacat(30 * 48_000);
 		// Mixed output carries every channel of the playing client.
 		let levels = tokio::task::spawn_blocking({
-			let frames = frames.clone();
+			let frames = Arc::clone(&frames);
 			move || {
 				let deadline = Instant::now() + Duration::from_secs(3);
 				while Instant::now() < deadline {
@@ -1142,7 +1142,7 @@ async fn real_pulse_clients_play_every_layout_and_may_vanish() {
 		victim.kill().unwrap();
 		victim.wait().unwrap();
 		let still_capturing = tokio::task::spawn_blocking({
-			let frames = frames.clone();
+			let frames = Arc::clone(&frames);
 			move || (0..20).all(|_| frames.recv_timeout(Duration::from_secs(1)).is_ok())
 		})
 		.await

@@ -121,14 +121,9 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		request: StartRequest,
 	) -> impl Future<Output = Result<(Self::Active, Vec<StartLatch>), StreamError>> + Send;
 
-	/// Barrier for a reconnect: stop delivering the current epoch. The future
+	/// Barrier for a reconnect: stop delivering the current epoch of both media. The future
 	/// must not borrow the session so the manager can await it unlocked.
-	fn pause(
-		&self,
-		session: &Self::Active,
-		video: bool,
-		audio: bool,
-	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static;
+	fn pause(&self, session: &Self::Active) -> impl Future<Output = Result<(), StreamError>> + Send + 'static;
 
 	fn resume(
 		&self,
