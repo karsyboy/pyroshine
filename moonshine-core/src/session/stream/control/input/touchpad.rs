@@ -68,10 +68,8 @@ pub enum TouchpadGesture {
 #[serde(rename_all = "snake_case")]
 pub enum TouchpadToggle {
 	#[default]
-	#[serde(alias = "off")]
 	Disabled,
 	Share,
-	#[serde(alias = "on")]
 	Options,
 	#[serde(rename = "l3_r3")]
 	L3R3,
