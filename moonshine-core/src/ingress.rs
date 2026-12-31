@@ -26,6 +26,9 @@
 //! replaces abandoned connections, so a stalled host still cannot hold more
 //! than its share, and its stalled sockets are the first to be replaced.
 //!
+//! A failed `accept` does not end a listener ([`Ingress::accept`]): its server
+//! would stop with it, and the running game with the server.
+//!
 //! Protocol-specific deadlines (TLS handshake, request headers, RTSP framing)
 //! are applied by the owning server inside the handler future.
 
@@ -40,18 +43,55 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::{DelayShutdownToken, ShutdownManager};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::ShutdownReason;
 
-/// Minimum interval between "connection limit reached" warnings per listener.
-const SATURATION_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+/// Minimum interval between two warnings of the same kind per listener.
+const WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Wait after a failed `accept`: without a free file descriptor, for example, the
+/// next one fails at once.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// A connection must have been idle (no request in progress, no bytes read
 /// or written) for this long before a new connection may replace it. It keeps
 /// a just-accepted connection, or a response still draining, from being
 /// replaced by a burst of new connections.
 const IDLE_EVICTION_AGE: Duration = Duration::from_secs(2);
+
+/// Where connections come from: a [`TcpListener`], except in tests.
+pub(crate) trait Listener: Send + Sync {
+	fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl Listener for TcpListener {
+	fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
+		TcpListener::accept(self)
+	}
+}
+
+/// Whether another `accept` may work after `error`. It cannot on a socket that does
+/// not listen, nor after an error that is not the kernel's: the runtime is stopping.
+fn may_accept_again(error: &std::io::Error) -> bool {
+	!matches!(
+		error.raw_os_error(),
+		None | Some(libc::EBADF | libc::EFAULT | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+	)
+}
+
+/// Whether a warning last given at `last` may be repeated; it then counts as given.
+fn warning_due(last: &Mutex<Option<Instant>>) -> bool {
+	let Ok(mut last) = last.lock() else {
+		return false;
+	};
+	let due = last.is_none_or(|at| at.elapsed() >= WARNING_INTERVAL);
+	if due {
+		*last = Some(Instant::now());
+	}
+	due
+}
 
 /// Admission control for one listener.
 #[derive(Clone)]
@@ -64,6 +104,7 @@ pub(crate) struct Ingress {
 	state: Arc<Mutex<State>>,
 	shutdown: ShutdownManager<ShutdownReason>,
 	last_saturation_warning: Arc<Mutex<Option<Instant>>>,
+	last_accept_warning: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Default)]
@@ -105,6 +146,7 @@ impl Ingress {
 			state: Default::default(),
 			shutdown,
 			last_saturation_warning: Default::default(),
+			last_accept_warning: Default::default(),
 		}
 	}
 
@@ -121,6 +163,22 @@ impl Ingress {
 	pub(crate) fn with_idle_eviction_after(mut self, age: Duration) -> Self {
 		self.idle_eviction_age = Some(age);
 		self
+	}
+
+	/// The listener's next connection. Tries again after an error that may pass, such as no
+	/// free file descriptor, and returns only one that cannot.
+	pub(crate) async fn accept(&self, listener: &impl Listener) -> std::io::Result<(TcpStream, SocketAddr)> {
+		loop {
+			match listener.accept().await {
+				Err(error) if may_accept_again(&error) => {
+					if warning_due(&self.last_accept_warning) {
+						tracing::warn!(listener = self.name, %error, "Cannot accept a connection; trying again");
+					}
+					tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+				},
+				accepted => return accepted,
+			}
+		}
 	}
 
 	/// Admit a newly accepted connection, or `None` to close it immediately
@@ -198,11 +256,7 @@ impl Ingress {
 	}
 
 	fn warn_saturated(&self, peer: SocketAddr) {
-		let Ok(mut last) = self.last_saturation_warning.lock() else {
-			return;
-		};
-		if last.is_none_or(|at| at.elapsed() >= SATURATION_WARNING_INTERVAL) {
-			*last = Some(Instant::now());
+		if warning_due(&self.last_saturation_warning) {
 			tracing::warn!(
 				listener = self.name,
 				%peer,
@@ -363,9 +417,70 @@ impl Drop for IngressPermit {
 	}
 }
 
+/// A listener whose first `accept` fails.
+#[cfg(test)]
+pub(crate) struct FailsOnce {
+	listener: TcpListener,
+	errno: Mutex<Option<i32>>,
+}
+
+#[cfg(test)]
+impl FailsOnce {
+	pub(crate) fn new(listener: TcpListener, errno: i32) -> Self {
+		Self {
+			listener,
+			errno: Mutex::new(Some(errno)),
+		}
+	}
+}
+
+#[cfg(test)]
+impl Listener for FailsOnce {
+	async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+		let errno = self.errno.lock().unwrap().take();
+		match errno {
+			Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+			None => self.listener.accept().await,
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The next connection of a listener whose first `accept` fails with `errno`.
+	async fn accept_after(errno: i32) -> std::io::Result<(TcpStream, SocketAddr)> {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+		let ingress = Ingress::new("test", 8, ShutdownManager::new());
+		ingress.accept(&FailsOnce::new(listener, errno)).await
+	}
+
+	#[tokio::test]
+	async fn a_failed_accept_is_tried_again_unless_the_listener_is_broken() {
+		for errno in [
+			libc::EMFILE,
+			libc::ENFILE,
+			libc::ENOBUFS,
+			libc::ENOMEM,
+			libc::ECONNABORTED,
+		] {
+			let accepted = accept_after(errno).await;
+			assert!(accepted.is_ok(), "{accepted:?}");
+		}
+		for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+			let error = accept_after(errno).await.unwrap_err();
+			assert_eq!(error.raw_os_error(), Some(errno));
+		}
+	}
+
+	#[test]
+	fn a_warning_is_not_repeated_at_once() {
+		let last = Mutex::default();
+		assert!(warning_due(&last));
+		assert!(!warning_due(&last));
+	}
 
 	fn peer(host: u8) -> SocketAddr {
 		SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, host)), 1)

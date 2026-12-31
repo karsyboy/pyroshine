@@ -4,7 +4,7 @@ use crate::webserver::Caller;
 use crate::webserver::WebserverError;
 use crate::{
 	ShutdownReason,
-	ingress::{ActivityIo, ConnectionActivity, Ingress},
+	ingress::{ActivityIo, ConnectionActivity, Ingress, Listener},
 	tls::TlsAcceptor,
 };
 use hyper::service::service_fn;
@@ -31,7 +31,8 @@ pub(crate) struct WebLimits {
 	/// Time for a client to complete the TLS handshake.
 	pub tls_handshake_timeout: std::time::Duration,
 	/// Time to receive request headers. Hyper also applies it while a keep-alive
-	/// connection waits for the next request, bounding idle connections.
+	/// connection waits for the next request, bounding idle connections. The
+	/// native API gives the body of a request the same time.
 	pub header_read_timeout: std::time::Duration,
 	/// Time an operator has to approve a pairing request.
 	pub pairing_approval_timeout: std::time::Duration,
@@ -81,12 +82,12 @@ impl Webserver {
 	/// bounded and cancellable task so a stalled client cannot block the others.
 	pub(super) async fn serve_listener(
 		&self,
-		listener: TcpListener,
+		listener: impl Listener,
 		tls: Option<std::sync::Arc<TlsAcceptor>>,
 		ingress: Ingress,
 	) -> std::io::Result<()> {
 		loop {
-			let (connection, address) = listener.accept().await?;
+			let (connection, address) = ingress.accept(&listener).await?;
 			tracing::trace!("Accepted connection from {address}.");
 
 			let Some(permit) = ingress.admit(address) else {

@@ -895,6 +895,22 @@ async fn incomplete_http_request_is_closed() {
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
+/// A PC without a free file descriptor for a moment keeps its server, and its game.
+#[tokio::test]
+async fn a_failed_accept_does_not_end_the_server() {
+	let Fixture { server, _directory, .. } = fixture(true, WebLimits::default());
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let listener = crate::ingress::FailsOnce::new(listener, libc::EMFILE);
+	let ingress = Ingress::new("http-test", MAX_HTTP_CONNECTIONS, server.shutdown.clone());
+	tokio::spawn(async move { server.serve_listener(listener, None, ingress).await });
+	let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+	client.write_all(get("/serverinfo", "pc").as_bytes()).await.unwrap();
+	let mut answer = String::new();
+	let _ = client.read_to_string(&mut answer).await;
+	assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+}
+
 /// Global shutdown completes promptly with stalled HTTPS, HTTP, RTSP and
 /// pairing clients, and every handler releases the shared session manager
 /// (whose delay token holds shutdown open until it is dropped).
@@ -1796,6 +1812,69 @@ async fn revocation_drains_in_flight_session_authorization() {
 	drop(in_flight);
 	revoking.await.unwrap().unwrap();
 	assert!(!client_manager.is_cert_paired("cert-A").unwrap());
+}
+
+/// A paired client sends the head of a POST to the native API and not its body. That may hold up
+/// neither its revocation nor what other devices ask for, and what it sends afterwards is refused.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_post_holds_up_no_revocation() {
+	const SOON: Duration = Duration::from_secs(1);
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let state = client_manager.persistent_state();
+	state.pair("A".into(), "cert-A".into()).unwrap();
+	state.pair("B".into(), "cert-B".into()).unwrap();
+	let as_client = |fingerprint: &str| Caller {
+		fingerprint: Some(fingerprint.into()),
+		..caller(REMOTE.parse().unwrap(), None, true)
+	};
+	let stall = async || {
+		let (mut client, serving) = tokio::io::duplex(64 * 1024);
+		let (server, caller) = (server.clone(), as_client("cert-A"));
+		tokio::spawn(async move {
+			let activity = crate::ingress::ConnectionActivity::untracked();
+			server.serve_http(TokioIo::new(serving), caller, activity).await;
+		});
+		let head = b"POST /api/native/v1/session/end HTTP/1.1\r\nHost: pc\r\nContent-Length: 2\r\n\r\n";
+		client.write_all(head).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		client
+	};
+	let answer = async |mut client: tokio::io::DuplexStream| {
+		let mut answer = vec![0; 4096];
+		let read = client.read(&mut answer).await.unwrap();
+		String::from_utf8(answer[..read].to_vec()).unwrap()
+	};
+
+	// Without the body, the request ends at the deadline.
+	let sent = tokio::time::Instant::now();
+	let unfinished = answer(stall().await).await;
+	assert!(unfinished.starts_with("HTTP/1.1 400"), "{unfinished}");
+	assert_eq!(
+		sent.elapsed().as_secs(),
+		WebLimits::default().header_read_timeout.as_secs()
+	);
+
+	let mut stalled = stall().await;
+	let revoked = client_manager.revoke_and_stop_session(&server.session_manager, "cert-A");
+	let revoked = tokio::time::timeout(SOON, revoked).await;
+	assert!(matches!(revoked, Ok(Ok(()))), "the revocation waits for the body");
+	assert!(!client_manager.is_cert_paired("cert-A").unwrap());
+	let cancel = exchange(&server, as_client("cert-B"), get("/cancel", "pc"));
+	let cancelled = tokio::time::timeout(SOON, cancel)
+		.await
+		.expect("the other device waits");
+	assert!(cancelled.starts_with("HTTP/1.1 200"), "{cancelled}");
+
+	stalled.write_all(b"{}").await.unwrap();
+	let late = answer(stalled).await;
+	assert!(
+		late.starts_with("HTTP/1.1 403") && late.contains("not_paired"),
+		"{late}"
+	);
 }
 
 /// Batch 1.5: a catalog refresh while a session streams changes what
