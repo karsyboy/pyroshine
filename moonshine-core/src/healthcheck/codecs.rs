@@ -25,32 +25,25 @@ pub const CODEC_AV1_HIGH_8444: u32 = 0x00200000;
 
 pub const CODEC_AV1_HIGH_10444: u32 = 0x00400000;
 
-/// PyroWave capability flags of the probe report. Chroma and HDR are
-/// orthogonal: SDR uses the 8-bit intermediate and HDR10 the 10-bit one, and
-/// HDR is set only when every advertised chroma mode passed its 10-bit probe.
+/// PyroWave's `ServerCodecModeSupport` bits as Nightjar and the other
+/// record-framed clients read them. Chroma and HDR are orthogonal: SDR uses the
+/// 8-bit intermediate and HDR10 the 10-bit one, and HDR is set only when every
+/// advertised chroma mode passed its 10-bit probe.
 ///
-/// These are internal flags: `/serverinfo` sends the
-/// [client bits](legacy_pyrowave_modes) instead.
-pub const CODEC_PYROWAVE: u32 = 0x10000000;
+/// Clients only take the bits as PyroWave when DESCRIBE also carries PyroWave's
+/// attributes, so they never offer MPEG-2 or H.263+ (which also needs an
+/// `MPV`/`H263` rtpmap Pyroshine never sends).
+pub const CODEC_PYROWAVE: u32 = 0x00800000;
 
-pub const CODEC_PYROWAVE_444: u32 = 0x20000000;
+pub const CODEC_PYROWAVE_444: u32 = 0x01000000;
 
-pub const CODEC_PYROWAVE_HDR: u32 = 0x40000000;
+pub const CODEC_PYROWAVE_HDR: u32 = 0x02000000;
 
 pub const CODEC_PYROWAVE_MASK: u32 = CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
 
-/// PyroWave's `ServerCodecModeSupport` bits as Nightjar and the other
-/// record-framed clients read them. Clients only take them as PyroWave when
-/// DESCRIBE also carries PyroWave's attributes, so they never offer MPEG-2 or
-/// H.263+ (which also needs an `MPV`/`H263` rtpmap Pyroshine never sends).
-pub const LEGACY_CODEC_PYROWAVE: u32 = 0x00800000;
-
-pub const LEGACY_CODEC_PYROWAVE_444: u32 = 0x01000000;
-
-pub const LEGACY_CODEC_PYROWAVE_HDR: u32 = 0x02000000;
-
-/// Record clients' HDR 4:4:4 bit, advertised with HDR and 4:4:4.
-pub const LEGACY_CODEC_PYROWAVE_RECORD_HDR444: u32 = 0x04000000;
+/// HDR 4:4:4, which clients read as a bit of its own. Not a probed profile:
+/// [`server_codec_mode_support`] adds it to HDR and 4:4:4.
+const CODEC_PYROWAVE_HDR_444: u32 = 0x04000000;
 
 /// Test a negotiated mode against the exact combinations successfully probed
 /// at startup.  This intentionally has no codec-name-only shortcut.
@@ -71,28 +64,14 @@ pub const CODEC_PROFILES: &[(u32, &str, &str)] = &[
 	(CODEC_PYROWAVE_HDR, "pyrowave_hdr", "PyroWave HDR10"),
 ];
 
-/// The legacy PyroWave bits matching the PyroWave profiles in `capabilities`.
-pub fn legacy_pyrowave_modes(capabilities: u32) -> u32 {
-	let mut legacy = 0;
-	for (current, old) in [
-		(CODEC_PYROWAVE, LEGACY_CODEC_PYROWAVE),
-		(CODEC_PYROWAVE_444, LEGACY_CODEC_PYROWAVE_444),
-		(CODEC_PYROWAVE_HDR, LEGACY_CODEC_PYROWAVE_HDR),
-	] {
-		if capabilities & current != 0 {
-			legacy |= old;
-		}
-	}
-	if capabilities & (CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR) == CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR {
-		legacy |= LEGACY_CODEC_PYROWAVE_RECORD_HDR444;
-	}
-	legacy
-}
-
-/// The `ServerCodecModeSupport` value for `capabilities`: the conventional
-/// codec bits plus [`legacy_pyrowave_modes`].
+/// The `ServerCodecModeSupport` value for `capabilities`.
 pub fn server_codec_mode_support(capabilities: u32) -> u32 {
-	(capabilities & !CODEC_PYROWAVE_MASK) | legacy_pyrowave_modes(capabilities)
+	const HDR_AND_444: u32 = CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+	if capabilities & HDR_AND_444 == HDR_AND_444 {
+		capabilities | CODEC_PYROWAVE_HDR_444
+	} else {
+		capabilities
+	}
 }
 
 /// Labels of the profiles in `capabilities`, in advertisement order.
@@ -144,6 +123,7 @@ pub fn profile_bit(format: NegotiatedVideoFormat) -> Option<u32> {
 mod tests {
 	use super::*;
 
+	use crate::healthcheck::encoders::CODEC_CONVENTIONAL_MASK;
 	use crate::session::stream::video::BitDepth;
 	use crate::session::stream::video::ChromaFormat;
 	use crate::session::stream::video::ColorRange;
@@ -184,58 +164,27 @@ mod tests {
 	}
 
 	#[test]
-	fn legacy_pyrowave_bits_mirror_the_current_ones() {
-		assert_eq!(legacy_pyrowave_modes(CODEC_H264 | CODEC_AV1_MAIN8), 0);
-		assert_eq!(legacy_pyrowave_modes(CODEC_PYROWAVE), LEGACY_CODEC_PYROWAVE);
-		assert_eq!(
-			legacy_pyrowave_modes(CODEC_PYROWAVE | CODEC_PYROWAVE_HDR),
-			LEGACY_CODEC_PYROWAVE | LEGACY_CODEC_PYROWAVE_HDR
-		);
-		assert_eq!(
-			legacy_pyrowave_modes(CODEC_PYROWAVE_MASK),
-			LEGACY_CODEC_PYROWAVE
-				| LEGACY_CODEC_PYROWAVE_444
-				| LEGACY_CODEC_PYROWAVE_HDR
-				| LEGACY_CODEC_PYROWAVE_RECORD_HDR444
-		);
-		// The current bits overlap no Sunshine codec bit, the legacy ones no
-		// current PyroWave bit.
-		let sunshine = CODEC_PROFILES
-			.iter()
-			.map(|(bit, ..)| *bit)
-			.filter(|bit| bit & CODEC_PYROWAVE_MASK == 0)
-			.fold(0, |all, bit| all | bit);
-		assert_eq!(sunshine & CODEC_PYROWAVE_MASK, 0);
-		assert_eq!(legacy_pyrowave_modes(CODEC_PYROWAVE_MASK) & CODEC_PYROWAVE_MASK, 0);
-	}
-
-	#[test]
 	fn serverinfo_carries_the_client_pyrowave_bits() {
-		assert_eq!(
-			server_codec_mode_support(CODEC_H264 | CODEC_PYROWAVE_MASK),
-			CODEC_H264 | 0x07800000
-		);
-		assert_eq!(
-			server_codec_mode_support(CODEC_H264 | CODEC_PYROWAVE),
-			CODEC_H264 | LEGACY_CODEC_PYROWAVE
-		);
-		assert_eq!(server_codec_mode_support(CODEC_H264), CODEC_H264);
+		for (capabilities, sent) in [
+			(0, 0),
+			(CODEC_PYROWAVE, 0x00800000),
+			(CODEC_PYROWAVE_444, 0x01000000),
+			(CODEC_PYROWAVE | CODEC_PYROWAVE_444, 0x01800000),
+			(CODEC_PYROWAVE | CODEC_PYROWAVE_HDR, 0x02800000),
+			(CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR, 0x07000000),
+			(CODEC_PYROWAVE_MASK, 0x07800000),
+		] {
+			assert_eq!(server_codec_mode_support(CODEC_H264 | capabilities), CODEC_H264 | sent);
+		}
 		// The client bits overlap no conventional codec bit, and bit 31 stays
 		// clear for clients' signed parse.
-		let conventional = CODEC_PROFILES
-			.iter()
-			.map(|(bit, ..)| *bit)
-			.filter(|bit| bit & CODEC_PYROWAVE_MASK == 0)
-			.fold(0, |all, bit| all | bit);
-		assert_eq!(conventional & legacy_pyrowave_modes(CODEC_PYROWAVE_MASK), 0);
-		assert_eq!(legacy_pyrowave_modes(CODEC_PYROWAVE_MASK) & 0x80000000, 0);
+		let pyrowave = server_codec_mode_support(CODEC_PYROWAVE_MASK);
+		assert_eq!(pyrowave & CODEC_CONVENTIONAL_MASK, 0);
+		assert_eq!(pyrowave & 0x80000000, 0);
 	}
 
 	#[test]
 	fn pyrowave_profiles_require_chroma_and_hdr_bits_in_either_range() {
-		assert_eq!(CODEC_PYROWAVE, 0x10000000);
-		assert_eq!(CODEC_PYROWAVE_444, 0x20000000);
-		assert_eq!(CODEC_PYROWAVE_HDR, 0x40000000);
 		let caps = CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
 		for range in [ColorRange::Full, ColorRange::Limited] {
 			assert!(supports_video_format(

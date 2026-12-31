@@ -81,7 +81,7 @@ Upstream moonlight-common-c later gave `0x00800000` to MPEG-2, `0x02000000` to
 H.263+ and `bitStreamFormat` `3` to MPEG-2. A client takes these bits as
 PyroWave only when DESCRIBE also carries the `PYROWAVE/90000` rtpmap and
 `x-ss-pyrowave.bitstream`; MPEG-2 and H.263+ need an `MPV`/`H263` rtpmap,
-which Pyroshine never sends (`healthcheck::legacy_pyrowave_modes`). A host with
+which Pyroshine never sends (`healthcheck::server_codec_mode_support`). A host with
 every profile advertises `0x07800000` plus its conventional codec bits. Never
 set bit 31: clients parse the value into a signed `int`.
 
