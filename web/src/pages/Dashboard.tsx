@@ -627,7 +627,6 @@ function AudioCard({ session }: { session: SessionDetails }) {
 
 const inputLabels: Record<string, string> = {
   libei: "Keyboard and pointer (libei)",
-  portal: "Keyboard and pointer (portal)",
   none: "View-only",
 };
 

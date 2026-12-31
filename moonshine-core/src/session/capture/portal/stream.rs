@@ -274,7 +274,6 @@ struct Inner {
 	offered: Vec<OfferedFormat>,
 	/// Frame rate requested from the producer.
 	rate: Fraction,
-	size: Option<(u32, u32)>,
 	active: bool,
 	pacing_allowed: bool,
 	status: StreamStatus,
@@ -329,13 +328,13 @@ fn serialize(value: Value) -> Vec<u8> {
 }
 
 /// One `EnumFormat` object: `format` with `modifiers` (a choice the producer
-/// fixates, or a single fixated value) at any size and frame rate.
+/// fixates, or a single fixated value) in `size`, at any frame rate.
 fn format_pod(
 	format: &OfferedFormat,
 	modifiers: &[u64],
 	fixated: bool,
 	rate: Fraction,
-	size: Option<(u32, u32)>,
+	(width, height): (u32, u32),
 ) -> Vec<u8> {
 	let modifier_value = if fixated || modifiers.len() == 1 {
 		Value::Long(modifiers[0] as i64)
@@ -373,23 +372,7 @@ fn format_pod(
 			},
 			Property::new(
 				spa_sys::SPA_FORMAT_VIDEO_size,
-				size.map(|(width, height)| Value::Rectangle(Rectangle { width, height }))
-					.unwrap_or_else(|| {
-						Value::Choice(ChoiceValue::Rectangle(Choice(
-							ChoiceFlags::empty(),
-							ChoiceEnum::Range {
-								default: Rectangle {
-									width: 1920,
-									height: 1080,
-								},
-								min: Rectangle { width: 1, height: 1 },
-								max: Rectangle {
-									width: 16384,
-									height: 16384,
-								},
-							},
-						)))
-					}),
+				Value::Rectangle(Rectangle { width, height }),
 			),
 			// Producers deliver frames as content changes, at most at the
 			// (maximum) frame rate; 0/1 means variable. Compositors throttle to
@@ -881,7 +864,6 @@ impl Inner {
 		let mut frame =
 			ExportedFrame::from_dmabuf(&pending.dmabuf, index, Arc::new(AtomicBool::new(false)), color, None);
 		frame.source_time = pending.source_time;
-		frame.scale_to_stream = self.size.is_none();
 		frame
 	}
 
@@ -916,7 +898,13 @@ impl Inner {
 				self.status.failure = Some("no common DMA-BUF modifier with the compositor".into());
 				return;
 			};
-			let pod = format_pod(&offered, &[modifier], true, self.rate, self.size);
+			let pod = format_pod(
+				&offered,
+				&[modifier],
+				true,
+				self.rate,
+				(self.mode.width, self.mode.height),
+			);
 			let mut params = [Pod::from_bytes(&pod).expect("serialized pod")];
 			if let Err(error) = stream.update_params(&mut params) {
 				self.status.failure = Some(format!("cannot fixate the DMA-BUF modifier: {error}"));
@@ -1100,7 +1088,7 @@ impl CaptureStream {
 			request_driven,
 		} = options;
 		let rate = refresh_fraction(target.mode.refresh_millihertz);
-		let size = Some((target.mode.width, target.mode.height));
+		let size = (target.mode.width, target.mode.height);
 		if offered.is_empty() {
 			return Err("the capture GPU imports no DMA-BUF format a screen cast can use".into());
 		}
@@ -1124,7 +1112,6 @@ impl CaptureStream {
 			sender,
 			offered: offered.clone(),
 			rate,
-			size,
 			active: false,
 			pacing_allowed: true,
 			status: StreamStatus::default(),
@@ -1712,7 +1699,7 @@ mod tests {
 				num: 60000,
 				denom: 1000,
 			},
-			None,
+			(1920, 1080),
 		);
 		assert_eq!(
 			modifier_choice(Pod::from_bytes(&open).unwrap()),
@@ -1726,7 +1713,7 @@ mod tests {
 				num: 60000,
 				denom: 1000,
 			},
-			None,
+			(1920, 1080),
 		);
 		assert_eq!(
 			modifier_choice(Pod::from_bytes(&fixed).unwrap()),

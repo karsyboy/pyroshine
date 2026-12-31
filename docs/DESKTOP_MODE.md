@@ -276,6 +276,11 @@ scale change: its logical size, multiplied by that factor, must describe the
 captured pixel mode (allowing logical-pixel rounding). An arbitrary sole region
 cannot substitute for a missing managed output.
 
+The virtual output always has the stream's size and lies at the desktop's
+origin; Desktop Mode refuses a [size change during a stream](CLIENT_INTEGRATION.md#another-size-or-frame-rate-during-a-stream).
+A pointer or touch position in the picture is therefore the same relative
+position in that region, with no letterbox to account for.
+
 ## Validation
 
 Automated tests cover per-client scale persistence/isolation, quick Stop,

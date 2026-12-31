@@ -332,14 +332,13 @@ impl LiveCapture {
 	}
 
 	/// Whether the stream's encoder keeps a scaled source's aspect ratio
-	/// (conventional codecs) or stretches it (PyroWave's scaler). Managed native
-	/// outputs match the stream size; isolated Game Mode uses this to permit
-	/// converter-side letterbox scaling only for conventional codecs, and Desktop
-	/// Mode retains viewport/input bookkeeping.
-	pub(crate) fn set_scaling_fit(&mut self, fit: bool) {
+	/// (conventional codecs) or stretches it (PyroWave's scaler). Isolated Game
+	/// Mode uses this to permit converter-side letterbox scaling only for
+	/// conventional codecs. Desktop Mode's output always has the stream's size.
+	pub(crate) fn set_scaling_fit(&self, fit: bool) {
 		match self {
 			Self::Isolated(compositor) => compositor.set_scaling_fit(fit),
-			Self::Desktop(desktop) => desktop.set_scaling_fit(fit),
+			Self::Desktop(_) => {},
 		}
 	}
 
