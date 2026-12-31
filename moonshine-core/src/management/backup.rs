@@ -27,12 +27,11 @@ const FORMAT: &str = "pyroshine-settings";
 const VERSION: u32 = 1;
 
 /// Settings that belong to this PC, not to a backup.
-const KEPT: [&str; 5] = [
+const KEPT: [&str; 4] = [
 	"/webserver/certificate",
 	"/webserver/private_key",
 	"/management/certificate",
 	"/management/private_key",
-	"/management/web_root",
 ];
 
 /// How many automatic copies stay.
@@ -53,11 +52,11 @@ pub(crate) struct Backup {
 	/// By certificate fingerprint.
 	#[serde(default)]
 	clients: BTreeMap<String, ClientBackup>,
-	/// By id. The aliases here are the names in a backup of a prerelease of 0.27.
-	#[serde(default, alias = "consoles")]
+	/// By id.
+	#[serde(default)]
 	profiles: BTreeMap<String, ProfileBackup>,
 	/// Absent also in a backup of a version without icons, so that a restore leaves the icon then.
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "main_console_icon")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	main_profile_icon: Option<String>,
 }
 
@@ -66,13 +65,11 @@ struct ProfileBackup {
 	#[serde(flatten)]
 	settings: ProfileSettings,
 	/// In seconds since 1970.
-	#[serde(default)]
 	created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ClientBackup {
-	#[serde(default)]
 	name: Option<String>,
 	/// By name, so that a permission added later has its default.
 	#[serde(default)]
@@ -462,7 +459,7 @@ mod tests {
 		);
 		assert!(with(json!({ "permissions": { "launch": "yes" } })).is_err());
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
-		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
+		let profile = |name: &str| with(json!({ "settings": { "profile": name } }));
 		assert_eq!(
 			profile("alice").unwrap().clients["ab"].settings.profile.as_deref(),
 			Some("alice")
@@ -480,7 +477,7 @@ mod tests {
 		});
 		let other = json!({
 			"webserver": { "port": 9, "certificate": "/there/cert.pem", "private_key": "/there/key.pem" },
-			"management": { "port": 8, "certificate": "/there/web.pem", "web_root": "/there" },
+			"management": { "port": 8, "certificate": "/there/web.pem" },
 		});
 		let merged = Backup::parse(backup(other)).unwrap().config_for(&own);
 		assert_eq!(merged["webserver"]["port"], 9);

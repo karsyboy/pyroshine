@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 pub use crate::app_scanner::ApplicationScannerConfig;
 pub use crate::app_scanner::LibraryConfig;
-pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::overrides::ApplicationOverride;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
@@ -15,9 +14,10 @@ pub use crate::session::capture::portal::DesktopConfig;
 use crate::session::compositor::CompositorConfig;
 pub use crate::session::frame_limit::FrameLimitConfig;
 use crate::session::stream::StreamConfig;
-pub use crate::session::stream::control::input::gamepad::GamepadConfig;
 use crate::session::stream::video::EncoderTable;
 use crate::webserver::WebserverConfig;
+
+pub(crate) mod removed;
 
 /// The configuration file: user-editable settings, not yet checked (see
 /// [`ValidatedConfig`] and [`RuntimeConfig`]).
@@ -83,9 +83,7 @@ pub struct Config {
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
 
-	/// What the profiles, a home folder of its own per person, share. The prereleases of 0.27 called
-	/// the table `[consoles]`.
-	#[serde(alias = "consoles")]
+	/// What the profiles, a home folder of its own per person, share.
 	pub profiles: ProfilesConfig,
 }
 
@@ -100,10 +98,12 @@ impl Config {
 			path: path.to_path_buf(),
 			source,
 		})?;
-		toml::from_str(&text).map_err(|source| ConfigError::Parse {
+		let config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
 			path: path.to_path_buf(),
 			source: Box::new(source),
-		})
+		})?;
+		removed::report(path, &text);
+		Ok(config)
 	}
 
 	/// Read the configuration file, writing a default one first if there is
@@ -758,50 +758,8 @@ key = "steam:1"
 		}
 	}
 
-	/// The prereleases of 0.27 called a profile a console: that of an application, a scanner and an
-	/// override, and the table of what profiles share.
 	#[test]
-	fn profiles_are_read_by_the_name_of_the_prereleases_too() {
-		let read = |name: &str| {
-			toml::from_str::<Config>(&format!(
-				r#"
-[[application]]
-title = "Steam"
-command = ["steam"]
-{name} = "alex"
-
-[[application_scanner]]
-type = "steam"
-library = "/games"
-command = ["steam"]
-{name} = "sam"
-
-[[application_override]]
-key = "steam:10"
-{name} = "alex"
-
-[[application_override]]
-key = "steam:20"
-clear = ["{name}"]
-"#
-			))
-			.unwrap()
-		};
-		let config = read("console");
-		assert_eq!(config.validate(), Ok(()));
-		assert_eq!(config.applications[0].profile.as_deref(), Some("alex"));
-		assert_eq!(config.application_scanners[0].profile(), Some("sam"));
-		assert_eq!(config.application_overrides[0].profile.as_deref(), Some("alex"));
-		let json = |config| serde_json::to_value::<Config>(config).unwrap();
-		assert_eq!(json(config), json(read("profile")));
-
-		let shared = |name: &str| {
-			let text = format!("[{name}]\nlayers_dir = '/srv/layers'\n");
-			toml::from_str::<Config>(&text).unwrap().profiles
-		};
-		assert_eq!(shared("consoles").layers_dir, "/srv/layers");
-		assert_eq!(shared("consoles"), shared("profiles"));
-
+	fn a_profile_of_an_application_needs_a_valid_id() {
 		for name in ["../alex", ""] {
 			let text = format!("[[application]]\ntitle = 'Steam'\ncommand = ['steam']\nprofile = '{name}'");
 			let error = toml::from_str::<Config>(&text).unwrap().validate().unwrap_err();

@@ -101,8 +101,7 @@ What a profile with an empty system bus does without:
 
 ## Which profile an application runs in
 
-1. The `profile` of the application, its override or its scanner (`ApplicationConfig::profile`,
-   read from `profile`, or from `console` as the prereleases of 0.27 named it).
+1. The `profile` of the application, its override or its scanner (`ApplicationConfig::profile`).
 2. For Steam and its games: one of the profiles that the client is assigned to.
 3. Otherwise the host.
 
@@ -284,27 +283,26 @@ empty home for it.
 
 ### In the state file
 
-The names are those that earlier versions know, so that they still run Steam where it belongs:
+`[client_settings.<fingerprint>]` has the same two names as the management interface:
 
-| Assigned to | Stored in `[client_settings.<fingerprint>]` |
+| Assigned to | Stored |
 | --- | --- |
 | Nothing | Nothing |
-| One profile | `steam_profile = "alex"`, and nothing else |
-| Several, or the Main profile | `profile_choices` with all of them, and the one used last as `steam_profile` unless it is the Main profile |
-| `@none` | `profile_only = true` |
+| One profile | `profile = "alex"` and `profile_choices = ["alex"]` |
+| Several, or the Main profile | `profile_choices` with all of them, and the one used last as `profile` unless it is the Main profile |
+| `@none` | `profile_choices = ["@none"]` |
 
-`steam_profile` is the former name of `profile`. It and `profile_only` are still read from backups
-and API requests, and never written there. The same goes for the [names of the prereleases of
-0.27](#names-of-the-prereleases-of-027). What the versions wrote that had one profile with
-choices and a limit is read so that no client gets more than it had there:
+A list without `profile`, which only a file edited by hand has, names every profile of the client:
+the first one is the one used last.
 
-| Stored | Assigned to | Compared with before |
-| --- | --- | --- |
-| `steam_profile` alone | That profile | The client loses the host's other applications and Desktop Mode, which it had beside the profile. To add the Main profile instead would have given it the host's Steam |
-| `steam_profile` and `profile_choices` | All of them | The host's applications only stay if `@host` is a choice |
-| `profile_choices` without `steam_profile` | All of them and the Main profile | It was in the host, or an older version put it back there |
-| Any of these with `profile_only = true` | The same without the Main profile | `@host` was only the entry for the host's Steam, without its other applications |
-| `profile_only = true` without a profile | `@none` | It was offered nothing, or only that entry |
+The nightly builds of 0.27 before the first release stored a client's profiles under other names,
+`steam_profile` and `profile_only`. No stable release wrote them. The last nightlies replaced them
+at their start; this version no longer reads them. A client whose settings still have one of these
+names, in the state file or in a backup, is assigned to `@none`: what the names said cannot be told
+without their rules, and without them the client would read as one of the Main profile, which it
+may have been kept from. The server names the number of such clients in the log at its start. Give
+each a profile on the Clients page; that also removes the names. The state file keeps them until
+then.
 
 ## Running an older version
 
@@ -317,10 +315,9 @@ to this version must not show a profile more of the PC, or free a limited client
 - `state.toml` then has `profiles_saved = true`. Older versions drop this mark. While it is there
   the state file is right, whatever the copy says. Without it, what is missing comes back from the
   copy at the next start, with a line in the log.
-- What the older version changed counts: the profile that it set for a client, or cleared. To
-  tell cleared from dropped, a client with a profile has `profile_only` in the state file even if it
-  is false; a version that knows `steam_profile` keeps that name. One that clears it for a client with several profiles
-  means the Main profile, which that client then has as well.
+- 0.26 knows no settings of clients, so it drops all of them, and those about profiles come back:
+  the profiles of a client and whether it is offered Desktop Mode. A setting that an older version
+  kept stays as it is.
 - A client that was revoked meanwhile gets nothing back. The copy goes by the certificate's
   fingerprint, and drops the clients that are not paired.
 - The copy is written before the state file, and deleted before the mark goes, so that a deleted
@@ -339,34 +336,6 @@ While the older version runs, a client's Steam still uses the profile's home fol
 version has Steam profiles for clients, but always with the whole view and without the shared
 games, and it has everything of the host. Bitrate and other settings and the permissions of clients are
 not in the copy: a version that does not know them drops them for good.
-
-### Names of the prereleases of 0.27
-
-The prereleases of 0.27 called a profile a console. What they wrote is read under today's names
-(`state/former_names.rs`), and a name of today wins where a file has both:
-
-| Where | Prerelease | Today |
-| --- | --- | --- |
-| `state.toml` | `[consoles.<id>]`, `consoles_saved`, `main_console_icon` | `[profiles.<id>]`, `profiles_saved`, `main_profile_icon` |
-| `[client_settings.<fingerprint>]` | `console_choices`, `console_only` | `profile_choices`, `profile_only` |
-| Beside the state file | `consoles.toml`, `console-icons/`, `consoles/` | `profiles.toml`, `profile-icons/`, `profile-layers/` |
-| `config.toml` | `[consoles]`; `console` of an application, scanner or override | `[profiles]`; `profile` |
-| A backup | `consoles`, `main_console_icon`; `console`, `console_choices`, `console_only` of a client | `profiles`, `main_profile_icon`; `profile`, `profile_choices`, `profile_only` |
-| The session history | `console` in a session's record and in its play time | `profile` |
-
-The state file and the files beside it get today's names with the first start. In the
-configuration file, `[consoles]` gets its name with the first save through the management
-interface, and an application, scanner or override when it is changed there; `console` is read
-until then. The session history keeps what it has, and is read by both names. The management API,
-its D-Bus methods and its error codes only have today's names.
-
-`[consoles] layers_dir` keeps its value, so only the default folder `consoles/` is renamed. If
-you set `layers_dir` to that default folder yourself, set it to `profile-layers/` now.
-
-A prerelease that runs after that finds no profiles: it does not know the new names. The
-profiles are back with the next start of this version, together with the records of the consoles
-that were made in the prerelease. The files that the prerelease wrote under its names beside
-today's (`consoles.toml`, `consoles/`, `console-icons/`) stay where they are and are not read.
 
 ## What a client is offered
 
@@ -770,8 +739,8 @@ operator uploaded. `profiles/icons.rs` has all of it. Whoever shows one, a page 
 - A backup has the `icon` of each profile and of the Main profile, but no pictures.
 
 `GET profiles/icons` lists the built-in ones, `POST profiles/icons` takes a file and returns the `icon` for it, `GET
-profiles/icon?icon=&color=` is the PNG, and `POST profiles/main-icon` sets that of the Main profile. These are on
-the web only. `icon` is also in `ProfileSettings`, so `ChangeProfile` sets it. The document has it, so an event
+profiles/icon?icon=&color=` is the PNG, and `POST profiles/main-icon` sets that of the Main profile.
+`icon` is also in `ProfileSettings`, so `POST profiles/change` sets it. The document has it, so an event
 follows each change.
 
 `profiles/icons/tests.rs` checks every limit, disguised, damaged and animated files, links, what a program in a
@@ -863,24 +832,24 @@ through a link: a profile's layers would be in a home that its programs can writ
 ## Management contract
 
 The documents are in `moonshine-management/src/dto.rs`, the operations in
-`management/profiles.rs`. See [management architecture](MANAGEMENT_ARCHITECTURE.md) for what both
-transports have in common.
+`management/profiles.rs`. They are on the web interface only, not on D-Bus. See
+[management architecture](MANAGEMENT_ARCHITECTURE.md) for the rules of the web interface.
 
-| D-Bus | HTTP (`/api/v1/`) | Document |
-| --- | --- | --- |
-| `GetProfiles` | `GET profiles` | `ProfilesSnapshot` |
-| `CreateProfile(profile)` | `POST profiles` with `NewProfile` | returns `Profile` |
-| `ChangeProfile(id, settings)` | `POST profiles/change` `{id, settings}` with `ProfileSettings` | returns `Profile` |
-| `SetProfileClients(id, clients)` | `POST profiles/clients` `{id, clients}` | —; the fingerprints of all clients that are to have it. `@host` is the Main profile |
-| `AllowDesktopMode(fingerprint, allowed)` | `POST clients/desktop-mode` `{fingerprint, allowed}` | — |
-| `ResetProfile(id, remove_games)` | `POST profiles/reset` `{id, remove_games}` | — |
-| `DeleteProfile(id, clear_clients)` | `POST profiles/delete` `{id, clear_clients}` | — |
-| `CopyProfile(id, name, reset)` | `POST profiles/copy` `{id, name, reset}` | —; `ProfilesSnapshot::copy` tells how it goes |
-| `CancelProfileCopy` | `POST profiles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
-| `GetSharedGames` | `GET profiles/games` | `SharedGamesSnapshot` |
-| — | `GET profiles/played` | `PlayTimesSnapshot` |
-| — | `POST profiles/pin` `{id, pin}` | —; four digits, or `null` for none, and never left out. `@host` is the Main profile. See [the PIN of a profile](#the-pin-of-a-profile) |
-| `ProfilesChanged` | event `profiles`; also `profiles` in the overview | `ProfilesSnapshot` |
+| HTTP (`/api/v1/`) | Document |
+| --- | --- |
+| `GET profiles` | `ProfilesSnapshot` |
+| `POST profiles` with `NewProfile` | returns `Profile` |
+| `POST profiles/change` `{id, settings}` with `ProfileSettings` | returns `Profile` |
+| `POST profiles/clients` `{id, clients}` | —; the fingerprints of all clients that are to have it. `@host` is the Main profile |
+| `POST clients/desktop-mode` `{fingerprint, allowed}` | — |
+| `POST profiles/reset` `{id, remove_games}` | — |
+| `POST profiles/delete` `{id, clear_clients}` | — |
+| `POST profiles/copy` `{id, name, reset}` | —; `ProfilesSnapshot::copy` tells how it goes |
+| `POST profiles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
+| `GET profiles/games` | `SharedGamesSnapshot` |
+| `GET profiles/played` | `PlayTimesSnapshot` |
+| `POST profiles/pin` `{id, pin}` | —; four digits, or `null` for none, and never left out. `@host` is the Main profile. See [the PIN of a profile](#the-pin-of-a-profile) |
+| event `profiles`; also `profiles` in the overview | `ProfilesSnapshot` |
 
 | Error | When |
 | --- | --- |
@@ -889,19 +858,19 @@ transports have in common.
 | `conflict` | The name is taken; a session, a client, the configuration or a copy uses the profile; a profile to copy is still to be emptied; its home folder is a link; another copy runs |
 
 `Profile::has_pin` and `MainProfile::has_pin` say that a PIN is set, and no document has the PIN or what is stored
-of it. Like the icons, the PIN is set on the web only.
+of it.
 
 `Profile::clients` lists the clients that are assigned to a profile; `current` marks those that used it last.
 `ProfilesSnapshot::main_profile` has the same for the Main profile and is absent while there is no other. Its list
 includes the clients that are assigned to nothing, marked `by_default`. They are not part of what
-`SetProfileClients("@host", …)` sets: leaving one out keeps it as it is, and naming it assigns it for good, so
+`POST profiles/clients` with `@host` sets: leaving one out keeps it as it is, and naming it assigns it for good, so
 that its next profile does not take the place of the Main profile. The two operations change nothing else of a client, unlike
-`SetClientSettings`, which writes all its settings. Both are followed by `ClientsChanged`, where
-`PairedClient::settings` has `profile_choices` and `desktop_mode`, and by `ProfilesChanged` if that is another document
+`POST clients/settings`, which writes all its settings. Both are followed by the event `clients`, where
+`PairedClient::settings` has `profile_choices` and `desktop_mode`, and by the event `profiles` if that is another document
 then. They apply from the client's next request; a session that runs goes on.
 
 Sizes are measured off the request path: asking for the profiles starts it when they are missing
-or older than ten minutes, and `ProfilesChanged` brings them. Reading the attributes of every file
+or older than ten minutes, and the event `profiles` brings them. Reading the attributes of every file
 would disturb a game, so nothing is measured while a session runs. Whether this PC can layer
 folders is tried then too, only if a profile has shared games: once if it works, and at most
 every 30 seconds while it does not. `shared_games_unavailable` then has the reason for the
@@ -915,7 +884,7 @@ have files, or may have some (`emptied_profiles`), and the clients that get othe
 shows both as warnings.
 
 `GET profiles/played` adds up the [play times](MANAGEMENT_ARCHITECTURE.md#play-times) of the
-profiles that exist, up to now. Like the rest of the history it is not on D-Bus. A profile that is made
+profiles that exist, up to now. A profile that is made
 again under the id of a deleted one starts at nothing: deleting a profile takes its play times out
 of the history, and sessions from before the profile was created do not count. A reset keeps them.
 
@@ -953,7 +922,7 @@ A support bundle shows ids and names as
 - By hand or in the end-to-end harness: the selection with a real client and a controller, with and without a PIN.
 - `app_scanner/profile_tests.rs`, `app_scanner/service_tests.rs`: which games a profile has, links and
   paths in its home, IDs across profiles and restarts.
-- `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,
+- `management/web/tests.rs`: every operation and its events,
   a running session's profile, backups with and without profiles.
 - `management/history/play.rs` and `management/history.rs`: what counts as play and in which period, the
   bounds, a running session, a deleted profile, and that a history without profiles is stored as before.

@@ -25,8 +25,7 @@ const STOPPED: StreamError = StreamError::WorkerStopped(Worker::Video);
 #[derive(Clone)]
 pub(crate) struct VideoStreamHandle {
 	pub(crate) rate_control: rate::RateControl,
-	/// `None` in tests only.
-	pub(super) adaptation: Option<std::sync::Arc<AdaptationSource>>,
+	pub(super) adaptation: std::sync::Arc<AdaptationSource>,
 	pub(super) start: StartLatch,
 	pub(super) idr_tx: broadcast::Sender<()>,
 	pub(super) reference_tx: broadcast::Sender<ReferenceReport>,
@@ -137,9 +136,7 @@ impl VideoStreamHandle {
 		context: VideoStreamContext,
 		generation: AuthorizationGeneration,
 	) -> Result<(), StreamError> {
-		if let Some(adaptation) = &self.adaptation {
-			adaptation.renegotiate(&context);
-		}
+		self.adaptation.renegotiate(&context);
 		if self.replace_encoder(context, generation, false).await? {
 			Ok(())
 		} else {
@@ -213,8 +210,8 @@ impl VideoStreamHandle {
 		self.fec_feedback_tx.send_replace(status);
 	}
 
-	pub(crate) fn adaptation(&self) -> Option<&std::sync::Arc<AdaptationSource>> {
-		self.adaptation.as_ref()
+	pub(crate) fn adaptation(&self) -> &std::sync::Arc<AdaptationSource> {
+		&self.adaptation
 	}
 
 	/// What the client's link lost lately.
@@ -244,7 +241,7 @@ impl VideoStreamHandle {
 		let handle = Self {
 			rate_control: rate::channel(AuthorizationGeneration::new(0)).0,
 			pause_tx: watch::channel(0u64).0,
-			adaptation: None,
+			adaptation: std::sync::Arc::new(AdaptationSource::new(&Default::default(), &Default::default())),
 			start: StartLatch::new(),
 			idr_tx,
 			reference_tx: broadcast::channel(16).0,

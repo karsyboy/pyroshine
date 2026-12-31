@@ -4,8 +4,8 @@ name: Vendor upstream
 # an upstream moves past the pinned base, regenerate the vendor tree on that
 # revision with the existing patch series, update the pins (Cargo, or for
 # PyroWave the Rust provenance, Nix and docs) and open a pull request for
-# review. If the patch series no longer applies, open an
-# issue instead: the patches must be rebased by hand. Nothing here merges;
+# review. If the patch series no longer applies, or a generated file is stale,
+# open an issue instead: that needs work by hand. Nothing here merges;
 # the pull request is the reviewed change the upstream policy requires.
 #
 # Pull requests opened with the default GITHUB_TOKEN do not trigger CI. Set a
@@ -232,6 +232,8 @@ jobs:
             printf 'but regenerating `vendor/%s` on it failed, so no pull request was opened.\n\n' "${DEPENDENCY}"
             printf 'Usually a patch in `vendor/%s-patches/` no longer applies: rebase it onto the new upstream, ' "${DEPENDENCY}"
             printf 'or drop it if upstream now covers it, following `vendor/README.md`. The log shows the failing step.\n\n'
+            printf 'If the log says that a generated file may be stale, upstream changed one of its inputs: '
+            printf 'regenerate the file as "Generated files" in `vendor/README.md` describes.\n\n'
             echo '<details><summary>Regeneration log</summary>'
             echo
             echo '```'

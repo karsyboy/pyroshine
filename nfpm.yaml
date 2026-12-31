@@ -90,8 +90,11 @@ contents:
     dst: /usr/share/icons/hicolor/128x128/apps/pyroshine.png
   - src: ./dist/icons/hicolor/256x256/apps/pyroshine.png
     dst: /usr/share/icons/hicolor/256x256/apps/pyroshine.png
-  - src: ./dist/icons/hicolor/512x512/apps/pyroshine.png
+  # The same picture as the web interface's largest icon, so the package holds it once. The link
+  # points this way because the server does not follow links in its web files.
+  - src: /usr/share/pyroshine/web/icons/icon-512.png
     dst: /usr/share/icons/hicolor/512x512/apps/pyroshine.png
+    type: symlink
   # License locations differ per distro.
   - src: ./LICENSE
     dst: /usr/share/licenses/pyroshine/LICENSE
@@ -113,6 +116,13 @@ contents:
     dst: /usr/share/licenses/pyroshine/NotoSans-OFL.txt
     packager: archlinux
 
+# gzip is nfpm's default for both; zstd at level 19 makes the packages a seventh smaller.
+# dpkg reads it from Ubuntu 21.10 and Debian 12, rpm from Fedora 28 and RHEL 8.
+deb:
+  compression: zstd:19
+rpm:
+  compression: zstd:19
+
 scripts:
   postinstall: ./dist/nfpm/pyroshine-postinstall.sh
   postremove: ./dist/nfpm/pyroshine-postremove.sh
@@ -130,7 +140,6 @@ overrides:
     depends:
       - libc6
       - libpipewire-0.3-0
-      - libpulse0
       - libopus0
       - libxkbcommon0
       - libgbm1
@@ -162,7 +171,6 @@ overrides:
     depends:
       - glibc
       - pipewire-libs
-      - pulseaudio-libs
       - opus
       - libxkbcommon
       - mesa-libgbm
@@ -195,7 +203,6 @@ overrides:
       - libxkbcommon
       - mesa
       - libpipewire
-      - libpulse
       - opus
       - vulkan-icd-loader
       - wayland

@@ -25,8 +25,10 @@ pub const BUS_NAME: &str = "io.github.karsyboy.Pyroshine";
 pub const OBJECT_PATH: &str = "/io/github/karsyboy/Pyroshine";
 /// Management interface name. The trailing number is the API generation.
 pub const INTERFACE: &str = "io.github.karsyboy.Pyroshine.Management1";
-/// Version reported by `GetServer`; additive changes keep it.
-pub const API_VERSION: u32 = 1;
+/// Version reported by `GetServer`. Additive changes keep it; removing or
+/// changing something raises it. `pyroshine pair` needs a server with its own
+/// version. 2: without the D-Bus methods and signals that nothing called.
+pub const API_VERSION: u32 = 2;
 
 /// Name the desktop tray owns while it runs (one per session). Its presence
 /// tells the daemon that the tray shows pairing notifications.

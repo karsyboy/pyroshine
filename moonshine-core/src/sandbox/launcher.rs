@@ -16,7 +16,7 @@
 //! Each running sandbox is registered by name. The session's teardown stops it with
 //! [`stop_named`]: SIGTERM to the init, which stops every process in the sandbox and sends SIGKILL
 //! after the stop timeout; Pyroshine sends SIGKILL to the init [`STOP_MARGIN`] later. Then the device helper, the uinput proxy and the cgroup go, and host cleanup
-//! commands (Undo, then legacy post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
+//! commands (Undo, then post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
 
 use crate::sandbox::launcher::process_io::pipe_with;
 use std::collections::HashMap;
@@ -829,6 +829,7 @@ fn bwrap_command(
 		"DBUS_SESSION_BUS_PID",
 		"DBUS_SESSION_BUS_WINDOWID",
 		"MOONSHINE_MANAGEMENT_BUS",
+		// Its other name before 0.27, which a browser opened by an earlier tray still has.
 		"PYROSHINE_MANAGEMENT_BUS",
 	] {
 		command.env_remove(variable);

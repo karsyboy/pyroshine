@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -10,9 +9,7 @@ use walkdir::WalkDir;
 
 use super::icons::IconIndex;
 use super::watch::{Filter, WatchTarget};
-use super::{
-	ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, expand_path_for, is_full, launcher_target,
-};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, is_full, launcher_target};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -50,11 +47,11 @@ pub struct DesktopApplicationScannerConfig {
 	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
 	/// systemd StandardError value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
 	/// Seconds to wait for each scanned application to reach an active state after launch.
@@ -72,7 +69,6 @@ pub struct DesktopApplicationScannerConfig {
 	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
 	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
-	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -287,8 +283,6 @@ fn parse_desktop_application(
 		return None;
 	}
 
-	check_try_exec(entry);
-
 	let Some(title) = entry.name() else {
 		tracing::debug!("Skipping desktop entry without a name at '{}'.", path.display());
 		return None;
@@ -429,26 +423,6 @@ impl DesktopEntry {
 
 	fn exec(&self) -> Option<&str> {
 		self.fields.get("Exec").map(String::as_str)
-	}
-
-	fn try_exec(&self) -> Option<&str> {
-		self.fields.get("TryExec").map(String::as_str)
-	}
-}
-
-fn check_try_exec(entry: &DesktopEntry) {
-	let Some(try_exec) = entry.try_exec().map(str::trim).filter(|value| !value.is_empty()) else {
-		return;
-	};
-
-	match resolve_executable(try_exec) {
-		Some(path) if is_executable(&path) => {},
-		Some(path) => tracing::debug!(
-			"Including desktop entry despite non-executable TryExec '{}', resolved to '{}'.",
-			try_exec,
-			path.display()
-		),
-		None => tracing::debug!("Including desktop entry despite unresolved TryExec '{}'.", try_exec),
 	}
 }
 
@@ -602,38 +576,9 @@ fn locale_preferences() -> Vec<String> {
 	locales
 }
 
-fn resolve_executable(executable: &str) -> Option<PathBuf> {
-	if executable.contains('/') {
-		return expand_path(Path::new(executable));
-	}
-
-	let path = env::var_os("PATH")?;
-	for directory in env::split_paths(&path) {
-		let candidate = directory.join(executable);
-		if candidate.exists() {
-			return Some(candidate);
-		}
-	}
-
-	None
-}
-
-fn is_executable(path: &Path) -> bool {
-	if !path.is_file() {
-		return false;
-	}
-
-	match fs::metadata(path) {
-		Ok(metadata) => metadata.permissions().mode() & 0o111 != 0,
-		Err(_) => false,
-	}
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
 	use std::fs;
-	#[cfg(unix)]
-	use std::os::unix::fs::PermissionsExt;
 	use std::sync::Mutex;
 
 	use tempfile::tempdir;
@@ -903,45 +848,6 @@ Icon=moonshine
 		match previous_data_home {
 			Some(value) => unsafe { env::set_var("XDG_DATA_HOME", value) },
 			None => unsafe { env::remove_var("XDG_DATA_HOME") },
-		}
-	}
-
-	#[test]
-	fn try_exec_uses_path_lookup() {
-		let tempdir = tempdir().unwrap();
-		let bin_dir = tempdir.path().join("bin");
-		let executable = bin_dir.join("moonshine-test");
-		write_file(&executable, "#!/bin/sh\n");
-
-		#[cfg(unix)]
-		{
-			let mut permissions = fs::metadata(&executable).unwrap().permissions();
-			permissions.set_mode(0o755);
-			fs::set_permissions(&executable, permissions).unwrap();
-		}
-
-		let _env_lock = ENV_MUTEX.lock().unwrap();
-		let previous_path = env::var_os("PATH");
-		unsafe { env::set_var("PATH", &bin_dir) };
-
-		let app_dir = tempdir.path().join("applications");
-		write_file(
-			&app_dir.join("path.desktop"),
-			r#"
-[Desktop Entry]
-Type=Application
-Name=Path Lookup
-Exec=/usr/bin/ok
-TryExec=moonshine-test
-"#,
-		);
-
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]));
-		assert_eq!(applications.len(), 1);
-
-		match previous_path {
-			Some(value) => unsafe { env::set_var("PATH", value) },
-			None => unsafe { env::remove_var("PATH") },
 		}
 	}
 }

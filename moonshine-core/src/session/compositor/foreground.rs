@@ -51,27 +51,24 @@ pub(super) fn publish(
 impl MoonshineCompositor {
 	/// Called on focus selection and metadata events, never from rendering.
 	pub(super) fn refresh_foreground_application(&self) {
-		let application = self
-			.focus
-			.window
-			.as_ref()
-			.filter(|window| {
-				self.space.elements().any(|mapped| mapped == *window)
-					&& self.window_metadata.get(*window).is_some_and(|meta| {
-						!meta.gives_way
-							&& !meta.excluded_from_primary_focus()
-							&& meta.map_state_viewable
-							&& meta.opacity > 0
-					})
-			})
-			.and_then(|window| {
-				let meta = self.window_metadata.get(window);
-				Some(ForegroundApplication {
-					steam: meta.is_some_and(|meta| meta.is_steam()),
-					app_id: meta.map_or(0, |meta| meta.app_id),
-					..window_application(window)?
+		let application =
+			self.focus
+				.window
+				.as_ref()
+				.filter(|window| {
+					self.space.elements().any(|mapped| mapped == *window)
+						&& self.window_metadata.get(*window).is_some_and(|meta| {
+							!meta.gives_way && !meta.excluded_from_primary_focus() && meta.opacity > 0
+						})
 				})
-			});
+				.and_then(|window| {
+					let meta = self.window_metadata.get(window);
+					Some(ForegroundApplication {
+						steam: meta.is_some_and(|meta| meta.is_steam()),
+						app_id: meta.map_or(0, |meta| meta.app_id),
+						..window_application(window)?
+					})
+				});
 		publish(&self.foreground_tx, application);
 	}
 }

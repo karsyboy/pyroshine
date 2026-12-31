@@ -184,7 +184,7 @@ placeholder toplevel. The compositor exports that subsurface directly when it
 fills the stream resolution, so a fullscreen Wine/Proton Wayland game with HDR
 reaches the encoder without composition. A window smaller or larger than the
 stream is still scaled by composition. The composition reason appears in the
-web interface and `GetStats` (`capture.path`), and each new scaling mismatch is
+web interface and its `stats` events (`capture.path`), and each new scaling mismatch is
 logged once as `Scaling the focus window to the output`.
 
 Check Steam Input with the Wayland driver. Some Proton builds (for example
@@ -383,9 +383,9 @@ undeclared high-precision buffers. Passing them does not replace the live client
 game, controller and HDR-display checks above.
 
 For packaging checks, build the workspace first, build the pinned PyroWave
-library, then run `VERSION=0.17.0 nfpm package --config nfpm.yaml
---packager deb --target /tmp/pyroshine.deb` (substitute the workspace version;
-repeat for `rpm` and `archlinux`). Inspect the payloads with `bsdtar`; neither a
+library, then run `VERSION=<version> nfpm package --config nfpm.yaml
+--packager deb --target /tmp/pyroshine.deb` with the workspace version from
+`Cargo.toml` (repeat for `rpm` and `archlinux`). Inspect the payloads with `bsdtar`; neither a
 custom Vulkan library nor an implicit-layer manifest should be present. Execute
 the release workflow's portable staging block and inspect that archive too.
 On a Nix host, run `nix build .#moonshine` and inspect `result/`; evaluate a NixOS

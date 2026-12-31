@@ -137,8 +137,10 @@ export function timelineWindows(timeline: TimelinePoint[], labels?: Map<string, 
             uneven_percent: 0,
             content_age_p50_us: 0,
             content_age_p95_us: 0,
+            path: null,
           }
         : null,
+    findings: [],
     gpu:
       point.gpu_busy_percent != null || point.encoder_busy_percent != null
         ? {
@@ -618,7 +620,7 @@ function useSchemeVersion(): number {
 const ms = (us: number | undefined) => (us ?? 0) / 1000;
 const stage = (point: StreamStats, id: string) => point.stages.find((s) => s.id === id);
 
-/** The server's stage names, as the stage table shows them; the short names are for older servers. */
+/** The server's stage names, as the stage table shows them; the short names are for a graph without points. */
 function stageLabels(points: StreamStats[]): Map<string, string> {
   const labels = new Map(STAGES.map((s) => [s.id, s.label]));
   for (const s of points[points.length - 1]?.stages ?? []) labels.set(s.id, s.label);
@@ -927,7 +929,7 @@ function FecTooltip({ point }: { point: StreamStats }) {
     ["Missing packets", `${fec.client_missing_packets}`],
     ["Blocks repaired", `${fec.client_recovered_blocks}`],
     ["Blocks lost", `${fec.client_unrecoverable_blocks}`],
-    ...(fec.client_reports && fec.client_worst_block_loss_percent != null
+    ...(fec.client_reports
       ? ([
           ["Worst block", `${fec.client_worst_block_loss_percent.toFixed(1)} % lost`],
           ["Block size", fec.client_block_data_packets ? `${Math.round(fec.client_block_data_packets / fec.client_reports)} data packets` : "—"],

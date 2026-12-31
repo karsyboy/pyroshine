@@ -41,13 +41,14 @@ mod speakers;
 pub(crate) use self::config::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 pub use self::config::{
 	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig, SurroundParams,
-	SurroundParamsError,
 };
 use self::delivery::PacketHandler;
 pub(crate) use self::delivery::{AudioPacketMessage, AudioWait, DirectAudioTarget, DirectSendOutcome};
 pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
+#[cfg(test)]
+pub(crate) use self::listening::Listening;
+pub use self::listening::ListeningChoice;
 pub(crate) use self::listening::ListeningSwitches;
-pub use self::listening::{Listening, ListeningChoice};
 pub use self::pcm::AudioCodec;
 pub(crate) use self::redundancy::Repeats;
 

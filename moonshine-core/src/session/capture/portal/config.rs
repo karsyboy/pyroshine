@@ -1,7 +1,6 @@
 //! What Desktop Mode captures and how it asks for consent.
 
 use super::desktop::DesktopSession;
-use super::input::InputTransport;
 use crate::session::capture::CaptureCapabilities;
 use crate::session::stream::video::{ConversionQueueMode, EncoderPreference, EncoderTable};
 use serde::{Deserialize, Serialize};
@@ -72,8 +71,6 @@ pub(crate) struct CapturedOutput {
 	/// Frame rate in millihertz: the declared rate, else the maximum rate the
 	/// compositor agreed to (its output refresh, or the client's rate if lower).
 	pub refresh_millihertz: Option<u32>,
-	pub logical_position: Option<(i32, i32)>,
-	pub logical_size: Option<(i32, i32)>,
 }
 
 /// How the desktop's consent was asked for. The portal alone decides whether
@@ -103,7 +100,8 @@ pub(crate) struct DesktopReady {
 	pub video: Option<DesktopVideoCapabilities>,
 	pub desktop: DesktopSession,
 	pub output: CapturedOutput,
-	pub input: InputTransport,
+	/// How remote input reaches the desktop: `libei`, or `none` (view-only).
+	pub input: &'static str,
 	pub consent: Consent,
 	pub lease: String,
 }

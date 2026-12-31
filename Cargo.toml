@@ -53,3 +53,68 @@ opt-level = 3
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# Dependencies that never run while a picture or a sound packet is on its way: reading the
+# settings and the command line, D-Bus, discovery, the tray, certificates, and the text of the
+# profile selection. Built for size, they make the server about 1 MiB smaller. Everything else,
+# and all of Pyroshine's own code, stays at the default opt-level 3. Do not add a crate that a
+# stream uses for each frame or packet.
+[profile.release.package.aho-corasick]
+opt-level = "s"
+
+[profile.release.package.clap_builder]
+opt-level = "s"
+
+[profile.release.package.cosmic-text]
+opt-level = "s"
+
+[profile.release.package.harfrust]
+opt-level = "s"
+
+[profile.release.package.ksni]
+opt-level = "s"
+
+[profile.release.package.libyaml-rs]
+opt-level = "s"
+
+[profile.release.package.mdns-sd]
+opt-level = "s"
+
+[profile.release.package.read-fonts]
+opt-level = "s"
+
+[profile.release.package.regex-automata]
+opt-level = "s"
+
+[profile.release.package.regex-syntax]
+opt-level = "s"
+
+[profile.release.package.skrifa]
+opt-level = "s"
+
+[profile.release.package.swash]
+opt-level = "s"
+
+[profile.release.package.toml]
+opt-level = "s"
+
+[profile.release.package.toml_edit]
+opt-level = "s"
+
+[profile.release.package.toml_parser]
+opt-level = "s"
+
+[profile.release.package.x509-parser]
+opt-level = "s"
+
+[profile.release.package.yaml_serde]
+opt-level = "s"
+
+[profile.release.package.zbus]
+opt-level = "s"
+
+[profile.release.package.zeno]
+opt-level = "s"
+
+[profile.release.package.zvariant]
+opt-level = "s"

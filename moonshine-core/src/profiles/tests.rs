@@ -65,7 +65,7 @@ fn a_pc_without_profiles_has_none_and_writes_nothing() {
 #[test]
 fn the_sandbox_profiles_of_earlier_versions_work_as_before() {
 	let fixture = fixture(
-		"[client_settings.a]\nsteam_profile = 'sam'\n",
+		"[client_settings.a]\nprofile = 'sam'\nprofile_choices = ['sam']\n",
 		"[[application]]\ntitle = 'Family'\ncommand = ['steam']\nprofile = 'family'\n",
 	);
 	let before = fixture.text();
@@ -387,7 +387,7 @@ fn clients_get_only_profiles_that_exist() {
 	let host = ClientSettings::default();
 	check(&host, &host).unwrap();
 	check(&uses("alex"), &host).unwrap();
-	let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
+	let nothing: ClientSettings = toml::from_str("profile_choices = ['@none']").unwrap();
 	check(&nothing, &host).unwrap();
 	let choices = |ids: &[&str]| ClientSettings {
 		profile_choices: ids.iter().map(|id| id.to_string()).collect(),
@@ -953,7 +953,11 @@ fn a_pin_is_asked_for_tried_and_taken_away() {
 		assert_eq!(profiles.try_pin(profile, Some(pin("1234"))).unwrap(), Tried::Right);
 	}
 	let text = fixture.text();
-	assert!(text.contains("pbkdf2-sha256$") && !text.contains("1234"), "{text}");
+	// No value of the file is the PIN. Its digits in a row may be part of the random salt or of the hash.
+	let has_pin = text
+		.split(|c: char| !c.is_ascii_alphanumeric())
+		.any(|value| value == "1234");
+	assert!(text.contains("pbkdf2-sha256$") && !has_pin, "{text}");
 
 	// A change of its settings keeps it, and so does a restart.
 	let settings = profiles.get("alex").unwrap().unwrap().settings;
@@ -1042,7 +1046,7 @@ fn a_use_that_cannot_be_noted_on_a_full_disk_locks_nobody_out() {
 	assert!(noted.is_err());
 	assert!(fixture.state.has_paired_cert("a".into()).unwrap());
 	assert!(fixture.profiles.to_empty().unwrap().is_empty());
-	assert_eq!(fixture.state.revoke(None, Some("b")).unwrap(), ["b"]);
+	assert!(fixture.state.revoke("b").unwrap());
 }
 
 /// After a power cut, files that are back in their place must not belong to a profile that counts as

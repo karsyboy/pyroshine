@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use moonshine_management::dto::ClientSettings;
+use moonshine_management::dto::{ClientFrameLimit, ClientPermissions, ClientSettings};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -431,7 +431,7 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	assert_eq!(browser.send("POST", path, &[], Some(&body)).await.status, 403);
 	assert_eq!(browser.post(path, change(20_000)).await.status, 404);
 	assert_eq!(browser.post(path, change(1)).await.status, 422);
-	let outside = json!({ "fingerprint": "00".repeat(32), "settings": { "steam_profile": "../alice" } });
+	let outside = json!({ "fingerprint": "00".repeat(32), "settings": { "profile": "../alice" } });
 	assert_eq!(browser.post(path, outside).await.status, 422);
 }
 
@@ -728,6 +728,64 @@ async fn profiles_are_made_changed_reset_and_deleted() {
 	assert_eq!(browser.post("/api/v1/profiles/delete", delete(true)).await.status, 404);
 }
 
+/// Each change of a profile, its sizes and its copy reach an open page.
+#[tokio::test]
+async fn changes_of_profiles_are_announced() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let (mut reader, mut seen) = open_stream(&server, &browser).await;
+	read_until(&mut reader, &mut seen, "event: overview").await;
+	// Until the profiles are so.
+	let mut announced = async |is: &dyn Fn(&Value) -> bool| loop {
+		let snapshot = next_event(&mut reader, &mut seen, "profiles").await;
+		assert_eq!(snapshot["copy"]["error"], Value::Null, "the copy failed");
+		if is(&snapshot) {
+			return snapshot;
+		}
+	};
+
+	let alex = browser.post("/api/v1/profiles", json!({ "name": "Alex" })).await.json();
+	assert_eq!(alex["id"], "alex");
+	announced(&|now| now["profiles"] == json!([alex])).await;
+	// Asking for the profiles measures them.
+	assert_eq!(browser.get("/api/v1/profiles").await.json()["profiles"], json!([alex]));
+	announced(&|now| now["profiles"][0]["sizes"]["home_bytes"] == json!(0)).await;
+
+	let settings = json!({ "name": "Sam", "view": "whole", "shared_games": "none" });
+	let change = json!({ "id": "alex", "settings": settings });
+	let sam = browser.post("/api/v1/profiles/change", change).await.json();
+	assert_eq!((&sam["id"], &sam["name"]), (&json!("alex"), &json!("Sam")));
+	announced(&|now| now["profiles"] == json!([sam])).await;
+	let taken = browser.post("/api/v1/profiles", json!({ "name": "sam" })).await;
+	assert_eq!((taken.status, taken.kind().as_str()), (409, "conflict"));
+	let reset = "/api/v1/profiles/reset";
+	let unknown = browser.post(reset, json!({ "id": "nobody" })).await;
+	assert_eq!((unknown.status, unknown.kind().as_str()), (404, "not_found"));
+
+	let copy = json!({ "id": "alex", "name": "Alex", "reset": true });
+	assert_eq!(browser.post("/api/v1/profiles/copy", copy).await.status, 204);
+	let is_over = |copy: &Value| copy["state"] == "finished" || copy["state"] == "failed";
+	let copied = copy_when(&mut browser, is_over).await;
+	assert_eq!(
+		(&copied["error"], &copied["id"]),
+		(&Value::Null, &json!("alex-2")),
+		"the first name of the other one is its id"
+	);
+	announced(&|now| now["profiles"].as_array().unwrap().len() == 2).await;
+	let cancelled = browser.post("/api/v1/profiles/copy/cancel", json!({})).await;
+	assert_eq!(cancelled.status, 204);
+
+	let delete = "/api/v1/profiles/delete";
+	assert_eq!(browser.post(delete, json!({ "id": "alex-2" })).await.status, 204);
+	let games = json!({ "id": "alex", "remove_games": true });
+	assert_eq!(browser.post(reset, games).await.status, 204);
+	assert_eq!(browser.post(delete, json!({ "id": "alex" })).await.status, 204);
+	announced(&|now| now["profiles"] == json!([])).await;
+	let gone = browser.post(delete, json!({ "id": "alex" })).await;
+	assert_eq!((gone.status, gone.kind().as_str()), (404, "not_found"));
+}
+
 /// The clients of each profile, the Main profile's and who may have Desktop Mode, by an administrator.
 #[tokio::test]
 async fn profiles_are_assigned_to_clients() {
@@ -860,7 +918,7 @@ async fn a_profile_gets_a_pin_that_nothing_gives_away() {
 	let has = async |browser: &mut Browser| {
 		let profiles = browser.get("/api/v1/profiles").await;
 		assert!(
-			!profiles.body.contains("1904") && !profiles.body.contains("pbkdf2"),
+			!profiles.body.contains("\"1904\"") && !profiles.body.contains("pbkdf2"),
 			"{}",
 			profiles.body
 		);
@@ -886,7 +944,12 @@ async fn a_profile_gets_a_pin_that_nothing_gives_away() {
 
 	let state = server.clients.persistent_state();
 	let text = std::fs::read_to_string(state.path()).unwrap();
-	assert!(!text.contains("1904") && !text.contains("0042"), "{text}");
+	// No value of the file is a PIN. Its digits in a row may be part of an ID, a salt or a hash.
+	let holds = |pin: &str| {
+		text.split(|c: char| !c.is_ascii_alphanumeric())
+			.any(|value| value == pin)
+	};
+	assert!(!holds("1904") && !holds("0042"), "{text}");
 	assert_eq!(text.matches("pbkdf2-sha256$").count(), 2, "{text}");
 	let profiles = crate::profiles::Profiles::open(state, &Default::default());
 	let tried = |profile, digits: &str| profiles.try_pin(profile, Pin::parse(digits)).unwrap();
@@ -1221,14 +1284,19 @@ async fn a_running_sessions_profile_is_left_alone() {
 
 /// What the profiles say of a copy, as soon as it `is` so.
 async fn copy_when(browser: &mut Browser, is: impl Fn(&Value) -> bool) -> Value {
-	for _ in 0..500 {
+	// Its files are synced, which takes as long as the disk is busy with other things.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	loop {
 		let copy = browser.get("/api/v1/profiles").await.json()["copy"].clone();
 		if is(&copy) {
 			return copy;
 		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the copy does not get there: {copy}"
+		);
 		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
-	panic!("the copy does not get there");
 }
 
 #[tokio::test]
@@ -1430,46 +1498,13 @@ async fn a_backup_brings_profiles_back_and_an_old_one_still_works() {
 	assert_eq!(restored.status, 200, "{}", restored.body);
 	assert_eq!(state.profile("alex").unwrap(), Some(record.clone()));
 
-	// From a prerelease of 0.27, which called profiles consoles.
-	browser.post("/api/v1/profiles/delete", json!({ "id": "alex" })).await;
-	let mut former = backup.clone();
-	let rename = |part: &mut Value| {
-		let part = part.as_object_mut().unwrap();
-		if let Some(profiles) = part.remove("profiles") {
-			part.insert("consoles".into(), profiles);
-		}
-	};
-	rename(&mut former);
-	rename(&mut former["config"]);
-	assert_eq!(former["consoles"]["alex"]["name"], "Alex");
-	former["clients"][&fingerprint]["settings"] = json!({
-		"max_bitrate_kbps": null, "adaptive_bitrate": null, "frame_limit": null, "night_mode": null,
-		"headphone_surround": null, "console": "alex", "console_choices": ["alex"], "console_only": true,
-	});
-	former["config"]["application"][0]["console"] = json!("alex");
-	let check = json!({ "backup": former });
-	let plan_of_former = browser.post("/api/v1/backup/check", check).await.json();
-	assert_eq!(plan_of_former["profiles"], json!(["Alex"]));
-	let restored = browser
-		.post(
-			"/api/v1/backup/restore",
-			json!({ "backup": former, "revision": plan_of_former["revision"] }),
-		)
-		.await;
-	assert_eq!(restored.status, 200, "{}", restored.body);
-	assert_eq!(state.profile("alex").unwrap(), Some(record));
-	let settings = state.client_settings(&fingerprint).unwrap();
-	assert_eq!(settings.profile.as_deref(), Some("alex"));
-	assert!(!settings.has_main_profile());
-	let config = browser.get("/api/v1/config").await.json();
-	assert_eq!(config["document"]["values"]["application"][0]["profile"], "alex");
-
-	// From before 0.27, with a profile that this PC does not have.
+	// From a prerelease of 0.27 whose backups had no profiles yet, with a profile that this PC
+	// does not have.
 	let mut old = backup.clone();
 	old.as_object_mut().unwrap().remove("profiles");
 	old["clients"][&fingerprint]["settings"] = json!({
 		"max_bitrate_kbps": null, "adaptive_bitrate": null, "frame_limit": null, "night_mode": null,
-		"headphone_surround": null, "steam_profile": "sam",
+		"headphone_surround": null, "profile": "sam",
 	});
 	old["config"].as_object_mut().unwrap().remove("profiles");
 	old["config"]["application"][0]["profile"] = json!("family");
@@ -1729,6 +1764,129 @@ async fn pairing_is_approved_for_exactly_the_shown_request() {
 		)
 		.await;
 	assert_eq!(gone.status, 404);
+}
+
+/// The name, permissions and stream settings of a client: stored, listed and announced to an open page.
+#[tokio::test]
+async fn clients_are_renamed_and_get_permissions_and_settings() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let fingerprint = "ab".repeat(32);
+	let state = server.clients.persistent_state();
+	state.pair("moonlight".into(), fingerprint.clone()).unwrap();
+	state.pair("moonlight".into(), "cd".repeat(32)).unwrap();
+	let (mut reader, mut seen) = open_stream(&server, &browser).await;
+	read_until(&mut reader, &mut seen, "event: overview").await;
+	let mut announced = async || {
+		let snapshot = next_event(&mut reader, &mut seen, "clients").await;
+		let clients = snapshot["clients"].as_array().unwrap().clone();
+		clients
+			.into_iter()
+			.find(|client| client["fingerprint"] == fingerprint.as_str())
+			.unwrap()
+	};
+
+	let path = "/api/v1/clients/rename";
+	let rename = |label: &str| json!({ "fingerprint": fingerprint, "label": label });
+	assert_eq!(browser.post(path, rename("  Steam Deck ")).await.status, 204);
+	let client = announced().await;
+	assert_eq!(client["label"], "Steam Deck");
+	let refused = browser.post(path, rename(&"x".repeat(65))).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (422, "invalid"));
+
+	// A request that omits a permission is refused.
+	assert_eq!(client["permissions"], json!(ClientPermissions::default()));
+	let restricted = json!(ClientPermissions {
+		launch: false,
+		..ClientPermissions::ALL
+	});
+	let path = "/api/v1/clients/permissions";
+	let permit = |permissions: &Value| json!({ "fingerprint": fingerprint, "permissions": permissions });
+	assert_eq!(browser.post(path, permit(&restricted)).await.status, 204);
+	let client = announced().await;
+	assert_eq!(client["permissions"], restricted);
+	let refused = browser.post(path, permit(&json!({ "launch": true }))).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (400, "invalid"));
+
+	// Stream settings only name what differs.
+	assert_eq!(client["settings"], json!(ClientSettings::default()));
+	let limited = ClientSettings {
+		max_bitrate_kbps: Some(20_000),
+		frame_limit: Some(ClientFrameLimit::Fps(60)),
+		..Default::default()
+	};
+	let path = "/api/v1/clients/settings";
+	let set = |settings: Value| json!({ "fingerprint": fingerprint, "settings": settings });
+	let changed = set(json!({ "max_bitrate_kbps": 20_000, "frame_limit": { "fps": 60 } }));
+	assert_eq!(browser.post(path, changed).await.status, 204);
+	assert_eq!(announced().await["settings"], json!(limited));
+	for (refused, status) in [
+		(json!({ "max_bitrate_kbps": 1 }), 422),
+		(json!({ "frame_limit": "sometimes" }), 400),
+		(json!({ "profile": "" }), 422),
+		(json!({ "profile": "a\u{0}" }), 422),
+		(json!({ "profile": "../../etc" }), 422),
+		(json!({ "profile": "nobody" }), 422),
+		(json!({ "profile_choices": ["nobody"] }), 422),
+	] {
+		let reply = browser.post(path, set(refused.clone())).await;
+		assert_eq!((reply.status, reply.kind().as_str()), (status, "invalid"), "{refused}");
+	}
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), limited);
+}
+
+#[tokio::test]
+async fn configuration_saves_are_validated_and_announced() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let config_path = server.management.op_server().config_path;
+	let loaded = browser.get("/api/v1/config").await.json();
+	let document = &loaded["document"];
+	assert_eq!(
+		(&document["writable"], &document["restart_required"]),
+		(&json!(true), &json!(false))
+	);
+	assert_eq!(document["values"]["name"], "Test host");
+	let fields = loaded["schema"]["fields"].as_array().unwrap();
+	assert!(fields.iter().any(|field| field["path"] == "stream.video.fec_mode"));
+
+	let mut values = document["values"].clone();
+	values["stream"]["video"]["fec_mode"] = json!("auto");
+	let report = browser
+		.post("/api/v1/config/validate", json!({ "values": values }))
+		.await
+		.json();
+	assert_eq!(
+		(&report["valid"], &report["restart_required"], &report["changed_paths"]),
+		(&json!(true), &json!(true), &json!(["stream.video.fec_mode"]))
+	);
+	assert_eq!(
+		std::fs::read_to_string(&config_path).unwrap(),
+		CONFIG,
+		"validation writes nothing"
+	);
+
+	let save = |values: &Value| json!({ "values": values, "revision": document["revision"] });
+	let mut invalid = values.clone();
+	invalid["stream"]["video"]["port"] = invalid["stream"]["audio"]["port"].clone();
+	let refused = browser.put("/api/v1/config", save(&invalid)).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (422, "invalid"));
+
+	let (mut reader, mut seen) = open_stream(&server, &browser).await;
+	read_until(&mut reader, &mut seen, "event: overview").await;
+	let outcome = browser.put("/api/v1/config", save(&values)).await.json();
+	assert_eq!(outcome["restart_required"], true, "{outcome}");
+	let saved = next_event(&mut reader, &mut seen, "config-saved").await;
+	assert_eq!(saved["revision"], outcome["revision"]);
+	let text = std::fs::read_to_string(&config_path).unwrap();
+	assert!(text.starts_with(CONFIG), "{text}");
+	assert!(text.contains("fec_mode = \"auto\""));
+
+	// The first revision is stale now.
+	let stale = browser.put("/api/v1/config", save(&values)).await;
+	assert_eq!((stale.status, stale.kind().as_str()), (409, "conflict"));
 }
 
 #[tokio::test]

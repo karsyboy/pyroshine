@@ -14,8 +14,8 @@ The packaged systemd service sets `MOONSHINE_LOG=moonshine=info`. Direct server
 launches otherwise default to `error`; use `MOONSHINE_LOG=info` for these summaries.
 With `[stream.video] log_stats = true` (default), active sessions report
 five-second windows. Setting it false disables summary accumulation and process
-sampling, but preserves benchmark `FrameStats`, operational warnings/errors and
-`log_frame_spikes`. See [configuration](CONFIGURATION.md#streamvideo).
+sampling, but preserves benchmark `FrameStats` and operational warnings/errors.
+See [configuration](CONFIGURATION.md#streamvideo).
 
 ```sh
 journalctl -u "pyroshine@$USER" --since '30 minutes ago' -o short-iso --no-pager
@@ -31,7 +31,7 @@ Protect pairing credentials and other private data before sharing logs.
 | --- | --- |
 | `Video runtime health` | CPU (100% = one core), open fds, resident KiB, packet occupancy and independent timer lateness; unavailable values are `None` |
 | `Video capture resources` | Capture path/age, dirty state, busy/held buffers, releases, retired pools, admission/rejection and GLES timing counters; `render_fence_handoffs` counts composited captures handed to the encoder with their render fence; `render_fence_wait_us_per_composited_capture` and `render_fence_wait_max_us` are how long the compositor thread (input and presentation included) waited for renders whose fence could not be exported |
-| `Video pipeline summary` | Completed FPS, stage timings, stale drops, in-flight/packet occupancy, requested and effective FEC percentage with frames whose layout carried less, PyroWave frame-credit waits (`credit_waits`, `credit_wait_us`: capture withheld while the sender held every credit) and `import_cache`: PyroWave images kept because their GPU work may not have finished, normally 0. The field keeps its name for existing log readers; there is no cache |
+| `Video pipeline summary` | Completed FPS, average and maximum stage timings (the dashboard shows each stage's median and 95th percentile), stale drops, in-flight/packet occupancy, requested and effective FEC percentage with frames whose layout carried less, PyroWave frame-credit waits (`credit_waits`, `credit_wait_us`: capture withheld while the sender held every credit) and `import_cache`: PyroWave images kept because their GPU work may not have finished, normally 0. The field keeps its name for existing log readers; there is no cache |
 | `Video direct-export rejections` | First blocking reason for direct eligibility, counted per attempt |
 | `PyroWave DMA-BUF import summary` | Per-frame import count and any imports retained after an unknown-completion error |
 | `PyroWave GPU timestamps …` | Exclusive GPU-stage costs, separately from wall-clock encode waits |
@@ -64,10 +64,13 @@ for GPU timestamp, composition and encoded/UDP/Ethernet measurement boundaries.
 | `WouldBlock`, rebases, packet occupancy or send lateness grow | Socket readiness, link/receiver capacity and pacing |
 | CPU approaches one core, runtime ticks are late, multiple stages stall | Worker starvation, especially raw-I/O retry loops |
 
-Raw quinn-udp sends bypass Tokio. After `WouldBlock`, retries must run through
-Tokio `async_io(WRITABLE, ...)` so repeated failures clear cached readiness;
-awaiting `writable()` alone can spin. Preserve the successful raw fast path and
-the cancellation/fallback behavior in `stream/video/transport/gso_socket.rs`.
+Raw sends bypass Tokio. After `WouldBlock`, video waits in `poll(POLLOUT)` on its
+own `video-tx` thread, which pauses for 100 µs when a writable socket still has
+no room for a GSO send. Audio and control sends on the runtime must retry
+through Tokio `async_io(WRITABLE, ...)` (`ReadableUdpSocket::async_write_io`) so
+repeated failures clear cached readiness; awaiting `writable()` alone can spin.
+Preserve the successful raw fast path and the interruption/fallback behavior in
+`stream/video/transport/gso_socket.rs`.
 
 ## Resource lifetimes
 

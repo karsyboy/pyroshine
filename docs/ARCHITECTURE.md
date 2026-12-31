@@ -201,7 +201,7 @@ The server then constructs, in order, TLS identity, `SessionManager`,
 `ClientManager`, the management service, the RTSP server, the webserver and
 mDNS discovery, and waits for a shutdown signal. The daemon owns a private
 runtime independent of the host user's login. Local management uses a dedicated
-same-user D-Bus daemon, without service activation, and the same API is also
+same-user D-Bus daemon, without service activation, and the same interface is also
 registered on the real desktop bus when available, for existing clients and
 the tray. Both transports reconnect without affecting streams. The tray
 supervisor discovers the actual desktop and its optional notification/panel
@@ -527,8 +527,8 @@ epoch also tracks what it owes the client after a loss (`pipeline/recovery.rs`).
 
 Conventional encoders sit behind `ConventionalEncoder` (`pipeline/backend.rs`)
 and share everything after the encoded packet. Each profile keeps the encoder
-it was probed with for the server's lifetime. PyroWave (`bitStreamFormat` 100,
-older 16 and 3) is a separate codec with no CPU or alternate-codec fallback. Input
+it was probed with for the server's lifetime. PyroWave (`bitStreamFormat` 3)
+is a separate codec with no CPU or alternate-codec fallback. Input
 ownership between drivers and frame-failure recovery are in
 [Capture pipeline](PIPELINE_OPTIMIZATION.md#encoder-backends-and-input-ownership).
 
@@ -668,7 +668,7 @@ launcher metadata ──inotify / periodic fingerprint──► library thread
    library JSON, .desktop)                             reconcile + identities + visibility
                                                        ──watch──► CatalogSnapshot (Arc)
                                                                    ├─ webserver: applist, appasset, launch
-                                                                   └─ management: GetLibrary, LibraryChanged
+                                                                   └─ management: library page and its events
 ```
 
 See [Application catalog](APPLICATION_CATALOG.md) for failure handling, change

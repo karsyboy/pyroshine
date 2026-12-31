@@ -308,13 +308,7 @@ impl SessionBackend for FakeBackend {
 		Ok((active, vec![latch]))
 	}
 
-	fn pause(
-		&self,
-		_session: &FakeSession,
-		video: bool,
-		audio: bool,
-	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
-		assert!(video && audio, "every reconnect pauses both media epochs");
+	fn pause(&self, _session: &FakeSession) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
 		let gate = (
 			self.gates[&Op::Pause].entered.clone(),
 			self.gates[&Op::Pause].released.subscribe(),
@@ -1825,10 +1819,7 @@ async fn hung_application_stop_is_bounded() {
 	assert_eq!(h.counters().resources.load(Ordering::SeqCst), 0);
 }
 
-// Review 2026-10-05 characterizations. Each test states the corrected
-// contract and is ignored with a "known defect" reason until the batch that
-// fixes it; `scripts/known_defects.py` checks they still fail for the
-// recorded reason (see `scripts/known_defects.toml`).
+// Regression tests for the findings of the 2026-10-05 review.
 
 /// Review 2026-10-05 STAB-003: a failed application stop leaves the unit's
 /// termination unverified. Teardown must not report success or Idle, and a new
@@ -2934,15 +2925,15 @@ async fn a_client_makes_way_for_the_one_that_continues() {
 	h.core.launch_session().await.unwrap();
 	let moved = async |client: &str| h.core.client_session(client).await.unwrap().moved.map(|moved| moved.to);
 	let authorization = async || h.core.lock().await.authorization_tx.as_ref().unwrap().borrow().clone();
-	assert_eq!(h.core.make_way(Some("tv")).await, Ok(false), "it is its own");
-	assert_eq!(h.core.make_way(Some("phone")).await, Ok(false), "no stream yet to end");
+	assert_eq!(h.core.make_way("tv").await, Ok(false), "it is its own");
+	assert_eq!(h.core.make_way("phone").await, Ok(false), "no stream yet to end");
 	assert!(!authorization().await.dismissed());
 	let grant = h.grant().await;
 	h.announce(&grant).await.unwrap();
 	h.core.start_session(&grant).await.unwrap();
 
 	let playing = authorization().await;
-	assert_eq!(h.core.make_way(Some("phone")).await, Ok(true));
+	assert_eq!(h.core.make_way("phone").await, Ok(true));
 	let told = authorization().await;
 	assert!(told.dismissed() && told.generation() == playing.generation());
 	assert_eq!(moved("tv").await, Some(Some("phone".into())), "on its way");
@@ -2964,7 +2955,7 @@ async fn a_client_makes_way_for_the_one_that_continues() {
 		(None, Some(Some("tv".into())))
 	);
 	h.core.stop_session().await.unwrap();
-	assert_eq!(h.core.make_way(Some("tv")).await, Err(SessionError::NoSession));
+	assert_eq!(h.core.make_way("tv").await, Err(SessionError::NoSession));
 }
 
 /// The player lifts the launch curtain, from the launch on and for all of its own

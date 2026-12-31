@@ -107,7 +107,7 @@ it as unavailable:
 
 1. Use a current Nightjar; PyroWave needs Nightjar, not Moonlight.
 2. Keep the PyroWave library that came with your package or portable install.
-   On current portable installs, run `/opt/pyroshine/bin/pyroshine` directly; older releases may require their startup wrapper.
+   On a portable install, run `/opt/pyroshine/bin/pyroshine` directly.
 3. Check that the GPU passes as hardware Vulkan; software Vulkan is refused.
    See [PyroWave](PYROWAVE.md).
 
@@ -434,8 +434,7 @@ field.
 ### Use another Steam account in the stream
 
 Give the application a profile: a home folder of its own
-(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`. (The prereleases of
-0.27 called this a console, and `console` is still read.)
+(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`.
 
 ```toml
 [[application]]

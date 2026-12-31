@@ -61,7 +61,6 @@ pub struct SessionDetails {
 	/// Configured Moonlight launch entry; its identity never follows focus.
 	pub application: ApplicationSummary,
 	/// Primary application presented by the embedded compositor, if named.
-	#[serde(default)]
 	pub foreground_application: Option<ForegroundApplication>,
 	/// Address of the client authorized by the latest accepted launch/resume.
 	pub client_address: String,
@@ -73,14 +72,14 @@ pub struct SessionDetails {
 	/// Negotiated audio stream, once RTSP PLAY committed one.
 	pub audio: Option<AudioDetails>,
 	/// What the session streams and how, once capture is running.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub capture: Option<CaptureDetails>,
 	/// What Steam reports about the game, when the application launches a
 	/// Steam game (`steam://rungameid/<id>`).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub steam_game: Option<SteamGameDetails>,
 	/// Absent when it runs in the account that runs Pyroshine.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub profile: Option<SessionProfile>,
 	/// The player chooses the profile in the stream now, or it is being started; the application does
 	/// not run yet. Absent when not.
@@ -135,20 +134,15 @@ pub struct CaptureDetails {
 	/// `SDR` or `HDR`: what the captured content delivers.
 	pub dynamic_range: String,
 	/// Desktop Mode: the captured desktop output.
-	#[serde(default)]
 	pub output: Option<CapturedOutputDetails>,
 	/// Desktop Mode: `kde`, `gnome` or `other`, and `XDG_CURRENT_DESKTOP`.
-	#[serde(default)]
 	pub desktop: Option<String>,
-	#[serde(default)]
 	pub current_desktop: Option<String>,
-	/// Desktop Mode: how remote input reaches the desktop: `libei`, `portal`
-	/// or `none` (view-only).
-	#[serde(default)]
+	/// Desktop Mode: how remote input reaches the desktop: `libei` or `none`
+	/// (view-only).
 	pub input: Option<String>,
 	/// Desktop Mode: `restored` (a saved permission was offered; the desktop
 	/// still asks when it does not cover the request) or `requested`.
-	#[serde(default)]
 	pub consent: Option<String>,
 }
 
@@ -158,7 +152,6 @@ pub struct CapturedOutputDetails {
 	pub width: u32,
 	pub height: u32,
 	/// Declared refresh in millihertz, when the desktop declared one.
-	#[serde(default)]
 	pub refresh_millihertz: Option<u32>,
 }
 
@@ -229,11 +222,9 @@ pub struct VideoDetails {
 	pub max_reference_frames: u32,
 	/// PyroWave transport dialect, for PyroWave streams.
 	pub pyrowave_dialect: Option<String>,
-	/// Encoder backend and GPU. Absent from older daemons.
-	#[serde(default)]
+	/// Encoder backend and GPU. Absent in Desktop Mode when its encoder check has no result for the format.
 	pub encoder: Option<EncoderDetails>,
-	/// Parity policy and transport pacing. Absent from older daemons.
-	#[serde(default)]
+	/// Parity policy and transport pacing.
 	pub transport: Option<TransportDetails>,
 }
 
@@ -249,12 +240,9 @@ pub struct TransportDetails {
 	/// PyroWave only: `measured` when frames are sent at the pace the client's
 	/// network test found, `link` at the wired link's burst share, `bitrate` when
 	/// spread across their bitrate window.
-	#[serde(default)]
 	pub pacing: Option<String>,
 	/// Speed of the host's and the client's wired links in Mb/s, when known.
-	#[serde(default)]
 	pub host_link_mbps: Option<u64>,
-	#[serde(default)]
 	pub client_link_mbps: Option<u64>,
 }
 
@@ -268,21 +256,14 @@ pub struct AudioDetails {
 	pub opus_bitrate_bps: u32,
 	pub packet_duration_ms: u32,
 	pub encrypted: bool,
-	/// Audio quality level: `standard`, `high` or `maximum`. Absent from older daemons.
-	#[serde(default)]
+	/// Audio quality level: `standard`, `high` or `maximum`.
 	pub quality: Option<String>,
 	/// Opus streams in the layout, of which `opus_coupled_streams` are stereo pairs.
-	/// Zero from older daemons.
-	#[serde(default)]
 	pub opus_streams: u8,
-	#[serde(default)]
 	pub opus_coupled_streams: u8,
-	/// Capture and encoding sample rate. Zero from older daemons.
-	#[serde(default)]
+	/// Capture and encoding sample rate.
 	pub sample_rate_hz: u32,
 	/// `opus`, or `pcm` for lossless sound, without the Opus fields' meaning.
-	/// Absent from older daemons.
-	#[serde(default)]
 	pub codec: Option<String>,
 }
 
@@ -300,12 +281,9 @@ pub struct LastStop {
 	pub completed: bool,
 	pub at_ms: u64,
 	/// What ended the session, when the component that ended it said, for
-	/// example "Steam exited with status 1, 4 s after launch." Absent from
-	/// older daemons.
-	#[serde(default)]
+	/// example "Steam exited with status 1, 4 s after launch."
 	pub detail: Option<String>,
 	/// What the operator can do about it.
-	#[serde(default)]
 	pub hint: Option<String>,
 }
 
@@ -345,11 +323,9 @@ pub struct CodecCapability {
 pub struct HealthReport {
 	pub all_fatal_passed: bool,
 	pub checks: Vec<HealthCheck>,
-	/// When the checks ran. Absent from older daemons.
-	#[serde(default)]
+	/// When the checks ran.
 	pub checked_at_ms: Option<u64>,
 	/// The report comes from `RunHealthCheck` rather than startup.
-	#[serde(default)]
 	pub rechecked: bool,
 }
 
@@ -360,14 +336,11 @@ pub struct HealthCheck {
 	pub outcome: String,
 	pub message: String,
 	pub duration_ms: u64,
-	/// Stable identifier, for example `render_node`. Absent from older daemons.
-	#[serde(default)]
+	/// Stable identifier, for example `render_node`.
 	pub id: Option<String>,
 	/// What to change when the check did not pass.
-	#[serde(default)]
 	pub hint: Option<String>,
 	/// A failure keeps Pyroshine from starting.
-	#[serde(default)]
 	pub fatal: bool,
 }
 
@@ -401,7 +374,6 @@ pub struct PendingPairing {
 	/// not identify a device; the certificate fingerprint does.
 	pub client_id: String,
 	/// What the client calls itself, which proves nothing. Moonlight sends none.
-	#[serde(default)]
 	pub name: Option<String>,
 	pub request: String,
 	pub requester: String,
@@ -546,7 +518,6 @@ pub struct ClientSettings {
 	pub headphone_surround: Option<bool>,
 	/// The profile, by id, that the client used last, or if it used none yet the first of
 	/// [`Self::profile_choices`]. `None` is the Main profile, the account that runs Pyroshine.
-	/// Read by its former name too, `steam_profile`.
 	pub profile: Option<String>,
 	/// The profiles that the client is assigned to, by id or [`HOST_PROFILE`]. It is offered what
 	/// runs in them and nothing else. Empty: it is assigned to none, and has the Main profile.
@@ -562,8 +533,7 @@ impl Default for ClientSettings {
 	}
 }
 
-/// [`ClientSettings`] as they are written anywhere, also by the versions before the profiles that
-/// a client is assigned to were one list.
+/// [`ClientSettings`] as they are written anywhere.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ReadClientSettings {
@@ -572,15 +542,15 @@ struct ReadClientSettings {
 	frame_limit: Option<ClientFrameLimit>,
 	night_mode: Option<bool>,
 	headphone_surround: Option<bool>,
-	// `console…`: the names in a backup of a prerelease of 0.27.
-	#[serde(alias = "steam_profile", alias = "console")]
 	profile: Option<String>,
-	#[serde(alias = "console_choices")]
 	profile_choices: Vec<String>,
-	/// The client was offered nothing of the account that runs Pyroshine.
-	#[serde(alias = "console_only")]
-	profile_only: bool,
 	desktop_mode: Option<bool>,
+	/// UPGRADE: from the nightlies of 0.27, remove in 0.28. The names under which they wrote a
+	/// client's profiles, in any form. No stable release wrote them, and they are no longer read.
+	/// Settings that have one give the client nothing: without them it would read as a client of
+	/// the Main profile, which it may have been kept from.
+	steam_profile: Option<serde::de::IgnoredAny>,
+	profile_only: Option<serde::de::IgnoredAny>,
 }
 
 impl From<ReadClientSettings> for ClientSettings {
@@ -595,11 +565,9 @@ impl From<ReadClientSettings> for ClientSettings {
 			profile_choices: read.profile_choices,
 			desktop_mode: read.desktop_mode.unwrap_or(true),
 		};
-		if read.profile_only {
-			settings.profile_choices.retain(|choice| choice != HOST_PROFILE);
-			if settings.profile.is_none() && settings.profile_choices.is_empty() {
-				settings.profile_choices.push(NO_PROFILE.into());
-			}
+		if read.steam_profile.is_some() || read.profile_only.is_some() {
+			settings.profile = None;
+			settings.profile_choices = vec![NO_PROFILE.into()];
 		}
 		settings.settle();
 		settings
@@ -634,11 +602,10 @@ pub struct ProfileSettings {
 	/// Shown to people: 1 to 40 characters, different from the other profiles'.
 	pub name: String,
 	/// `#rrggbb`.
-	#[serde(default)]
 	pub color: Option<String>,
 	/// The name of a [`BuiltinIcon`], or `picture:` and the SHA-256 of a picture that was uploaded. Absent: the
 	/// first letter of the name, which also stands for a name that the server does not know.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub icon: Option<String>,
 	pub view: ProfileView,
 	pub shared_games: SharedGames,
@@ -652,10 +619,9 @@ pub struct ProfileSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewProfile {
 	pub name: String,
-	#[serde(default)]
 	pub color: Option<String>,
 	/// As [`ProfileSettings::icon`].
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub icon: Option<String>,
 	#[serde(default = "NewProfile::view")]
 	pub view: ProfileView,
@@ -694,7 +660,6 @@ pub struct NewProfileCopy {
 	/// Its name, by the rules of [`ProfileSettings::name`].
 	pub name: String,
 	/// `#rrggbb`. Absent: the original's.
-	#[serde(default)]
 	pub color: Option<String>,
 	/// Only what a reset of the original would keep: the games that it installed.
 	#[serde(default)]
@@ -707,14 +672,14 @@ pub struct ProfilesSnapshot {
 	/// By name, without the Main profile.
 	pub profiles: Vec<Profile>,
 	/// Absent without other profiles: every client has it then.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub main_profile: Option<MainProfile>,
 	/// Why this PC cannot give profiles the shared games, and what to do, in sentences for the
 	/// administrator. `None`: it can, or that has not been checked.
 	pub shared_games_unavailable: Option<String>,
 	/// The copy of a profile that runs, or how the last one ended until `CancelProfileCopy`
 	/// or the next one.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub copy: Option<ProfileCopy>,
 }
 
@@ -747,7 +712,6 @@ pub struct ProfileCopy {
 	/// How many entries were left out: pipes, sockets, devices and files that nobody may read.
 	pub left_out: u64,
 	/// A copy of only the games may lack some, because a folder could not be read.
-	#[serde(default)]
 	pub games_left_out: bool,
 	/// Why it failed, in sentences for the administrator.
 	pub error: Option<String>,
@@ -788,7 +752,6 @@ pub struct ProfileSizes {
 	pub games_bytes: u64,
 	/// What a copy of the profile takes at most. 0 where the file system lets both share the space: usually
 	/// a copy takes none then, but single files may not be shared.
-	#[serde(default)]
 	pub copy_bytes: u64,
 	pub measured_at_ms: u64,
 }
@@ -814,7 +777,7 @@ pub struct MainProfile {
 	/// A session runs in it, which may be Desktop Mode.
 	pub in_session: bool,
 	/// As [`ProfileSettings::icon`].
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub icon: Option<String>,
 	/// As [`Profile::has_pin`].
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1059,25 +1022,20 @@ pub struct StreamStats {
 	pub samples_dropped: u64,
 	pub stages: Vec<StageStats>,
 	/// Frame pacing of the captured content; absent when no frame was
-	/// captured in the window (or from a daemon that does not report it).
-	#[serde(default)]
+	/// captured in the window.
 	pub capture: Option<CaptureStats>,
 	/// The daemon's reading of this window: bottlenecks and causes worth
 	/// the operator's attention, most important first. Empty when nothing
-	/// stands out (and from older daemons).
-	#[serde(default)]
+	/// stands out.
 	pub findings: Vec<Finding>,
 	/// Activity of the capture GPU over the window; absent when its driver
-	/// exposes no sensors (and from older daemons).
-	#[serde(default)]
+	/// exposes no sensors.
 	pub gpu: Option<GpuStats>,
 	/// Parity the window's frames carried and the client's loss reports;
-	/// absent without frames (and from older daemons).
-	#[serde(default)]
+	/// absent when no frame was sampled in the window.
 	pub fec: Option<FecStats>,
 	/// Round-trip time, socket waits, host queue drops, client recovery
-	/// requests and audio underruns; absent from older daemons.
-	#[serde(default)]
+	/// requests and audio underruns.
 	pub network: Option<NetworkStats>,
 }
 
@@ -1106,11 +1064,9 @@ pub struct FecStats {
 	/// Largest share of one reported block's data the client did not
 	/// receive, in percent: a burst larger than the parity percentage cannot
 	/// be repaired.
-	#[serde(default)]
 	pub client_worst_block_loss_percent: f64,
 	/// Data packets of the reported blocks; with `client_reports`, their
 	/// average size.
-	#[serde(default)]
 	pub client_block_data_packets: u64,
 }
 
@@ -1120,9 +1076,7 @@ pub struct FecStats {
 pub struct NetworkStats {
 	/// Round-trip time to the client, as acknowledgements on the control channel
 	/// measured it. Absent when none arrived.
-	#[serde(default)]
 	pub rtt_avg_ms: Option<f64>,
-	#[serde(default)]
 	pub rtt_max_ms: Option<f64>,
 	/// Times the video socket's send buffer was full, and the time spent
 	/// waiting for room. Waits pace the stream; they lose nothing.
@@ -1229,9 +1183,7 @@ pub struct CaptureStats {
 	/// Time from content becoming current to its capture, in microseconds.
 	pub content_age_p50_us: f64,
 	pub content_age_p95_us: f64,
-	/// How the frames were produced (direct export or composition). Absent
-	/// from older daemons.
-	#[serde(default)]
+	/// How the frames were produced (direct export or composition).
 	pub path: Option<CapturePathStats>,
 }
 
@@ -1284,8 +1236,7 @@ pub struct ServerEvent {
 	pub code: String,
 	pub message: String,
 	pub at_ms: u64,
-	/// What the operator can do about it. Absent from older daemons.
-	#[serde(default)]
+	/// What the operator can do about it, when something is known.
 	pub hint: Option<String>,
 }
 
@@ -1300,8 +1251,7 @@ pub struct DiagnosticReport {
 	pub stats: Option<StreamStats>,
 	/// Recent events, oldest first.
 	pub events: Vec<ServerEvent>,
-	/// Operating system, kernel, CPU and GPUs. Absent from older daemons.
-	#[serde(default)]
+	/// Operating system, kernel, CPU and GPUs. Absent when reading them failed.
 	pub host: Option<HostInfo>,
 }
 
@@ -1389,8 +1339,7 @@ pub struct LibrarySource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryApplication {
 	/// Capture mode (`game` or `desktop`), independent of launcher origin.
-	/// Absent when reading a catalog from an older daemon.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub mode: Option<String>,
 	/// Stable identity: `manual:<index>` or `<launcher>:<native id>`
 	/// (`steam:620`). Pass it to `SetApplicationHidden`.
@@ -1580,52 +1529,40 @@ pub struct HistoryEntry {
 	pub application: String,
 	/// The last foreground application, when it differed (for example a
 	/// game started from Steam).
-	#[serde(default)]
 	pub foreground_application: Option<String>,
 	/// Absent when `[history] record_client_address` is off.
-	#[serde(default)]
 	pub client_address: Option<String>,
 	/// The operator's name for the client that streamed from that address,
 	/// when it is known.
-	#[serde(default)]
 	pub client_label: Option<String>,
 	/// The profile it ran in, by the name it had then. Absent when it ran in the account that
-	/// runs Pyroshine, and from older records. `console`: its name in the records of a prerelease
-	/// of 0.27.
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "console")]
+	/// runs Pyroshine, and from older records.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<SessionProfile>,
 	pub started_at_ms: u64,
 	/// Absent while the session runs.
-	#[serde(default)]
 	pub ended_at_ms: Option<u64>,
 	/// What the client asked for.
-	#[serde(default)]
 	pub requested: Option<HistoryMode>,
 	/// What was negotiated for the first stream of the session.
-	#[serde(default)]
 	pub video: Option<HistoryVideo>,
-	#[serde(default)]
 	pub audio_channels: Option<u8>,
 	/// Times the client disconnected while the application kept running.
 	pub disconnects: u32,
 	/// Times a client resumed the session.
 	pub reconnects: u32,
 	/// Disconnects, resumes and the stop, oldest first (bounded).
-	#[serde(default)]
 	pub events: Vec<HistoryEvent>,
-	#[serde(default)]
 	pub stop: Option<HistoryStop>,
 	/// Absent when the session never streamed a full statistics window.
-	#[serde(default)]
 	pub performance: Option<PerformanceSummary>,
 	/// Version of Pyroshine that recorded the session. Absent from older
 	/// records.
-	#[serde(default)]
 	pub server_version: Option<String>,
 	/// The session's statistics over time, for its graphs. Stored apart from
 	/// the entry and returned only when one session is requested; absent from
 	/// pages and from sessions recorded before timelines were kept.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub timeline: Option<Vec<TimelinePoint>>,
 }
 
@@ -1644,7 +1581,6 @@ pub struct TimelinePoint {
 	/// The slowest window in the point.
 	pub fps_min: f64,
 	/// The game's own frame rate, when content was captured.
-	#[serde(default)]
 	pub source_fps: Option<f64>,
 	pub key_frames: u64,
 	pub encoded_bitrate_bps: f64,
@@ -1660,17 +1596,11 @@ pub struct TimelinePoint {
 	pub failed_packets: u64,
 	pub discarded_packets: u64,
 	/// Frames composited instead of exported directly.
-	#[serde(default)]
 	pub composited_frames: u64,
-	#[serde(default)]
 	pub fec: Option<FecStats>,
-	#[serde(default)]
 	pub network: Option<NetworkStats>,
-	#[serde(default)]
 	pub gpu_busy_percent: Option<f64>,
-	#[serde(default)]
 	pub encoder_busy_percent: Option<f64>,
-	#[serde(default)]
 	pub gpu_temperature_c: Option<f64>,
 }
 
@@ -1693,16 +1623,11 @@ pub struct HistoryVideo {
 	pub height: u32,
 	pub fps: u32,
 	pub bitrate_bps: u64,
-	#[serde(default)]
 	pub encoder: Option<String>,
-	#[serde(default)]
 	pub gpu: Option<String>,
 	/// Absent from older records.
-	#[serde(default)]
 	pub packet_size: Option<u32>,
-	#[serde(default)]
 	pub encrypted: Option<bool>,
-	#[serde(default)]
 	pub transport: Option<TransportDetails>,
 }
 
@@ -1711,7 +1636,6 @@ pub struct HistoryEvent {
 	pub at_ms: u64,
 	/// `disconnected`, `reconnected` or `stopped`.
 	pub kind: String,
-	#[serde(default)]
 	pub detail: Option<String>,
 }
 
@@ -1721,9 +1645,7 @@ pub struct HistoryStop {
 	/// when Pyroshine stopped before the session ended.
 	pub reason: String,
 	pub message: String,
-	#[serde(default)]
 	pub detail: Option<String>,
-	#[serde(default)]
 	pub hint: Option<String>,
 	pub unexpected: bool,
 }
@@ -1746,36 +1668,27 @@ pub struct PerformanceSummary {
 	/// Pipeline stages: mean of the windows' averages (weighted by frames)
 	/// and the worst window's 95th percentile.
 	pub stages: Vec<StageSummary>,
-	#[serde(default)]
 	pub gpu_busy_avg_percent: Option<f64>,
-	#[serde(default)]
 	pub encoder_busy_avg_percent: Option<f64>,
-	#[serde(default)]
 	pub gpu_temperature_max_c: Option<f64>,
 	/// Findings by how many windows reported them, most frequent first.
 	pub findings: Vec<FindingCount>,
 	/// Absent from older records.
-	#[serde(default)]
 	pub key_frames: Option<u64>,
 	/// The game's own frame rate, averaged over windows that captured
 	/// content.
-	#[serde(default)]
 	pub source_fps_avg: Option<f64>,
 	/// Share of captured frames that were composited instead of exported
 	/// directly.
-	#[serde(default)]
 	pub composited_percent: Option<f64>,
 	/// Frame samples telemetry could not read in time (never the stream's
 	/// frames).
-	#[serde(default)]
 	pub samples_dropped: Option<u64>,
 	/// Parity and the client's loss reports over the session.
-	#[serde(default)]
 	pub fec: Option<FecSummary>,
 	/// Round-trip time (average and highest), and the session's totals of
 	/// socket waits, host queue drops, client recovery requests and audio
 	/// underruns.
-	#[serde(default)]
 	pub network: Option<NetworkStats>,
 }
 
@@ -1795,13 +1708,10 @@ pub struct FecSummary {
 	pub windows_with_loss: u32,
 	pub windows_with_unrecoverable_loss: u32,
 	/// Largest share of one block the client lost, in percent.
-	#[serde(default)]
 	pub worst_block_loss_percent: f64,
 	/// Average data packets per reported block.
-	#[serde(default)]
 	pub block_data_packets_avg: Option<f64>,
 	/// Streaming time with parity at the configured maximum.
-	#[serde(default)]
 	pub at_max_ms: u64,
 }
 
@@ -1827,7 +1737,6 @@ pub struct HistoryPage {
 	/// Whether history is recorded (`[history] enabled` and storage works).
 	pub available: bool,
 	/// Why history is unavailable or the last write failed.
-	#[serde(default)]
 	pub error: Option<String>,
 	pub retention_days: u32,
 	pub max_sessions: u32,
@@ -1844,12 +1753,9 @@ pub struct UpdateStatus {
 	/// `stable` or `prerelease`.
 	pub channel: String,
 	pub checking: bool,
-	#[serde(default)]
 	pub last_checked_ms: Option<u64>,
-	#[serde(default)]
 	pub last_error: Option<String>,
 	/// The newest release on the channel, when a check succeeded.
-	#[serde(default)]
 	pub latest: Option<ReleaseInfo>,
 	/// `latest` is newer than the running server.
 	pub update_available: bool,
@@ -1862,7 +1768,6 @@ pub struct UpdateStatus {
 pub struct ReleaseInfo {
 	pub version: String,
 	pub prerelease: bool,
-	#[serde(default)]
 	pub published_at: Option<String>,
 	/// The release page on the project's repository.
 	pub url: String,
@@ -1915,7 +1820,6 @@ mod tests {
 		for (stored, last, choices) in [
 			(json!({}), None, &[][..]),
 			(json!({ "profile": "alex" }), Some("alex"), &["alex"]),
-			(json!({ "steam_profile": "alex" }), Some("alex"), &["alex"]),
 			(json!({ "profile": "@host" }), None, &[]),
 			(json!({ "profile_choices": ["@host"] }), None, &["@host"]),
 			(
@@ -1938,23 +1842,15 @@ mod tests {
 				Some("robin"),
 				&["robin", "alex", "@host"],
 			),
-			// As the versions before wrote a client that was limited to its profiles.
-			(
-				json!({ "profile": "alex", "profile_only": true }),
-				Some("alex"),
-				&["alex"],
-			),
+			// The names of the nightlies of 0.27 give nothing, whatever stands beside them.
+			(json!({ "steam_profile": "alex" }), None, &["@none"]),
+			(json!({ "profile": "alex", "profile_only": false }), None, &["@none"]),
 			(
 				json!({ "profile": "alex", "profile_choices": ["alex", "@host"], "profile_only": true }),
-				Some("alex"),
-				&["alex"],
-			),
-			(json!({ "profile_only": true }), None, &["@none"]),
-			(
-				json!({ "profile_choices": ["@host"], "profile_only": true }),
 				None,
 				&["@none"],
 			),
+			(json!({ "profile_only": "yes", "steam_profile": 5 }), None, &["@none"]),
 			(json!({ "profile_choices": ["@none", "alex"] }), Some("alex"), &["alex"]),
 		] {
 			let expected = (
@@ -1983,7 +1879,7 @@ mod tests {
 		settings.assign(HOST_PROFILE, false);
 		assert_eq!(settings, ClientSettings::default());
 
-		let mut nothing: ClientSettings = serde_json::from_str(r#"{ "profile_only": true }"#).unwrap();
+		let mut nothing: ClientSettings = serde_json::from_str(r#"{ "profile_choices": ["@none"] }"#).unwrap();
 		assert!(!nothing.has_main_profile());
 		nothing.assign("alex", true);
 		assert_eq!(nothing.profile_choices, ["alex"]);
@@ -2004,34 +1900,16 @@ mod tests {
 		);
 		assert_eq!(session.foreground_application.as_ref().unwrap().title, "Grim Dawn");
 		assert_eq!(serde_json::to_value(snapshot).unwrap(), fixture);
-
-		// Older daemons omit the additive field. New consumers still accept them.
-		let mut legacy = fixture;
-		legacy["session"]
-			.as_object_mut()
-			.unwrap()
-			.remove("foreground_application");
-		let snapshot: SessionSnapshot = serde_json::from_value(legacy).unwrap();
-		assert_eq!(snapshot.session.unwrap().foreground_application, None);
 	}
 
-	/// Statistics windows and history records written before FEC, transport
-	/// and timelines were reported still parse, and a page entry never
+	/// History records written before FEC, transport and timelines were
+	/// reported (before 0.21.0) still parse, and a page entry never
 	/// serializes an absent timeline.
 	#[test]
 	fn records_without_fec_transport_or_timeline_still_parse() {
-		let window: StreamStats = serde_json::from_value(serde_json::json!({
-			"epoch": 1, "at_ms": 0, "window_ms": 1000, "frames": 60, "fps": 60.0, "key_frames": 0,
-			"encoded_bitrate_bps": 1.0, "wire_bitrate_bps": 1.0, "transport_overhead_percent": null,
-			"packets": 0, "failed_packets": 0, "discarded_packets": 0, "stale_frames_dropped": 0,
-			"samples_dropped": 0, "stages": []
-		}))
-		.unwrap();
-		assert_eq!(window.fec, None);
-
 		let entry: HistoryEntry = serde_json::from_value(serde_json::json!({
 			"id": 1, "epoch": 1, "application": "Steam", "started_at_ms": 0,
-			"disconnects": 0, "reconnects": 0,
+			"disconnects": 0, "reconnects": 0, "events": [],
 			"video": {
 				"codec": "pyrowave", "codec_label": "PyroWave", "chroma": "4:4:4", "bit_depth": 8,
 				"hdr": false, "width": 1920, "height": 1080, "fps": 120, "bitrate_bps": 1
@@ -2050,26 +1928,6 @@ mod tests {
 		assert!(json.get("timeline").is_none());
 		let round: HistoryEntry = serde_json::from_value(json).unwrap();
 		assert_eq!(round, entry);
-	}
-
-	/// Audio details from a daemon without audio quality still parse; the
-	/// additive fields take their defaults.
-	#[test]
-	fn audio_details_from_an_older_daemon_parse() {
-		let audio: AudioDetails = serde_json::from_value(serde_json::json!({
-			"channels": 2,
-			"channel_mask": 3,
-			"high_quality": false,
-			"opus_bitrate_bps": 96000,
-			"packet_duration_ms": 5,
-			"encrypted": true,
-		}))
-		.unwrap();
-		assert_eq!((audio.quality, audio.codec), (None, None));
-		assert_eq!(
-			(audio.opus_streams, audio.opus_coupled_streams, audio.sample_rate_hz),
-			(0, 0, 0)
-		);
 	}
 
 	#[test]

@@ -22,19 +22,6 @@ pub enum UpscaleScaler {
 }
 
 impl UpscaleScaler {
-	/// Read `MOONSHINE_UPSCALE_SCALER` (`auto`, `integer`, `fit`, `fill`,
-	/// `stretch`), defaulting to [`UpscaleScaler::Auto`].
-	pub fn from_env() -> Self {
-		match std::env::var("MOONSHINE_UPSCALE_SCALER").ok().as_deref().map(str::trim) {
-			Some("integer") => Self::Integer,
-			Some("fit") => Self::Fit,
-			Some("fill") => Self::Fill,
-			Some("stretch") => Self::Stretch,
-			Some(value) => value.parse::<u32>().map(Self::from_atom_value).unwrap_or_default(),
-			None => Self::Auto,
-		}
-	}
-
 	/// Map a `GAMESCOPE_UPSCALE_SCALER` atom value.
 	pub fn from_atom_value(value: u32) -> Self {
 		match value {

@@ -20,7 +20,7 @@
 //! - a unit that failed to parse (a launcher rewriting a file) is retried
 //!   with backoff ([`RETRY_BACKOFF`]);
 //! - a source with retained entries (below) is scanned when they expire;
-//! - `RescanLibrary` scans every source immediately.
+//! - a rescan from the web interface scans every source immediately.
 //!
 //! A unit that cannot be read keeps the entries of its last successful scan
 //! (also across restarts, from the retained cache) for up to
@@ -137,7 +137,7 @@ pub struct SourceStatus {
 }
 
 /// Everything the management interface reports about the library.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LibraryView {
 	pub catalog: Arc<CatalogSnapshot>,
 	pub sources: Vec<SourceStatus>,
@@ -299,6 +299,7 @@ impl Library {
 	/// Start the worker. The first catalog with discovered applications is
 	/// published when the initial scan finishes ([`Self::ready`]); until then
 	/// the catalog holds the manual entries.
+	#[cfg(test)]
 	pub fn start(
 		manual: Vec<ApplicationConfig>,
 		scanners: Vec<ApplicationScannerConfig>,
@@ -384,6 +385,7 @@ impl Library {
 	}
 
 	/// A catalog of `applications` that never changes (no worker).
+	#[cfg(test)]
 	pub fn fixed(applications: &[ApplicationConfig]) -> Self {
 		let mut view = initial_view(applications, &[], &LibraryConfig::default());
 		view.scanning = false;
@@ -488,7 +490,7 @@ impl Library {
 	pub(crate) async fn render_artwork(&self, candidates: Vec<Picture>) -> Result<Vec<u8>, String> {
 		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
 		let artwork = self.artwork.clone();
-		tokio::task::spawn_blocking(move || artwork.render(&candidates).map(|rendered| rendered.into_bytes()))
+		tokio::task::spawn_blocking(move || artwork.render(&candidates))
 			.await
 			.map_err(|error| error.to_string())?
 	}
@@ -519,7 +521,6 @@ struct UnitState {
 	key: String,
 	entries: Vec<Discovered>,
 	/// Since when the entries are retained from an earlier scan.
-	#[serde(default)]
 	stale_since: Option<u64>,
 	#[serde(skip)]
 	error: Option<UnitError>,

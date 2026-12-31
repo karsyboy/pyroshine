@@ -48,11 +48,6 @@ def zip_name(tag):
     return f"pyroshine-{tag[1:]}.zip"
 
 
-def asset_name(name):
-    """GitHub's name for an uploaded file, where a `~` becomes `.` (SHA256SUMS up to v0.26.0-prerelease.9 has the `~`)."""
-    return name.replace("~", ".")
-
-
 def sha256(path):
     with open(path, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
@@ -121,10 +116,9 @@ def make_zip(github, tag, work):
     for name, digest in sums.items():
         if Path(name).name != name:
             raise ValueError(f"{tag}: unexpected file name in {SUMS}: {name}")
-        path = github.download(tag, asset_name(name), directory)
+        path = github.download(tag, name, directory)
         if sha256(path) != digest:
             raise ValueError(f"{tag}: {name} does not match {SUMS}.")
-        path.rename(directory / name)
     # Only the files in the zip, so `sha256sum -c SHA256SUMS` passes in it.
     (directory / SUMS).write_text("".join(f"{digest}  {name}\n" for name, digest in sums.items()))
     path = work / zip_name(tag)

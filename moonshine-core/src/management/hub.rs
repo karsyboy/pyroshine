@@ -2,8 +2,8 @@
 //!
 //! The management tasks (`follow_sessions`, `follow_pairing`, statistics,
 //! library, history, updates) publish each change once to the [`Hub`]. Every transport
-//! is a subscriber: the D-Bus service turns events into signals for the tray
-//! and `pyroshine pair`, the web server turns them into Server-Sent Events for
+//! is a subscriber: the D-Bus service turns those that the tray and
+//! `pyroshine pair` follow into signals, the web server turns them into Server-Sent Events for
 //! browsers. A transport that falls behind loses events (the channel is
 //! bounded) and resynchronizes from complete snapshots; a slow or absent
 //! consumer never blocks a publisher.
@@ -54,7 +54,7 @@ pub(crate) enum EventKind {
 }
 
 impl EventKind {
-	/// Event name on the web event stream (`daemon://<name>` in the UI).
+	/// Event name on the web event stream.
 	pub(crate) fn name(self) -> &'static str {
 		match self {
 			Self::Session => "session",
@@ -82,11 +82,9 @@ pub(crate) struct Event {
 
 pub(crate) struct Hub {
 	events: broadcast::Sender<Event>,
-	/// Whether the desktop tray owns its bus name (it shows notifications).
-	desktop: watch::Sender<bool>,
 	/// Open web event streams.
 	web_streams: AtomicUsize,
-	/// Recomputed whenever either observer count changes.
+	/// Recomputed whenever that count changes.
 	observed: watch::Sender<bool>,
 }
 
@@ -94,7 +92,6 @@ impl Default for Hub {
 	fn default() -> Self {
 		Self {
 			events: broadcast::channel(CAPACITY).0,
-			desktop: watch::channel(false).0,
 			web_streams: AtomicUsize::new(0),
 			observed: watch::channel(false).0,
 		}
@@ -121,14 +118,6 @@ impl Hub {
 
 	pub(crate) fn is_observed(&self) -> bool {
 		*self.observed.borrow()
-	}
-
-	pub(crate) fn set_desktop_present(&self, present: bool) {
-		self.desktop.send_replace(present);
-	}
-
-	pub(crate) fn desktop_present(&self) -> bool {
-		*self.desktop.borrow()
 	}
 
 	/// Count a web event stream for as long as the guard lives.
@@ -180,10 +169,6 @@ mod tests {
 		assert!(hub.is_observed());
 		drop(second);
 		assert!(!hub.is_observed());
-		// The tray shows neither statistics nor the library.
-		hub.set_desktop_present(true);
-		assert!(!hub.is_observed());
-		assert!(hub.desktop_present());
 	}
 
 	#[tokio::test]

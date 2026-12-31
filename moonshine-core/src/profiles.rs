@@ -41,7 +41,9 @@ mod sync;
 mod sync_tests;
 mod upkeep;
 
-pub use self::config::{ExtraFolder, ProfilesConfig, SharedLibraries};
+pub use self::config::ProfilesConfig;
+#[cfg(test)]
+pub(crate) use self::config::SharedLibraries;
 pub(crate) use self::copy::{Copied, Copy, Copying, LeftOut, NotCopied};
 pub(crate) use self::files::Removed;
 use self::files::{Fate, Fates, Spot};

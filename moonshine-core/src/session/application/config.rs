@@ -65,12 +65,12 @@ pub struct ApplicationConfig {
 	/// variables are expanded; the result has to be an absolute path to an
 	/// existing directory. If not set, the application starts in the home
 	/// directory. The pre and post commands run there too.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub working_directory: Option<PathBuf>,
 
 	/// Optional scale advertised by the compositor for this application's output.
 	/// The stream resolution remains the physical framebuffer size.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub output_scale: Option<f64>,
 
 	/// Commands to run before launching the application.
@@ -81,19 +81,19 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
 
-	/// Paired preparation and rollback commands. Do follows the legacy pre list;
-	/// Undo of completed pairs precedes the legacy post list, in reverse order.
+	/// Paired preparation and rollback commands. Do follows the pre list;
+	/// Undo of completed pairs precedes the post list, in reverse order.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub prep_command: Vec<PrepCommand>,
 
 	/// Where the application's output goes, with systemd's `StandardOutput` names: `null` (the
 	/// default), `journal`, `inherit` (Pyroshine's own output), `file:<path>`, `append:<path>`
 	/// or `truncate:<path>`. The pre and post commands write there too.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
 	/// Where the application's error output goes, with the same values as `stdout`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
 	/// Seconds after the launch in which an exit counts as a failed launch.
@@ -117,7 +117,6 @@ pub struct ApplicationConfig {
 	/// A profile, by id: the application runs with a home folder of its own
 	/// (`~/.local/share/moonshine/profiles/<name>`) and a private `/tmp`, so for example Steam
 	/// in the stream can use another account than Steam on the desktop.
-	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 

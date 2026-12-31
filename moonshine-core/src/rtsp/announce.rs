@@ -297,8 +297,8 @@ impl RtspServer {
 		}
 		let minimum_fec_packets = required(sdp, "x-nv-vqos[0].fec.minRequiredFecPackets")?;
 		let qos_type: String = required(sdp, "x-nv-vqos[0].qosTrafficType")?;
-		// Which PyroWave value arrived (100, 16 or 3) shows which clients still
-		// need the older ones.
+		// PyroWave is 3 (`PYROWAVE_BITSTREAM_FORMAT`). The values that other forks
+		// sent for it, 16 and 100, are refused like any unknown one.
 		let bit_stream_format: u32 = required(sdp, "x-nv-vqos[0].bitStreamFormat")?;
 		let codec = VideoFormat::try_from(bit_stream_format).map_err(|()| {
 			tracing::warn!("Invalid video format: {bit_stream_format}");
@@ -639,7 +639,6 @@ pub(super) fn negotiated_pyrowave_dialect(
 	PyroWaveDialect::negotiate(
 		unique_sdp_attribute(session, "x-ss-pyrowave.bitstream")?,
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveFeatures")?,
-		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveAdaptiveFec")?,
 	)
 	.map(Some)
 }
@@ -737,7 +736,15 @@ pub(super) fn negotiated_audio_layout(
 		None if get_optional_sdp_attribute::<u8>(session, "x-nv-audio.surround.enable").unwrap_or(0) != 0 => {
 			Ok((AudioChannels::Stereo, mask))
 		},
-		None => Ok(requested.unwrap_or((AudioChannels::Stereo, 0x3))),
+		None => {
+			// UPGRADE: from 0.26, remove in 0.29 unless this line shows a client that needs it.
+			// Moonlight and Nightjar always state the count.
+			tracing::info!(
+				?requested,
+				"The client's ANNOUNCE states no audio channel count; using the layout of its launch or resume"
+			);
+			Ok(requested.unwrap_or((AudioChannels::Stereo, 0x3)))
+		},
 	}
 }
 

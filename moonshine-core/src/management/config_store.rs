@@ -44,10 +44,6 @@ pub(crate) struct ConfigStore {
 	save: tokio::sync::Mutex<()>,
 }
 
-/// `[profiles]` as the prereleases of 0.27 called it. It is still read; a save gives it today's
-/// name, because a file with both tables does not parse.
-const FORMER_PROFILES: (&str, &str) = ("consoles", "profiles");
-
 /// The file's current content.
 struct Snapshot {
 	text: String,
@@ -426,13 +422,6 @@ fn render(original: &str, old: &Value, config: &Config, new: &Value) -> Result<S
 		.map_err(|e| format!("Cannot serialize the configuration: {e}"))?
 		.parse()
 		.map_err(|e| format!("Cannot serialize the configuration: {e}"))?;
-	let (former, today) = FORMER_PROFILES;
-	if !document.contains_key(today)
-		&& let Some(table) = document.remove(former)
-	{
-		document.insert(today, table);
-	}
-
 	merge_table(document.as_table_mut(), false, serialized.as_item(), old, new, "")?;
 	for key in [APPLICATIONS, SCANNERS, OVERRIDES] {
 		let serialized = serialized.get(key).and_then(Item::as_array_of_tables);
@@ -725,6 +714,7 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
+	use crate::session::stream::encryption::EncryptionMode;
 
 	const COMMENTED: &str = r#"# Pyroshine on the living-room PC.
 name = "Den" # shown in Moonlight
@@ -802,25 +792,6 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 				"custom_unknown_key = \"kept\"\n",
 				"custom_unknown_key = \"kept\"\noptions = \"caps:escape\"\n",
 			);
-		assert_eq!(prepared.text, expected);
-	}
-
-	#[test]
-	fn a_save_gives_the_profiles_table_of_a_prerelease_its_name() {
-		let text = "name = \"Host\"\n\n# Ours.\n[consoles]\nlayers_dir = \"/srv/layers\" # big disk\n\n[sandbox]\nstop_timeout_secs = 7\n";
-		let unchanged = edit(text, |values| values["name"] = json!("Den")).unwrap();
-		let expected = text.replace("Host", "Den").replace("[consoles]", "[profiles]");
-		assert_eq!(unchanged.text, expected);
-
-		let prepared = edit(text, |values| {
-			assert_eq!(values["profiles"]["layers_dir"], "/srv/layers");
-			values["profiles"]["extra_folders"] = json!(["/srv/music"]);
-		})
-		.unwrap();
-		let expected = text.replace(
-			"[consoles]\nlayers_dir = \"/srv/layers\" # big disk\n",
-			"[profiles]\nlayers_dir = \"/srv/layers\" # big disk\nextra_folders = [\"/srv/music\"]\n",
-		);
 		assert_eq!(prepared.text, expected);
 	}
 
@@ -1087,6 +1058,47 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 			.await
 			.unwrap();
 		assert!(!restored.restart_required);
+	}
+
+	#[tokio::test]
+	async fn a_file_with_a_removed_setting_can_be_saved() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("config.toml");
+		for (setting, text) in crate::config::removed::tests::files() {
+			std::fs::write(&path, &text).unwrap();
+			let store = ConfigStore::open(path.clone());
+			let document = store.document().unwrap();
+			let mut values = document.values;
+			values["name"] = json!("Saved");
+			// A page or a backup of an older version still sends the setting.
+			let (table, key) = setting.rsplit_once('.').unwrap();
+			values.pointer_mut(&format!("/{}", table.replace('.', "/"))).unwrap()[key] = json!("old");
+			let values = values.to_string();
+			assert!(store.validate(&values).unwrap().valid, "{setting}");
+			let saved = store.save(&values, &document.revision).await.unwrap();
+			assert_eq!(saved.changed_paths, ["name"], "{setting}");
+			assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("Den", "Saved"));
+		}
+	}
+
+	#[test]
+	fn a_save_keeps_the_lan_encryption_of_an_older_file() {
+		let lan = "192.168.1.2".parse().unwrap();
+		let mode = |text: &str| parse(text).unwrap().stream.encryption_policy().mode_for(lan);
+		let text = "name = \"Den\"\n\n[stream.video]\nencrypt = true # since 0.18\n";
+		assert_eq!(mode(text), EncryptionMode::Opportunistic);
+		let renamed = edit(text, |values| values["name"] = json!("Saved")).unwrap().text;
+		assert_eq!(renamed, text.replace("Den", "Saved"));
+		assert_eq!(mode(&renamed), EncryptionMode::Opportunistic);
+		// The setting that replaced it wins.
+		let off = edit(text, |values| values["stream"]["lan_encryption_mode"] = json!(0)).unwrap();
+		assert_eq!(mode(&off.text), EncryptionMode::Never);
+		// A file that turns it off needs no conversion, and a new one does not have it.
+		let text = text.replace("true", "false");
+		assert_eq!(edit(&text, |_| {}).unwrap().text, text);
+		assert_eq!(mode(&text), EncryptionMode::Never);
+		let defaults = config_json(&Config::default());
+		assert!(defaults["stream"]["video"].get("encrypt").is_none());
 	}
 
 	#[tokio::test]

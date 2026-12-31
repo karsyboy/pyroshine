@@ -67,7 +67,7 @@ struct ProfileCopy {
 	clients: BTreeMap<String, toml::Table>,
 	/// The PIN of the Main profile, as the state file has it. Without it, an older version would
 	/// leave the Main profile open.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 }
 
@@ -77,13 +77,8 @@ fn read(state: &Path) -> Option<ProfileCopy> {
 	if stale_mark(&path).exists() {
 		return None;
 	}
-	let parse = |text: String| {
-		let mut copy: toml::Table = toml::from_str(&text)?;
-		super::former_names::in_copy(&mut copy);
-		copy.try_into()
-	};
 	let copy = read_text(&path, LONGEST)
-		.and_then(|text| parse(text).map_err(|error: toml::de::Error| Error::other(error.to_string())));
+		.and_then(|text| toml::from_str(&text).map_err(|error: toml::de::Error| Error::other(error.to_string())));
 	copy.inspect_err(|error| {
 		if error.kind() != ErrorKind::NotFound {
 			tracing::warn!(path = %path.display(), %error, "Cannot read the copy of the profiles' settings");
@@ -98,7 +93,6 @@ fn read(state: &Path) -> Option<ProfileCopy> {
 pub(crate) fn profiles_in(state: &Path) -> BTreeMap<String, toml::Table> {
 	let text = std::fs::read_to_string(state).unwrap_or_default();
 	let mut state_file: toml::Table = text.parse().unwrap_or_default();
-	super::former_names::in_state_in(&mut state_file, state.parent());
 	let saved = state_file.contains_key("profiles_saved");
 	let mut profiles = if saved {
 		BTreeMap::new()
@@ -160,8 +154,7 @@ impl StateData {
 	pub(super) fn prepare_copy(&mut self) -> Result<Option<String>, toml::ser::Error> {
 		let needed = self.needs_copy();
 		let mut clients = BTreeMap::new();
-		for (client, stored) in &mut self.client_settings {
-			settings::mark(stored, needed);
+		for (client, stored) in &self.client_settings {
 			if needed && self.paired_certs.contains(client) {
 				let about_profiles = settings::about_profiles(stored);
 				if !about_profiles.is_empty() {
@@ -313,128 +306,21 @@ mod tests {
 	}
 
 	#[test]
-	fn an_older_version_finds_the_profile_under_the_name_it_knows() {
+	fn the_state_file_and_the_copy_have_todays_names() {
 		let fixture = Fixture::new();
+		for path in [fixture.path(), fixture.copy()] {
+			let text = std::fs::read_to_string(path).unwrap();
+			assert!(
+				!text.contains("steam_profile") && !text.contains("profile_only"),
+				"{text}"
+			);
+		}
 		let state: toml::Table = std::fs::read_to_string(fixture.path()).unwrap().parse().unwrap();
 		for (client, profile) in [("tv", "alex"), ("phone", "sam")] {
 			let stored = state["client_settings"][client].as_table().unwrap();
-			assert_eq!(stored["steam_profile"].as_str(), Some(profile));
-			assert!(!stored.contains_key("profile"));
+			assert_eq!(stored["profile"].as_str(), Some(profile));
+			assert!(stored["profile_choices"].as_array().unwrap().contains(&profile.into()));
 		}
-	}
-
-	/// What a prerelease of 0.27 left, which called profiles consoles: the state file, the copy and
-	/// the folder of the layers, each by its former name.
-	fn as_a_prerelease_wrote_it(fixture: &Fixture) {
-		let former = |text: String| {
-			text.replace("profiles", "consoles")
-				.replace("profile_", "console_")
-				.replace("steam_console", "steam_profile")
-		};
-		for file in [fixture.path(), fixture.copy()] {
-			std::fs::write(&file, former(std::fs::read_to_string(&file).unwrap())).unwrap();
-		}
-		let folder = fixture.folder.path();
-		std::fs::rename(fixture.copy(), folder.join("consoles.toml")).unwrap();
-		std::fs::create_dir_all(folder.join("consoles/alex/layers")).unwrap();
-	}
-
-	#[test]
-	fn what_a_prerelease_called_consoles_is_loaded_as_profiles() {
-		let fixture = Fixture::new();
-		let state = fixture.load();
-		let (profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
-		drop(state);
-		as_a_prerelease_wrote_it(&fixture);
-		let text = std::fs::read_to_string(fixture.path()).unwrap();
-		assert!(
-			text.contains("[consoles.alex]") && text.contains("console_choices"),
-			"{text}"
-		);
-		assert!(
-			text.contains("consoles_saved = true") && !text.contains("profiles"),
-			"{text}"
-		);
-
-		let state = fixture.load();
-		assert_eq!(state.profiles().unwrap(), profiles);
-		assert_eq!(settings_of(&state), settings);
-		let folder = fixture.folder.path();
-		assert!(fixture.copy().exists() && !folder.join("consoles.toml").exists());
-		assert!(folder.join("profile-layers/alex/layers").is_dir() && !folder.join("consoles").exists());
-
-		// The first change writes today's names, and nothing of the former ones.
-		state.set_client_settings("other", &client(Some("sam"), &[])).unwrap();
-		for file in [fixture.path(), fixture.copy()] {
-			let text = std::fs::read_to_string(file).unwrap();
-			assert!(text.contains("profiles") && !text.contains("console"), "{text}");
-		}
-		assert_eq!(state.profiles().unwrap(), profiles);
-	}
-
-	/// A stable version ran after the prerelease, and dropped what it did not know.
-	#[test]
-	fn what_an_older_version_dropped_comes_back_from_the_copy_of_a_prerelease() {
-		let fixture = Fixture::new();
-		let state = fixture.load();
-		let (profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
-		drop(state);
-		as_a_prerelease_wrote_it(&fixture);
-		fixture.edit(|state| {
-			for name in ["consoles", "consoles_saved", "client_settings"] {
-				state.remove(name).unwrap();
-			}
-		});
-		let state = fixture.load();
-		assert_eq!(state.profiles().unwrap(), profiles);
-		// The bitrate is not in the copy.
-		let settings = settings.map(|settings| ClientSettings {
-			max_bitrate_kbps: None,
-			..settings
-		});
-		assert_eq!(settings_of(&state), settings);
-	}
-
-	/// A prerelease ran after this version. It did not know today's profiles and dropped them, and
-	/// made a console of its own, with its mark and its copy. Its mark says nothing about our copy.
-	#[test]
-	fn what_a_prerelease_dropped_after_this_version_comes_back_beside_what_it_made() {
-		let fixture = Fixture::new();
-		let state = fixture.load();
-		let (mut profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
-		drop(state);
-		let robin: toml::Table = toml::from_str("name = 'Robin'").unwrap();
-		fixture.edit(|state| {
-			for name in ["profiles", "profiles_saved", "client_settings"] {
-				state.remove(name).unwrap();
-			}
-			state.insert("consoles_saved".into(), true.into());
-			let consoles = toml::Table::from_iter([("robin".to_owned(), robin.clone().into())]);
-			state.insert("consoles".into(), consoles.into());
-		});
-		let folder = fixture.folder.path();
-		std::fs::write(folder.join("consoles.toml"), "[consoles.robin]\nname = 'Robin'\n").unwrap();
-
-		profiles.insert("robin".into(), robin);
-		assert_eq!(profiles_in(&fixture.path()), profiles, "also for who only reads");
-		let state = fixture.load();
-		assert_eq!(state.profiles().unwrap(), profiles);
-		let settings = settings.map(|settings| ClientSettings {
-			max_bitrate_kbps: None,
-			..settings
-		});
-		assert_eq!(settings_of(&state), settings);
-		assert!(state.data.read().unwrap().profiles_saved);
-		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
-		assert!(
-			copy.contains("[profiles.robin]") && copy.contains("[profiles.alex]"),
-			"{copy}"
-		);
-		drop(state);
-		// Today's mark is there now, and counts whatever the prerelease left.
-		assert!(folder.join("consoles.toml").exists());
-		fixture.load().remove_profile("robin", false).unwrap();
-		assert_eq!(fixture.load().profiles().unwrap().len(), 2);
 	}
 
 	#[test]
@@ -450,39 +336,6 @@ mod tests {
 		assert_eq!(settings_of(&state), settings);
 		assert!(state.data.read().unwrap().profiles_saved);
 		assert_eq!(std::fs::read_to_string(fixture.copy()).unwrap(), copy);
-	}
-
-	#[test]
-	fn the_profile_that_an_older_version_set_counts() {
-		let fixture = Fixture::new();
-		fixture.before_profiles(|settings| {
-			settings["tv"]["steam_profile"] = "robin".into();
-			settings["phone"]
-				.as_table_mut()
-				.unwrap()
-				.remove("steam_profile")
-				.unwrap();
-			settings["other"]
-				.as_table_mut()
-				.unwrap()
-				.insert("steam_profile".into(), "alex".into());
-		});
-		let [tv, phone, other] = settings_of(&fixture.load());
-		let robin = ClientSettings {
-			desktop_mode: false,
-			..client(Some("robin"), &["alex", "sam"])
-		};
-		assert_eq!(tv, robin);
-		assert_eq!(phone, client(None, &[]), "it was cleared");
-		assert_eq!(other, client(Some("alex"), &[]));
-		// Also if that version drops the names it does not know.
-		let fixture = Fixture::new();
-		fixture.before_profiles(|settings| {
-			settings["tv"] = toml::Value::Table(toml::from_str("steam_profile = 'robin'").unwrap());
-		});
-		let [tv, ..] = settings_of(&fixture.load());
-		assert_eq!((tv.profile.as_deref(), tv.desktop_mode), (Some("robin"), false));
-		assert_eq!(tv.profile_choices, ["robin", "alex", "sam"]);
 	}
 
 	#[test]
@@ -516,7 +369,7 @@ mod tests {
 		let fixture = Fixture::new();
 		let state = fixture.load();
 		state.remove_profile("alex", false).unwrap();
-		state.revoke(None, Some("phone")).unwrap();
+		state.revoke("phone").unwrap();
 		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
 		assert!(!copy.contains("alex") && !copy.contains("phone"), "{copy}");
 		fixture.before_client_settings();
@@ -542,7 +395,7 @@ mod tests {
 	fn without_profiles_the_copy_goes_and_the_state_is_as_before() {
 		let fixture = Fixture::new();
 		let state = fixture.load();
-		let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
+		let nothing: ClientSettings = toml::from_str("profile_choices = ['@none']").unwrap();
 		state.set_client_settings("other", &nothing).unwrap();
 		state.remove_profile("alex", false).unwrap();
 		state.remove_profile("sam", false).unwrap();
@@ -550,18 +403,29 @@ mod tests {
 		state
 			.change_client_settings("other", |settings| *settings = ClientSettings::default())
 			.unwrap();
-		assert!(!fixture.copy().exists());
 		let tv = state.client_settings("tv").unwrap();
 		assert!(tv.has_main_profile() && !tv.desktop_mode);
+		assert!(
+			fixture.copy().exists(),
+			"0.26 would drop that the client is kept from Desktop Mode"
+		);
+		state
+			.change_client_settings("tv", |settings| settings.desktop_mode = true)
+			.unwrap();
+		assert!(!fixture.copy().exists());
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(!text.contains("profile"), "{text}");
 
-		// A device with a profile alone is what older versions know.
+		// Also a client with one profile needs the copy: 0.26 knows no settings of clients.
 		state.set_client_settings("tv", &client(Some("alex"), &[])).unwrap();
-		assert!(!fixture.copy().exists());
+		assert!(fixture.copy().exists());
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(
-			text.contains("steam_profile") && !text.contains("profile_") && !text.contains("profiles"),
+			text.contains("profile = \"alex\"") && text.contains("profile_choices = [\"alex\"]"),
+			"{text}"
+		);
+		assert!(
+			!text.contains("steam_profile") && !text.contains("profile_only"),
 			"{text}"
 		);
 	}
@@ -571,7 +435,7 @@ mod tests {
 	fn an_interrupted_change_brings_nothing_back() {
 		let fixture = Fixture::new();
 		// Without this client there would be no copy any more in the end.
-		let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
+		let nothing: ClientSettings = toml::from_str("profile_choices = ['@none']").unwrap();
 		fixture.load().set_client_settings("other", &nothing).unwrap();
 		let old = std::fs::read_to_string(fixture.copy()).unwrap();
 		fixture.load().remove_profile("alex", false).unwrap();

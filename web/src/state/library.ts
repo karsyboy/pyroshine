@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorKind, errorMessage } from "../api/client";
+import { api, errorMessage } from "../api/client";
 import type { LibrarySnapshot } from "../api/types";
 import { useDaemon } from "./daemon";
 
 export interface LibraryState {
   snapshot: LibrarySnapshot | null;
-  /// Why the library cannot be shown (`incompatible`: the server predates it).
-  error: { kind: string; message: string } | null;
+  /// Why the library cannot be shown.
+  error: string | null;
   reload: () => Promise<void>;
 }
 
@@ -24,7 +24,7 @@ export function useLibrary(connected: boolean): LibraryState {
       setSnapshot(await api.library());
       setError(null);
     } catch (e) {
-      setError({ kind: errorKind(e), message: errorMessage(e) });
+      setError(errorMessage(e));
     }
   }, []);
 

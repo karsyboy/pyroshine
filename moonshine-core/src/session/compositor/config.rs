@@ -6,29 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use super::keyboard::KeyboardConfig;
 
-/// How focus is split between windows. Mirrors gamescope's
-/// `VirtualConnectorStrategy` (`backend_virtual_connector_strategy`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtualConnectorStrategy {
-	/// One focus across the whole output; the highest-priority window wins.
-	#[default]
-	SingleApplication,
-	/// Steam names the focus window/app-id list.
-	SteamControlled,
-	/// One focus per app id.
-	PerAppId,
-	/// One focus per window.
-	PerWindow,
-}
-
-impl VirtualConnectorStrategy {
-	/// Strategies that only ever drive a single output/connector.
-	pub fn is_single_output(self) -> bool {
-		matches!(self, Self::SingleApplication | Self::SteamControlled)
-	}
-}
-
 /// Select complete-scene capture; auto preserves the zero-copy fast path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,15 +51,9 @@ pub struct CompositorConfig {
 	/// Whether to enable HDR mode in the compositor if the client supports it.
 	pub hdr: bool,
 
-	/// Steam integration mode, equivalent to gamescope's `-e`. Promotes the
-	/// connector strategy to [`VirtualConnectorStrategy::SteamControlled`] and
-	/// enables Steam's window filtering.
+	/// Steam integration mode, equivalent to gamescope's `-e`: Steam names the
+	/// focused window, and only its windows are candidates while it has any.
 	pub steam_mode: bool,
-
-	/// Focus split strategy, equivalent to gamescope's
-	/// `backend_virtual_connector_strategy`. Only meaningful without
-	/// `steam_mode`/multiple outputs.
-	pub virtual_connector_strategy: VirtualConnectorStrategy,
 
 	/// Keyboard configuration for the compositor's XKB state.
 	pub keyboard: KeyboardConfig,
@@ -110,7 +81,6 @@ impl Default for CompositorConfig {
 			vrr_capture: VrrCapture::Auto,
 			hdr: true,
 			steam_mode: true,
-			virtual_connector_strategy: VirtualConnectorStrategy::SingleApplication,
 			keyboard: KeyboardConfig::default(),
 			detached_frame_rate: 0,
 			late_frame_callbacks: false,

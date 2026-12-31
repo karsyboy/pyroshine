@@ -981,14 +981,6 @@ mod tests {
 	}
 
 	#[test]
-	fn old_journals_default_physical_outputs_to_disableable() {
-		let mut value = serde_json::to_value(output("DP-1", true)).unwrap();
-		value.as_object_mut().unwrap().remove("can_disable");
-		let saved: Output = serde_json::from_value(value).unwrap();
-		assert!(saved.can_disable);
-	}
-
-	#[test]
 	fn verification_restores_fractional_scale_rotation_and_mirror_membership() {
 		let mut a = output("DP-1", true);
 		a.transform = 1;

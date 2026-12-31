@@ -103,9 +103,7 @@ fn spawn_xwayland(display_handle: &DisplayHandle) -> Result<(HeldName, XWayland,
 		let (xwayland, client) = XWayland::spawn(
 			display_handle,
 			display,
-			std::env::var("MOONSHINE_WAYLAND_DEBUG")
-				.ok()
-				.map(|_| ("WAYLAND_DEBUG", "1")),
+			std::iter::empty::<(&str, &str)>(),
 			// Emulate RandR so games can change resolution: without it Xwayland
 			// accepts the request but the mode never changes, leaving games
 			// stuck. Games launched through wlroots/gamescope get this flag.

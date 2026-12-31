@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
 
-mod former_names;
 mod profile_copy;
 
 pub(crate) use profile_copy::profiles_in;
@@ -26,10 +25,10 @@ struct StateData {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	profiles_saved: bool,
 	/// As [`moonshine_management::dto::ProfileSettings::icon`], for the Main profile, which has no record.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_icon: Option<String>,
 	/// What [`crate::profiles`] stores of the PIN of the Main profile, which has no record.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
@@ -89,10 +88,10 @@ fn resolve_permissions(overrides: Option<&PermissionOverrides>) -> Result<Client
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ClientMetadata {
 	/// Name assigned by the host operator.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	label: Option<String>,
 	/// Unix time of the most recent completed pairing, in seconds.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	paired_at: Option<u64>,
 }
 
@@ -136,9 +135,7 @@ impl StateData {
 		if !self.paired_certs.contains(fingerprint) {
 			return Err(StateError::UnknownClient);
 		}
-		let mut before = self.client_settings.remove(fingerprint).unwrap_or_default();
-		// Writing the state marks them again, which is no change of theirs.
-		settings::mark(&mut before, false);
+		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
 		let mut settings = settings::read(Some(&before));
 		change(&mut settings);
 		settings.settle();
@@ -171,17 +168,15 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 
 /// The state in `text`, the content of the state file at `path`, whichever version wrote it.
 /// Without what is only in the copy of the profiles' settings.
-fn parse(text: &str, path: &std::path::Path) -> Result<StateData, toml::de::Error> {
-	let mut state: toml::Table = toml::from_str(text)?;
-	former_names::in_state_in(&mut state, path.parent());
-	state.try_into()
+fn parse(text: &str) -> Result<StateData, toml::de::Error> {
+	toml::from_str(text)
 }
 
 /// The state file at `path`, with what an older version dropped from it, without locking or
 /// changing anything.
 fn read_only(path: &std::path::Path) -> Option<StateData> {
 	let text = std::fs::read_to_string(path).ok()?;
-	let mut data = parse(&text, path).ok()?;
+	let mut data = parse(&text).ok()?;
 	data.recover_profiles(path);
 	Some(data)
 }
@@ -382,20 +377,17 @@ impl PersistentState {
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
 			Err(source) => return Err(StateError::file("inspect", &path, source)),
 		};
-		// What the file says, if it already has today's names.
+		// What the file says.
 		let mut on_disk = None;
 		let mut was_marked = false;
 		let mut data = if exists {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|source| StateError::file("read", &path, source))?;
-			if let Some(folder) = path.parent() {
-				former_names::move_files(folder);
-			}
-			let mut data = parse(&serialized, &path).map_err(|source| StateError::Parse {
+			let mut data = parse(&serialized).map_err(|source| StateError::Parse {
 				path: path.clone(),
 				source: Box::new(source),
 			})?;
-			on_disk = former_names::has_none(&serialized).then(|| data.clone());
+			on_disk = Some(data.clone());
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
 			was_marked = data.profiles_saved;
@@ -405,6 +397,19 @@ impl PersistentState {
 					profiles = recovered.profiles,
 					clients = recovered.clients,
 					"An older Pyroshine ran with this state and dropped settings of profiles and clients; they are back"
+				);
+			}
+			// UPGRADE: from the nightlies of 0.27, remove in 0.28.
+			let unread = data
+				.client_settings
+				.values()
+				.filter(|stored| settings::has_nightly_names(stored));
+			let unread = unread.count();
+			if unread > 0 {
+				tracing::warn!(
+					clients = unread,
+					"A nightly build of 0.27 stored the profiles of these clients under names that are no longer read. \
+					 They are offered nothing until they are given a profile on the Clients page"
 				);
 			}
 
@@ -803,32 +808,17 @@ impl PersistentState {
 		Ok((credentials, legacy))
 	}
 
-	/// Revoke a credential and every known alias for it; returns the
-	/// certificates that lost their trust. Legacy IDs are retained
+	/// Revoke a certificate and every client ID that is only known with it;
+	/// returns whether it was trusted. Legacy IDs are retained
 	/// when their certificate association is unknown, but cannot authorize TLS.
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<Vec<String>, StateError> {
-		let mut revoked = Vec::new();
+	pub(crate) fn revoke(&self, fingerprint: &str) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			let targets = if let Some(fp) = fingerprint {
-				HashSet::from([fp.to_string()])
-			} else if let Some(id) = id {
-				data.client_certs.get(id).cloned().ok_or_else(|| {
-					tracing::warn!("Client has no known certificate association; revoke by fingerprint");
-					StateError::UnknownClient
-				})?
-			} else {
-				return Err(StateError::UnknownClient);
-			};
-			for fp in &targets {
-				if data.paired_certs.remove(fp) {
-					revoked.push(fp.clone());
-				}
-				data.client_metadata.remove(fp);
-				data.client_permissions.remove(fp);
-				data.client_settings.remove(fp);
-			}
+			let revoked = data.paired_certs.remove(fingerprint);
+			data.client_metadata.remove(fingerprint);
+			data.client_permissions.remove(fingerprint);
+			data.client_settings.remove(fingerprint);
 			data.client_certs.retain(|client, certs| {
-				certs.retain(|fp| !targets.contains(fp));
+				certs.remove(fingerprint);
 				if certs.is_empty() {
 					data.clients.remove(client);
 					false
@@ -836,9 +826,8 @@ impl PersistentState {
 					true
 				}
 			});
-			Ok(!revoked.is_empty())
-		})?;
-		Ok(revoked)
+			Ok(revoked)
+		})
 	}
 
 	#[cfg(test)]
@@ -903,11 +892,10 @@ mod tests {
 		assert_eq!(state.get_uuid().unwrap(), uuid);
 		assert!(state.has_client("legacy".into()).unwrap());
 		assert!(state.has_paired_cert("legacy-cert".into()).unwrap());
-		assert!(state.revoke(Some("legacy"), None).is_err());
 		state.pair("A".into(), "cert-A".into()).unwrap();
 		state.pair("alias-A".into(), "cert-A".into()).unwrap();
 		state.pair("B".into(), "cert-B".into()).unwrap();
-		assert!(!state.revoke(Some("A"), None).unwrap().is_empty());
+		assert!(state.revoke("cert-A").unwrap());
 		let restarted = PersistentState::load(path).unwrap();
 		assert_eq!(restarted.get_uuid().unwrap(), uuid);
 		assert!(!restarted.has_client("A".into()).unwrap());
@@ -915,7 +903,7 @@ mod tests {
 		assert!(!restarted.has_paired_cert("cert-A".into()).unwrap());
 		assert!(restarted.has_paired_cert("cert-B".into()).unwrap());
 		assert!(restarted.has_paired_cert("legacy-cert".into()).unwrap());
-		assert_eq!(restarted.revoke(None, Some("legacy-cert")).unwrap(), ["legacy-cert"]);
+		assert!(restarted.revoke("legacy-cert").unwrap());
 		assert!(restarted.has_client("legacy".into()).unwrap());
 	}
 
@@ -940,10 +928,7 @@ mod tests {
 						Err(StateError::Unavailable)
 					));
 				}
-				assert!(matches!(
-					state.revoke(None, Some("cert-B")),
-					Err(StateError::Unavailable)
-				));
+				assert!(matches!(state.revoke("cert-B"), Err(StateError::Unavailable)));
 			} else {
 				assert_eq!(std::fs::read(&path).unwrap(), before, "{operation}");
 				assert!(!state.has_paired_cert("cert-A".into()).unwrap(), "{operation}");
@@ -955,7 +940,7 @@ mod tests {
 			assert_eq!(restarted.has_paired_cert("cert-A".into()).unwrap(), is_unknown);
 			if !is_unknown {
 				// The operator can still take trust away, and that lasts.
-				assert_eq!(state.revoke(None, Some("cert-B")).unwrap(), ["cert-B"]);
+				assert!(state.revoke("cert-B").unwrap());
 				let restarted = PersistentState::load(path).unwrap();
 				assert!(!restarted.has_paired_cert("cert-B".into()).unwrap());
 			}
@@ -984,7 +969,7 @@ mod tests {
 				std::fs::write(
 					&path,
 					"unique_id = 'u'\npaired_certs = ['tv']\n[profiles.alex]\n[profiles.sam]\n\
-					 [client_settings.tv]\nsteam_profile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
+					 [client_settings.tv]\nprofile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
 				)
 				.unwrap();
 				let state = PersistentState::load(path).unwrap();
@@ -1005,7 +990,7 @@ mod tests {
 		std::fs::write(
 			&path,
 			"unique_id = 'u'\npaired_certs = ['a', 'b', 'c']\n[profiles.alex]\n\
-			 [client_settings.a]\nsteam_profile = 'alex'\nprofile_choices = ['alex']\n",
+			 [client_settings.a]\nprofile = 'alex'\nprofile_choices = ['alex']\n",
 		)
 		.unwrap();
 		crate::durable::set_disk_full(true);
@@ -1096,7 +1081,7 @@ mod tests {
 		}
 
 		// Pairing the certificate again after a revocation starts afresh.
-		restarted.revoke(None, Some("a")).unwrap();
+		restarted.revoke("a").unwrap();
 		restarted.pair("A".into(), "a".into()).unwrap();
 		assert_eq!(
 			restarted.client_permissions("a").unwrap(),
@@ -1129,43 +1114,95 @@ mod tests {
 		let restarted = PersistentState::load(path.clone()).unwrap();
 		assert_eq!(restarted.client_settings("a").unwrap(), night);
 		assert_eq!(restarted.client_settings("b").unwrap(), ClientSettings::default());
-		restarted.revoke(None, Some("a")).unwrap();
+		restarted.revoke("a").unwrap();
 		restarted.pair("A".into(), "a".into()).unwrap();
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
 
-	/// Written by the versions before 0.27. Reading it changes nothing, neither what a client
-	/// gets nor the file.
+	/// UPGRADE: from the nightlies of 0.27, remove in 0.28. A client whose profiles they stored under
+	/// their own names is offered nothing, and the file stays as it is until the client is given a
+	/// profile.
 	#[test]
-	fn a_state_file_from_before_profiles_stays_as_it_is() {
+	fn the_names_of_the_nightlies_leave_a_client_with_nothing() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("state.toml");
 		let text = r#"unique_id = "u"
 clients = []
-paired_certs = ["a"]
+paired_certs = ["a", "b", "c", "d"]
 
 [client_certs]
 
 [client_settings.a]
 max_bitrate_kbps = 20000
 steam_profile = "alex"
+
+[client_settings.b]
+profile = "alex"
+profile_choices = ["alex", "@host"]
+profile_only = false
+desktop_mode = false
+
+[client_settings.c]
+night_mode = true
+profile_only = false
+
+[client_settings.d]
+profile = "alex"
+profile_choices = ["alex", "@host"]
+
+[profiles.alex]
 "#;
 		std::fs::write(&path, text).unwrap();
-		let state = PersistentState::load(path.clone()).unwrap();
-		assert_eq!(
-			state.client_settings("a").unwrap(),
+		let nothing = ClientSettings {
+			profile_choices: vec!["@none".into()],
+			..Default::default()
+		};
+		let expected = [
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
+				..nothing.clone()
+			},
+			ClientSettings {
+				desktop_mode: false,
+				..nothing.clone()
+			},
+			ClientSettings {
+				night_mode: Some(true),
+				..nothing.clone()
+			},
+			// Today's names alone are read.
+			ClientSettings {
 				profile: Some("alex".into()),
-				profile_choices: vec!["alex".into()],
+				profile_choices: vec!["alex".into(), "@host".into()],
 				..Default::default()
-			}
+			},
+		];
+		let stored = || -> toml::Table {
+			let state: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+			state["client_settings"].as_table().unwrap().clone()
+		};
+		let before = stored();
+		for _ in 0..2 {
+			let state = PersistentState::load(path.clone()).unwrap();
+			let settings = ["a", "b", "c", "d"].map(|client| state.client_settings(client).unwrap());
+			assert_eq!(settings, expected);
+			// A write of something else keeps the names, for the nightly that can replace them.
+			state.set_label("d", Some("TV".into())).unwrap();
+			state.set_label("d", None).unwrap();
+			assert_eq!(stored(), before);
+		}
+		let state = PersistentState::load(path.clone()).unwrap();
+		let mut given = state.client_settings("a").unwrap();
+		given.assign("alex", true);
+		state.set_client_settings("a", &given).unwrap();
+		assert_eq!(
+			stored()["a"],
+			toml::Value::Table(
+				toml::from_str("max_bitrate_kbps = 20000\nprofile = 'alex'\nprofile_choices = ['alex']").unwrap()
+			)
 		);
-		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-		// Nor does a write of something else.
-		state.set_label("a", Some("TV".into())).unwrap();
-		state.set_label("a", None).unwrap();
-		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+		let restarted = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(restarted.client_settings("a").unwrap(), given);
 	}
 
 	#[test]
@@ -1207,7 +1244,7 @@ steam_profile = "alex"
 		assert_eq!(credentials[1].client_ids, vec!["B".to_string(), "B2".to_string()]);
 		assert!(credentials[1].paired_at.is_some());
 
-		assert_eq!(restarted.revoke(None, Some("cert-B")).unwrap(), ["cert-B"]);
+		assert!(restarted.revoke("cert-B").unwrap());
 		assert!(!std::fs::read_to_string(&path).unwrap().contains("Laptop"));
 		assert!(restarted.set_label("cert-A", None).unwrap());
 		assert!(!std::fs::read_to_string(&path).unwrap().contains("client_metadata"));

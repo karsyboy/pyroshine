@@ -159,9 +159,7 @@ impl PathTest {
 		};
 		// Paced from its actual start: the batch gets no origin.
 		tokio::time::sleep_until(due.into()).await;
-		socket
-			.send_batch_interruptible(batch, client, Some(pacing), stopped)
-			.await
+		socket.send_batch_interruptible(batch, client, Some(pacing), stopped)
 	}
 }
 
@@ -173,14 +171,13 @@ impl TestSocket {
 	/// let through, unless another program has it.
 	pub(crate) async fn bind(mut local: SocketAddr, port: u16) -> std::io::Result<Self> {
 		local.set_port(port);
-		let mut socket = match UdpGsoSocket::bind(local).await {
+		let socket = match UdpGsoSocket::bind(local).await {
 			Ok(socket) => socket,
 			Err(_) => {
 				local.set_port(0);
 				UdpGsoSocket::bind(local).await?
 			},
 		};
-		socket.set_direct_pacing(true);
 		Ok(Self(socket))
 	}
 

@@ -45,7 +45,8 @@ you do not need to create application entries before the first stream.
 If the file does not exist, Pyroshine creates it with defaults. It reads the file
 at startup; restart the server after edits. Invalid TOML or missing required
 fields prevents startup. Unknown fields are not rejected by the current parser,
-so check spelling carefully.
+so check spelling carefully. A setting that an earlier version had is ignored too, and the
+log names it.
 
 The [web interface](MANAGEMENT.md#settings) edits every setting below. It validates
 the whole configuration before saving, changes only the settings you edit
@@ -173,7 +174,6 @@ GameStream ports, with its own administrator sign-in.
 | `private_key` | optional path | Private key for `certificate`; set both or neither. |
 | `allowed_hosts` | list of strings, `[]` | Further host names browsers may use (`name` or `name:port`), for example `["streambox.lan"]`. IP addresses and `localhost` always work; other names are refused to defeat DNS rebinding. |
 | `browser_streaming` | boolean, `true` | Let the web interface's **Play** page stream to the browser over WebTransport on `port` over UDP (open that UDP port in the firewall for other devices). Chrome, Edge and Firefox; the page must be reached as `localhost`/`127.0.0.1` or over HTTPS. See [streaming in the browser](MANAGEMENT.md#play-in-the-browser). |
-| `web_root` | optional directory | The interface's files. Defaults to `share/pyroshine/web` next to the executable, then `/usr/share/pyroshine/web`. |
 | `tray` | boolean, `true` | Show the [desktop tray](MANAGEMENT.md#desktop-tray) while you are signed in to a desktop. The service starts and stops it with your desktop session; headless hosts never start it. |
 
 ```toml
@@ -215,7 +215,7 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `port` | integer, `48010` | RTSP negotiation listener port (TCP). |
-| `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy; `1` when the legacy `video.encrypt` opt-in is true and no explicit LAN policy is set. |
+| `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy. |
 | `wan_encryption_mode` | integer 0–2, unset (effective `1`) | WAN encryption policy. |
 | `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running until a resume or an explicit quit, unless one of the next two settings is on. |
 | `pause_after_disconnect_secs` | integer from 0 to 86400, `0` | Seconds after the client disconnected until the application is [paused](CLIENT_INTEGRATION.md#pausing-the-game); it runs again for the next stream. `0` never pauses it. Works with every client. A lost connection counts as a disconnect only after `timeout`. A paused application uses no CPU or GPU time, but online games lose their connection and downloads stop, also Steam's. Game Mode only, and it needs a delegated cgroup, as the packaged service has. |
@@ -241,16 +241,15 @@ PyroWave packet). Other addresses are WAN. A NAT or VPN can make a remote
 client appear local.
 The browser transport is separate and is not changed by these options.
 
-To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. The old
-`video.encrypt = true` enables opportunistic LAN video encryption when no
-explicit LAN mode exists; the new default for WAN is opportunistic even if an
-old configuration contains `video.encrypt = false`. To preserve disabled video
-encryption everywhere, explicitly set both modes to `0`. A new remote input
-key is required for every encrypted RTSP handshake, including resume. Reusing
-an already admitted AES key is rejected before the session changes, even with
-a different `rikeyid`. Client RTSP counters are checked after authentication;
-host nonce allocation remains monotonic. See [Security](SECURITY_ADMINISTRATION.md#stream-encryption)
-for the bounded key history and the limits of these protections.
+To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. To disable
+video encryption everywhere, set both modes to `0`. A configuration from before
+0.24 that has `video.encrypt = true` and no LAN mode still gets LAN mode `1`. A
+new remote input key is required for every encrypted RTSP handshake, including
+resume. Reusing an already admitted AES key is rejected before the session
+changes, even with a different `rikeyid`. Client RTSP counters are checked
+after authentication; host nonce allocation remains monotonic. See
+[Security](SECURITY_ADMINISTRATION.md#stream-encryption) for the bounded key
+history and the limits of these protections.
 
 Do not expose Pyroshine directly to the public internet. Use a VPN and restrict
 the firewall to trusted networks: encryption does not remove the risks of
@@ -273,9 +272,7 @@ encrypted or authenticated.
 | `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Both send at the pace that Nightjar's **PyroWave pace calibration** measured, once you ran it. If a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames, they slow down to its speed by themselves; `"bitrate"` avoids the few damaged pictures until then. H.264, HEVC and AV1 frames are sent at 80% of the slower link, too, when both ends report wired Ethernet on the same local network and the client reports a receive buffer of at least 1 MiB; `"bitrate"` turns that off, and they then always go at a multiple of the bitrate. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics) and [the other codecs](PIPELINE_OPTIMIZATION.md#pace-of-h264-hevc-and-av1-on-a-known-link). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. Desktop Mode has its own setting, [`desktop.encoder`](#desktop). See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
-| `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
-| `log_stats` | boolean, `true` | Emit five-second capture, pipeline, transport, DMA-BUF, runtime/CPU/memory/fd summaries. `false` skips diagnostic accumulation and process sampling; benchmark statistics, operational warnings/errors, and separately enabled frame-spike logs remain available. |
-| `log_frame_spikes` | boolean, `false` | Warn when a frame's encoding and packetization exceeds the frame budget. Useful for latency diagnostics. |
+| `log_stats` | boolean, `true` | Emit five-second capture, pipeline, transport, DMA-BUF, runtime/CPU/memory/fd summaries. `false` skips diagnostic accumulation and process sampling; benchmark statistics and operational warnings/errors remain available. |
 | `max_packet_size` | nonnegative integer, `0` | Cap the client-requested stream packet size in bytes. `0` disables the cap; caps below `200` are ignored with a warning. Smaller client requests are honored. With video encryption the cap also covers the 32-byte encryption prefix, keeping the same on-wire size. A cap also limits [jumbo packets](CLIENT_INTEGRATION.md#jumbo-packets); at 1400 or less there are none. |
 | `fec_threads` | nonnegative integer, `0` | Threads that compute error-correction parity for large video frames, per stream. `0` uses a quarter of the host's CPU threads (as limited by affinity and cgroups), at least 1 and at most 4. A larger value is capped at the host's thread count. Takes effect on the next stream. More threads shorten packetization of high-bitrate 4K frames but wake more cores; on a 16-thread CPU four were as fast as sixteen at half the CPU time. |
 
@@ -452,7 +449,6 @@ suppress_home = true
 | `late_frame_callbacks` | boolean, `false` | Experimental. Let a game that waits for the display (V-Sync) and finishes its frames early start each one later, so the picture shows newer input. A game whose frames suddenly take longer can miss a frame; Pyroshine then goes back to the normal timing for a while. See [late frame callbacks](PIPELINE_OPTIMIZATION.md#late-frame-callbacks). |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |
-| `virtual_connector_strategy` | string, `"single_application"` | Focus policy when Steam mode is disabled: `single_application` chooses one highest-priority window; `steam_controlled` uses Steam's focus list; `per_app_id` splits focus by app ID; `per_window` splits it by window. |
 | `keyboard` | table | XKB keyboard configuration below. |
 
 See [compositor architecture](COMPOSITOR.md) for scene capture and Steam input behavior.
@@ -496,7 +492,7 @@ layouts stay. Desktop Mode always uses the desktop's own layout.
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
 | `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
 | `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session waits for them before accepting another application or completing shutdown. Each has up to 90 seconds, within a shared 180-second cleanup budget (including termination and reaping). A command that exits non-zero or times out is logged as a warning and the remaining commands still run; only a command that cannot be confirmed stopped ends cleanup and restarts Pyroshine. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
-| `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all legacy pre commands, in order; Undo of completed Do operations runs in reverse order before the legacy post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
+| `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all pre commands, in order; Undo of completed Do operations runs in reverse order before the post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
 | `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
 | `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
@@ -530,10 +526,10 @@ any helpers that modify application state, including on failure. Processes that
 escape the group (for example through `setsid`, external services or privilege
 changes) cannot be reliably owned; do not rely on Pyroshine to stop them.
 Cleanup is not guaranteed after SIGKILL, a host crash or power loss. A
-nonzero pre still aborts launch; legacy post commands still run on failed launches
+nonzero pre still aborts launch; post commands still run on failed launches
 that reached preparation, unless stopping the application or pre is unconfirmed.
 
-`prep_command` adds paired preparation without changing legacy pre/post behavior.
+`prep_command` adds paired preparation without changing how pre and post commands behave.
 The order is **pre → Do → application → Undo (reverse order) → post**. A failed
 Do aborts launch; only earlier successful Do operations are undone. An empty Do
 counts as completed once reached, so an Undo-only pair is valid. An empty Undo
@@ -545,7 +541,7 @@ the budget runs out are skipped with an error in the log. Only a command whose
 termination cannot be confirmed stops cleanup; that is a teardown failure, and
 Pyroshine restarts so that no new launch overlaps it. Both
 halves run as the service user, without an implicit shell or elevation option.
-The existing check for Steam already running on the host still uses the legacy
+The existing check for Steam already running on the host still uses the
 `pre_command` exception; keep a pre command if you use it to close desktop Steam.
 
 For example, add this to an existing `[[application]]` (or use

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::app_scanner::overrides::HookMode;
 use crate::session::application::SessionMode;
-use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCapture};
+use crate::session::compositor::{CaptureMode, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::control::input::gamepad::{
@@ -380,18 +380,6 @@ fn vrr_capture(mode: VrrCapture) -> (&'static str, &'static str) {
 	}
 }
 
-fn connector_strategy(strategy: VirtualConnectorStrategy) -> (&'static str, &'static str) {
-	match strategy {
-		VirtualConnectorStrategy::SingleApplication => (
-			"Single application",
-			"One focus across the output; the highest-priority window wins.",
-		),
-		VirtualConnectorStrategy::SteamControlled => ("Steam controlled", "Steam chooses the focused windows."),
-		VirtualConnectorStrategy::PerAppId => ("Per app ID", "Separate focus per application ID."),
-		VirtualConnectorStrategy::PerWindow => ("Per window", "Separate focus per window."),
-	}
-}
-
 fn session_mode(mode: SessionMode) -> (&'static str, &'static str) {
 	match mode {
 		SessionMode::Game => ("Game Mode", "Launch the command in an isolated display (default)."),
@@ -473,7 +461,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"prep_command",
 			section,
 			"Preparation (Do / Undo)",
-			"Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+			"Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
 			FieldKind::PrepCommandList,
 		)
 		.advanced()
@@ -985,7 +973,6 @@ pub(crate) mod tests {
 		config["desktop"]["gpu"] = json!("/dev/dri/renderD129");
 		config["management"]["certificate"] = json!("/tmp/web.pem");
 		config["management"]["private_key"] = json!("/tmp/web.key");
-		config["management"]["web_root"] = json!("/usr/share/pyroshine/web");
 		config["management"]["allowed_hosts"] = json!(["streambox.lan"]);
 		config["compositor"]["keyboard"]["options"] = json!("caps:escape");
 		config["stream"]["control"]["gamepad"]["home_button"]["trigger"] = json!("back_start");

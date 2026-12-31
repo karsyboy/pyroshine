@@ -1,4 +1,4 @@
-//! Profiles over the management interface: the document for `GetProfiles` and the operations,
+//! Profiles over the management interface: the `ProfilesSnapshot` document and the operations,
 //! which keep out of a running session's way.
 //!
 //! Resetting and deleting hold the authorization gate, so that no launch, by a client or in the

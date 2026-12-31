@@ -14,7 +14,7 @@ You need Git, a current stable Rust toolchain with Cargo, Node.js 20 or newer
 sudo apt-get install -y --no-install-recommends \
   build-essential clang cmake dbus libclang-dev \
   libdrm-dev libgbm-dev libopus-dev libwayland-dev \
-  libpipewire-0.3-dev libspa-0.2-dev libpulse-dev \
+  libpipewire-0.3-dev libspa-0.2-dev \
   libxkbcommon-dev pkg-config
 ```
 
@@ -48,7 +48,7 @@ MOONSHINE_PYROWAVE_LIBRARY=/tmp/pyrowave-install/lib/libpyrowave-shared.so.1 \
   ./target/release/moonshine healthcheck
 ```
 
-To start it with your web files, also set `MOONSHINE_WEB_ROOT="$PWD/web/dist"`.
+To start it with your web files, also set `MOONSHINE_WEB_ROOT="$PWD/web/dist"`. A file there may be stored as gzip under `name.gz`, as the build does; it is served as `name`.
 Streaming needs the device rules and the service from the next section.
 
 ## Install your build

@@ -23,8 +23,8 @@ itself while its user is signed in to a desktop, as on other distributions.
 
    Pass your flake inputs to the NixOS configuration as usual (for example with
    `specialArgs = { inherit inputs; };` in your `nixosSystem` definition).
-2. Import the module and set the streaming user. Replace `alice` and the UID
-   with your existing account; `id -u alice` reports its UID. This example
+2. Import the module and set the streaming user. Replace `alice`
+   with your existing account. This example
    installs native Steam and fixes both default Steam executable paths:
 
    ```nix
@@ -36,8 +36,6 @@ itself while its user is signed in to a desktop, as on other distributions.
      services.moonshine = {
        enable = true;
        user = "alice";
-       # Omit only if users.users.alice.uid is already declared.
-       uid = 1000;
        # Opens streaming ports globally: use only on a trusted LAN/VPN host.
        # For a host with public interfaces, keep false and restrict the firewall yourself.
        openFirewall = true;
@@ -163,6 +161,13 @@ or firewall; use the module for a complete installation. To develop:
 ```sh
 nix develop
 cargo build
+```
+
+The package does not contain the developer tools. Run one, such as
+[`moonshine-bench`](BENCHMARKING.md), from a checkout:
+
+```sh
+cargo run --release -p moonshine-tools --bin moonshine-bench -- --help
 ```
 
 The dev shell supplies build dependencies, clippy and rustfmt. Rust dependencies

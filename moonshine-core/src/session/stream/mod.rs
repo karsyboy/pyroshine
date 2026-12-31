@@ -76,7 +76,7 @@ impl Default for StreamConfig {
 }
 
 impl StreamConfig {
-	/// Explicit policies take precedence over the legacy video encryption opt-in.
+	/// Explicit policies take precedence over the older `video.encrypt`.
 	pub fn encryption_policy(&self) -> encryption::EncryptionPolicy {
 		encryption::EncryptionPolicy::new(
 			self.lan_encryption_mode.unwrap_or(u8::from(self.video.encrypt)),
@@ -237,7 +237,77 @@ impl std::os::fd::AsRawFd for ReadableUdpSocket {
 
 #[cfg(test)]
 mod readable_udp_tests {
+	use super::ReadableUdpSocket;
 	use super::port_socket::PortSocket;
+
+	#[tokio::test]
+	async fn a_blocked_send_clears_stale_readiness_and_waits_until_success() {
+		use std::cell::Cell;
+		use std::future::Future;
+		use std::os::fd::OwnedFd;
+		use std::os::unix::net::UnixDatagram;
+		use std::task::{Context, Poll, Waker};
+
+		// UDP loopback normally drops packets instead of filling the send queue.
+		// A Unix datagram pair supplies deterministic kernel backpressure; Tokio's
+		// fd readiness tracking is the same. Use only raw I/O on this test fd.
+		let (sender, receiver) = UnixDatagram::pair().unwrap();
+		sender.set_nonblocking(true).unwrap();
+		receiver.set_nonblocking(true).unwrap();
+		let socket = ReadableUdpSocket::from_tokio(
+			tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(OwnedFd::from(sender.try_clone().unwrap())))
+				.unwrap(),
+		)
+		.unwrap();
+		// SAFETY: `watcher` owns the duplicate until the end of the test.
+		let watcher = unsafe {
+			tokio::io::unix::AsyncFd::register_with_interest(sender.try_clone().unwrap(), tokio::io::Interest::WRITABLE)
+		}
+		.unwrap();
+		let fill = || loop {
+			match sender.send(&[0; 1024]) {
+				Ok(_) => {},
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+				Err(e) => panic!("filling datagram queue: {e}"),
+			}
+		};
+		let drain = || loop {
+			match receiver.recv(&mut [0; 1024]) {
+				Ok(_) => {},
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+				Err(e) => panic!("draining datagram queue: {e}"),
+			}
+		};
+		fill();
+		let attempts = Cell::new(0);
+		let mut send = std::pin::pin!(socket.async_write_io(|| {
+			attempts.set(attempts.get() + 1);
+			// Fail promptly if a regression starts spinning inside a single poll.
+			assert!(attempts.get() <= 16, "raw send spun on stale readiness");
+			sender.send(&[1])
+		}));
+		let mut cx = Context::from_waker(Waker::noop());
+		for expected_attempts in 0..=2 {
+			for _ in 0..1000 {
+				assert!(send.as_mut().poll(&mut cx).is_pending());
+			}
+			assert_eq!(
+				attempts.get(),
+				expected_attempts,
+				"retry must await a new readiness event"
+			);
+			drain();
+			// Let the reactor process the kernel writable event on our dup fd.
+			let mut guard = watcher.writable().await.unwrap();
+			guard.clear_ready();
+			tokio::task::yield_now().await;
+			if expected_attempts < 2 {
+				fill();
+			}
+		}
+		assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(1))));
+		assert_eq!(attempts.get(), 3);
+	}
 
 	#[tokio::test]
 	async fn readable_udp_socket_sends_and_receives_without_epollout() {

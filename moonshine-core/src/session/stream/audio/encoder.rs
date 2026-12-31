@@ -12,7 +12,7 @@ use super::pcm::{AudioCodec, PcmPacker};
 use super::pulse_server::AudioFrame;
 use super::redundancy::{Repeater, Repeats};
 use super::rtp::{MAX_OPUS_PAYLOAD_SIZE, NR_PARITY_SHARDS, RtpPacketizer, audio_iv};
-use super::speakers::{self, Speakers};
+use super::speakers::Speakers;
 use super::{
 	AudioEncoderReconfigure, AudioFrameReceiver, AudioPacketMessage, AudioStreamContext, DirectAudioTarget,
 	DirectSendOutcome, ListeningSwitches, OpusStreamConfig,
@@ -369,7 +369,7 @@ impl EncoderThread {
 		if !(context.sound_on_pc && self.link.has_own_server) {
 			self.speakers = None;
 		} else if self.speakers.as_ref().map(Speakers::channels) != Some(channels) {
-			self.speakers = Some(Speakers::start(channels, speakers::desktop_server()));
+			self.speakers = Some(Speakers::start(channels, crate::runtime::desktop_sound_socket()));
 		}
 	}
 
@@ -685,7 +685,7 @@ mod tests {
 			generation: AuthorizationGeneration::new(1),
 		};
 		for _ in 0..4 {
-			frames.send(frame()).unwrap();
+			frames.try_send(frame()).unwrap();
 		}
 		assert!(
 			tokio::time::timeout(Duration::from_millis(200), packet_rx.recv())
@@ -699,7 +699,7 @@ mod tests {
 				.unwrap();
 		assert!(returned);
 		demand.set(true);
-		frames.send(frame()).unwrap();
+		frames.try_send(frame()).unwrap();
 		assert!(matches!(
 			tokio::time::timeout(Duration::from_secs(2), packet_rx.recv()).await,
 			Ok(Some(AudioPacketMessage::Packet {
@@ -783,7 +783,7 @@ mod tests {
 		ready.send(()).unwrap();
 		waiting.await.unwrap().unwrap();
 		frames
-			.send(AudioFrame {
+			.try_send(AudioFrame {
 				buf: vec![0.5; 240],
 				capture_ts_ms: 0,
 				generation: AuthorizationGeneration::new(2),
@@ -855,7 +855,7 @@ mod tests {
 		start.open();
 		// Leave a partial old FEC group. A live key update must not rekey it.
 		frames
-			.send(AudioFrame {
+			.try_send(AudioFrame {
 				buf: vec![0.8; 480],
 				capture_ts_ms: 0,
 				generation: AuthorizationGeneration::new(1),
@@ -871,7 +871,7 @@ mod tests {
 			RemoteInputKeyId::new(9),
 		)));
 		frames
-			.send(AudioFrame {
+			.try_send(AudioFrame {
 				buf: vec![0.8; 480],
 				capture_ts_ms: 0,
 				generation: AuthorizationGeneration::new(1),
@@ -950,7 +950,7 @@ mod tests {
 			waiting.await.unwrap().unwrap();
 			// Late old PCM has the wrong size and a recognizable nonzero pattern.
 			frames
-				.send(AudioFrame {
+				.try_send(AudioFrame {
 					buf: vec![0.8; 480],
 					capture_ts_ms: 0,
 					generation: AuthorizationGeneration::new(generation - 1),
@@ -962,7 +962,7 @@ mod tests {
 			let mut block = Vec::new();
 			for sequence in 0..4u16 {
 				frames
-					.send(AudioFrame {
+					.try_send(AudioFrame {
 						buf: samples.clone(),
 						capture_ts_ms: 0,
 						generation: AuthorizationGeneration::new(generation),
@@ -1076,7 +1076,7 @@ mod tests {
 		let play = || {
 			for frame in captured.chunks(480) {
 				frames
-					.send(AudioFrame {
+					.try_send(AudioFrame {
 						buf: frame.iter().map(|sample| f32::from(*sample) / 32768.0).collect(),
 						capture_ts_ms: 0,
 						generation: GENERATION,

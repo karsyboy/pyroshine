@@ -129,23 +129,6 @@ struct CacheState {
 	usage: Option<(u64, usize)>,
 }
 
-/// Outcome of a rendering, for tests and logs.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Rendered {
-	/// From the on-disk cache.
-	Cached(Vec<u8>),
-	/// Decoded and resized now.
-	Fresh(Vec<u8>),
-}
-
-impl Rendered {
-	pub(crate) fn into_bytes(self) -> Vec<u8> {
-		match self {
-			Self::Cached(bytes) | Self::Fresh(bytes) => bytes,
-		}
-	}
-}
-
 impl ArtworkCache {
 	/// `$XDG_CACHE_HOME/moonshine/boxart`: regenerable, never backed up.
 	pub(crate) fn default_directory() -> Option<PathBuf> {
@@ -167,11 +150,11 @@ impl ArtworkCache {
 
 	/// Render the first candidate that can be decoded. Blocking (file I/O
 	/// and image decoding): run it on a blocking thread.
-	pub(crate) fn render(&self, candidates: &[Picture]) -> Result<Rendered, String> {
+	pub(crate) fn render(&self, candidates: &[Picture]) -> Result<Vec<u8>, String> {
 		let mut reasons = Vec::new();
 		for candidate in candidates {
 			match self.render_one(candidate) {
-				Ok(rendered) => return Ok(rendered),
+				Ok(png) => return Ok(png),
 				Err(reason) => reasons.push(reason),
 			}
 		}
@@ -182,7 +165,7 @@ impl ArtworkCache {
 		})
 	}
 
-	fn render_one(&self, picture: &Picture) -> Result<Rendered, String> {
+	fn render_one(&self, picture: &Picture) -> Result<Vec<u8>, String> {
 		let path = if picture.in_place {
 			picture.path.clone()
 		} else {
@@ -222,7 +205,7 @@ impl ArtworkCache {
 				.write(true)
 				.open(cached)
 				.and_then(|file| file.set_modified(SystemTime::now()));
-			return Ok(Rendered::Cached(bytes));
+			return Ok(bytes);
 		}
 
 		let bytes = match own {
@@ -248,7 +231,7 @@ impl ArtworkCache {
 		if let Some(cached) = cached {
 			self.store(&cached, &png);
 		}
-		Ok(Rendered::Fresh(png))
+		Ok(png)
 	}
 
 	/// Write a rendering and keep the cache within its bounds. Failures only
@@ -363,16 +346,18 @@ mod tests {
 		let directory = tempfile::tempdir().unwrap();
 		let source = directory.path().join("cover.png");
 		png(&source, 460, 215);
-		let cache = ArtworkCache::new(Some(directory.path().join("cache")));
+		let folder = directory.path().join("cache");
+		let cache = ArtworkCache::new(Some(folder.clone()));
+		let render = || cache.render(&[source.clone().into()]).unwrap();
 
-		let first = cache.render(&[source.clone().into()]).unwrap();
-		assert!(matches!(first, Rendered::Fresh(_)));
-		let tile = image::load_from_memory(&first.into_bytes()).unwrap();
+		let tile = image::load_from_memory(&render()).unwrap();
 		assert_eq!((tile.width(), tile.height()), (BOXART_WIDTH, BOXART_HEIGHT));
-		assert!(matches!(
-			cache.render(&[source.clone().into()]).unwrap(),
-			Rendered::Cached(_)
-		));
+		let [(_, _, cached)] = &cached_files(&folder)[..] else {
+			panic!("one rendering is kept");
+		};
+		// What only the cache can answer with.
+		std::fs::write(cached, b"kept").unwrap();
+		assert_eq!(render(), b"kept");
 
 		// A changed source is rendered again.
 		png(&source, 300, 400);
@@ -380,10 +365,7 @@ mod tests {
 		changed
 			.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
 			.unwrap();
-		assert!(matches!(
-			cache.render(&[source.clone().into()]).unwrap(),
-			Rendered::Fresh(_)
-		));
+		assert!(image::load_from_memory(&render()).is_ok());
 	}
 
 	/// A corrupt or missing image falls back to the next candidate, and a
@@ -398,10 +380,7 @@ mod tests {
 		png(&icon, 64, 64);
 		let cache = ArtworkCache::new(None);
 		let candidates = [missing.clone(), corrupt.clone(), icon];
-		assert!(matches!(
-			cache.render(&candidates.map(Picture::from)).unwrap(),
-			Rendered::Fresh(_)
-		));
+		assert!(cache.render(&candidates.map(Picture::from)).is_ok());
 		assert_eq!(cache.state.lock().unwrap().failed.len(), 1);
 		let error = cache.render(&[missing.into(), corrupt.into()]).unwrap_err();
 		assert!(error.contains("cannot be decoded"), "{error}");
@@ -455,13 +434,13 @@ mod tests {
 		let ppm = directory.path().join("cover.ppm");
 		sample.save_with_format(&ppm, ImageFormat::Pnm).unwrap();
 		let rendered_ppm = cache.render(&[ppm.into()]).unwrap();
-		let tile_ppm = image::load_from_memory(&rendered_ppm.into_bytes()).unwrap();
+		let tile_ppm = image::load_from_memory(&rendered_ppm).unwrap();
 		assert_eq!((tile_ppm.width(), tile_ppm.height()), (BOXART_WIDTH, BOXART_HEIGHT));
 
 		let qoi = directory.path().join("cover.qoi");
 		sample.save_with_format(&qoi, ImageFormat::Qoi).unwrap();
 		let rendered_qoi = cache.render(&[qoi.into()]).unwrap();
-		let tile_qoi = image::load_from_memory(&rendered_qoi.into_bytes()).unwrap();
+		let tile_qoi = image::load_from_memory(&rendered_qoi).unwrap();
 		assert_eq!((tile_qoi.width(), tile_qoi.height()), (BOXART_WIDTH, BOXART_HEIGHT));
 	}
 }

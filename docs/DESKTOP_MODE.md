@@ -23,7 +23,11 @@ No virtual-display kernel module is used.
 Install Pyroshine normally, including its user service
 `pyroshine-desktop-guard.service`. Sign in to exactly one Wayland session as the
 same user that runs Pyroshine. PipeWire and a PulseAudio-compatible control
-server (normally `pipewire-pulse`) must be running for desktop audio.
+server (normally `pipewire-pulse`) must be running for desktop audio. The guard
+reaches that server through its socket on this PC: the one that `PULSE_SERVER`
+names, else `native` in `$PULSE_RUNTIME_PATH` or `$XDG_RUNTIME_DIR/pulse`, else a
+system-wide PulseAudio. A `PULSE_SERVER` on the network is refused, and
+PulseAudio's `client.conf` is not read.
 
 ```toml
 [desktop]
@@ -171,7 +175,7 @@ moonshine-desktop-probe --width 2880 --height 1920 --fps 120 --duration 10 --tim
 ```
 
 Capture reports include the requested mode, the guard's observed native mode
-(`null` with older guards), PipeWire's rational rate/ceiling, format/modifier,
+(`null` if the desktop does not report it), PipeWire's rational rate/ceiling, format/modifier,
 plane count, actual pool, sync mode and first completed frame. Delivered FPS is
 measured separately and can be lower on idle desktops. `--timings` adds bounded
 histograms for callback time, producer-ready delay, acquire-to-publish delay and
@@ -214,7 +218,8 @@ in `session/capture/portal/`:
 | Recovery journal and the login it belongs to | `desktop/guard/journal.rs` |
 | Socket, caller checks and service loop | `desktop/guard/{requests,process,server}.rs` |
 | KDE and GNOME adapters | `desktop/native.rs`, `desktop/native/` |
-| Desktop audio routing, saved scales, reconnect grace | `desktop/{audio,preferences,grace}.rs` |
+| Desktop audio routing: finding the sound server, its connection and what it lists | `desktop/audio.rs`, `desktop/audio/{server,connection,info}.rs` |
+| Saved scales, reconnect grace | `desktop/{preferences,grace}.rs` |
 | Consent, PipeWire negotiation and the capture thread | `session/capture/portal/{setup,negotiate,capture_loop}.rs` |
 | Portal revocation, screen lock and remote input | `session/capture/portal/{watcher,input}.rs` |
 
@@ -276,6 +281,11 @@ scale change: its logical size, multiplied by that factor, must describe the
 captured pixel mode (allowing logical-pixel rounding). An arbitrary sole region
 cannot substitute for a missing managed output.
 
+The virtual output always has the stream's size and lies at the desktop's
+origin; Desktop Mode refuses a [size change during a stream](CLIENT_INTEGRATION.md#another-size-or-frame-rate-during-a-stream).
+A pointer or touch position in the picture is therefore the same relative
+position in that region, with no letterbox to account for.
+
 ## Validation
 
 Automated tests cover per-client scale persistence/isolation, quick Stop,
@@ -284,7 +294,9 @@ failures, as well as durable snapshots before mutation, prepare/commit faults,
 failed restoration, helper restart, missing monitors and reconnect, stale
 leases/deadlines, capture-owner loss, grace expiry, configuration and management
 protection. These tests use an injected platform; passing them does not validate
-real compositor protocols or GPU capture.
+real compositor protocols or GPU capture. Audio takeover, restoration, a sound
+server that restarts and refused commands are tested against a sound server
+inside the test process, not against PipeWire or PulseAudio.
 
 The opt-in KDE capture test adds one virtual output, checks 2880×1920 at
 120 Hz (within native timing rounding), applies 125%, 175%, 200% and 100% UI

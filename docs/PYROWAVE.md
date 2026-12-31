@@ -48,7 +48,8 @@ own Granite copy. CI and release packaging use `scripts/build-pyrowave.sh`,
 which copies the tree, runs its `checkout_granite.sh` (clone at the pin, then
 the Granite patches), verifies every transitive revision and runs packet
 validation. `scripts/vendor-pyrowave.sh --check` verifies the tree against the
-base and patches, and that `SOURCE_REVISION` in `pyrowave.rs` and Nix's
+base and patches, that the generated shader headers belong to the shaders
+([generated files](../vendor/README.md#generated-files)), and that `SOURCE_REVISION` in `pyrowave.rs` and Nix's
 `upstreamRevision` name the same base; a unit test checks the same pins.
 
 To update the base or a patch, follow the [vendor guide](../vendor/README.md#updating),
@@ -81,7 +82,7 @@ Upstream moonlight-common-c later gave `0x00800000` to MPEG-2, `0x02000000` to
 H.263+ and `bitStreamFormat` `3` to MPEG-2. A client takes these bits as
 PyroWave only when DESCRIBE also carries the `PYROWAVE/90000` rtpmap and
 `x-ss-pyrowave.bitstream`; MPEG-2 and H.263+ need an `MPV`/`H263` rtpmap,
-which Pyroshine never sends (`healthcheck::legacy_pyrowave_modes`). A host with
+which Pyroshine never sends (`healthcheck::server_codec_mode_support`). A host with
 every profile advertises `0x07800000` plus its conventional codec bits. Never
 set bit 31: clients parse the value into a signed `int`.
 
@@ -100,9 +101,8 @@ The DESCRIBE response advertises the `PYROWAVE/90000` rtpmap, the verified
 `186f0393` block-format family (`x-ss-pyrowave.bitstream`) and only the
 profiles that passed startup probes (`x-ss-pyrowave.profiles`). A client's
 ANNOUNCE declares record framing by feature bit 1
-(`x-ss-video[0].pyrowaveFeatures`, Nightjar) or Nonary's adaptive-FEC
-attribute. An ANNOUNCE without either, an unknown bitstream, and duplicate or
-malformed markers are rejected. See [compatibility](PYROWAVE_COMPATIBILITY.md).
+(`x-ss-video[0].pyrowaveFeatures`). An ANNOUNCE without it, an unknown
+bitstream, and duplicate or malformed markers are rejected. See [compatibility](PYROWAVE_COMPATIBILITY.md).
 
 A compatible client selects the following ANNOUNCE SDP attributes:
 

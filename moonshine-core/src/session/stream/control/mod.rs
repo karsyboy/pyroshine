@@ -8,9 +8,9 @@ use tokio::sync::watch;
 use tokio_enet::{Host, HostConfig};
 
 pub(crate) use self::input::InputTrouble;
+pub use self::input::gamepad::GamepadConfig;
 use self::input::gamepad::GamepadInfo;
-pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
-pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
+pub use self::input::touchpad::{GamepadOverride, TouchpadMode, TouchpadToggle};
 use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::authorization::ClientMover;
 use crate::session::capture::clipboard::Clipboard;

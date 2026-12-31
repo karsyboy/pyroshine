@@ -10,23 +10,15 @@ pub enum PyroWaveDialect {
 	RecordFramed,
 }
 impl PyroWaveDialect {
-	/// A record client announces itself by feature bit 1 (Nightjar) or by Nonary's
-	/// documented adaptive-FEC attribute. No user-agent heuristics.
-	pub fn negotiate(
-		bitstream: Option<&str>,
-		features: Option<&str>,
-		adaptive_fec: Option<&str>,
-	) -> Result<Self, &'static str> {
+	/// A record client announces itself by feature bit 1. No user-agent heuristics.
+	pub fn negotiate(bitstream: Option<&str>, features: Option<&str>) -> Result<Self, &'static str> {
 		if bitstream.is_some_and(|id| id != BITSTREAM_ID) {
 			return Err("PyroWave bitstream revision incompatible: host=186f0393");
 		}
 		let features = features
 			.map(|s| s.parse::<u32>().map_err(|_| "Malformed PyroWave feature bits"))
 			.transpose()?;
-		if adaptive_fec.is_some_and(|s| s != "0" && s != "1") {
-			return Err("Malformed PyroWave adaptive FEC attribute");
-		}
-		if features.is_some_and(|f| f & 1 != 0) || adaptive_fec.is_some() {
+		if features.is_some_and(|f| f & 1 != 0) {
 			return Ok(Self::RecordFramed);
 		}
 		Err(
@@ -58,20 +50,13 @@ pub fn record_client_follows_hdr_mode(adaptive_fec: Option<&str>, adaptive_bitra
 	adaptive_fec.is_none() && adaptive_bitrate.is_none()
 }
 
-/// Which packets of a flat record frame start at a record, and how many the
-/// coarse bands need: the reference for the packetizer, which finds both while it
-/// copies the mapped bitstream.
+/// Which packets of a flat record frame start at a record, and the length of its
+/// critical prefix in bytes (the sequence header and the coarse records): the
+/// reference for the packetizer, which finds both while it copies the mapped
+/// bitstream.
 ///
 /// Nonary accepts unpadded and straddling records. Prefix completeness permits
 /// partial recovery; ordinary GameStream FEC and encryption remain unchanged.
-#[cfg(test)]
-pub(crate) fn record_boundaries(frame: &[u8], payload: usize, starts: &mut [bool]) -> Result<u16, ()> {
-	let critical_end = record_critical_end(frame, payload, starts)?;
-	u16::try_from((8 + critical_end).div_ceil(payload)).map_err(|_| ())
-}
-
-/// [`record_boundaries`], returning the critical prefix in bytes (the sequence
-/// header and the coarse records) instead of packets.
 #[cfg(test)]
 pub(crate) fn record_critical_end(frame: &[u8], payload: usize, starts: &mut [bool]) -> Result<usize, ()> {
 	if frame.len() < 8 || payload < 16 {
@@ -133,33 +118,17 @@ mod tests {
 	}
 	#[test]
 	fn record_clients_are_explicit() {
-		assert_eq!(
-			PyroWaveDialect::negotiate(None, Some("1"), None),
-			Ok(PyroWaveDialect::RecordFramed)
-		);
-		assert_eq!(
-			PyroWaveDialect::negotiate(Some(BITSTREAM_ID), None, Some("0")),
-			Ok(PyroWaveDialect::RecordFramed)
-		);
+		for bitstream in [None, Some(BITSTREAM_ID)] {
+			assert_eq!(
+				PyroWaveDialect::negotiate(bitstream, Some("1")),
+				Ok(PyroWaveDialect::RecordFramed)
+			);
+		}
 		// A native wire v1 client announced only a version; it is not served.
-		assert!(PyroWaveDialect::negotiate(None, None, None).is_err());
-		assert!(PyroWaveDialect::negotiate(None, Some("2"), None).is_err());
-		assert!(PyroWaveDialect::negotiate(Some("unknown"), Some("1"), None).is_err());
-		assert!(PyroWaveDialect::negotiate(None, Some("junk"), None).is_err());
-		assert!(PyroWaveDialect::negotiate(None, None, Some("2")).is_err());
-	}
-	#[test]
-	fn prefix_and_record_starts_are_bounded() {
-		let mut frame = Vec::new();
-		frame.extend_from_slice(&(0x80000000u32 | 127 | (127 << 14)).to_le_bytes());
-		frame.extend_from_slice(&2u32.to_le_bytes());
-		frame.extend_from_slice(&(2u32 << 16).to_le_bytes());
-		frame.extend_from_slice(&0u32.to_le_bytes());
-		frame.extend_from_slice(&(2u32 << 16).to_le_bytes());
-		frame.extend_from_slice(&(12u32 << 8).to_le_bytes());
-		let mut starts = [false; 2];
-		assert_eq!(record_boundaries(&frame, 16, &mut starts).unwrap(), 2);
-		assert_eq!(starts, [true, true]);
-		assert!(record_boundaries(&frame[..23], 16, &mut starts).is_err());
+		assert!(PyroWaveDialect::negotiate(None, None).is_err());
+		assert!(PyroWaveDialect::negotiate(Some(BITSTREAM_ID), None).is_err());
+		assert!(PyroWaveDialect::negotiate(None, Some("2")).is_err());
+		assert!(PyroWaveDialect::negotiate(Some("unknown"), Some("1")).is_err());
+		assert!(PyroWaveDialect::negotiate(None, Some("junk")).is_err());
 	}
 }
