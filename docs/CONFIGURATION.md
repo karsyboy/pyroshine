@@ -492,7 +492,7 @@ layouts stay. Desktop Mode always uses the desktop's own layout.
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
 | `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
 | `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session waits for them before accepting another application or completing shutdown. Each has up to 90 seconds, within a shared 180-second cleanup budget (including termination and reaping). A command that exits non-zero or times out is logged as a warning and the remaining commands still run; only a command that cannot be confirmed stopped ends cleanup and restarts Pyroshine. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
-| `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all legacy pre commands, in order; Undo of completed Do operations runs in reverse order before the legacy post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
+| `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all pre commands, in order; Undo of completed Do operations runs in reverse order before the post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
 | `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
 | `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
@@ -526,10 +526,10 @@ any helpers that modify application state, including on failure. Processes that
 escape the group (for example through `setsid`, external services or privilege
 changes) cannot be reliably owned; do not rely on Pyroshine to stop them.
 Cleanup is not guaranteed after SIGKILL, a host crash or power loss. A
-nonzero pre still aborts launch; legacy post commands still run on failed launches
+nonzero pre still aborts launch; post commands still run on failed launches
 that reached preparation, unless stopping the application or pre is unconfirmed.
 
-`prep_command` adds paired preparation without changing legacy pre/post behavior.
+`prep_command` adds paired preparation without changing how pre and post commands behave.
 The order is **pre → Do → application → Undo (reverse order) → post**. A failed
 Do aborts launch; only earlier successful Do operations are undone. An empty Do
 counts as completed once reached, so an Undo-only pair is valid. An empty Undo
@@ -541,7 +541,7 @@ the budget runs out are skipped with an error in the log. Only a command whose
 termination cannot be confirmed stops cleanup; that is a teardown failure, and
 Pyroshine restarts so that no new launch overlaps it. Both
 halves run as the service user, without an implicit shell or elevation option.
-The existing check for Steam already running on the host still uses the legacy
+The existing check for Steam already running on the host still uses the
 `pre_command` exception; keep a pre command if you use it to close desktop Steam.
 
 For example, add this to an existing `[[application]]` (or use

@@ -2646,7 +2646,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+              "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
               "kind": {
                 "type": "prep_command_list"
               },
@@ -3543,7 +3543,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+              "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
               "kind": {
                 "type": "prep_command_list"
               },
@@ -4283,7 +4283,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -4538,7 +4538,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -4794,7 +4794,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5072,7 +5072,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5347,7 +5347,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5616,7 +5616,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },
@@ -5880,7 +5880,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "help": "Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
                   },

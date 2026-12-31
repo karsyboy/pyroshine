@@ -461,7 +461,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"prep_command",
 			section,
 			"Preparation (Do / Undo)",
-			"Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+			"Run Do commands in order after the pre commands. After the application stops, Undo completed pairs in reverse order before the post commands. Either side may be empty.",
 			FieldKind::PrepCommandList,
 		)
 		.advanced()
