@@ -321,9 +321,9 @@ Revocation clears pending approvals, drains in-flight launch/resume/cancel
 operations, and stops the session before returning success if the revoked
 certificate [owns it](#client-permissions). Another client's session goes on:
 each resume replaces the keys and the authorization, so an earlier owner holds
-nothing that still works. Other paired certificates remain valid
-and may launch again. If teardown fails, trust remains revoked but the operation
-reports failure. Existing TLS connections recheck trust on each protected
+nothing that still works. A client cannot hold its revocation up with a request
+that it never finishes. Other paired certificates remain valid and may launch
+again. If teardown fails, trust remains revoked but the operation reports failure. Existing TLS connections recheck trust on each protected
 request. Revoked credentials cannot launch, resume or call other protected HTTPS
 routes after restart without another operator-approved pairing.
 

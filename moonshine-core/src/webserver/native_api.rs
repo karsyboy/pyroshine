@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -108,24 +108,8 @@ impl Webserver {
 	}
 
 	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
-		// A session may not end or change while its client's trust is revoked.
-		let authorization = if request.method() == Method::GET {
-			None
-		} else {
-			Some(self.client_manager.authorization_gate.read().await)
-		};
-		if self
-			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
-		{
-			return Err(Refusal::new(
-				StatusCode::FORBIDDEN,
-				"not_paired",
-				"This device is not paired with this PC.",
-			));
-		}
-		let client = caller.fingerprint.as_deref().unwrap_or_default();
-		let permissions = self.client_manager.permissions(client);
+		// Nobody else's body is read.
+		self.require_paired(caller)?;
 		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
 		let known = request
 			.headers()
@@ -134,9 +118,22 @@ impl Webserver {
 			.map(str::to_owned);
 		let method = request.method().clone();
 		let body = match method {
-			Method::POST => read_body(request).await?,
+			Method::POST => read_body(request, self.limits.header_read_timeout).await?,
 			_ => Bytes::new(),
 		};
+		// A session may not end or change while its client's trust is revoked. The gate comes after
+		// the body: a client that never sends it would hold up its own revocation, and with it
+		// every other device's launch, resume and quit.
+		let authorization = if method == Method::GET {
+			None
+		} else {
+			let gate = self.client_manager.authorization_gate.read().await;
+			// The client may have been revoked since.
+			self.require_paired(caller)?;
+			Some(gate)
+		};
+		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		let permissions = self.client_manager.permissions(client);
 		if let (&Method::POST, Some(action)) = (&method, route.strip_prefix("power/")) {
 			return self.power_action(client, permissions, action, &body).await;
 		}
@@ -216,6 +213,17 @@ impl Webserver {
 				))
 			},
 			_ => Err(Refusal::not_offered()),
+		}
+	}
+
+	fn require_paired(&self, caller: &Caller) -> Result<(), Refusal> {
+		match self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			None => Ok(()),
+			Some(_) => Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"not_paired",
+				"This device is not paired with this PC.",
+			)),
 		}
 	}
 
@@ -371,12 +379,13 @@ fn invalid(message: &str) -> Refusal {
 	Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", message)
 }
 
-async fn read_body(request: Request<hyper::body::Incoming>) -> Result<Bytes, Refusal> {
-	Limited::new(request.into_body(), MAX_BODY)
-		.collect()
-		.await
-		.map(|body| body.to_bytes())
-		.map_err(|_| invalid("The request is too large or incomplete."))
+/// The whole body, if it arrives `within` that time.
+async fn read_body(request: Request<hyper::body::Incoming>, within: Duration) -> Result<Bytes, Refusal> {
+	let body = Limited::new(request.into_body(), MAX_BODY).collect();
+	match tokio::time::timeout(within, body).await {
+		Ok(Ok(body)) => Ok(body.to_bytes()),
+		Ok(Err(_)) | Err(_) => Err(invalid("The request is too large or incomplete.")),
+	}
 }
 
 /// An empty body or `{}`.

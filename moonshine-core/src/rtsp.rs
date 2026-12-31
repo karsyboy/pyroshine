@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::config::RuntimeConfig;
-use crate::ingress::Ingress;
+use crate::ingress::{Ingress, Listener};
 use crate::session::authorization::canonical_ip;
 use crate::session::failure::Problem;
 use crate::session::manager::SessionManager;
@@ -140,9 +140,9 @@ impl RtspServer {
 	}
 
 	/// Accept connections, each handled in its own bounded, cancellable task.
-	pub(crate) async fn serve_listener(&self, listener: TcpListener, ingress: Ingress) -> std::io::Result<()> {
+	pub(crate) async fn serve_listener(&self, listener: impl Listener, ingress: Ingress) -> std::io::Result<()> {
 		loop {
-			let (connection, address) = listener.accept().await?;
+			let (connection, address) = ingress.accept(&listener).await?;
 			tracing::trace!("Accepted connection from {}", address);
 
 			let Some(permit) = ingress.admit(address) else {

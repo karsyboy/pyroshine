@@ -825,6 +825,22 @@ mod server {
 	}
 
 	#[tokio::test]
+	async fn a_failed_accept_does_not_end_the_server() {
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let listener = crate::ingress::FailsOnce::new(listener, libc::EMFILE);
+		let server = RtspServer::for_test(manager, LIMITS);
+		let ingress = Ingress::new("rtsp-test", MAX_RTSP_CONNECTIONS, shutdown);
+		tokio::spawn(async move { server.serve_listener(listener, ingress).await });
+		let options = b"OPTIONS rtsp://127.0.0.1:48010 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
+		let answer = exchange("127.0.0.1", address, options).await;
+		assert!(answer.starts_with("RTSP/1.0 200 "), "{answer:?}");
+	}
+
+	#[tokio::test]
 	async fn only_the_authorized_client_negotiates() {
 		let (server, grant, shutdown) = start().await;
 		let options = b"OPTIONS rtsp://127.0.0.1:48010 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
