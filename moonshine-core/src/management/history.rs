@@ -1274,7 +1274,6 @@ mod tests {
 				encrypted: true,
 				minimum_fec_packets: 2,
 				max_reference_frames: 1,
-				pyrowave_dialect: None,
 				transport: None,
 				encoder: Some(EncoderDetails {
 					backend: "vulkan_video".into(),

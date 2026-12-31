@@ -273,14 +273,6 @@ fn session_details(
 					desktop,
 					desktop_video,
 				),
-				pyrowave_dialect: video.pyrowave_dialect.map(|dialect| {
-					match dialect {
-						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed => {
-							"record_framed"
-						},
-					}
-					.into()
-				}),
 				transport: Some(transport_details(&video, video_config)),
 			}
 		}),

@@ -4,48 +4,21 @@ use super::plan::{FecWarnings, FrameInfo, FramePlan};
 use super::wire::PAYLOAD_OFFSET;
 use super::{PacketizeError, PreparedFrame};
 use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
-use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use crate::session::stream::video::transport::shard_batch::ShardBufferPool;
-
-/// What a client negotiated for the shards of its PyroWave frames.
-#[derive(Clone, Copy)]
-pub(crate) struct PyroWaveFraming {
-	pub(crate) dialect: Option<PyroWaveDialect>,
-	pub(crate) encrypt: bool,
-}
 
 /// Populate data shards from PyroWave's persistently mapped raw bitstream,
 /// copying each byte once.
 pub(crate) fn prepare_pyrowave_mapped(
 	mapped: &MappedPyroWaveFrame<'_>,
-	framing: PyroWaveFraming,
+	encrypt: bool,
 	frame: FrameInfo,
 	shard_pool: &ShardBufferPool,
 	sequence_number: &mut u32,
 	warnings: &mut FecWarnings,
 ) -> Result<PreparedFrame, PacketizeError> {
-	if framing.dialect == Some(PyroWaveDialect::RecordFramed) {
-		let critical_bytes = critical_prefix_bytes(mapped)?;
-		let plan = FramePlan::new(frame, mapped.total_bytes(), Some(critical_bytes), warnings)?;
-		return prepare_records(
-			mapped,
-			plan,
-			critical_bytes,
-			framing.encrypt,
-			shard_pool,
-			sequence_number,
-		);
-	}
-	// Every PyroWave client negotiates records. Without a dialect (tests and the
-	// benchmark's conventional comparisons), the frame is the sequence header and
-	// the blocks, as PyroWave's decoder takes them.
-	let plan = FramePlan::new(frame, mapped.total_bytes(), None, warnings)?;
-	PreparedFrame::write(plan, framing.encrypt, shard_pool, sequence_number, |plan, writer| {
-		writer.write_slice(plan.header.as_bytes());
-		writer.write_slice(mapped.header());
-		active_blocks(mapped).for_each(|block| writer.write_slice(block));
-		Ok(())
-	})
+	let critical_bytes = critical_prefix_bytes(mapped)?;
+	let plan = FramePlan::new(frame, mapped.total_bytes(), Some(critical_bytes), warnings)?;
+	prepare_records(mapped, plan, critical_bytes, encrypt, shard_pool, sequence_number)
 }
 
 /// The bytes of a record frame's critical prefix: the sequence header and the
@@ -65,7 +38,7 @@ fn critical_prefix_bytes(mapped: &MappedPyroWaveFrame<'_>) -> Result<usize, Pack
 		.sum::<usize>())
 }
 
-/// Frames for Nonary's and Nightjar's record dialect: shards that start at a
+/// Frames in Nonary's and Nightjar's records: shards that start at a
 /// record are flagged, and the first shard says how many the coarse bands need.
 /// `planned_critical_bytes` is the prefix the plan protects; a frame whose
 /// records disagree is refused rather than sent with parity on the wrong data.

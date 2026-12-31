@@ -1,30 +1,22 @@
-//! PyroWave setup contract: the record-framed dialect that Nightjar and other
+//! PyroWave setup contract: the record framing that Nightjar and other
 //! Nonary-derived clients use. Codec API and transport framing are independent.
 /// Shared block format, verified against Nonary's vendored codec.
 pub const BITSTREAM_ID: &str = "186f0393";
-/// How PyroWave frames travel. Record framing is the only dialect: shards that
-/// start a record are flagged and the first shard names the critical prefix,
-/// so a client can decode a frame that lost detail packets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PyroWaveDialect {
-	RecordFramed,
-}
-impl PyroWaveDialect {
-	/// A record client announces itself by feature bit 1. No user-agent heuristics.
-	pub fn negotiate(bitstream: Option<&str>, features: Option<&str>) -> Result<Self, &'static str> {
-		if bitstream.is_some_and(|id| id != BITSTREAM_ID) {
-			return Err("PyroWave bitstream revision incompatible: host=186f0393");
-		}
-		let features = features
-			.map(|s| s.parse::<u32>().map_err(|_| "Malformed PyroWave feature bits"))
-			.transpose()?;
-		if features.is_some_and(|f| f & 1 != 0) {
-			return Ok(Self::RecordFramed);
-		}
-		Err(
-			"Unsupported PyroWave client: Pyroshine sends record-framed PyroWave, announced by feature bit 1 (Nightjar)",
-		)
+/// Whether the client takes PyroWave as Pyroshine sends it: in records. Shards that
+/// start a record are flagged and the first shard names the critical prefix, so a
+/// client can decode a frame that lost detail packets. A record client announces
+/// itself by feature bit 1. No user-agent heuristics.
+pub fn check_record_client(bitstream: Option<&str>, features: Option<&str>) -> Result<(), &'static str> {
+	if bitstream.is_some_and(|id| id != BITSTREAM_ID) {
+		return Err("PyroWave bitstream revision incompatible: host=186f0393");
 	}
+	let features = features
+		.map(|s| s.parse::<u32>().map_err(|_| "Malformed PyroWave feature bits"))
+		.transpose()?;
+	if features.is_some_and(|f| f & 1 != 0) {
+		return Ok(());
+	}
+	Err("Unsupported PyroWave client: Pyroshine sends record-framed PyroWave, announced by feature bit 1 (Nightjar)")
 }
 /// The client's own wired link speed in Mb/s (Rubylight's `rubylight_protocol`
 /// name, which Nightjar sends unasked in every ANNOUNCE whose route is a
@@ -119,16 +111,13 @@ mod tests {
 	#[test]
 	fn record_clients_are_explicit() {
 		for bitstream in [None, Some(BITSTREAM_ID)] {
-			assert_eq!(
-				PyroWaveDialect::negotiate(bitstream, Some("1")),
-				Ok(PyroWaveDialect::RecordFramed)
-			);
+			assert_eq!(check_record_client(bitstream, Some("1")), Ok(()));
 		}
 		// A native wire v1 client announced only a version; it is not served.
-		assert!(PyroWaveDialect::negotiate(None, None).is_err());
-		assert!(PyroWaveDialect::negotiate(Some(BITSTREAM_ID), None).is_err());
-		assert!(PyroWaveDialect::negotiate(None, Some("2")).is_err());
-		assert!(PyroWaveDialect::negotiate(Some("unknown"), Some("1")).is_err());
-		assert!(PyroWaveDialect::negotiate(None, Some("junk")).is_err());
+		assert!(check_record_client(None, None).is_err());
+		assert!(check_record_client(Some(BITSTREAM_ID), None).is_err());
+		assert!(check_record_client(None, Some("2")).is_err());
+		assert!(check_record_client(Some("unknown"), Some("1")).is_err());
+		assert!(check_record_client(None, Some("junk")).is_err());
 	}
 }

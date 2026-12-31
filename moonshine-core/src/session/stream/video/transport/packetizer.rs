@@ -19,7 +19,7 @@ pub(in crate::session::stream::video) use self::plan::FecBlock;
 use self::plan::FramePlan;
 pub(super) use self::plan::MAX_DATA_SHARDS_WITHOUT_FEC;
 pub(crate) use self::plan::{FecWarnings, FrameInfo, MAX_SHARDS};
-pub(crate) use self::pyrowave::{PyroWaveFraming, prepare_pyrowave_mapped};
+pub(crate) use self::pyrowave::prepare_pyrowave_mapped;
 pub(in crate::session::stream::video) use self::wire::ENC_PREFIX_SIZE;
 pub(super) use self::wire::MAX_FEC_BLOCKS;
 pub(crate) use self::wire::{FrameType, MIN_TIMED_VIDEO_PACKET_SIZE, MIN_VIDEO_PACKET_SIZE, wire_shard_size};

@@ -655,7 +655,7 @@ function StreamDetails({ session, profiles }: { session: SessionDetails; profile
           {video ? (
             <Facts
               rows={[
-                ["Codec", video.pyrowave_dialect ? `${video.codec_label} (${video.pyrowave_dialect.replaceAll("_", " ")})` : video.codec_label],
+                ["Codec", video.codec_label],
                 ["Resolution", `${video.width} × ${video.height}`],
                 ["Refresh rate", `${video.fps} Hz`],
                 ["Chroma", video.chroma],

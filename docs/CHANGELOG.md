@@ -79,6 +79,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Changed
 
+- **The Dashboard no longer shows "(record framed)" after PyroWave.** Pyroshine has sent PyroWave in one way only since 0.26.0, so the note said nothing.
 - **Pixelforge v0.18.1.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.18.1 (by Hans Gaiser, with changes by @hypertxtc and @freender; fixes #48). AV1 streams now state the level that their size and frame rate need. Before, they always stated level 3.1, and Chrome refused AV1 above 720p. This applies to AMD and Intel GPUs, and to NVIDIA GPUs that encode through Vulkan. Pyroshine's own Pixelforge changes are carried forward.
 - **HDR games look right on SDR devices** (Game Mode). When a game shows HDR and the device you stream to does not, bright skies, fire and lamps keep their color and detail instead of turning into white or yellow patches. Plain white is slightly less bright than before in such games. SDR games and HDR streams are unchanged.
 - **A picture that stops moving gets sharp at once.** H.264, HEVC and AV1 streams sharpened a still picture by one step a second, so it stayed blurred for several seconds at low bitrates. The last picture is now sent again at the stream's frame rate for half a second.

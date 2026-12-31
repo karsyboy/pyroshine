@@ -10,7 +10,6 @@ fn video(codec: VideoCodec) -> VideoStreamContext {
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
-		pyrowave_dialect: None,
 		pyrowave_sdr_as_sdr: false,
 		width: 1920,
 		height: 1080,
