@@ -43,8 +43,8 @@ layout(push_constant) uniform PushConstants {
     // Block grid (4x2 pixels per invocation).
     uint blocks_x;
     uint blocks_y;
-    // Non-zero: the whole source is scaled onto the logical frame (Desktop
-    // Mode, whose output size is not the stream's); zero samples 1:1.
+    // Non-zero: the whole source is scaled onto the logical frame (a
+    // game's buffer of another size than the stream); zero samples 1:1.
     uint scaled;
     // 4:2:0 chroma position: 0 centered in the 2x2 block (H.264/HEVC
     // chroma_sample_loc_type 1), 1 horizontally co-sited with the even

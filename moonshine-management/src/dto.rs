@@ -142,8 +142,8 @@ pub struct CaptureDetails {
 	pub desktop: Option<String>,
 	#[serde(default)]
 	pub current_desktop: Option<String>,
-	/// Desktop Mode: how remote input reaches the desktop: `libei`, `portal`
-	/// or `none` (view-only).
+	/// Desktop Mode: how remote input reaches the desktop: `libei` or `none`
+	/// (view-only).
 	#[serde(default)]
 	pub input: Option<String>,
 	/// Desktop Mode: `restored` (a saved permission was offered; the desktop

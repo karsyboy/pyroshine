@@ -103,7 +103,9 @@ mod tests {
 		assert!(decode(&icon[..icon.len() / 2]).is_none(), "cut off");
 		assert!(decode(b"no picture").is_none());
 		assert!(decode(&[]).is_none());
-		for (width, height) in [(1, 1), (ICON_SIZE, 1), (ICON_SIZE + 1, ICON_SIZE + 1), (6000, 6000)] {
+		// The huge ones are thin: a square of 6000 pixels takes seconds to encode here, and decodes no further.
+		let edge = ICON_SIZE + 1;
+		for (width, height) in [(1, 1), (ICON_SIZE, 1), (edge, edge), (6000, 2), (2, 6000)] {
 			assert!(decode(&png(width, height)).is_none(), "{width} x {height}");
 		}
 	}

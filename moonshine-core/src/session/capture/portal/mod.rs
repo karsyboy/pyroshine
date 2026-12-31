@@ -50,10 +50,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(55);
 /// State the capture thread shares with the session for reconfiguration.
 #[derive(Debug)]
 struct Live {
-	/// Current captured size; follows output mode changes.
-	size: Mutex<(u32, u32)>,
-	/// How the stream presents the output, for input mapping.
-	view: Arc<input::StreamView>,
 	takeover: Mutex<Takeover>,
 	changes: calloop::channel::Sender<ModeChange>,
 	diagnostics: Mutex<Option<metrics::CaptureReport>>,
@@ -91,9 +87,6 @@ pub(crate) struct PortalCapture {
 pub(crate) struct LaunchedPortal {
 	ready: DesktopReady,
 	live: Arc<Live>,
-	/// The encoder letterboxes a scaled output (conventional codecs); PyroWave
-	/// stretches it.
-	fit: bool,
 }
 
 impl PortalCapture {
@@ -135,8 +128,6 @@ impl PortalCapture {
 		let failure: FailureSlot = Arc::default();
 		let (changes, mode_rx) = calloop::channel::channel();
 		let live = Arc::new(Live {
-			size: Mutex::new((0, 0)),
-			view: Arc::default(),
 			takeover: Mutex::new(Takeover {
 				mode: crate::desktop::Mode {
 					width: config.resolution.0,
@@ -183,7 +174,7 @@ impl PortalCapture {
 				)
 			})
 		})?;
-		Ok(LaunchedPortal { ready, live, fit: true })
+		Ok(LaunchedPortal { ready, live })
 	}
 }
 
@@ -195,13 +186,6 @@ impl LaunchedPortal {
 		&self.ready
 	}
 
-	/// Whether the stream's encoder keeps the output's aspect ratio when it
-	/// scales it; set before [`Self::reconfigure`] for each negotiated stream.
-	pub(crate) fn set_scaling_fit(&mut self, fit: bool) {
-		self.fit = fit;
-		self.live.view.set_fit(fit);
-	}
-
 	/// Reconfigure the owned native output, never simulate a mode with scaling.
 	/// The managed output is always SDR, so a request for HDR yields SDR (the
 	/// returned effective state) rather than failing the stream.
@@ -211,8 +195,6 @@ impl LaunchedPortal {
 			height: mode.height,
 			refresh_millihertz: mode.refresh_rate.saturating_mul(1000),
 		};
-		// Set the negotiated input mapping even for a same-mode PLAY.
-		self.live.view.set(mode.width, mode.height, self.fit);
 		if !self
 			.live
 			.takeover

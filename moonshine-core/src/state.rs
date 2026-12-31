@@ -805,32 +805,17 @@ impl PersistentState {
 		Ok((credentials, legacy))
 	}
 
-	/// Revoke a credential and every known alias for it; returns the
-	/// certificates that lost their trust. Legacy IDs are retained
+	/// Revoke a certificate and every client ID that is only known with it;
+	/// returns whether it was trusted. Legacy IDs are retained
 	/// when their certificate association is unknown, but cannot authorize TLS.
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<Vec<String>, StateError> {
-		let mut revoked = Vec::new();
+	pub(crate) fn revoke(&self, fingerprint: &str) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			let targets = if let Some(fp) = fingerprint {
-				HashSet::from([fp.to_string()])
-			} else if let Some(id) = id {
-				data.client_certs.get(id).cloned().ok_or_else(|| {
-					tracing::warn!("Client has no known certificate association; revoke by fingerprint");
-					StateError::UnknownClient
-				})?
-			} else {
-				return Err(StateError::UnknownClient);
-			};
-			for fp in &targets {
-				if data.paired_certs.remove(fp) {
-					revoked.push(fp.clone());
-				}
-				data.client_metadata.remove(fp);
-				data.client_permissions.remove(fp);
-				data.client_settings.remove(fp);
-			}
+			let revoked = data.paired_certs.remove(fingerprint);
+			data.client_metadata.remove(fingerprint);
+			data.client_permissions.remove(fingerprint);
+			data.client_settings.remove(fingerprint);
 			data.client_certs.retain(|client, certs| {
-				certs.retain(|fp| !targets.contains(fp));
+				certs.remove(fingerprint);
 				if certs.is_empty() {
 					data.clients.remove(client);
 					false
@@ -838,9 +823,8 @@ impl PersistentState {
 					true
 				}
 			});
-			Ok(!revoked.is_empty())
-		})?;
-		Ok(revoked)
+			Ok(revoked)
+		})
 	}
 
 	#[cfg(test)]
@@ -905,11 +889,10 @@ mod tests {
 		assert_eq!(state.get_uuid().unwrap(), uuid);
 		assert!(state.has_client("legacy".into()).unwrap());
 		assert!(state.has_paired_cert("legacy-cert".into()).unwrap());
-		assert!(state.revoke(Some("legacy"), None).is_err());
 		state.pair("A".into(), "cert-A".into()).unwrap();
 		state.pair("alias-A".into(), "cert-A".into()).unwrap();
 		state.pair("B".into(), "cert-B".into()).unwrap();
-		assert!(!state.revoke(Some("A"), None).unwrap().is_empty());
+		assert!(state.revoke("cert-A").unwrap());
 		let restarted = PersistentState::load(path).unwrap();
 		assert_eq!(restarted.get_uuid().unwrap(), uuid);
 		assert!(!restarted.has_client("A".into()).unwrap());
@@ -917,7 +900,7 @@ mod tests {
 		assert!(!restarted.has_paired_cert("cert-A".into()).unwrap());
 		assert!(restarted.has_paired_cert("cert-B".into()).unwrap());
 		assert!(restarted.has_paired_cert("legacy-cert".into()).unwrap());
-		assert_eq!(restarted.revoke(None, Some("legacy-cert")).unwrap(), ["legacy-cert"]);
+		assert!(restarted.revoke("legacy-cert").unwrap());
 		assert!(restarted.has_client("legacy".into()).unwrap());
 	}
 
@@ -942,10 +925,7 @@ mod tests {
 						Err(StateError::Unavailable)
 					));
 				}
-				assert!(matches!(
-					state.revoke(None, Some("cert-B")),
-					Err(StateError::Unavailable)
-				));
+				assert!(matches!(state.revoke("cert-B"), Err(StateError::Unavailable)));
 			} else {
 				assert_eq!(std::fs::read(&path).unwrap(), before, "{operation}");
 				assert!(!state.has_paired_cert("cert-A".into()).unwrap(), "{operation}");
@@ -957,7 +937,7 @@ mod tests {
 			assert_eq!(restarted.has_paired_cert("cert-A".into()).unwrap(), is_unknown);
 			if !is_unknown {
 				// The operator can still take trust away, and that lasts.
-				assert_eq!(state.revoke(None, Some("cert-B")).unwrap(), ["cert-B"]);
+				assert!(state.revoke("cert-B").unwrap());
 				let restarted = PersistentState::load(path).unwrap();
 				assert!(!restarted.has_paired_cert("cert-B".into()).unwrap());
 			}
@@ -1098,7 +1078,7 @@ mod tests {
 		}
 
 		// Pairing the certificate again after a revocation starts afresh.
-		restarted.revoke(None, Some("a")).unwrap();
+		restarted.revoke("a").unwrap();
 		restarted.pair("A".into(), "a".into()).unwrap();
 		assert_eq!(
 			restarted.client_permissions("a").unwrap(),
@@ -1131,7 +1111,7 @@ mod tests {
 		let restarted = PersistentState::load(path.clone()).unwrap();
 		assert_eq!(restarted.client_settings("a").unwrap(), night);
 		assert_eq!(restarted.client_settings("b").unwrap(), ClientSettings::default());
-		restarted.revoke(None, Some("a")).unwrap();
+		restarted.revoke("a").unwrap();
 		restarted.pair("A".into(), "a".into()).unwrap();
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
@@ -1274,7 +1254,7 @@ profile_choices = ["@none"]
 		assert_eq!(credentials[1].client_ids, vec!["B".to_string(), "B2".to_string()]);
 		assert!(credentials[1].paired_at.is_some());
 
-		assert_eq!(restarted.revoke(None, Some("cert-B")).unwrap(), ["cert-B"]);
+		assert!(restarted.revoke("cert-B").unwrap());
 		assert!(!std::fs::read_to_string(&path).unwrap().contains("Laptop"));
 		assert!(restarted.set_label("cert-A", None).unwrap());
 		assert!(!std::fs::read_to_string(&path).unwrap().contains("client_metadata"));
