@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
 
-mod former_names;
 mod profile_copy;
 
 pub(crate) use profile_copy::profiles_in;
@@ -171,17 +170,15 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 
 /// The state in `text`, the content of the state file at `path`, whichever version wrote it.
 /// Without what is only in the copy of the profiles' settings.
-fn parse(text: &str, path: &std::path::Path) -> Result<StateData, toml::de::Error> {
-	let mut state: toml::Table = toml::from_str(text)?;
-	former_names::in_state_in(&mut state, path.parent());
-	state.try_into()
+fn parse(text: &str) -> Result<StateData, toml::de::Error> {
+	toml::from_str(text)
 }
 
 /// The state file at `path`, with what an older version dropped from it, without locking or
 /// changing anything.
 fn read_only(path: &std::path::Path) -> Option<StateData> {
 	let text = std::fs::read_to_string(path).ok()?;
-	let mut data = parse(&text, path).ok()?;
+	let mut data = parse(&text).ok()?;
 	data.recover_profiles(path);
 	Some(data)
 }
@@ -382,20 +379,17 @@ impl PersistentState {
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
 			Err(source) => return Err(StateError::file("inspect", &path, source)),
 		};
-		// What the file says, if it already has today's names.
+		// What the file says.
 		let mut on_disk = None;
 		let mut was_marked = false;
 		let mut data = if exists {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|source| StateError::file("read", &path, source))?;
-			if let Some(folder) = path.parent() {
-				former_names::move_files(folder);
-			}
-			let mut data = parse(&serialized, &path).map_err(|source| StateError::Parse {
+			let mut data = parse(&serialized).map_err(|source| StateError::Parse {
 				path: path.clone(),
 				source: Box::new(source),
 			})?;
-			on_disk = former_names::has_none(&serialized).then(|| data.clone());
+			on_disk = Some(data.clone());
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
 			was_marked = data.profiles_saved;

@@ -101,8 +101,6 @@ struct Part(u64, Option<usize>, u64);
 /// What was played in one session of a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Play {
-	/// `console`: its name in what a prerelease of 0.27 stored.
-	#[serde(alias = "console")]
 	profile: String,
 	games: Vec<Game>,
 	/// By hour.
@@ -320,7 +318,7 @@ pub(super) fn forget(connection: &Connection, profile: &str) -> rusqlite::Result
 		connection.execute(
 			"UPDATE sessions SET play = NULL WHERE play IS NOT NULL
 			 AND CASE WHEN json_valid(play)
-			     THEN coalesce(json_extract(play, '$.profile'), json_extract(play, '$.console')) END = ?1",
+			     THEN json_extract(play, '$.profile') END = ?1",
 			params![profile],
 		)?;
 	}

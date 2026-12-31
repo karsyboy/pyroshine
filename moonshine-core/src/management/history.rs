@@ -1848,40 +1848,6 @@ mod tests {
 		assert!(!serde_json::to_string(&page).unwrap().contains("play"));
 	}
 
-	/// The prereleases of 0.27 stored a profile as `console`, in the record and in the play.
-	#[test]
-	fn what_a_prerelease_recorded_of_a_console_is_read_as_a_profile() {
-		let directory = tempfile::tempdir().unwrap();
-		let now = SystemTime::now();
-		let started = unix_millis(now) - 3_600_000;
-		let store = Store::open(&directory.path().join("history.sqlite3"), &Default::default(), now).unwrap();
-		for (key, profile) in [(1, "alex"), (2, "sam")] {
-			let mut write = played(key, profile, started, 10);
-			write.entry.profile = in_profile(key, profile).profile;
-			store.write(&write).unwrap();
-		}
-		let rename = "UPDATE sessions SET record = replace(record, '\"profile\":', '\"console\":'),
-			play = replace(play, '\"profile\":', '\"console\":')";
-		assert_eq!(store.connection.execute(rename, []).unwrap(), 2);
-		let stored: String = store
-			.connection
-			.query_row("SELECT record || play FROM sessions LIMIT 1", [], |row| row.get(0))
-			.unwrap();
-		assert!(
-			stored.contains("\"console\":") && !stored.contains("\"profile\":"),
-			"{stored}"
-		);
-
-		let (_, page) = store.page(10, None).unwrap();
-		let mut ids: Vec<_> = page.iter().map(|entry| entry.profile.clone().unwrap().id).collect();
-		ids.sort();
-		assert_eq!(ids, ["alex", "sam"]);
-		let times = || play_times(&store, &["alex", "sam"], unix_millis(now));
-		assert_eq!(times(), [("alex".to_string(), 10), ("sam".to_string(), 10)]);
-		play::forget(&store.connection, "alex").unwrap();
-		assert_eq!(times(), [("sam".to_string(), 10)]);
-	}
-
 	#[test]
 	fn play_times_survive_a_restart_and_go_with_their_profile() {
 		let directory = tempfile::tempdir().unwrap();

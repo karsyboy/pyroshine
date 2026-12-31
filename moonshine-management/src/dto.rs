@@ -572,13 +572,10 @@ struct ReadClientSettings {
 	frame_limit: Option<ClientFrameLimit>,
 	night_mode: Option<bool>,
 	headphone_surround: Option<bool>,
-	// `console…`: the names in a backup of a prerelease of 0.27.
-	#[serde(alias = "steam_profile", alias = "console")]
+	#[serde(alias = "steam_profile")]
 	profile: Option<String>,
-	#[serde(alias = "console_choices")]
 	profile_choices: Vec<String>,
 	/// The client was offered nothing of the account that runs Pyroshine.
-	#[serde(alias = "console_only")]
 	profile_only: bool,
 	desktop_mode: Option<bool>,
 }
@@ -1590,9 +1587,8 @@ pub struct HistoryEntry {
 	#[serde(default)]
 	pub client_label: Option<String>,
 	/// The profile it ran in, by the name it had then. Absent when it ran in the account that
-	/// runs Pyroshine, and from older records. `console`: its name in the records of a prerelease
-	/// of 0.27.
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "console")]
+	/// runs Pyroshine, and from older records.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<SessionProfile>,
 	pub started_at_ms: u64,
 	/// Absent while the session runs.
