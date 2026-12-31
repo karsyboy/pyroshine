@@ -399,14 +399,17 @@ impl PersistentState {
 					"An older Pyroshine ran with this state and dropped settings of profiles and clients; they are back"
 				);
 			}
-			// UPGRADE: from the nightlies of 0.27, remove before 0.27.0. After the copy, which may hold
-			// their names too.
-			let converted = data.client_settings.values_mut().map(settings::convert);
-			let converted = converted.filter(|converted| *converted).count();
-			if converted > 0 {
-				tracing::info!(
-					clients = converted,
-					"Stored the profiles of clients under today's names"
+			// UPGRADE: from the nightlies of 0.27, remove in 0.28.
+			let unread = data
+				.client_settings
+				.values()
+				.filter(|stored| settings::has_nightly_names(stored));
+			let unread = unread.count();
+			if unread > 0 {
+				tracing::warn!(
+					clients = unread,
+					"A nightly build of 0.27 stored the profiles of these clients under names that are no longer read. \
+					 They are offered nothing until they are given a profile on the Clients page"
 				);
 			}
 
@@ -966,7 +969,7 @@ mod tests {
 				std::fs::write(
 					&path,
 					"unique_id = 'u'\npaired_certs = ['tv']\n[profiles.alex]\n[profiles.sam]\n\
-					 [client_settings.tv]\nsteam_profile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
+					 [client_settings.tv]\nprofile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
 				)
 				.unwrap();
 				let state = PersistentState::load(path).unwrap();
@@ -987,7 +990,7 @@ mod tests {
 		std::fs::write(
 			&path,
 			"unique_id = 'u'\npaired_certs = ['a', 'b', 'c']\n[profiles.alex]\n\
-			 [client_settings.a]\nsteam_profile = 'alex'\nprofile_choices = ['alex']\n",
+			 [client_settings.a]\nprofile = 'alex'\nprofile_choices = ['alex']\n",
 		)
 		.unwrap();
 		crate::durable::set_disk_full(true);
@@ -1116,15 +1119,16 @@ mod tests {
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
 
-	/// UPGRADE: from the nightlies of 0.27, remove before 0.27.0. Their names for a client's
-	/// profiles are replaced at the start, and no client has more or less afterwards.
+	/// UPGRADE: from the nightlies of 0.27, remove in 0.28. A client whose profiles they stored under
+	/// their own names is offered nothing, and the file stays as it is until the client is given a
+	/// profile.
 	#[test]
-	fn the_names_of_the_nightlies_are_replaced_at_the_start() {
+	fn the_names_of_the_nightlies_leave_a_client_with_nothing() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("state.toml");
 		let text = r#"unique_id = "u"
 clients = []
-paired_certs = ["a", "b", "c", "d", "e"]
+paired_certs = ["a", "b", "c", "d"]
 
 [client_certs]
 
@@ -1133,86 +1137,72 @@ max_bitrate_kbps = 20000
 steam_profile = "alex"
 
 [client_settings.b]
-profile_only = true
-
-[client_settings.c]
-steam_profile = "alex"
+profile = "alex"
 profile_choices = ["alex", "@host"]
 profile_only = false
 desktop_mode = false
 
-[client_settings.d]
+[client_settings.c]
 night_mode = true
 profile_only = false
 
-[client_settings.e]
-steam_profile = "../alex"
+[client_settings.d]
+profile = "alex"
+profile_choices = ["alex", "@host"]
+
+[profiles.alex]
 "#;
 		std::fs::write(&path, text).unwrap();
-		let client = |profile: Option<&str>, choices: &[&str]| ClientSettings {
-			profile: profile.map(Into::into),
-			profile_choices: choices.iter().map(|choice| choice.to_string()).collect(),
+		let nothing = ClientSettings {
+			profile_choices: vec!["@none".into()],
 			..Default::default()
 		};
 		let expected = [
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
-				..client(Some("alex"), &["alex"])
+				..nothing.clone()
 			},
-			client(None, &["@none"]),
 			ClientSettings {
 				desktop_mode: false,
-				..client(Some("alex"), &["alex", "@host"])
+				..nothing.clone()
 			},
 			ClientSettings {
 				night_mode: Some(true),
-				..client(None, &[])
+				..nothing.clone()
 			},
-			// What cannot be read never becomes the Main profile.
-			client(None, &["@none"]),
+			// Today's names alone are read.
+			ClientSettings {
+				profile: Some("alex".into()),
+				profile_choices: vec!["alex".into(), "@host".into()],
+				..Default::default()
+			},
 		];
-		let converted: toml::Table = toml::from_str(
-			r#"
-[a]
-max_bitrate_kbps = 20000
-profile = "alex"
-profile_choices = ["alex"]
-
-[b]
-profile_choices = ["@none"]
-
-[c]
-desktop_mode = false
-profile = "alex"
-profile_choices = ["alex", "@host"]
-
-[d]
-night_mode = true
-
-[e]
-profile_choices = ["@none"]
-"#,
-		)
-		.unwrap();
 		let stored = || -> toml::Table {
 			let state: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
 			state["client_settings"].as_table().unwrap().clone()
 		};
+		let before = stored();
 		for _ in 0..2 {
 			let state = PersistentState::load(path.clone()).unwrap();
-			let settings = ["a", "b", "c", "d", "e"].map(|client| state.client_settings(client).unwrap());
+			let settings = ["a", "b", "c", "d"].map(|client| state.client_settings(client).unwrap());
 			assert_eq!(settings, expected);
-			assert_eq!(stored(), converted);
-			let copy = std::fs::read_to_string(dir.path().join("profiles.toml")).unwrap();
-			assert!(
-				!copy.contains("steam_profile") && !copy.contains("profile_only"),
-				"{copy}"
-			);
-			// Nor does a write of something else bring them back.
-			state.set_label("a", Some("TV".into())).unwrap();
-			state.set_label("a", None).unwrap();
-			assert_eq!(stored(), converted);
+			// A write of something else keeps the names, for the nightly that can replace them.
+			state.set_label("d", Some("TV".into())).unwrap();
+			state.set_label("d", None).unwrap();
+			assert_eq!(stored(), before);
 		}
+		let state = PersistentState::load(path.clone()).unwrap();
+		let mut given = state.client_settings("a").unwrap();
+		given.assign("alex", true);
+		state.set_client_settings("a", &given).unwrap();
+		assert_eq!(
+			stored()["a"],
+			toml::Value::Table(
+				toml::from_str("max_bitrate_kbps = 20000\nprofile = 'alex'\nprofile_choices = ['alex']").unwrap()
+			)
+		);
+		let restarted = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(restarted.client_settings("a").unwrap(), given);
 	}
 
 	#[test]

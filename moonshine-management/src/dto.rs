@@ -518,7 +518,6 @@ pub struct ClientSettings {
 	pub headphone_surround: Option<bool>,
 	/// The profile, by id, that the client used last, or if it used none yet the first of
 	/// [`Self::profile_choices`]. `None` is the Main profile, the account that runs Pyroshine.
-	/// Read by its former name too, `steam_profile`.
 	pub profile: Option<String>,
 	/// The profiles that the client is assigned to, by id or [`HOST_PROFILE`]. It is offered what
 	/// runs in them and nothing else. Empty: it is assigned to none, and has the Main profile.
@@ -534,8 +533,7 @@ impl Default for ClientSettings {
 	}
 }
 
-/// [`ClientSettings`] as they are written anywhere, also by the versions before the profiles that
-/// a client is assigned to were one list.
+/// [`ClientSettings`] as they are written anywhere.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ReadClientSettings {
@@ -544,12 +542,15 @@ struct ReadClientSettings {
 	frame_limit: Option<ClientFrameLimit>,
 	night_mode: Option<bool>,
 	headphone_surround: Option<bool>,
-	#[serde(alias = "steam_profile")]
 	profile: Option<String>,
 	profile_choices: Vec<String>,
-	/// The client was offered nothing of the account that runs Pyroshine.
-	profile_only: bool,
 	desktop_mode: Option<bool>,
+	/// UPGRADE: from the nightlies of 0.27, remove in 0.28. The names under which they wrote a
+	/// client's profiles, in any form. No stable release wrote them, and they are no longer read.
+	/// Settings that have one give the client nothing: without them it would read as a client of
+	/// the Main profile, which it may have been kept from.
+	steam_profile: Option<serde::de::IgnoredAny>,
+	profile_only: Option<serde::de::IgnoredAny>,
 }
 
 impl From<ReadClientSettings> for ClientSettings {
@@ -564,11 +565,9 @@ impl From<ReadClientSettings> for ClientSettings {
 			profile_choices: read.profile_choices,
 			desktop_mode: read.desktop_mode.unwrap_or(true),
 		};
-		if read.profile_only {
-			settings.profile_choices.retain(|choice| choice != HOST_PROFILE);
-			if settings.profile.is_none() && settings.profile_choices.is_empty() {
-				settings.profile_choices.push(NO_PROFILE.into());
-			}
+		if read.steam_profile.is_some() || read.profile_only.is_some() {
+			settings.profile = None;
+			settings.profile_choices = vec![NO_PROFILE.into()];
 		}
 		settings.settle();
 		settings
@@ -1821,7 +1820,6 @@ mod tests {
 		for (stored, last, choices) in [
 			(json!({}), None, &[][..]),
 			(json!({ "profile": "alex" }), Some("alex"), &["alex"]),
-			(json!({ "steam_profile": "alex" }), Some("alex"), &["alex"]),
 			(json!({ "profile": "@host" }), None, &[]),
 			(json!({ "profile_choices": ["@host"] }), None, &["@host"]),
 			(
@@ -1844,23 +1842,15 @@ mod tests {
 				Some("robin"),
 				&["robin", "alex", "@host"],
 			),
-			// As the versions before wrote a client that was limited to its profiles.
-			(
-				json!({ "profile": "alex", "profile_only": true }),
-				Some("alex"),
-				&["alex"],
-			),
+			// The names of the nightlies of 0.27 give nothing, whatever stands beside them.
+			(json!({ "steam_profile": "alex" }), None, &["@none"]),
+			(json!({ "profile": "alex", "profile_only": false }), None, &["@none"]),
 			(
 				json!({ "profile": "alex", "profile_choices": ["alex", "@host"], "profile_only": true }),
-				Some("alex"),
-				&["alex"],
-			),
-			(json!({ "profile_only": true }), None, &["@none"]),
-			(
-				json!({ "profile_choices": ["@host"], "profile_only": true }),
 				None,
 				&["@none"],
 			),
+			(json!({ "profile_only": "yes", "steam_profile": 5 }), None, &["@none"]),
 			(json!({ "profile_choices": ["@none", "alex"] }), Some("alex"), &["alex"]),
 		] {
 			let expected = (
@@ -1889,7 +1879,7 @@ mod tests {
 		settings.assign(HOST_PROFILE, false);
 		assert_eq!(settings, ClientSettings::default());
 
-		let mut nothing: ClientSettings = serde_json::from_str(r#"{ "profile_only": true }"#).unwrap();
+		let mut nothing: ClientSettings = serde_json::from_str(r#"{ "profile_choices": ["@none"] }"#).unwrap();
 		assert!(!nothing.has_main_profile());
 		nothing.assign("alex", true);
 		assert_eq!(nothing.profile_choices, ["alex"]);

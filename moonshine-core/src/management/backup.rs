@@ -460,7 +460,7 @@ mod tests {
 		);
 		assert!(with(json!({ "permissions": { "launch": "yes" } })).is_err());
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
-		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
+		let profile = |name: &str| with(json!({ "settings": { "profile": name } }));
 		assert_eq!(
 			profile("alice").unwrap().clients["ab"].settings.profile.as_deref(),
 			Some("alice")

@@ -431,7 +431,7 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	assert_eq!(browser.send("POST", path, &[], Some(&body)).await.status, 403);
 	assert_eq!(browser.post(path, change(20_000)).await.status, 404);
 	assert_eq!(browser.post(path, change(1)).await.status, 422);
-	let outside = json!({ "fingerprint": "00".repeat(32), "settings": { "steam_profile": "../alice" } });
+	let outside = json!({ "fingerprint": "00".repeat(32), "settings": { "profile": "../alice" } });
 	assert_eq!(browser.post(path, outside).await.status, 422);
 }
 
@@ -1441,7 +1441,7 @@ async fn a_backup_brings_profiles_back_and_an_old_one_still_works() {
 	old.as_object_mut().unwrap().remove("profiles");
 	old["clients"][&fingerprint]["settings"] = json!({
 		"max_bitrate_kbps": null, "adaptive_bitrate": null, "frame_limit": null, "night_mode": null,
-		"headphone_surround": null, "steam_profile": "sam",
+		"headphone_surround": null, "profile": "sam",
 	});
 	old["config"].as_object_mut().unwrap().remove("profiles");
 	old["config"]["application"][0]["profile"] = json!("family");
