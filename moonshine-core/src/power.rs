@@ -18,8 +18,9 @@ use zbus::zvariant::{DynamicType, Type};
 
 /// How long a client may think about its confirmation.
 pub(crate) const TOKEN_LIFETIME: Duration = Duration::from_secs(30);
-/// logind answers at once or not at all. `/serverinfo` waits for it.
-const PATIENCE: Duration = Duration::from_secs(2);
+/// logind answers at once or not at all. `/serverinfo` waits for it. A test starts a bus of its
+/// own first, which takes longer than this on a busy machine.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PowerAction {
