@@ -42,7 +42,6 @@ pub(crate) struct Output {
 	pub name: String,
 	pub enabled: bool,
 	/// Some native virtual outputs can only be removed by closing their owner.
-	#[serde(default = "default_can_disable")]
 	pub can_disable: bool,
 	pub mode: Mode,
 	pub x: i32,
@@ -56,10 +55,6 @@ pub(crate) struct Output {
 	pub replication: String,
 }
 
-fn default_can_disable() -> bool {
-	true
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
 	pub outputs: Vec<Output>,
@@ -71,7 +66,6 @@ pub(crate) struct Target {
 	pub id: String,
 	pub node_id: u32,
 	pub serial: Option<u64>,
-	#[serde(default)]
 	pub observed_mode: Option<Mode>,
 	pub output: String,
 	pub mode: Mode,

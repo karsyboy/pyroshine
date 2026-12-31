@@ -175,7 +175,7 @@ moonshine-desktop-probe --width 2880 --height 1920 --fps 120 --duration 10 --tim
 ```
 
 Capture reports include the requested mode, the guard's observed native mode
-(`null` with older guards), PipeWire's rational rate/ceiling, format/modifier,
+(`null` if the desktop does not report it), PipeWire's rational rate/ceiling, format/modifier,
 plane count, actual pool, sync mode and first completed frame. Delivered FPS is
 measured separately and can be lower on idle desktops. `--timings` adds bounded
 histograms for callback time, producer-ready delay, acquire-to-publish delay and

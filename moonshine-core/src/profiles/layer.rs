@@ -58,7 +58,7 @@ pub(super) struct Original {
 	/// background read it. It tells that the file is the same after the game was installed again.
 	pub content: String,
 	/// The file that has its place since, as far as the background compared it.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	now: Option<Compared>,
 }
 

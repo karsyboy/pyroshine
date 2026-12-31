@@ -24,19 +24,22 @@ let
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
 
   # Only what the build actually consumes, so touching flake.nix, the README,
-  # or CI config doesn't rebuild the world. The web interface is its own
-  # derivation (web.nix).
+  # or CI config doesn't rebuild the world. The web interface and PyroWave are
+  # derivations of their own (web.nix, pyrowave.nix). Cargo reads the manifest
+  # of every workspace member, so moonshine-tools is here without being built.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../LICENSE
       ../src
       ../moonshine-core
       ../moonshine-management
       ../moonshine-tools
       ../dist
-      ../vendor
+      ../vendor/pixelforge
+      ../vendor/tokio-enet
     ];
   };
 in
@@ -53,7 +56,11 @@ rustPlatform.buildRustPackage {
     allowBuiltinFetchGit = true;
   };
 
-  cargoBuildFlags = [ "--workspace" ];
+  # Only the server, as in the other packages; moonshine-tools is for developers.
+  cargoBuildFlags = [
+    "-p"
+    "moonshine"
+  ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
@@ -94,6 +101,12 @@ rustPlatform.buildRustPackage {
     install -Dm644 dist/pyroshine.desktop $out/share/applications/pyroshine.desktop
     substituteInPlace $out/share/applications/pyroshine.desktop \
       --replace-fail 'Exec=pyroshine ' "Exec=$out/bin/moonshine "
+    mkdir -p $out/share/icons
+    cp -r dist/icons/hicolor $out/share/icons/hicolor
+
+    # The licenses of the server and of the font that is built into it.
+    install -Dm644 LICENSE $out/share/licenses/pyroshine/LICENSE
+    install -Dm644 moonshine-core/assets/fonts/OFL.txt $out/share/licenses/pyroshine/NotoSans-OFL.txt
 
     # Runs a game in gamescope at the client's resolution (see
     # docs/TIPS.md), also under upstream's name. gamescope itself comes from

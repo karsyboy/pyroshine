@@ -214,7 +214,6 @@ scripts/vendor-pixelforge.sh --check
 scripts/vendor-pyrowave.sh --check
 scripts/vendor-pixelforge.sh --test
 python3 scripts/hardware_tests.py check-registry
-python3 scripts/known_defects.py
 ```
 
 CI also builds PyroWave and runs the ignored
@@ -225,8 +224,7 @@ Management tests need `dbus-daemon`.
 
 - Every `#[ignore]`d test must be listed in `scripts/hardware_tests.toml` with
   its requirements; add the entry with the test.
-- When fixing a finding in `scripts/known_defects.toml`, un-ignore its tests
-  and remove its entry in the same change; never weaken a test to pass.
+- Never weaken a test to make it pass.
 - Keep `management/web/tests.rs` (authentication, CSRF, Host and origin
   checks, limits) passing; never weaken a web protection to make a client work.
 - Fix reproducible bugs with a regression test when that is practical. Test

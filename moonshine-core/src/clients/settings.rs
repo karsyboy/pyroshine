@@ -14,17 +14,16 @@ use crate::session::stream::audio::ListeningChoice;
 const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
 /// The most profiles that one client is assigned to.
 const MAX_PROFILE_CHOICES: usize = 32;
-/// The name of `profile` in the state file: the one from before Pyroshine had profiles, so that an
-/// older version still runs Steam there.
-const STORED_PROFILE: &str = "steam_profile";
 const PROFILE: &str = "profile";
 const CHOICES: &str = "profile_choices";
 const DESKTOP_MODE: &str = "desktop_mode";
-/// True for a client that has no profile at all, not even the Main profile; the versions before the
-/// profiles that a client is assigned to were one list limited a client to its profiles with it.
-/// Written even if false when there is a copy of the profiles' settings. A version that knows
-/// [`STORED_PROFILE`] keeps it, so without it a missing profile was not cleared but dropped.
-const ONLY: &str = "profile_only";
+/// UPGRADE: from the nightlies of 0.27, remove in 0.28. The names under which they stored a client's
+/// profiles. No stable release wrote them, and they are no longer read. A client whose settings
+/// still have one is offered nothing until it is given a profile: without them it would read as a
+/// client of the Main profile, which it may have been kept from.
+const NIGHTLY_NAMES: [&str; 2] = ["steam_profile", "profile_only"];
+/// Every name that says something about profiles.
+const ABOUT_PROFILES: [&str; 5] = [PROFILE, CHOICES, DESKTOP_MODE, NIGHTLY_NAMES[0], NIGHTLY_NAMES[1]];
 
 /// Check what the settings say by themselves. Whether their profiles exist is up to
 /// [`crate::profiles`]: a backup may name ones that this PC gets later.
@@ -63,7 +62,7 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 		return ClientSettings::default();
 	};
 	let mut current = stored.clone();
-	for name in [STORED_PROFILE, PROFILE, CHOICES, ONLY] {
+	for name in [PROFILE, CHOICES].into_iter().chain(NIGHTLY_NAMES) {
 		current.remove(name);
 	}
 	let settings = current
@@ -88,37 +87,31 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	settings
 }
 
-/// The profile that the client in `stored` used last, and those that it is assigned to. Also
-/// from before these were one list, when it could have the applications of the Main profile beside another
-/// profile: it never gets more than it had, and does not keep those.
+/// The profile that the client in `stored` used last, and those that it is assigned to. What cannot
+/// be read never gives it the Main profile.
 fn read_profiles(stored: &toml::Table) -> (Option<String>, Vec<String>) {
+	if has_nightly_names(stored) {
+		return (None, vec![NO_PROFILE.into()]);
+	}
 	let id = |value: &toml::Value| {
 		let id = value
 			.as_str()
 			.filter(|id| *id == HOST_PROFILE || profiles::validate_id(id).is_ok());
 		id.map(str::to_owned)
 	};
-	let last = stored.get(STORED_PROFILE).or_else(|| stored.get(PROFILE));
+	let last = stored.get(PROFILE);
 	let choices = stored.get(CHOICES);
-	let limited = stored.get(ONLY).is_some_and(|only| only.as_bool() != Some(false));
-	let mut assigned: Vec<_> = choices
-		.and_then(toml::Value::as_array)
-		.into_iter()
-		.flatten()
-		.filter_map(id)
-		.take(MAX_PROFILE_CHOICES)
-		.collect();
-	if limited {
+	let listed = || choices.and_then(toml::Value::as_array).into_iter().flatten();
+	// Nothing at all. Whatever else is in the list, such a client never gets the Main profile.
+	let nothing = listed().any(|choice| choice.as_str() == Some(NO_PROFILE));
+	let mut assigned: Vec<_> = listed().filter_map(id).take(MAX_PROFILE_CHOICES).collect();
+	if nothing {
 		assigned.retain(|choice| choice != HOST_PROFILE);
-	} else if last.is_none() && !assigned.is_empty() && !assigned.iter().any(|choice| choice == HOST_PROFILE) {
-		// It was in the Main profile, before or because an older version put it there: with other
-		// profiles alone, the last one is always named.
-		assigned.push(HOST_PROFILE.into());
 	}
 	let profile = last.and_then(id);
 	let says_nothing = last.is_none() && choices.is_none_or(|choices| choices.as_array().is_some_and(Vec::is_empty));
-	if profile.is_none() && assigned.is_empty() && (limited || !says_nothing) {
-		if !limited {
+	if profile.is_none() && assigned.is_empty() && (nothing || !says_nothing) {
+		if !nothing {
 			tracing::warn!("The profiles of a client cannot be read. It is offered nothing until it is given one");
 		}
 		assigned.push(NO_PROFILE.into());
@@ -126,26 +119,19 @@ fn read_profiles(stored: &toml::Table) -> (Option<String>, Vec<String>) {
 	(profile, assigned)
 }
 
+/// Whether `stored` still has a name under which the nightlies of 0.27 stored a client's profiles.
+pub(crate) fn has_nightly_names(stored: &toml::Table) -> bool {
+	NIGHTLY_NAMES.iter().any(|name| stored.contains_key(*name))
+}
+
 /// Put what `settings` say into `stored`: the ones at their default are left out. Names this
 /// version does not know stay for the version that does.
 pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Result<(), toml::ser::Error> {
-	for name in ClientSettings::NAMES.into_iter().chain([STORED_PROFILE, ONLY]) {
+	for name in ClientSettings::NAMES.into_iter().chain(NIGHTLY_NAMES) {
 		stored.remove(name);
 	}
-	let is_only = |profile: &str| settings.profile_choices == [profile];
 	let defaults = toml::Table::try_from(ClientSettings::default())?;
-	let mut table = toml::Table::try_from(settings)?;
-	if is_only(NO_PROFILE) {
-		table.remove(CHOICES);
-		table.insert(ONLY.into(), true.into());
-	}
-	// An older version that gives such a client another profile, or none, changes all there is.
-	if settings.profile.as_deref().is_some_and(is_only) {
-		table.remove(CHOICES);
-	}
-	if let Some(profile) = table.remove(PROFILE) {
-		table.insert(STORED_PROFILE.into(), profile);
-	}
+	let table = toml::Table::try_from(settings)?;
 	stored.extend(
 		table
 			.into_iter()
@@ -156,43 +142,25 @@ pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Resu
 
 /// The settings about profiles in `stored`, a table of the state file.
 pub(crate) fn about_profiles(stored: &toml::Table) -> toml::Table {
-	let names = [STORED_PROFILE, PROFILE, CHOICES, ONLY, DESKTOP_MODE];
-	let settings = names.into_iter().filter_map(|name| stored.get_key_value(name));
+	let settings = ABOUT_PROFILES.into_iter().filter_map(|name| stored.get_key_value(name));
 	settings.map(|(name, value)| (name.clone(), value.clone())).collect()
 }
 
-/// Whether `stored` says anything about profiles that versions before them do not know.
+/// Whether `stored` says anything about profiles. Versions before profiles know none of it.
 pub(crate) fn is_new_to_older_versions(stored: &toml::Table) -> bool {
-	stored.contains_key(CHOICES) || stored.get(ONLY).and_then(toml::Value::as_bool) == Some(true)
-}
-
-/// Write [`ONLY`] in full or, unless `in_full`, only if it is true.
-pub(crate) fn mark(stored: &mut toml::Table, in_full: bool) {
-	let limited = stored.get(ONLY).is_some_and(|only| only.as_bool() != Some(false));
-	if limited {
-		return;
-	}
-	stored.remove(ONLY);
-	if in_full && !about_profiles(stored).is_empty() {
-		stored.insert(ONLY.into(), false.into());
-	}
+	ABOUT_PROFILES.iter().any(|name| stored.contains_key(*name))
 }
 
 /// Put back into `stored` what an older version dropped of `saved`, [`about_profiles`] from before.
-/// Its own change of the profile counts. Returns whether anything was missing.
+/// What it kept stays as it is. Returns whether anything was missing.
 pub(crate) fn recover(stored: &mut toml::Table, saved: toml::Table) -> bool {
-	if stored.contains_key(ONLY) {
-		return false;
-	}
-	let changed = stored.contains_key(STORED_PROFILE) || stored.contains_key(PROFILE);
-	let is_profile = |name: &str| name == STORED_PROFILE || name == PROFILE;
-	let missing = saved.into_iter().filter(|(name, _)| !(changed && is_profile(name)));
 	let before = stored.len();
-	stored.extend(missing);
+	for (name, value) in saved {
+		stored.entry(name).or_insert(value);
+	}
 	stored.len() > before
 }
 
-/// As much of `bitrate`, in bit/s, as the client may get.
 pub(crate) fn within_limit(settings: &ClientSettings, bitrate: usize) -> usize {
 	settings
 		.max_bitrate_kbps
@@ -228,7 +196,7 @@ mod tests {
 		let mut stored = toml::Table::new();
 		write(&mut stored, &all()).unwrap();
 		let mut names: Vec<_> = stored.keys().map(String::as_str).collect();
-		let mut expected = ClientSettings::NAMES.map(|name| if name == PROFILE { STORED_PROFILE } else { name });
+		let mut expected = ClientSettings::NAMES;
 		names.sort_unstable();
 		expected.sort_unstable();
 		assert_eq!(names, expected);
@@ -256,7 +224,6 @@ mod tests {
 			"frame_limit = { fps = 1 }",
 			"profile = '@host'",
 			"profile_choices = []",
-			"profile_only = false",
 		] {
 			let stored = toml::from_str(text).unwrap();
 			assert_eq!(read(Some(&stored)), ClientSettings::default(), "{text}");
@@ -276,69 +243,115 @@ mod tests {
 		assert_eq!(read(Some(&stored)).frame_limit, Some(ClientFrameLimit::Stream));
 	}
 
+	/// A client whose settings still have a name of the nightlies is offered nothing, whatever the
+	/// names say and whatever stands beside them. Giving it a profile removes them.
 	#[test]
-	fn the_profile_is_stored_by_the_name_that_older_versions_read() {
-		for name in ["steam_profile", "profile"] {
-			let mut stored = toml::from_str(&format!("{name} = 'alex'\nfuture = 1")).unwrap();
-			let settings = read(Some(&stored));
-			assert_eq!(settings.profile.as_deref(), Some("alex"));
-			write(&mut stored, &settings).unwrap();
-			assert_eq!(stored, toml::from_str("steam_profile = 'alex'\nfuture = 1").unwrap());
+	fn the_names_of_the_nightlies_give_nothing() {
+		for text in [
+			"steam_profile = 'alex'",
+			"steam_profile = 'alex'\nprofile_choices = ['alex', '@host']",
+			"profile_only = false",
+			"profile_only = true",
+			"profile = 'alex'\nprofile_choices = ['alex', '@host']\nprofile_only = false",
+			"profile_choices = ['@host']\nsteam_profile = 5",
+		] {
+			assert_eq!(profiles_in(text), (None, vec![NO_PROFILE.to_owned()]), "{text}");
+			let stored: toml::Table = toml::from_str(text).unwrap();
+			assert!(
+				has_nightly_names(&stored) && is_new_to_older_versions(&stored),
+				"{text}"
+			);
+			// The copy for a version before profiles keeps them, so that going there and back
+			// does not make the client one of the Main profile.
+			assert!(has_nightly_names(&about_profiles(&stored)), "{text}");
 		}
-		let both = toml::from_str("profile = 'alex'\nsteam_profile = 'sam'").unwrap();
-		assert_eq!(read(Some(&both)).profile.as_deref(), Some("sam"));
+		let mut stored: toml::Table =
+			toml::from_str("steam_profile = 'alex'\nprofile_only = false\nnight_mode = true\nfuture = 1").unwrap();
+		let mut settings = read(Some(&stored));
+		assert_eq!(settings.night_mode, Some(true), "the other settings are read");
+		settings.assign("sam", true);
+		write(&mut stored, &settings).unwrap();
+		assert!(!has_nightly_names(&stored), "{stored}");
+		let after = read(Some(&stored));
+		assert_eq!(after.profile_choices, ["sam"]);
+		assert_eq!((after.night_mode, stored.get("future")), (Some(true), Some(&1.into())));
 	}
 
 	/// The profile used last, and those that the client is assigned to, in the settings `text`.
+	/// They are the same after the settings were written.
 	fn profiles_in(text: &str) -> (Option<String>, Vec<String>) {
-		let stored = toml::from_str(text).unwrap();
+		let stored: toml::Table = toml::from_str(text).unwrap();
 		let settings = read(Some(&stored));
-		let mut written = stored;
+		let mut written = stored.clone();
 		write(&mut written, &settings).unwrap();
 		assert_eq!(read(Some(&written)), settings, "{text} becomes {written}");
 		(settings.profile, settings.profile_choices)
 	}
 
-	/// Every form that the versions before wrote. No client gets more of this PC than it had there.
+	/// What this version writes for a client's profiles reads back as it was, also when nothing
+	/// else is in the table.
 	#[test]
-	fn the_profiles_of_older_versions_are_read() {
+	fn todays_names_are_read() {
 		for (text, last, assigned) in [
-			("steam_profile = 'alex'", Some("alex"), &["alex"][..]),
-			("steam_profile = 'alex'\nprofile_only = false", Some("alex"), &["alex"]),
-			("steam_profile = 'alex'\nprofile_only = true", Some("alex"), &["alex"]),
 			(
-				"steam_profile = 'alex'\nprofile_choices = ['alex', 'sam']",
+				"profile = 'alex'\nprofile_choices = ['alex']",
 				Some("alex"),
+				&["alex"][..],
+			),
+			(
+				"profile = 'sam'\nprofile_choices = ['alex', 'sam']",
+				Some("sam"),
 				&["alex", "sam"],
 			),
 			(
-				"steam_profile = 'robin'\nprofile_choices = ['alex']",
-				Some("robin"),
-				&["robin", "alex"],
-			),
-			(
-				"steam_profile = 'alex'\nprofile_choices = ['alex', '@host']",
+				"profile = 'alex'\nprofile_choices = ['alex', '@host']",
 				Some("alex"),
 				&["alex", "@host"],
 			),
-			// Its entry for this PC was Steam alone.
-			(
-				"steam_profile = 'alex'\nprofile_choices = ['alex', '@host']\nprofile_only = true",
-				Some("alex"),
-				&["alex"],
-			),
-			// It was in this PC, with or without an entry that went back there.
+			("profile_choices = ['@host', 'alex']", None, &["@host", "alex"]),
+			("profile_choices = ['@none']", None, &["@none"]),
+		] {
+			let assigned: Vec<_> = assigned.iter().map(|id| id.to_string()).collect();
+			assert_eq!(profiles_in(text), (last.map(Into::into), assigned.clone()), "{text}");
+			let mut written = toml::Table::new();
+			let settings = ClientSettings {
+				profile: last.map(Into::into),
+				profile_choices: assigned,
+				..Default::default()
+			};
+			write(&mut written, &settings).unwrap();
+			assert_eq!(written, toml::from_str(text).unwrap(), "{text}");
+		}
+	}
+
+	/// A client that has nothing never gets the Main profile because of what else is in the list.
+	#[test]
+	fn nothing_beside_another_choice_never_adds_the_main_profile() {
+		for (text, last, assigned) in [
+			("profile_choices = ['@none', 'alex']", Some("alex"), &["alex"][..]),
+			("profile_choices = ['@none', '@none']", None, &["@none"]),
+			("profile_choices = ['@none', 5]", None, &["@none"]),
+			("profile = 'alex'\nprofile_choices = ['@none']", Some("alex"), &["alex"]),
+		] {
+			let assigned: Vec<_> = assigned.iter().map(|id| id.to_string()).collect();
+			assert_eq!(profiles_in(text), (last.map(Into::into), assigned), "{text}");
+		}
+	}
+
+	/// A list without the profile used last, which only a file edited by hand has. The client is
+	/// in the profiles that the list names and in no other.
+	#[test]
+	fn a_list_alone_names_every_profile_of_the_client() {
+		for (text, last, assigned) in [
+			("profile_choices = ['alex']", Some("alex"), &["alex"][..]),
+			("profile_choices = ['alex', 'sam']", Some("alex"), &["alex", "sam"]),
 			("profile_choices = ['alex', '@host']", None, &["alex", "@host"]),
-			("profile_choices = ['alex']", None, &["alex", "@host"]),
-			(
-				"profile_choices = ['alex']\nprofile_only = true",
-				Some("alex"),
-				&["alex"],
-			),
 			("profile_choices = ['@host']", None, &["@host"]),
-			// It was offered nothing, or only this PC's Steam.
-			("profile_only = true", None, &["@none"]),
-			("profile_choices = ['@host']\nprofile_only = true", None, &["@none"]),
+			(
+				"profile = 'robin'\nprofile_choices = ['alex']",
+				Some("robin"),
+				&["robin", "alex"],
+			),
 		] {
 			let assigned = assigned.iter().map(|id| id.to_string()).collect();
 			assert_eq!(profiles_in(text), (last.map(Into::into), assigned), "{text}");
@@ -348,23 +361,17 @@ mod tests {
 	#[test]
 	fn unreadable_profiles_do_not_give_a_client_the_main_profile() {
 		for (text, last, assigned) in [
-			("steam_profile = '../alex'", None, &["@none"][..]),
-			("steam_profile = ''", None, &["@none"]),
-			("steam_profile = 5", None, &["@none"]),
+			("profile = '../alex'", None, &["@none"][..]),
+			("profile = ''", None, &["@none"]),
+			("profile = 5", None, &["@none"]),
 			("profile_choices = ['../alex']", None, &["@none"]),
 			("profile_choices = 'alex'", None, &["@none"]),
 			(
-				"steam_profile = '../alex'\nprofile_choices = ['sam', 5]",
+				"profile = '../alex'\nprofile_choices = ['sam', 5]",
 				Some("sam"),
 				&["sam"],
 			),
-			(
-				"steam_profile = 'alex'\nmax_bitrate_kbps = 'fast'",
-				Some("alex"),
-				&["alex"],
-			),
-			("steam_profile = 'alex'\nprofile_only = 'yes'", Some("alex"), &["alex"]),
-			("profile_only = 'yes'", None, &["@none"]),
+			("profile = 'alex'\nmax_bitrate_kbps = 'fast'", Some("alex"), &["alex"]),
 		] {
 			let assigned = assigned.iter().map(|id| id.to_string()).collect();
 			assert_eq!(profiles_in(text), (last.map(Into::into), assigned), "{text}");
@@ -375,7 +382,20 @@ mod tests {
 		assert!(read(Some(&toml::from_str("max_bitrate_kbps = 'fast'").unwrap())).desktop_mode);
 	}
 
-	/// One profile is stored as the versions know it that had one Steam profile for each client.
+	#[test]
+	fn recovering_adds_only_what_is_missing() {
+		let table = |text: &str| -> toml::Table { toml::from_str(text).unwrap() };
+		let saved = table("profile = 'alex'\nprofile_choices = ['alex']\ndesktop_mode = false");
+		let mut dropped = toml::Table::new();
+		assert!(recover(&mut dropped, saved.clone()));
+		assert_eq!(dropped, saved);
+		let mut kept = table("profile_choices = ['sam']\nnight_mode = true");
+		assert!(recover(&mut kept, saved.clone()));
+		let expected = "profile = 'alex'\nprofile_choices = ['sam']\ndesktop_mode = false\nnight_mode = true";
+		assert_eq!(kept, table(expected));
+		assert!(!recover(&mut kept, saved));
+	}
+
 	#[test]
 	fn only_what_differs_is_stored() {
 		let stored = |assigned: &[&str]| {
@@ -386,10 +406,17 @@ mod tests {
 			stored
 		};
 		assert_eq!(stored(&[]), toml::Table::new());
-		assert_eq!(stored(&["alex"]), toml::from_str("steam_profile = 'alex'").unwrap());
+		assert_eq!(
+			stored(&["alex"]),
+			toml::from_str("profile = 'alex'\nprofile_choices = ['alex']").unwrap()
+		);
 		assert_eq!(
 			stored(&["alex", "sam"]),
-			toml::from_str("steam_profile = 'alex'\nprofile_choices = ['alex', 'sam']").unwrap()
+			toml::from_str("profile = 'alex'\nprofile_choices = ['alex', 'sam']").unwrap()
+		);
+		assert_eq!(
+			stored(&["@none"]),
+			toml::from_str("profile_choices = ['@none']").unwrap()
 		);
 		assert_eq!(
 			stored(&["@host"]),

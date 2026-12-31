@@ -70,7 +70,7 @@ type Choices = BTreeMap<String, Choice>;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Given {
 	/// Stands for the whole file, if Pyroshine made it and has not seen it changed by Steam since.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	created: Option<String>,
 	/// Also of games whose choice the player changed or removed since, so that it stays like that.
 	#[serde(default)]

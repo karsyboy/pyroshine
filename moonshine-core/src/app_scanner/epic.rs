@@ -27,7 +27,7 @@ pub struct EpicApplicationScannerConfig {
 
 	/// Path to the launcher's cache directory, which holds its image cache (ie.
 	/// `~/.cache/com.epicgames.eglv2`).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cache_dir: Option<PathBuf>,
 
 	/// The command to run.
@@ -46,11 +46,11 @@ pub struct EpicApplicationScannerConfig {
 	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
 	/// systemd StandardError value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
 	/// Seconds to wait for each scanned application to reach an active state after launch.
@@ -118,7 +118,6 @@ fn default_cache_dir() -> PathBuf {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Installation {
-	#[serde(default)]
 	installation_id: Option<String>,
 
 	#[serde(default)]
@@ -127,20 +126,15 @@ struct Installation {
 	#[serde(default)]
 	deleted: bool,
 
-	#[serde(default)]
 	namespace: Option<String>,
 
-	#[serde(default)]
 	item_id: Option<String>,
 
-	#[serde(default)]
 	artifact_id: Option<String>,
 
-	#[serde(default)]
 	platform: Option<String>,
 
 	/// Set on add-ons (DLC), which the launcher launches through their base game.
-	#[serde(default)]
 	parent_installation_id: Option<String>,
 
 	/// Set on Fab content, which is not a launchable game.
@@ -148,10 +142,8 @@ struct Installation {
 	is_fab: bool,
 
 	/// The time the launcher wrote this line, used to pick the newest install.
-	#[serde(default)]
 	written_at: Option<String>,
 
-	#[serde(default)]
 	dir: Option<String>,
 }
 
@@ -164,13 +156,11 @@ struct CatalogCache {
 
 #[derive(Debug, Deserialize)]
 struct CatalogEntry {
-	#[serde(default)]
 	item: Option<CatalogItem>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CatalogItem {
-	#[serde(default)]
 	title: Option<String>,
 
 	#[serde(default, rename = "keyImages")]
@@ -187,7 +177,7 @@ struct CatalogItem {
 
 #[derive(Debug, Deserialize)]
 struct ReleaseInfo {
-	#[serde(default, rename = "appId")]
+	#[serde(rename = "appId")]
 	app_id: Option<String>,
 
 	#[serde(default)]
@@ -200,7 +190,6 @@ struct KeyImage {
 	#[serde(default, rename = "type")]
 	kind: String,
 
-	#[serde(default)]
 	md5: Option<String>,
 }
 
