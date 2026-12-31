@@ -214,7 +214,7 @@ fn an_accepted_icon_is_no_way_to_another_picture() {
 			path: path.into(),
 			in_place: true,
 		};
-		let png = cache.render(&[picture]).ok()?.into_bytes();
+		let png = cache.render(&[picture]).ok()?;
 		Some(image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(5, 5).0)
 	};
 	link(&secret, &named);

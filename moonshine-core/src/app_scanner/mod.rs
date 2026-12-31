@@ -51,8 +51,10 @@ use updates::GameUpdates;
 
 pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
+pub use self::identity::HiddenApplication;
 pub(crate) use self::identity::app_uuid;
-pub use self::identity::{HiddenApplication, legacy_id};
+#[cfg(test)]
+pub(crate) use self::identity::legacy_id;
 pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

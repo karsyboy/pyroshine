@@ -1795,7 +1795,7 @@ mod gpu {
 		assert!(failures.is_empty(), "converter mismatches: {failures:#?}");
 	}
 
-	/// Desktop Mode's scaled path (`ExportedFrame::scale_to_stream`): at an
+	/// The scaled path (`ExportedFrame::scale_to_stream`): at an
 	/// exact 2:1 downscale the four bilinear taps fall on texel centers, so
 	/// every output pixel is the box average of its 2x2 source texels, for
 	/// odd frames and every output format; a source of another aspect ratio

@@ -109,7 +109,7 @@ impl Webserver {
 
 	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
 		// Nobody else's body is read.
-		self.require_paired(caller)?;
+		let client = self.require_paired(caller)?;
 		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
 		let known = request
 			.headers()
@@ -132,7 +132,6 @@ impl Webserver {
 			self.require_paired(caller)?;
 			Some(gate)
 		};
-		let client = caller.fingerprint.as_deref().unwrap_or_default();
 		let permissions = self.client_manager.permissions(client);
 		if let (&Method::POST, Some(action)) = (&method, route.strip_prefix("power/")) {
 			return self.power_action(client, permissions, action, &body).await;
@@ -154,7 +153,7 @@ impl Webserver {
 		no_arguments(&body)?;
 		// What the client may do with the session, not in general.
 		let mut permissions = permissions;
-		let mut sessions = self.session_scope(Some(client));
+		let mut sessions = self.session_scope(client);
 		if route.starts_with("session") && permissions.other_sessions {
 			sessions = self
 				.sessions_of(client)
@@ -221,15 +220,16 @@ impl Webserver {
 		}
 	}
 
-	fn require_paired(&self, caller: &Caller) -> Result<(), Refusal> {
-		match self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
-			None => Ok(()),
-			Some(_) => Err(Refusal::new(
-				StatusCode::FORBIDDEN,
-				"not_paired",
-				"This device is not paired with this PC.",
-			)),
-		}
+	/// The client's certificate, which is trusted.
+	fn require_paired<'a>(&self, caller: &'a Caller) -> Result<&'a str, Refusal> {
+		self.verify_paired_client(&caller.fingerprint, caller.address.ip())
+			.map_err(|_| {
+				Refusal::new(
+					StatusCode::FORBIDDEN,
+					"not_paired",
+					"This device is not paired with this PC.",
+				)
+			})
 	}
 
 	/// How far the start of the application is, as the control stream tells it.
@@ -262,7 +262,7 @@ impl Webserver {
 			));
 		}
 		self.session_manager
-			.make_way(Some(client))
+			.make_way(client)
 			.await
 			.map_err(|_| Refusal::no_session())?;
 		self.native_session(client, permissions).await
@@ -331,7 +331,7 @@ impl Webserver {
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
-		let list = self.client_list(Some(client), Read::Now).await;
+		let list = self.client_list(client, Read::Now).await;
 		let session = self.session_manager.get_session_context().await;
 		let played_in = session.and_then(|session| session.application.profile);
 		// Reads the time and size of every cover.

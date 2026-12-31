@@ -101,8 +101,7 @@ What a profile with an empty system bus does without:
 
 ## Which profile an application runs in
 
-1. The `profile` of the application, its override or its scanner (`ApplicationConfig::profile`,
-   read from `profile`, or from `console` as the prereleases of 0.27 named it).
+1. The `profile` of the application, its override or its scanner (`ApplicationConfig::profile`).
 2. For Steam and its games: one of the profiles that the client is assigned to.
 3. Otherwise the host.
 
@@ -294,8 +293,7 @@ The names are those that earlier versions know, so that they still run Steam whe
 | `@none` | `profile_only = true` |
 
 `steam_profile` is the former name of `profile`. It and `profile_only` are still read from backups
-and API requests, and never written there. The same goes for the [names of the prereleases of
-0.27](#names-of-the-prereleases-of-027). What the versions wrote that had one profile with
+and API requests, and never written there. What the versions wrote that had one profile with
 choices and a limit is read so that no client gets more than it had there:
 
 | Stored | Assigned to | Compared with before |
@@ -339,34 +337,6 @@ While the older version runs, a client's Steam still uses the profile's home fol
 version has Steam profiles for clients, but always with the whole view and without the shared
 games, and it has everything of the host. Bitrate and other settings and the permissions of clients are
 not in the copy: a version that does not know them drops them for good.
-
-### Names of the prereleases of 0.27
-
-The prereleases of 0.27 called a profile a console. What they wrote is read under today's names
-(`state/former_names.rs`), and a name of today wins where a file has both:
-
-| Where | Prerelease | Today |
-| --- | --- | --- |
-| `state.toml` | `[consoles.<id>]`, `consoles_saved`, `main_console_icon` | `[profiles.<id>]`, `profiles_saved`, `main_profile_icon` |
-| `[client_settings.<fingerprint>]` | `console_choices`, `console_only` | `profile_choices`, `profile_only` |
-| Beside the state file | `consoles.toml`, `console-icons/`, `consoles/` | `profiles.toml`, `profile-icons/`, `profile-layers/` |
-| `config.toml` | `[consoles]`; `console` of an application, scanner or override | `[profiles]`; `profile` |
-| A backup | `consoles`, `main_console_icon`; `console`, `console_choices`, `console_only` of a client | `profiles`, `main_profile_icon`; `profile`, `profile_choices`, `profile_only` |
-| The session history | `console` in a session's record and in its play time | `profile` |
-
-The state file and the files beside it get today's names with the first start. In the
-configuration file, `[consoles]` gets its name with the first save through the management
-interface, and an application, scanner or override when it is changed there; `console` is read
-until then. The session history keeps what it has, and is read by both names. The management API,
-its D-Bus methods and its error codes only have today's names.
-
-`[consoles] layers_dir` keeps its value, so only the default folder `consoles/` is renamed. If
-you set `layers_dir` to that default folder yourself, set it to `profile-layers/` now.
-
-A prerelease that runs after that finds no profiles: it does not know the new names. The
-profiles are back with the next start of this version, together with the records of the consoles
-that were made in the prerelease. The files that the prerelease wrote under its names beside
-today's (`consoles.toml`, `consoles/`, `console-icons/`) stay where they are and are not read.
 
 ## What a client is offered
 

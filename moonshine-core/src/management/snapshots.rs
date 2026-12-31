@@ -166,7 +166,7 @@ fn capture_details(capture: CaptureDetails) -> dto::CaptureDetails {
 		}),
 		desktop: Some(ready.desktop.kind.as_str().into()),
 		current_desktop: Some(ready.desktop.current_desktop),
-		input: Some(ready.input.as_str().into()),
+		input: Some(ready.input.into()),
 		consent: Some(
 			match ready.consent {
 				Consent::Restored => "restored",

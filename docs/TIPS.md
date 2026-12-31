@@ -434,8 +434,7 @@ field.
 ### Use another Steam account in the stream
 
 Give the application a profile: a home folder of its own
-(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`. (The prereleases of
-0.27 called this a console, and `console` is still read.)
+(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`.
 
 ```toml
 [[application]]

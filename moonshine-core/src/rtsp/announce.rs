@@ -736,7 +736,15 @@ pub(super) fn negotiated_audio_layout(
 		None if get_optional_sdp_attribute::<u8>(session, "x-nv-audio.surround.enable").unwrap_or(0) != 0 => {
 			Ok((AudioChannels::Stereo, mask))
 		},
-		None => Ok(requested.unwrap_or((AudioChannels::Stereo, 0x3))),
+		None => {
+			// UPGRADE: from 0.26, remove in 0.29 unless this line shows a client that needs it.
+			// Moonlight and Nightjar always state the count.
+			tracing::info!(
+				?requested,
+				"The client's ANNOUNCE states no audio channel count; using the layout of its launch or resume"
+			);
+			Ok(requested.unwrap_or((AudioChannels::Stereo, 0x3)))
+		},
 	}
 }
 

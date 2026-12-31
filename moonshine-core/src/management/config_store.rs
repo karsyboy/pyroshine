@@ -44,10 +44,6 @@ pub(crate) struct ConfigStore {
 	save: tokio::sync::Mutex<()>,
 }
 
-/// `[profiles]` as the prereleases of 0.27 called it. It is still read; a save gives it today's
-/// name, because a file with both tables does not parse.
-const FORMER_PROFILES: (&str, &str) = ("consoles", "profiles");
-
 /// The file's current content.
 struct Snapshot {
 	text: String,
@@ -426,13 +422,6 @@ fn render(original: &str, old: &Value, config: &Config, new: &Value) -> Result<S
 		.map_err(|e| format!("Cannot serialize the configuration: {e}"))?
 		.parse()
 		.map_err(|e| format!("Cannot serialize the configuration: {e}"))?;
-	let (former, today) = FORMER_PROFILES;
-	if !document.contains_key(today)
-		&& let Some(table) = document.remove(former)
-	{
-		document.insert(today, table);
-	}
-
 	merge_table(document.as_table_mut(), false, serialized.as_item(), old, new, "")?;
 	for key in [APPLICATIONS, SCANNERS, OVERRIDES] {
 		let serialized = serialized.get(key).and_then(Item::as_array_of_tables);
@@ -802,25 +791,6 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 				"custom_unknown_key = \"kept\"\n",
 				"custom_unknown_key = \"kept\"\noptions = \"caps:escape\"\n",
 			);
-		assert_eq!(prepared.text, expected);
-	}
-
-	#[test]
-	fn a_save_gives_the_profiles_table_of_a_prerelease_its_name() {
-		let text = "name = \"Host\"\n\n# Ours.\n[consoles]\nlayers_dir = \"/srv/layers\" # big disk\n\n[sandbox]\nstop_timeout_secs = 7\n";
-		let unchanged = edit(text, |values| values["name"] = json!("Den")).unwrap();
-		let expected = text.replace("Host", "Den").replace("[consoles]", "[profiles]");
-		assert_eq!(unchanged.text, expected);
-
-		let prepared = edit(text, |values| {
-			assert_eq!(values["profiles"]["layers_dir"], "/srv/layers");
-			values["profiles"]["extra_folders"] = json!(["/srv/music"]);
-		})
-		.unwrap();
-		let expected = text.replace(
-			"[consoles]\nlayers_dir = \"/srv/layers\" # big disk\n",
-			"[profiles]\nlayers_dir = \"/srv/layers\" # big disk\nextra_folders = [\"/srv/music\"]\n",
-		);
 		assert_eq!(prepared.text, expected);
 	}
 

@@ -10,6 +10,14 @@ struct Place {
 	folders: ProfileFolders,
 }
 
+/// The only Steam scanner of the profile.
+fn only<'a>(config: &'a &'a SteamApplicationScannerConfig) -> Scanner<'a> {
+	Scanner {
+		config,
+		beside: std::slice::from_ref(config),
+	}
+}
+
 fn place() -> Place {
 	let directory = tempfile::tempdir().unwrap();
 	let root = directory.path();
@@ -35,7 +43,7 @@ impl Place {
 	}
 
 	fn titles(&self) -> Vec<String> {
-		let scan = self.folders.scan(&self.config(), &[]);
+		let scan = self.folders.scan(only(&&self.config()), &[]);
 		assert!(scan.failure.is_none(), "{:?}", scan.failure);
 		scan.applications().into_iter().map(|game| game.title).collect()
 	}
@@ -111,7 +119,7 @@ fn a_profile_has_the_games_of_its_home_and_its_layers() {
 		visible: None,
 		..place.folders.clone()
 	};
-	let scan = whole.scan(&place.config(), &[]);
+	let scan = whole.scan(only(&&place.config()), &[]);
 	let titles: Vec<_> = scan.applications().into_iter().map(|game| game.title).collect();
 	assert_eq!(titles, ["Own Game", "Not Chosen", "Visible", "Not Visible"]);
 
@@ -120,7 +128,7 @@ fn a_profile_has_the_games_of_its_home_and_its_layers() {
 		"\"libraryfolders\"\n{\n\t\"0\"",
 	)
 	.unwrap();
-	let failure = place.folders.scan(&place.config(), &[]).failure;
+	let failure = place.folders.scan(only(&&place.config()), &[]).failure;
 	assert!(
 		matches!(failure, Some(UnitError::Corrupt(_))),
 		"Steam is writing it: {failure:?}"
@@ -130,7 +138,7 @@ fn a_profile_has_the_games_of_its_home_and_its_layers() {
 #[test]
 fn a_steam_that_is_not_in_the_usual_place_is_found_where_it_is() {
 	let place = place();
-	let root = |path: &str| place.folders.steam(&config(&place.folders.host_home.join(path)));
+	let root = |path: &str| place.folders.steam(only(&&config(&place.folders.host_home.join(path))));
 	let flatpak = ".var/app/com.valvesoftware.Steam/.local/share/Steam";
 	assert_eq!(root(flatpak), place.folders.home.join(STEAM), "nothing is there yet");
 	fs::create_dir_all(place.folders.home.join(flatpak)).unwrap();
@@ -162,7 +170,7 @@ fn every_steam_of_a_profile_is_read() {
 		let library = plain(&host.join(scanned));
 		place.folders.shared = Some(vec![library.clone()]);
 		let titles = |place: &Place| {
-			let scan = place.folders.scan(&config(&library), &[]);
+			let scan = place.folders.scan(only(&&config(&library)), &[]);
 			assert!(scan.failure.is_none(), "{case}: {:?}", scan.failure);
 			let mut titles: Vec<_> = scan.applications().into_iter().map(|game| game.title).collect();
 			titles.sort();
@@ -191,11 +199,11 @@ fn every_steam_of_a_profile_is_read() {
 			"{case}"
 		);
 		assert_eq!(
-			place.folders.steam(&config(&library)),
+			place.folders.steam(only(&&config(&library))),
 			home.join(own),
 			"{case}: art and play times"
 		);
-		let targets = place.folders.watch_targets(&config(&library), &[]);
+		let targets = place.folders.watch_targets(only(&&config(&library)), &[]);
 		assert!(
 			targets
 				.iter()
@@ -324,8 +332,17 @@ fn a_steam_outside_the_home_folder_is_the_hosts() {
 	let elsewhere = place.path("disk/Steam");
 	steam_root(&elsewhere, &[&elsewhere]);
 	install(&elsewhere, 1, "Host's Game");
-	assert_eq!(place.folders.steam(&config(&elsewhere)), place.folders.home.join(STEAM));
-	assert!(place.folders.scan(&config(&elsewhere), &[]).applications().is_empty());
+	assert_eq!(
+		place.folders.steam(only(&&config(&elsewhere))),
+		place.folders.home.join(STEAM)
+	);
+	assert!(
+		place
+			.folders
+			.scan(only(&&config(&elsewhere)), &[])
+			.applications()
+			.is_empty()
+	);
 }
 
 #[test]
@@ -391,7 +408,7 @@ fn files_that_are_none_and_links_out_of_the_profile_are_not_read() {
 	let scan = |folders: ProfileFolders, config| {
 		let (done, result) = std::sync::mpsc::channel();
 		std::thread::spawn(move || {
-			let scan = folders.scan(&config, &[]);
+			let scan = folders.scan(only(&&config), &[]);
 			assert!(
 				folders
 					.read(&folders.home.join(STEAM).join("userdata/1/config/localconfig.vdf"), 100)
@@ -423,7 +440,7 @@ fn a_steamapps_folder_on_another_disk_is_read_if_the_profile_sees_it() {
 	install(&disk, 1, "Meadow Racer");
 	symlink(disk.join("steamapps"), steam.join("steamapps")).unwrap();
 	let titles = |folders: &ProfileFolders| {
-		let scan = folders.scan(&place.config(), &[]);
+		let scan = folders.scan(only(&&place.config()), &[]);
 		let failed = scan.failure.is_some();
 		(
 			failed,
@@ -440,7 +457,7 @@ fn a_steamapps_folder_on_another_disk_is_read_if_the_profile_sees_it() {
 	};
 	let racer = || (false, vec!["Meadow Racer".to_string()]);
 	assert_eq!(titles(&whole), racer());
-	let targets = whole.watch_targets(&place.config(), &[]);
+	let targets = whole.watch_targets(only(&&place.config()), &[]);
 	assert!(
 		targets.iter().any(|target| target.path == disk.join("steamapps")),
 		"{targets:?}"

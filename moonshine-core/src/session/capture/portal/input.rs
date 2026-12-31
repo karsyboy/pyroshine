@@ -27,62 +27,16 @@ use reis::event::{DeviceCapability, EiEvent};
 
 use crate::session::capture::input::CaptureInputEvent;
 
-/// Linux `BTN_TOUCH`-free key state values shared by both transports.
+/// Key and button states.
 const RELEASED: u32 = 0;
 const PRESSED: u32 = 1;
 
-/// The captured output, for mapping client coordinates to the desktop.
-#[derive(Clone, Debug, PartialEq)]
+/// The pixel mode of the managed virtual output. It is also the stream's size, so a normalized
+/// position in the stream is the same position on the output.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct OutputGeometry {
-	/// Stream size in pixels (the captured buffer).
 	pub width: u32,
 	pub height: u32,
-	/// Logical position and size the portal reported, if any.
-	pub logical_position: Option<(i32, i32)>,
-	pub logical_size: Option<(i32, i32)>,
-	pub mapping_id: Option<String>,
-	/// Managed outputs keep their pixel mode but allow UI scale changes.
-	pub follow_scale: bool,
-}
-
-/// How the encoders present the captured output in the stream, so client
-/// positions can be mapped back onto the output. Updated by the session when
-/// a stream is (re)negotiated; read by the input path.
-#[derive(Debug, Default)]
-pub(crate) struct StreamView {
-	/// Stream width and height packed (`width << 32 | height`); 0 before PLAY.
-	size: std::sync::atomic::AtomicU64,
-	/// The encoder preserves the aspect ratio (letterbox) instead of
-	/// stretching the output over the frame.
-	fit: std::sync::atomic::AtomicBool,
-}
-
-impl StreamView {
-	pub(crate) fn set(&self, width: u32, height: u32, fit: bool) {
-		use std::sync::atomic::Ordering;
-		self.size
-			.store(u64::from(width) << 32 | u64::from(height), Ordering::Release);
-		self.fit.store(fit, Ordering::Release);
-	}
-
-	pub(crate) fn set_fit(&self, fit: bool) {
-		self.fit.store(fit, std::sync::atomic::Ordering::Release);
-	}
-
-	/// A normalized stream position as a normalized output position.
-	fn to_output(&self, source: (u32, u32), x: f64, y: f64) -> (f64, f64) {
-		use std::sync::atomic::Ordering;
-		let size = self.size.load(Ordering::Acquire);
-		let stream = ((size >> 32) as u32, size as u32);
-		if !self.fit.load(Ordering::Acquire) || stream.0 == 0 || stream.1 == 0 {
-			return (x, y);
-		}
-		let (vx, vy, vw, vh) = crate::session::capture::frame::fit_viewport(source, stream);
-		(
-			(x * f64::from(stream.0) - f64::from(vx)) / f64::from(vw),
-			(y * f64::from(stream.1) - f64::from(vy)) / f64::from(vh),
-		)
-	}
 }
 
 /// A point on the output in normalized `[0, 1]` coordinates.
@@ -100,33 +54,18 @@ pub(crate) struct Region {
 	pub physical_scale: f64,
 }
 
-/// The region of `regions` that shows `output`: the one with its mapping ID,
-/// else the one at its logical position and size, else the only region.
-/// Managed outputs also match their pixel mode through EIS's physical scale,
-/// so changing UI scale never changes pointer targeting or stream resolution.
-pub(crate) fn output_region(output: &OutputGeometry, regions: &[(Region, Option<String>)]) -> Option<Region> {
-	if let Some(id) = &output.mapping_id
-		&& let Some((region, _)) = regions.iter().find(|(_, mapping)| mapping.as_ref() == Some(id))
-	{
-		return Some(*region);
-	}
-	if let (Some((x, y)), Some((w, h))) = (output.logical_position, output.logical_size) {
-		return regions.iter().find_map(|(region, _)| {
-			let size_matches = if output.follow_scale {
-				region.physical_scale.is_finite()
-					&& region.physical_scale > 0.0
-					&& region.width == (f64::from(output.width) / region.physical_scale).round()
-					&& region.height == (f64::from(output.height) / region.physical_scale).round()
-			} else {
-				region.width == f64::from(w) && region.height == f64::from(h)
-			};
-			(region.x == f64::from(x) && region.y == f64::from(y) && size_matches).then_some(*region)
-		});
-	}
-	match regions {
-		[(region, _)] => Some(*region),
-		_ => None,
-	}
+/// The region of `regions` that shows `output`. The guard places the output at the origin, and its
+/// logical size is its pixel mode divided by the region's physical scale. The user can therefore
+/// change the UI scale while streaming, and a stale region or another output's never matches.
+pub(crate) fn output_region(output: OutputGeometry, regions: &[Region]) -> Option<Region> {
+	regions.iter().copied().find(|region| {
+		region.x == 0.0
+			&& region.y == 0.0
+			&& region.physical_scale.is_finite()
+			&& region.physical_scale > 0.0
+			&& region.width == (f64::from(output.width) / region.physical_scale).round()
+			&& region.height == (f64::from(output.height) / region.physical_scale).round()
+	})
 }
 
 /// Pressed keys and buttons, to release them when control ends.
@@ -134,24 +73,6 @@ pub(crate) fn output_region(output: &OutputGeometry, regions: &[(Region, Option<
 pub(crate) struct Pressed {
 	pub keys: BTreeSet<u32>,
 	pub buttons: BTreeSet<u32>,
-}
-
-/// How client pointer and touch positions reach the desktop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InputTransport {
-	/// libei devices from `ConnectToEIS`.
-	Eis,
-	/// The user allowed no input, or the portal offers none: view-only.
-	None,
-}
-
-impl InputTransport {
-	pub(crate) fn as_str(self) -> &'static str {
-		match self {
-			Self::Eis => "libei",
-			Self::None => "none",
-		}
-	}
 }
 
 /// EIS devices can be replaced/paused as output regions change. This is not
@@ -207,20 +128,17 @@ struct Eis {
 	converter: Option<reis::event::EiEventConverter>,
 	devices: Vec<EiDevice>,
 	sequence: u32,
-	/// Pointer position, kept for devices that offer only relative motion.
-	disconnected: bool,
 	reset: DeviceReset,
 }
 
 /// The desktop input sink of a Desktop Mode session.
 pub(crate) struct DesktopInput {
-	transport: InputTransport,
+	/// `None` if the user allowed no input: the session is view-only.
 	eis: Option<Eis>,
 	output: OutputGeometry,
 	pressed: Pressed,
 	touches: BTreeSet<u32>,
 	warned: BTreeSet<&'static str>,
-	view: std::sync::Arc<StreamView>,
 	suspended: bool,
 }
 
@@ -245,7 +163,6 @@ impl Eis {
 			converter: None,
 			devices: Vec::new(),
 			sequence: 0,
-			disconnected: false,
 			reset: DeviceReset::default(),
 		})
 	}
@@ -258,7 +175,6 @@ impl Eis {
 	fn dispatch(&mut self) -> Result<(), String> {
 		match self.context.read() {
 			Ok(0) => {
-				self.disconnected = true;
 				tracing::debug!(
 					handshake_pending = self.handshake.is_some(),
 					devices = self.devices.len(),
@@ -269,7 +185,6 @@ impl Eis {
 			Ok(_) => {},
 			Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
 			Err(error) => {
-				self.disconnected = true;
 				return Err(format!("input connection failed: {error}"));
 			},
 		}
@@ -359,7 +274,6 @@ impl Eis {
 					}
 				},
 				EiEvent::Disconnected(disconnected) => {
-					self.disconnected = true;
 					return Err(format!(
 						"the compositor ended remote input: {}",
 						disconnected.explanation.unwrap_or_default()
@@ -398,34 +312,28 @@ impl Eis {
 impl DesktopInput {
 	/// Input through libei on `socket`.
 	pub(crate) fn eis(socket: OwnedFd, output: OutputGeometry) -> std::io::Result<Self> {
-		Ok(Self::with(InputTransport::Eis, Some(Eis::new(socket)?), output))
+		Ok(Self::with(Some(Eis::new(socket)?), output))
 	}
 
 	/// No remote input: events are dropped (and logged once).
 	pub(crate) fn none(output: OutputGeometry) -> Self {
-		Self::with(InputTransport::None, None, output)
+		Self::with(None, output)
 	}
 
-	fn with(transport: InputTransport, eis: Option<Eis>, output: OutputGeometry) -> Self {
+	fn with(eis: Option<Eis>, output: OutputGeometry) -> Self {
 		Self {
-			transport,
+			suspended: eis.is_some(),
 			eis,
 			output,
 			pressed: Pressed::default(),
 			touches: BTreeSet::new(),
 			warned: BTreeSet::new(),
-			view: std::sync::Arc::default(),
-			suspended: transport == InputTransport::Eis,
 		}
 	}
 
-	/// Follow how the stream presents the output (see [`StreamView`]).
-	pub(crate) fn set_view(&mut self, view: std::sync::Arc<StreamView>) {
-		self.view = view;
-	}
-
-	pub(crate) fn transport(&self) -> InputTransport {
-		self.transport
+	/// How input reaches the desktop: `libei`, or `none` for a view-only session.
+	pub(crate) fn transport(&self) -> &'static str {
+		if self.eis.is_some() { "libei" } else { "none" }
 	}
 
 	/// The libei socket, for registering with the event loop.
@@ -435,20 +343,18 @@ impl DesktopInput {
 	}
 
 	pub(crate) fn authorized_devices(&self) -> bool {
-		self.transport == InputTransport::None
-			|| self.eis.as_ref().is_some_and(|eis| {
-				eis.device(DeviceCapability::Keyboard).is_some()
-					&& eis.device(DeviceCapability::PointerAbsolute).is_some()
-					&& eis.device(DeviceCapability::Button).is_some()
-			})
+		self.eis.as_ref().is_none_or(|eis| {
+			eis.device(DeviceCapability::Keyboard).is_some()
+				&& eis.device(DeviceCapability::PointerAbsolute).is_some()
+				&& eis.device(DeviceCapability::Button).is_some()
+		})
 	}
 	pub(crate) fn ready(&self) -> bool {
 		self.authorized_devices()
-			&& (self.transport == InputTransport::None
-				|| self.eis.as_ref().is_some_and(|eis| {
-					eis.device(DeviceCapability::PointerAbsolute)
-						.is_some_and(|device| output_region(&self.output, &region_list(device)).is_some())
-				}))
+			&& self.eis.as_ref().is_none_or(|eis| {
+				eis.device(DeviceCapability::PointerAbsolute)
+					.is_some_and(|device| output_region(self.output, &region_list(device)).is_some())
+			})
 	}
 
 	pub(crate) fn set_output(&mut self, output: OutputGeometry) {
@@ -492,29 +398,15 @@ impl DesktopInput {
 
 	fn warn_once(&mut self, what: &'static str, message: &str) {
 		if self.warned.insert(what) {
-			tracing::warn!(transport = self.transport.as_str(), "{message}");
+			tracing::warn!(transport = self.transport(), "{message}");
 		}
 	}
 
-	/// Logical desktop position of a normalized output point for libei, or
-	/// stream-logical coordinates for the portal methods.
-	fn absolute(&self, x: f64, y: f64, regions: Option<&[(Region, Option<String>)]>) -> Option<(f64, f64)> {
-		let (x, y) = self.view.to_output((self.output.width, self.output.height), x, y);
+	/// Logical desktop position of a normalized stream position.
+	fn absolute(&self, x: f64, y: f64, regions: &[Region]) -> Option<(f64, f64)> {
 		let (x, y) = normalized(x, y);
-		match regions {
-			Some(regions) => {
-				let region = output_region(&self.output, regions)?;
-				Some((region.x + x * region.width, region.y + y * region.height))
-			},
-			None => {
-				let (w, h) = self
-					.output
-					.logical_size
-					.map(|(w, h)| (f64::from(w), f64::from(h)))
-					.unwrap_or((f64::from(self.output.width), f64::from(self.output.height)));
-				Some((x * w, y * h))
-			},
-		}
+		let region = output_region(self.output, regions)?;
+		Some((region.x + x * region.width, region.y + y * region.height))
 	}
 
 	fn key(&mut self, keycode: u32, state: u32) {
@@ -608,7 +500,7 @@ impl DesktopInput {
 				return;
 			};
 			let regions = region_list(device);
-			let Some((x, y)) = self.absolute(f64::from(x), f64::from(y), Some(&regions)) else {
+			let Some((x, y)) = self.absolute(f64::from(x), f64::from(y), &regions) else {
 				return;
 			};
 			let Some(touch) = device.interface::<ei::Touchscreen>() else {
@@ -632,7 +524,7 @@ impl DesktopInput {
 		if matches!(event, CaptureInputEvent::SandboxInputReady(_)) {
 			return;
 		}
-		if self.transport == InputTransport::None {
+		if self.eis.is_none() {
 			if let CaptureInputEvent::Reset { ready, .. } = event {
 				let _ = ready.send(());
 			} else {
@@ -697,7 +589,7 @@ impl DesktopInput {
 						return;
 					};
 					let regions = region_list(device);
-					let Some((x, y)) = self.absolute(nx, ny, Some(&regions)) else {
+					let Some((x, y)) = self.absolute(nx, ny, &regions) else {
 						self.warn_once(
 							"region",
 							"The captured output is not among the absolute pointer's regions; absolute motion is ignored",
@@ -736,7 +628,9 @@ impl DesktopInput {
 			CaptureInputEvent::Pen { .. } => {
 				self.warn_once("pen", "Pen input is not supported in Desktop Mode; it is ignored");
 			},
-			CaptureInputEvent::TypeText { text } => self.type_text(&text),
+			CaptureInputEvent::TypeText { .. } => {
+				self.warn_once("text", "Typing text is not supported in Desktop Mode; it is ignored");
+			},
 		}
 	}
 
@@ -751,21 +645,6 @@ impl DesktopInput {
 		}
 	}
 
-	fn type_text(&mut self, text: &str) {
-		if let Some(eis) = &self.eis
-			&& let Some(device) = eis.device(DeviceCapability::Text)
-			&& let Some(input) = device.interface::<ei::Text>()
-		{
-			input.utf8(text);
-			eis.frame(device);
-			return;
-		}
-		self.warn_once(
-			"text",
-			"The desktop offers no text input device; clipboard typing is ignored",
-		);
-	}
-
 	/// Release everything and stop emulating before the session closes.
 	pub(crate) fn shutdown(&mut self) {
 		self.release_all();
@@ -775,21 +654,16 @@ impl DesktopInput {
 	}
 }
 
-fn region_list(device: &reis::event::Device) -> Vec<(Region, Option<String>)> {
+fn region_list(device: &reis::event::Device) -> Vec<Region> {
 	device
 		.regions()
 		.iter()
-		.map(|region| {
-			(
-				Region {
-					x: f64::from(region.x),
-					y: f64::from(region.y),
-					width: f64::from(region.width),
-					height: f64::from(region.height),
-					physical_scale: f64::from(region.scale),
-				},
-				region.mapping_id.clone(),
-			)
+		.map(|region| Region {
+			x: f64::from(region.x),
+			y: f64::from(region.y),
+			width: f64::from(region.width),
+			height: f64::from(region.height),
+			physical_scale: f64::from(region.scale),
 		})
 		.collect()
 }
@@ -802,20 +676,17 @@ mod tests {
 		OutputGeometry {
 			width: 3840,
 			height: 2160,
-			logical_position: Some((1920, 0)),
-			logical_size: Some((2560, 1440)),
-			mapping_id: None,
-			follow_scale: false,
 		}
 	}
 
-	fn region(x: f64, y: f64, width: f64, height: f64) -> Region {
+	/// The region of [`output`] at a UI scale of 150 %.
+	fn region() -> Region {
 		Region {
-			x,
-			y,
-			width,
-			height,
-			physical_scale: 1.0,
+			x: 0.0,
+			y: 0.0,
+			width: 2560.0,
+			height: 1440.0,
+			physical_scale: 1.5,
 		}
 	}
 
@@ -854,7 +725,7 @@ mod tests {
 			let connection = handshake.connection(1, 1);
 			let seat = connection.seat(1);
 			seat.name("test seat");
-			for (i, interface) in ["ei_keyboard", "ei_pointer_absolute", "ei_button"]
+			for (i, interface) in ["ei_keyboard", "ei_pointer_absolute", "ei_button", "ei_touchscreen"]
 				.into_iter()
 				.enumerate()
 			{
@@ -895,7 +766,8 @@ mod tests {
 			device.interface::<eis::Keyboard>(1);
 			device.interface::<eis::PointerAbsolute>(1);
 			device.interface::<eis::Button>(1);
-			device.region(1920, 0, width, height, scale);
+			device.interface::<eis::Touchscreen>(1);
+			device.region(0, 0, width, height, scale);
 			device.done();
 			device.resumed(serial);
 			device
@@ -903,6 +775,28 @@ mod tests {
 		fn dispatch(&mut self) {
 			self.server.flush().unwrap();
 			self.input.dispatch().unwrap();
+		}
+		/// The pointer and touch positions that the desktop received since the last call.
+		fn positions(&mut self) -> Vec<(f32, f32)> {
+			use reis::{PendingRequestResult, eis};
+			self.server.read().unwrap();
+			let mut positions = Vec::new();
+			while let Some(request) = self.server.pending_request() {
+				match request {
+					PendingRequestResult::Request(
+						eis::Request::PointerAbsolute(_, eis::pointer_absolute::Request::MotionAbsolute { x, y })
+						| eis::Request::Touchscreen(
+							_,
+							eis::touchscreen::Request::Down { x, y, .. }
+							| eis::touchscreen::Request::Motion { x, y, .. },
+						),
+					) => positions.push((x, y)),
+					// Also what the client still sent to a device that is gone.
+					PendingRequestResult::Request(_) | PendingRequestResult::InvalidObject(_) => {},
+					PendingRequestResult::ParseError(error) => panic!("mock request: {error}"),
+				}
+			}
+			positions
 		}
 	}
 
@@ -966,7 +860,6 @@ mod tests {
 	#[test]
 	fn eis_scale_changes_keep_input_ready_and_map_into_the_new_logical_size() {
 		let mut mock = MockEis::new();
-		mock.input.output.follow_scale = true;
 		for (serial, width, height, scale) in [(3, 1920, 1080, 2.0), (5, 3072, 1728, 1.25), (7, 3840, 2160, 1.0)] {
 			mock.device.destroyed(serial);
 			mock.device = MockEis::add_scaled_device(&mock.seat, serial + 1, width, height, scale);
@@ -981,10 +874,47 @@ mod tests {
 				.device(DeviceCapability::PointerAbsolute)
 				.unwrap();
 			assert_eq!(
-				mock.input.absolute(0.5, 0.5, Some(&region_list(device))),
-				Some((1920.0 + f64::from(width) / 2.0, f64::from(height) / 2.0))
+				mock.input.absolute(0.5, 0.5, &region_list(device)),
+				Some((f64::from(width) / 2.0, f64::from(height) / 2.0))
 			);
 			assert_eq!((mock.input.output.width, mock.input.output.height), (3840, 2160));
+		}
+	}
+
+	/// Through the whole path: the client's event, the region's lookup and what the desktop receives.
+	#[test]
+	fn pointer_and_touch_land_on_the_same_point_at_every_ui_scale() {
+		let mut mock = MockEis::new();
+		for (serial, width, height, scale) in [
+			(3, 3840, 2160, 1.0),
+			(5, 3072, 1728, 1.25),
+			(7, 2560, 1440, 1.5),
+			(9, 1920, 1080, 2.0),
+		] {
+			mock.device.destroyed(serial);
+			mock.device = MockEis::add_scaled_device(&mock.seat, serial + 1, width, height, scale);
+			mock.dispatch();
+			// The client's window has another size than the stream.
+			mock.input.handle(CaptureInputEvent::MouseMoveAbsolute {
+				x: 640,
+				y: 180,
+				screen_width: 1280,
+				screen_height: 720,
+			});
+			mock.input.handle(CaptureInputEvent::TouchDown {
+				slot: 0,
+				x: 0.5,
+				y: 0.25,
+			});
+			mock.input.handle(CaptureInputEvent::TouchMove {
+				slot: 0,
+				x: 1.0,
+				y: 1.0,
+			});
+			mock.input.handle(CaptureInputEvent::TouchUp { slot: 0 });
+			let (width, height) = (width as f32, height as f32);
+			let point = (width / 2.0, height / 4.0);
+			assert_eq!(mock.positions(), [point, point, (width, height)], "scale {scale}");
 		}
 	}
 
@@ -993,18 +923,16 @@ mod tests {
 		let output = OutputGeometry {
 			width: 2880,
 			height: 1920,
-			logical_position: Some((0, 0)),
-			logical_size: Some((2880, 1920)),
-			follow_scale: true,
-			mapping_id: None,
 		};
 		let scaled = Region {
+			width: 1646.0,
+			height: 1097.0,
 			physical_scale: 1.75,
-			..region(0.0, 0.0, 1646.0, 1097.0)
+			..region()
 		};
-		assert_eq!(output_region(&output, &[(scaled, None)]), Some(scaled));
-		let input = DesktopInput::none(output.clone());
-		assert_eq!(input.absolute(0.5, 0.5, Some(&[(scaled, None)])), Some((823.0, 548.5)));
+		assert_eq!(output_region(output, &[scaled]), Some(scaled));
+		let input = DesktopInput::none(output);
+		assert_eq!(input.absolute(0.5, 0.5, &[scaled]), Some((823.0, 548.5)));
 		for invalid in [
 			Region {
 				physical_scale: 1.0,
@@ -1034,7 +962,7 @@ mod tests {
 				..scaled
 			},
 		] {
-			assert_eq!(output_region(&output, &[(invalid, None)]), None);
+			assert_eq!(output_region(output, &[invalid]), None);
 		}
 	}
 
@@ -1056,60 +984,37 @@ mod tests {
 
 	#[test]
 	fn a_single_stale_region_cannot_match_an_explicit_managed_geometry() {
-		assert_eq!(
-			output_region(&output(), &[(region(0.0, 0.0, 1920.0, 1080.0), None)]),
-			None
-		);
+		let stale = Region {
+			width: 1920.0,
+			height: 1080.0,
+			physical_scale: 1.0,
+			..region()
+		};
+		assert_eq!(output_region(output(), &[stale]), None);
 	}
 
+	/// While displays change, the desktop can still list a physical monitor, also one of the same size.
 	#[test]
-	fn the_output_region_is_found_by_mapping_then_geometry() {
-		let left = region(0.0, 0.0, 1920.0, 1080.0);
-		let right = region(1920.0, 0.0, 2560.0, 1440.0);
-		let regions = [(left, Some("a".to_string())), (right, Some("b".to_string()))];
-		assert_eq!(output_region(&output(), &regions), Some(right));
-		let mapped = OutputGeometry {
-			mapping_id: Some("a".into()),
-			..output()
+	fn the_managed_region_is_found_among_other_outputs() {
+		let same_size = Region { x: 2560.0, ..region() };
+		let below = Region { y: 1440.0, ..region() };
+		let mirrored = Region {
+			width: 1920.0,
+			height: 1080.0,
+			physical_scale: 1.0,
+			..region()
 		};
-		assert_eq!(output_region(&mapped, &regions), Some(left));
-		// Ambiguous: two regions, no identifying information.
-		let unknown = OutputGeometry {
-			logical_position: None,
-			..output()
-		};
-		assert_eq!(output_region(&unknown, &regions), None);
-		assert_eq!(output_region(&unknown, &regions[..1]), Some(left));
+		let others = [same_size, below, mirrored];
+		assert_eq!(output_region(output(), &others), None);
+		let [a, b, c] = others;
+		assert_eq!(output_region(output(), &[a, b, c, region()]), Some(region()));
 	}
 
 	#[test]
 	fn absolute_positions_scale_into_the_output_region() {
 		let input = DesktopInput::none(output());
-		let regions = [(region(1920.0, 0.0, 2560.0, 1440.0), None)];
-		assert_eq!(input.absolute(0.5, 0.5, Some(&regions)), Some((3200.0, 720.0)));
-		assert_eq!(input.absolute(2.0, -1.0, Some(&regions)), Some((4480.0, 0.0)));
-		// Portal methods take stream-logical coordinates.
-		assert_eq!(input.absolute(0.5, 1.0, None), Some((1280.0, 1440.0)));
-	}
-
-	#[test]
-	fn letterboxed_streams_map_back_onto_the_output() {
-		let mut input = DesktopInput::none(output());
-		let view = std::sync::Arc::new(StreamView::default());
-		input.set_view(view.clone());
-		let regions = [(region(1920.0, 0.0, 2560.0, 1440.0), None)];
-		// A 3840x2160 output in a 16:9 stream fills it.
-		view.set(1920, 1080, true);
-		assert_eq!(input.absolute(0.5, 0.5, Some(&regions)), Some((3200.0, 720.0)));
-		// In a 4:3 stream it is letterboxed: 1440x810 at y 135 of 1440x1080.
-		view.set(1440, 1080, true);
-		assert_eq!(input.absolute(0.5, 0.5, Some(&regions)), Some((3200.0, 720.0)));
-		assert_eq!(input.absolute(0.0, 135.0 / 1080.0, Some(&regions)), Some((1920.0, 0.0)));
-		// The bars clamp to the output's edge.
-		assert_eq!(input.absolute(0.5, 0.01, Some(&regions)), Some((3200.0, 0.0)));
-		// PyroWave stretches: positions are not remapped.
-		view.set_fit(false);
-		assert_eq!(input.absolute(0.0, 135.0 / 1080.0, Some(&regions)).unwrap().1, 180.0);
+		assert_eq!(input.absolute(0.5, 0.5, &[region()]), Some((1280.0, 720.0)));
+		assert_eq!(input.absolute(2.0, -1.0, &[region()]), Some((2560.0, 0.0)));
 	}
 
 	#[test]
