@@ -1017,7 +1017,8 @@ to inspect the same configuration as the service. The config path is positional;
 there is no `--config` option. This check binds ports, so it reports conflicts
 if the server is running. See [healthcheck troubleshooting](TIPS.md#healthcheck-fails).
 
-Logging is controlled by `MOONSHINE_LOG`, and an explicit PyroWave library can be selected with
+Logging is controlled by `MOONSHINE_LOG` (the security audit log, `pyroshine::audit`, is written unless the
+value names `pyroshine`), and an explicit PyroWave library can be selected with
 `MOONSHINE_PYROWAVE_LIBRARY`. For service environment changes, use a systemd
 `[Service]` override with `Environment=...` and restart. Detailed library and
 GPU validation guidance lives in [PYROWAVE.md](PYROWAVE.md); build and installation
