@@ -179,4 +179,28 @@ mod tests {
 		let expected = format!("a b|{}", crate::runtime::desktop_runtime_dir().display());
 		assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
 	}
+
+	/// logind lets the PC sleep only once nobody holds the lock any more, and the command may run
+	/// longer than the stream.
+	#[tokio::test]
+	async fn a_command_does_not_keep_the_pc_awake() {
+		use std::os::fd::AsRawFd;
+
+		let (_inhibitor, held) = crate::session::inhibit::tests::inhibitor().await;
+		// Both ends of a pipe have the same name here.
+		let lock = std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).unwrap();
+		let directory = tempfile::tempdir().unwrap();
+		let file = directory.path().join("open");
+		let script = "ls -l /proc/$$/fd > \"$1.part\"; mv \"$1.part\" \"$1\"";
+		start(command("List", &["sh", "-c", script, "sh", file.to_str().unwrap()]));
+		for _ in 0..100 {
+			if file.exists() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		let open = std::fs::read_to_string(&file).unwrap();
+		assert!(open.contains("/dev/null"), "{open}");
+		assert!(!open.contains(lock.to_str().unwrap()), "{open}");
+	}
 }
