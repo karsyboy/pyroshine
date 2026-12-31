@@ -458,7 +458,9 @@ application creates through the sandbox's uinput proxy (a remapper such as
 AntiMicroX, for example) would reach nothing: the package's udev rule keeps it
 from the desktop too. In Game Mode the proxy therefore also relays such devices
 to the seat (`sandbox/uinput_seat.rs`). The real device still receives every
-write; the relay opens no host devices.
+write; the relay opens no host devices. The real device has no SysRq key (see
+`uinput_proxy::acts_on_host`), so Print Screen reaches the application through
+the relay only.
 
 | Device | Relayed |
 | --- | --- |

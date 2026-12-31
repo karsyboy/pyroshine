@@ -99,7 +99,7 @@ Steam checks. On an installed host both need a
 1. Install the new client and host with the protocol header update. Keep the
    host's uhid/hidraw permissions and modules configured. Set
    `[stream.control.gamepad] emulation = "auto"`. Ensure Steam can open the virtual
-   hidraw node; the shipped `60-pyroshine.rules` covers UHID devices.
+   hidraw node; the shipped `60-pyroshine.rules` covers Pyroshine's own UHID controllers.
 2. Connect the physical Edge over USB, preferably using its default hardware
    profile for isolation checks. On the client run `lsusb -d 054c:0df2` and an SDL
    controller test utility. Confirm all four normalized paddle events match the

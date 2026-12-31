@@ -191,9 +191,11 @@ in
         IOSchedulingPriority = 0;
         MemoryLow = "512M";
         # CAP_SYS_NICE allows PyroWave to request high global Vulkan queue priority
-        # so encoding does not stall behind a full game graphics queue. No
-        # CapabilityBoundingSet: bubblewrap needs the full bounding set to map
-        # the sandbox's user namespace.
+        # so encoding does not stall behind a full game graphics queue. The server
+        # keeps it to itself: it empties its ambient set at startup, so games and
+        # commands do not get it, and bubblewrap, which refuses to start with any
+        # capability, starts. No CapabilityBoundingSet: bubblewrap needs the full
+        # bounding set to map the sandbox's user namespace.
         AmbientCapabilities = [ "CAP_SYS_NICE" ];
         ExecStart = "${lib.getExe cfg.package} ${configFile}";
         Restart = "on-failure";

@@ -937,6 +937,9 @@ sees your files (outside a profile) and other host resources. Its runtime and se
   your own controllers): its `/dev/input` starts empty, and the session's pads
   are added while it runs. The package's udev rule keeps the stream's pads from
   your desktop, so desktop games do not take them;
+- does not show the raw (`hidraw`) devices of the PC's keyboards and mice, through which a program
+  could read every key that is typed at the PC. The other raw devices stay, such as a keyboard's
+  lighting. If a program needs one of the hidden ones, name it under `devices`;
 - shows the application only its own stream's X, Wayland and sound sockets, not those of your desktop
   or of another Pyroshine;
 - keeps a [profile](#profiles) from the services of the PC: in place of the PC's system bus it has an
@@ -961,7 +964,12 @@ sees your files (outside a profile) and other host resources. Its runtime and se
   instead. Steam Input's controllers then work too, but other sessions and your
   desktop can also see what applications create there. With the proxy, keyboards
   and mice created that way also reach the game in Game Mode, so
-  remappers such as AntiMicroX work without extra setup;
+  remappers such as AntiMicroX work without extra setup. A device made through the proxy never
+  has a power, sleep, suspend or restart key, a lid or dock switch, or the SysRq key, so an
+  application cannot suspend or restart the PC with one. Print Screen, which is the SysRq key,
+  still reaches the game in Game Mode. One way is left: on a PC whose screen shows a text
+  console (nobody signed in to a desktop there), Ctrl+Alt+Del from such a keyboard restarts the
+  PC, as from a real one. `sudo systemctl mask ctrl-alt-del.target` turns that off;
 - puts Pyroshine's `steamos-session-select` first in `PATH` for Steam, so
   **Switch to Desktop** in Steam's power menu ends the session. Steam runs it
   only with `-steamos3`, which the default Steam commands use.

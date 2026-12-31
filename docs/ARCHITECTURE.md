@@ -171,6 +171,13 @@ that signal is therefore started through `parent_thread::spawn`, never with
 `spawn()` on a runtime thread: it would be killed, with a running game, when
 that thread ends.
 
+A service manager can give the server a capability as an ambient one (the NixOS
+module gives `CAP_SYS_NICE`), which every program that the server starts would
+get too. `main` empties the ambient set before the first thread starts
+(`service_capabilities.rs`): no child gets a capability, and bubblewrap, which
+refuses to start with one, starts. The server's own sets stay, and an in-place
+restart raises the ambient set again right before its `exec`.
+
 Every session worker registers a `lifecycle::WorkerGuard` before it is spawned,
 so session completion means every worker has exited and released what it owns.
 
@@ -329,6 +336,8 @@ host's.
 | Other Wayland and sound sockets | Not shown. The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session and removed after it (`session/runtime_folder.rs`) | The same |
 | The management socket, also of another Pyroshine | Not shown: no `/run/pyroshine-*` is | The same |
 | uinput proxies, keyboard and mouse relay | No node that creates devices but its session's proxy (`sandbox/hostdev.rs`) | The same |
+| The PC's keyboards and mice | No `hidraw` node whose report descriptor has a keyboard, keypad, mouse or pointer application (`hostdev::hides_raw_node`); a controller's nodes follow `host_gamepads`, also when it has a keyboard part. A node named under `devices` is bound whatever it is | The same |
+| The PC's power state | A device made through the proxy has no power, sleep, suspend or restart key, no lid or dock switch and no SysRq key (`uinput_proxy::acts_on_host`), and the isolation rule takes the `power-switch` tag, by which logind chooses the devices it reads, from every device of a stream. The profile's system bus is empty, so it has no logind | The same, but with the PC's system bus |
 | The ports of video, sound, control and microphone | Cannot be bound a second time: they have neither `SO_REUSEADDR` nor `SO_REUSEPORT` | The same |
 | `/run` | Only what is listed in `sandbox/view.rs`: name resolution, the journal, drivers; with the whole view also other disks. Not the system bus (logind lets a user end all of their logins): the sandbox's init starts an empty one for the profile in its runtime folder (`user_manager::empty_system_bus`), since a program that finds none may fail where it would only find a service missing. Not systemd's services, among them the user lookup (it gives a program of the user the hash of their password), or Docker | All of it |
 | Control groups | Read-only, but for its own. Where Pyroshine's is delegated, the user may freeze and kill the processes in all of them | Writable |

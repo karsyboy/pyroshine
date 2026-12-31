@@ -31,6 +31,8 @@ impl Invocation {
 		let mut command = std::process::Command::new(&self.executable);
 		command.arg0(&self.arguments[0]).args(&self.arguments[1..]);
 		moonshine_core::restore_driver_options(&mut command);
+		// This thread becomes the new start.
+		moonshine_core::service_capabilities::give_to_restart();
 		command.exec()
 	}
 }

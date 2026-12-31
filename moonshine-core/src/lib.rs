@@ -20,6 +20,7 @@ pub mod profiles;
 pub mod rtsp;
 pub mod runtime;
 pub mod sandbox;
+pub mod service_capabilities;
 pub mod session;
 pub(crate) mod state;
 pub mod support;
