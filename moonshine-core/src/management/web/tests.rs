@@ -1881,3 +1881,32 @@ fn listens_on_an_address_the_host_does_not_have_yet() {
 		assert_eq!(super::bind(taken).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
 	}
 }
+
+#[tokio::test]
+async fn a_pc_command_is_saved() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let config = browser.get("/api/v1/config").await.json()["document"].clone();
+	let mut values = config["values"].clone();
+	values["stream"]["control"]["command"] = json!([{"name": "Lock", "command": ["loginctl", "lock-sessions"]}]);
+	let save = json!({ "values": values, "revision": config["revision"] });
+	let saved = browser.put("/api/v1/config", save).await;
+	assert_eq!(saved.status, 200, "{}", saved.body);
+}
+
+/// The backup is of a PC with a command that this one does not have.
+#[tokio::test]
+async fn a_backup_with_other_pc_commands_is_restored() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let mut backup = browser.get("/api/v1/backup").await.json();
+	backup["config"]["stream"]["control"]["command"] =
+		json!([{"name": "Lock", "command": ["loginctl", "lock-sessions"]}]);
+	let checked = browser.post("/api/v1/backup/check", json!({ "backup": backup })).await;
+	assert_eq!(checked.status, 200, "{}", checked.body);
+	let restore = json!({ "backup": backup, "revision": checked.json()["revision"] });
+	let restored = browser.post("/api/v1/backup/restore", restore).await;
+	assert_eq!(restored.status, 200, "{}", restored.body);
+}
