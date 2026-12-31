@@ -125,7 +125,7 @@ mod tests {
 				generation: Some(AuthorizationGeneration::new(generation)),
 				first_generation: None,
 				choosing: false,
-				console: None,
+				profile: None,
 				awaiting_since: start,
 			}),
 			last_stop: None,

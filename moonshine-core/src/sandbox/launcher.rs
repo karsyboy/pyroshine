@@ -116,9 +116,9 @@ pub(crate) struct LaunchSpec {
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
-	/// Whether the application runs in a console, which is kept from the services of the PC. A profile of
-	/// an earlier version is none, and needs a `profile_home` too.
-	pub console: bool,
+	/// Whether the application's profile is kept from the services of the PC. One of a version before
+	/// 0.27 is not, and neither is the host; needs a `profile_home`.
+	pub kept_apart: bool,
 	/// How much of the computer's files the application sees.
 	pub view: View,
 	/// Paths that the short view does not show, wherever another folder has them. What the application
@@ -564,9 +564,9 @@ async fn start_sandbox(
 			(Some(layers), Some(report))
 		},
 	};
-	// What only a console is kept from, or has of its own.
-	let console = spec.console || matches!(spec.view, View::Short { .. });
-	let users = console.then(users::with_own_user).flatten();
+	// What only a profile that is kept apart is kept from, or has of its own.
+	let kept_apart = spec.kept_apart || matches!(spec.view, View::Short { .. });
+	let users = kept_apart.then(users::with_own_user).flatten();
 	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration, users.as_deref())?;
 	// The compositor's sockets live in the service runtime, not in a runtime
 	// named by the application's configuration. Always isolate that directory.
@@ -583,7 +583,7 @@ async fn start_sandbox(
 		stop_timeout: spec.sandbox.stop_timeout(),
 		user_manager,
 		// In place of the PC's, which `view::keep_run_entries` keeps from it.
-		empty_system_bus: console,
+		empty_system_bus: kept_apart,
 	})
 	.map_err(|e| format!("Cannot encode the init's spec: {e}"))?;
 	process.resources.uinput_proxy = start_uinput_proxy(spec).await;
@@ -633,7 +633,7 @@ async fn start_sandbox(
 			.uinput_proxy
 			.as_ref()
 			.map(|proxy| proxy.node().to_path_buf()),
-		control_groups: (spec.console && Path::new(CONTROL_GROUPS).is_dir()).then(|| {
+		control_groups: (spec.kept_apart && Path::new(CONTROL_GROUPS).is_dir()).then(|| {
 			process
 				.resources
 				.cgroup
@@ -641,7 +641,7 @@ async fn start_sandbox(
 				.map(|cgroup| cgroup.path().to_path_buf())
 		}),
 		run_entries: sight.run_entries,
-		own_locks: console,
+		own_locks: kept_apart,
 		own_users: users.is_some(),
 		home: home.to_path_buf(),
 		profile_home: spec.profile_home.clone(),
@@ -787,7 +787,7 @@ fn bwrap_command(
 		"DBUS_SESSION_BUS_ADDRESS",
 		crate::runtime::unix_address(&runtime_dir.join("bus")),
 	);
-	if spec.console {
+	if spec.kept_apart {
 		// It does not get the PC's system bus (see `view::keep_run_entries`). Its init gives it
 		// an empty one of its own (`user_manager::empty_system_bus`).
 		command.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
@@ -964,7 +964,7 @@ mod tests {
 			steam_integration: false,
 			launch_timeout: Duration::ZERO,
 			profile_home: None,
-			console: false,
+			kept_apart: false,
 			view: View::Whole,
 			covered: Vec::new(),
 			folders: Vec::new(),

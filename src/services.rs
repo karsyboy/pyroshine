@@ -5,9 +5,9 @@ use moonshine_core::ShutdownReason;
 use moonshine_core::app_scanner::Library;
 use moonshine_core::clients::ClientManager;
 use moonshine_core::config::RuntimeConfig;
-use moonshine_core::consoles::{ConsoleUpkeep, UpkeepTask};
 use moonshine_core::discovery::MdnsDiscovery;
 use moonshine_core::management::{ManagementService, ServerFacts};
+use moonshine_core::profiles::{ProfileUpkeep, UpkeepTask};
 use moonshine_core::rtsp::RtspServer;
 use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::webserver::{HostIdentity, Webserver};
@@ -20,7 +20,7 @@ pub struct Services {
 	// before listeners close.
 	_tray: Option<tray::Launcher>,
 	_management: ManagementService,
-	_consoles: UpkeepTask,
+	_profiles: UpkeepTask,
 	_rtsp_server: RtspServer,
 	pub session_manager: SessionManager,
 	_client_manager: ClientManager,
@@ -39,10 +39,10 @@ impl Services {
 		let (certificate, private_key) = moonshine_core::tls::load_or_create_certificate(settings)?;
 
 		let client_manager = ClientManager::new(certificate.clone(), private_key)?;
-		let consoles = ConsoleUpkeep::open(client_manager.persistent_state(), settings);
+		let profiles = ProfileUpkeep::open(client_manager.persistent_state(), settings);
 		let session_manager = SessionManager::new(
 			SessionManagerConfig {
-				consoles: Some(consoles.clone()),
+				profiles: Some(profiles.clone()),
 				..runtime.into()
 			},
 			shutdown.clone(),
@@ -62,7 +62,7 @@ impl Services {
 			.tray
 			.then(|| tray::Launcher::spawn(management.tray_requests()));
 		let rtsp_server = RtspServer::new(runtime, session_manager.clone(), shutdown.clone());
-		let consoles = consoles.spawn(session_manager.clone(), shutdown.clone());
+		let profiles = profiles.spawn(session_manager.clone(), shutdown.clone());
 		let unique_id = client_manager.persistent_state().get_uuid()?;
 		let webserver = Webserver::new(
 			runtime,
@@ -76,7 +76,7 @@ impl Services {
 		Ok(Self {
 			_tray: tray,
 			_management: management,
-			_consoles: consoles,
+			_profiles: profiles,
 			_rtsp_server: rtsp_server,
 			session_manager,
 			_client_manager: client_manager,

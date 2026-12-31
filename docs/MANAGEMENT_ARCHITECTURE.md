@@ -28,12 +28,12 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
 | Client permissions | `ClientManager::set_permissions`: saves, then applies to the running session under the manager lock |
 | Client stream settings | `ClientManager::set_settings`: saved per certificate; `Webserver::grant_options` adds them to the client's next launch or resume, and negotiation reads them from its authorization |
 | Who has Desktop Mode | `ClientManager::change_settings`: this one setting, whatever else changes at the same time |
-| Consoles: list, create, change, assign to clients, reset, delete; shared games | `management/consoles.rs` over the registry in `consoles.rs` (see [Consoles](CONSOLES.md#management-contract)). Reset and delete hold the authorization gate and refuse a console that a session runs in |
-| Copy a console, stop that | The same file: begun like a reset, then run by `follow_copies` without the gate. [How it gives way](CONSOLES.md#copy) |
+| Profiles: list, create, change, assign to clients, reset, delete; shared games | `management/profiles.rs` over the registry in `profiles.rs` (see [Profiles](PROFILES.md#management-contract)). Reset and delete hold the authorization gate and refuse a profile that a session runs in |
+| Copy a profile, stop that | The same file: begun like a reset, then run by `follow_copies` without the gate. [How it gives way](PROFILES.md#copy) |
 | Name a client | Optional, display-only metadata in `state.toml`, written through the state transaction |
 | Configuration | `config_store` (below) |
 | Run health check | `healthcheck::recheck_in_server` (below), serialized |
-| Backup, check, restore | `management/backup.rs` (web only). A restore names the configuration revision that was checked, keeps a copy beside the state file, saves the configuration through `config_store` first, then the records of consoles, the settings of clients paired here and the hidden applications. A backup holds no trust and grants none |
+| Backup, check, restore | `management/backup.rs` (web only). A restore names the configuration revision that was checked, keeps a copy beside the state file, saves the configuration through `config_store` first, then the records of profiles, the settings of clients paired here and the hidden applications. A backup holds no trust and grants none |
 | Library, rescan, show/hide, box art | `app_scanner::Library` (see [Application catalog](APPLICATION_CATALOG.md)); box art is the cached `/appasset` rendering |
 | Restart | Triggers the global shutdown with `ShutdownReason::Restart` after answering; once shutdown completes, `src/restart.rs` marks every descriptor close-on-exec and executes the executable path recorded at startup (an upgrade takes effect) with the original arguments, keeping the PID, so it works without a supervisor |
 | Show tray | Wakes the server's tray launcher (`src/tray/launcher.rs`), which starts a tray hidden from its menu again; `pyroshine open` asks when no tray answers |
@@ -47,7 +47,7 @@ private keys cross either transport.
 ## Event hub
 
 The `follow_*` tasks (session, pairing, statistics, problems,
-library, consoles) and the history writer publish each change once to `management/hub.rs`,
+library, profiles) and the history writer publish each change once to `management/hub.rs`,
 a bounded `broadcast`. The D-Bus service turns events into signals; each web
 event stream turns them into Server-Sent Events. A transport that lags loses
 events and resynchronizes from complete snapshots; no publisher waits for a
@@ -258,7 +258,7 @@ a terminal encoder error. The first cause recorded before the stop wins; teardow
 negotiation rejections, which stock clients show only as a status code, and
 launch failures are reported through `SessionManager::report_problem`.
 Management keeps the last 50 problems and unexpected stops, and with the level
-`info` the consoles that were [emptied after a use](CONSOLES.md#emptied-after-each-use), as `ServerEvent`s
+`info` the profiles that were [emptied after a use](PROFILES.md#emptied-after-each-use), as `ServerEvent`s
 (`GetEvents`), emits each as `ServerEvent`, and includes them in
 `GetDiagnosticReport` with the server, health, session, latest statistics and
 host facts (kernel, OS, CPU, memory, GPUs, service unit).
@@ -274,7 +274,7 @@ have a deadline. `pyroshine diag` saves it, and collects a bundle itself when
 no daemon is reachable, running the health check only when no Pyroshine server
 runs. Everything passes through one `Redactor`: the home directory, user and
 host names, the configured server name, the server ID, client IDs and names,
-console IDs and names from `state.toml`, fingerprints, UUIDs and IP addresses become placeholders,
+profile IDs and names from `state.toml`, fingerprints, UUIDs and IP addresses become placeholders,
 and the configuration is redacted by setting (unknown keys are blanked; the
 schema test guarantees every real setting is known). `GetDiagnosticReport` is
 redacted the same way.
@@ -319,24 +319,24 @@ storage. The writer applies age and count retention after each write, migrates
 by `user_version` (records are versioned JSON, so fields can be added), moves a
 database that fails `quick_check` aside and starts a new one, closes rows left
 open by a previous run as `interrupted`, and reports storage failures to the
-page. An entry names the [console](CONSOLES.md) its session ran in. Only host
+page. An entry names the [profile](PROFILES.md) its session ran in. Only host
 measurements are stored; client addresses and labels only when
 `record_client_address` is on.
 
 ### Play times
 
-`history/play.rs` records how long a [console](CONSOLES.md) was played. An entry alone cannot
+`history/play.rs` records how long a [profile](PROFILES.md) was played. An entry alone cannot
 tell: its start and end include the time without a client, its streaming time includes
 pauses, and its last foreground window may be Steam's own. So the statistics windows
-of a session in a console, except those while the application is paused, are also added up by hour and
+of a session in a profile, except those while the application is paused, are also added up by hour and
 by game. The game is the launched one while Steam says that it runs, otherwise the one whose Steam app
 ID the foreground window has. IDs tell games apart, since a window can change its title.
 
 This is kept in a `play` column, which, with its index, is made with the first session in a
-console and keeps `user_version`; pages never read it. The index covers the query, so that adding up does not read
+profile and keeps `user_version`; pages never read it. The index covers the query, so that adding up does not read
 records and timelines. The writer thread does it, for at most the 20,000 newest sessions.
 A session has at most 32 games, 100 characters per title and 2,000 hours and games, because
-a program in the console chooses its windows. The recorder adds the session that runs.
+a program in the profile chooses its windows. The recorder adds the session that runs.
 
 ## Release notifications
 

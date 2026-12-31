@@ -75,7 +75,7 @@ fn mount_hint(error: &io::Error) -> &'static str {
 		Some(libc::ENODEV) => ". The kernel has no overlay file system (the `overlay` module)",
 		Some(libc::EPERM) => ". This needs Linux 5.11 or newer",
 		Some(libc::EINVAL | libc::EXDEV | libc::EOPNOTSUPP) => {
-			". The console's folder must be on a Linux file system such as ext4, XFS or btrfs, and the shared folder on \
+			". The profile's folder must be on a Linux file system such as ext4, XFS or btrfs, and the shared folder on \
 			 one that tells upper and lower case apart"
 		},
 		_ => "",
@@ -369,7 +369,7 @@ impl LayerError {
 }
 
 /// Whether this computer can layer folders for an application, and the reason when it cannot. Tried
-/// once, in Pyroshine's data folder, where the consoles are. Blocking.
+/// once, in Pyroshine's data folder, where the profiles are. Blocking.
 pub fn supported() -> Result<(), String> {
 	static RESULT: OnceLock<Result<(), String>> = OnceLock::new();
 	RESULT

@@ -82,7 +82,7 @@ pub(super) fn sections() -> Vec<Section> {
 		input(),
 		connection(),
 		game_mode(),
-		consoles(),
+		profiles(),
 		desktop(),
 		security(),
 		network(),
@@ -631,28 +631,28 @@ fn game_mode() -> Section {
 	)
 }
 
-fn consoles() -> Section {
+fn profiles() -> Section {
 	Section::new(
-		"consoles",
+		"profiles",
 		"Games & desktop",
-		"Consoles",
-		"What consoles, each with a home folder and a Steam of its own, share with this PC.",
+		"Profiles",
+		"What profiles, each with a home folder and a Steam of its own, share with this PC.",
 	)
 	.add(vec![
 		setting(
-			"consoles.shared_libraries",
+			"profiles.shared_libraries",
 			"Shared games",
-			"Steam library folders whose games every console can play without installing them again. Automatic: the \
-			 Steam libraries of the Main console. An empty list shares no games.",
+			"Steam library folders whose games every profile can play without installing them again. Automatic: the \
+			 Steam libraries of the Main profile. An empty list shares no games.",
 			FieldKind::PathList {
 				expands: true,
 				automatic: true,
 			},
 		),
 		setting(
-			"consoles.extra_folders",
+			"profiles.extra_folders",
 			"Extra folders",
-			"More folders that consoles with the short folder list see, for example /srv/mods. They can only read \
+			"More folders that profiles with the short folder list see, for example /srv/mods. They can only read \
 			 them; end the path with :rw to let them write too.",
 			FieldKind::TextList {
 				placeholder: Some("/srv/mods:rw".into()),
@@ -660,14 +660,14 @@ fn consoles() -> Section {
 		)
 		.advanced(),
 		setting(
-			"consoles.layers_dir",
+			"profiles.layers_dir",
 			"Folder for changed games",
-			"Where consoles keep their updates and additions to shared games outside the home folder, for example on \
+			"Where profiles keep their updates and additions to shared games outside the home folder, for example on \
 			 the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
 			path(false, true, true),
 		)
 		.advanced()
-		.caution("What consoles keep in the former folder is not moved."),
+		.caution("What profiles keep in the former folder is not moved."),
 	])
 }
 

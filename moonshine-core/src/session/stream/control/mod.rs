@@ -18,12 +18,12 @@ use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
-use crate::session::console_choice::ConsoleSelection;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::live_mode::NewestRequest;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::GamePause;
+use crate::session::profile_choice::ProfileSelection;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::encryption::EncryptionPolicy;
@@ -109,8 +109,8 @@ pub(crate) struct ClientControls {
 	/// Pause the application this long after its client left.
 	pub pause_after_disconnect: Option<Duration>,
 	pub clipboard: Option<Clipboard>,
-	/// The player chooses a console in the stream first. Controllers steer that.
-	pub selection: Option<Arc<ConsoleSelection>>,
+	/// The player chooses a profile in the stream first. Controllers steer that.
+	pub selection: Option<Arc<ProfileSelection>>,
 }
 
 pub(crate) struct ControlStream {

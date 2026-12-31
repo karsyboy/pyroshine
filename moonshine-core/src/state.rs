@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_CONSOLE, NO_CONSOLE};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_PROFILE, NO_PROFILE};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
 
-mod console_copy;
+mod former_names;
+mod profile_copy;
 
-pub(crate) use console_copy::consoles_in;
+pub(crate) use profile_copy::profiles_in;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StateData {
@@ -20,13 +21,13 @@ struct StateData {
 	clients: HashSet<String>,
 	#[serde(default)]
 	paired_certs: HashSet<String>,
-	/// What the state has about consoles is also in their copy (see [`console_copy`]). Older
+	/// What the state has about profiles is also in their copy (see [`profile_copy`]). Older
 	/// versions drop this name, which shows that one of them wrote the file.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	consoles_saved: bool,
-	/// As [`moonshine_management::dto::ConsoleSettings::icon`], for the Main console, which has no record.
+	profiles_saved: bool,
+	/// As [`moonshine_management::dto::ProfileSettings::icon`], for the Main profile, which has no record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	main_console_icon: Option<String>,
+	main_profile_icon: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
 	client_certs: HashMap<String, HashSet<String>>,
@@ -43,10 +44,10 @@ struct StateData {
 	/// table so that one that cannot be read costs no client its trust.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	client_settings: BTreeMap<String, toml::Table>,
-	/// Per console id, what [`crate::consoles`] keeps of it. Tables for the same reason, and
+	/// Per profile id, what [`crate::profiles`] keeps of it. Tables for the same reason, and
 	/// so that names this version does not know stay.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	consoles: BTreeMap<String, toml::Table>,
+	profiles: BTreeMap<String, toml::Table>,
 }
 
 type PermissionOverrides = BTreeMap<String, bool>;
@@ -98,13 +99,13 @@ impl StateData {
 			unique_id: uuid::Uuid::new_v4().to_string(),
 			clients: Default::default(),
 			paired_certs: Default::default(),
-			consoles_saved: false,
-			main_console_icon: None,
+			profiles_saved: false,
+			main_profile_icon: None,
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
 			client_settings: Default::default(),
-			consoles: Default::default(),
+			profiles: Default::default(),
 		}
 	}
 
@@ -150,18 +151,25 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 	Some(dirs::data_dir()?.join("moonshine").join("state.toml"))
 }
 
+/// The state in `text`, the content of a state file, whichever version wrote it.
+fn parse(text: &str) -> Result<StateData, toml::de::Error> {
+	let mut state: toml::Table = toml::from_str(text)?;
+	former_names::in_state(&mut state);
+	state.try_into()
+}
+
 /// The state file at `path`, with what an older version dropped from it, without locking or
 /// changing anything.
 fn read_only(path: &std::path::Path) -> Option<StateData> {
 	let text = std::fs::read_to_string(path).ok()?;
-	let mut data: StateData = toml::from_str(&text).ok()?;
-	data.recover_consoles(path);
+	let mut data = parse(&text).ok()?;
+	data.recover_profiles(path);
 	Some(data)
 }
 
 /// Values in the state file that identify this host or its clients, with
 /// the placeholder a support report shows instead: the server ID, client IDs,
-/// operator-assigned client names, and the ids and names of consoles. Reads the
+/// operator-assigned client names, and the ids and names of profiles. Reads the
 /// file without locking or rewriting it, so it is safe while the server runs.
 pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)> {
 	let Some(data) = read_only(path) else {
@@ -189,21 +197,21 @@ pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)
 			.enumerate()
 			.map(|(index, label)| (label, format!("<client-name-{}>", index + 1))),
 	);
-	let mut consoles: Vec<_> = data
+	let mut profiles: Vec<_> = data
 		.client_settings
 		.values()
-		.flat_map(|stored| settings::read(Some(stored)).console_choices)
-		.filter(|id| id != HOST_CONSOLE && id != NO_CONSOLE)
-		.chain(data.consoles.keys().cloned())
-		.chain(crate::consoles::folders_beside(path))
+		.flat_map(|stored| settings::read(Some(stored)).profile_choices)
+		.filter(|id| id != HOST_PROFILE && id != NO_PROFILE)
+		.chain(data.profiles.keys().cloned())
+		.chain(crate::profiles::folders_beside(path))
 		.collect();
-	consoles.sort();
-	consoles.dedup();
+	profiles.sort();
+	profiles.dedup();
 	let mut names = Vec::new();
-	for (index, id) in consoles.into_iter().enumerate() {
-		let name = data.consoles.get(&id).and_then(|record| record.get("name")?.as_str());
-		names.extend(name.map(|name| (name.to_string(), format!("<console-name-{}>", index + 1))));
-		values.push((id, format!("<console-{}>", index + 1)));
+	for (index, id) in profiles.into_iter().enumerate() {
+		let name = data.profiles.get(&id).and_then(|record| record.get("name")?.as_str());
+		names.extend(name.map(|name| (name.to_string(), format!("<profile-name-{}>", index + 1))));
+		values.push((id, format!("<profile-{}>", index + 1)));
 	}
 	values.extend(names);
 	values
@@ -300,18 +308,21 @@ impl PersistentState {
 		let data = if exists {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|source| StateError::file("read", &path, source))?;
-			let mut data: StateData = toml::from_str(&serialized).map_err(|source| StateError::Parse {
+			if let Some(folder) = path.parent() {
+				former_names::move_files(folder);
+			}
+			let mut data = parse(&serialized).map_err(|source| StateError::Parse {
 				path: path.clone(),
 				source: Box::new(source),
 			})?;
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
-			let recovered = data.recover_consoles(&path);
+			let recovered = data.recover_profiles(&path);
 			if recovered != Default::default() {
 				tracing::info!(
-					consoles = recovered.consoles,
+					profiles = recovered.profiles,
 					clients = recovered.clients,
-					"An older Pyroshine ran with this state and dropped settings of consoles and clients; they are back"
+					"An older Pyroshine ran with this state and dropped settings of profiles and clients; they are back"
 				);
 			}
 
@@ -342,7 +353,7 @@ impl PersistentState {
 	}
 
 	fn persist(&self, data: &mut StateData) -> Result<(), StateError> {
-		data.save_consoles(&self.path)?;
+		data.save_profiles(&self.path)?;
 		let serialized = toml::to_string_pretty(data)?;
 		crate::durable::replace(&self.path, serialized.as_bytes()).map_err(|e| {
 			// A directory sync failure after rename has an uncertain durable outcome.
@@ -534,9 +545,9 @@ impl PersistentState {
 		self.transaction(|data| data.change_client_settings(fingerprint, change))
 	}
 
-	/// Assign the paired certificates in `clients` to the console `id`, and no others. After an error
+	/// Assign the paired certificates in `clients` to the profile `id`, and no others. After an error
 	/// nothing has changed.
-	pub(crate) fn set_console_clients(&self, id: &str, clients: &HashSet<String>) -> Result<bool, StateError> {
+	pub(crate) fn set_profile_clients(&self, id: &str, clients: &HashSet<String>) -> Result<bool, StateError> {
 		self.transaction(|data| {
 			if !clients.is_subset(&data.paired_certs) {
 				return Err(StateError::UnknownClient);
@@ -556,50 +567,50 @@ impl PersistentState {
 		})
 	}
 
-	pub(crate) fn main_console_icon(&self) -> Result<Option<String>, StateError> {
+	pub(crate) fn main_profile_icon(&self) -> Result<Option<String>, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
-		Ok(data.main_console_icon.clone())
+		Ok(data.main_profile_icon.clone())
 	}
 
-	pub(crate) fn set_main_console_icon(&self, icon: Option<String>) -> Result<bool, StateError> {
+	pub(crate) fn set_main_profile_icon(&self, icon: Option<String>) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			let changed = data.main_console_icon != icon;
-			data.main_console_icon = icon;
+			let changed = data.main_profile_icon != icon;
+			data.main_profile_icon = icon;
 			Ok(changed)
 		})
 	}
 
-	/// What is recorded of each console, by id.
-	pub(crate) fn consoles(&self) -> Result<BTreeMap<String, toml::Table>, StateError> {
+	/// What is recorded of each profile, by id.
+	pub(crate) fn profiles(&self) -> Result<BTreeMap<String, toml::Table>, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
-		Ok(data.consoles.clone())
+		Ok(data.profiles.clone())
 	}
 
-	pub(crate) fn console(&self, id: &str) -> Result<Option<toml::Table>, StateError> {
+	pub(crate) fn profile(&self, id: &str) -> Result<Option<toml::Table>, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
-		Ok(data.consoles.get(id).cloned())
+		Ok(data.profiles.get(id).cloned())
 	}
 
-	/// Change what is recorded of the console `id`, which is nothing for a new one.
-	pub(crate) fn change_console(
+	/// Change what is recorded of the profile `id`, which is nothing for a new one.
+	pub(crate) fn change_profile(
 		&self,
 		id: &str,
 		change: impl FnOnce(&mut toml::Table) -> Result<(), toml::ser::Error>,
 	) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			let before = data.consoles.get(id).cloned();
+			let before = data.profiles.get(id).cloned();
 			let mut record = before.clone().unwrap_or_default();
 			change(&mut record)?;
 			let changed = before.as_ref() != Some(&record);
-			data.consoles.insert(id.to_string(), record);
+			data.profiles.insert(id.to_string(), record);
 			Ok(changed)
 		})
 	}
 
-	/// Forget the console `id`, also in the settings of the clients that are assigned to it.
-	pub(crate) fn remove_console(&self, id: &str) -> Result<bool, StateError> {
+	/// Forget the profile `id`, also in the settings of the clients that are assigned to it.
+	pub(crate) fn remove_profile(&self, id: &str) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			let mut changed = data.consoles.remove(id).is_some();
+			let mut changed = data.profiles.remove(id).is_some();
 			let naming: Vec<_> = data
 				.client_settings
 				.iter()
@@ -900,10 +911,10 @@ mod tests {
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
 
-	/// Written by the versions before consoles. Reading it changes nothing, neither what a client
+	/// Written by the versions before 0.27. Reading it changes nothing, neither what a client
 	/// gets nor the file.
 	#[test]
-	fn a_state_file_from_before_consoles_stays_as_it_is() {
+	fn a_state_file_from_before_profiles_stays_as_it_is() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("state.toml");
 		let text = r#"unique_id = "u"
@@ -922,8 +933,8 @@ steam_profile = "alex"
 			state.client_settings("a").unwrap(),
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
-				console: Some("alex".into()),
-				console_choices: vec!["alex".into()],
+				profile: Some("alex".into()),
+				profile_choices: vec!["alex".into()],
 				..Default::default()
 			}
 		);

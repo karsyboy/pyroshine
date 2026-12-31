@@ -21,19 +21,19 @@ use super::state::{Lifecycle, LiveSession, SessionRecord};
 impl SessionManager {
 	/// Manager with default stream configuration, for RTSP/ingress tests.
 	pub(crate) fn for_test(shutdown: ShutdownManager<ShutdownReason>) -> Self {
-		Self::with_consoles_for_test(shutdown, None)
+		Self::with_profiles_for_test(shutdown, None)
 	}
 
-	pub(crate) fn with_consoles_for_test(
+	pub(crate) fn with_profiles_for_test(
 		shutdown: ShutdownManager<ShutdownReason>,
-		consoles: Option<crate::consoles::ConsoleUpkeep>,
+		profiles: Option<crate::profiles::ProfileUpkeep>,
 	) -> Self {
 		Self::new(
 			SessionManagerConfig {
 				address: "127.0.0.1".into(),
 				stream_timeout: std::time::Duration::from_secs(30),
 				inhibit_sleep: false,
-				consoles,
+				profiles,
 				..Default::default()
 			},
 			shutdown,

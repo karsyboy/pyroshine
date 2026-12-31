@@ -82,9 +82,9 @@ flowchart LR
 | `session/manager.rs`, `session/manager/` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
 | `session/system.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
 | `session/application.rs`, `session/application/` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
-| `session/console_choice.rs`, `session/console_choice/` | [The selection of a console](CONSOLES.md#the-selection-in-the-stream) in the stream: a Wayland client in the session's compositor, its picture and what input does | Which consoles a client has; starting the application |
+| `session/profile_choice.rs`, `session/profile_choice/` | [The selection of a profile](PROFILES.md#the-selection-in-the-stream) in the stream: a Wayland client in the session's compositor, its picture and what input does | Which profiles a client has; starting the application |
 | `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles, [views and layered folders](#what-an-application-sees); a registry by name for the teardown | Session lifecycle |
-| `consoles.rs`, `consoles/` | [Consoles](CONSOLES.md): their records, home folders and other files, and the shared games in them | Mounting layers (`sandbox/`); launching applications; the running session |
+| `profiles.rs`, `profiles/` | [Profiles](PROFILES.md): their records, home folders and other files, and the shared games in them | Mounting layers (`sandbox/`); launching applications; the running session |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
@@ -250,8 +250,8 @@ sequenceDiagram
 ## What an application sees
 
 `sandbox::launcher::LaunchSpec` decides which files an application sees. Outside of
-[consoles](CONSOLES.md), and in a console from before there were any, that is the whole view
-without layers. For the others `consoles::ConsoleUpkeep` sets the fields.
+[profiles](PROFILES.md), and in a sandbox profile from before 0.27, that is the whole view
+without layers. For the others `profiles::ProfileUpkeep` sets the fields.
 
 | Field | Effect |
 | --- | --- |
@@ -294,33 +294,33 @@ permissions in the work folder; `layers::remove_work_folder` deletes both.
 
 One session runs at a time. Its application must not reach the PC's desktop and services or the session
 of another Pyroshine on the PC, nor leave something behind for the sessions after it. All of these run as
-the same user in the same network, so what separates them is what the sandbox shows. A console's
-application is not trusted with anything outside of its console. The host's (without a `profile_home`)
-is trusted: it has the user's files, those of the consoles too, `/tmp`, the system bus and the control
-groups. So is one with a sandbox profile from before there were consoles (`LaunchSpec::console` is not
-set, see `ConsoleRecord::is_console`): it has its own home, `/tmp` and `/dev/shm`, and the rest like the
+the same user in the same network, so what separates them is what the sandbox shows. A profile's
+application is not trusted with anything outside of its profile. The host's (without a `profile_home`)
+is trusted: it has the user's files, those of the profiles too, `/tmp`, the system bus and the control
+groups. So is one with a sandbox profile from before 0.27 (`LaunchSpec::kept_apart` is not
+set, see `ProfileRecord::is_kept_apart`): it has its own home, `/tmp` and `/dev/shm`, and the rest like the
 host's.
 
-| Resource | A console | An application of the host, and with a profile |
+| Resource | A profile | An application of the host, and with a profile |
 | --- | --- | --- |
 | Other X servers: the desktop's, another Pyroshine's | Not shown. `/tmp/.X11-unix` is the sandbox's own, with its session's socket. The server does not listen at its abstract name, which every program could use; the session holds that name with a socket that does not listen (`session/x11_display.rs`), so that nobody else can pose as the server | The same |
 | Other Wayland and sound sockets | Not shown. The runtime folder is the sandbox's own, with its session's Wayland socket and the session's own folder, where the sound server's socket is. That folder is new for each session and removed after it (`session/runtime_folder.rs`) | The same |
 | The management socket, also of another Pyroshine | Not shown: no `/run/pyroshine-*` is | The same |
 | uinput proxies, keyboard and mouse relay | No node that creates devices but its session's proxy (`sandbox/hostdev.rs`) | The same |
 | The ports of video, sound, control and microphone | Cannot be bound a second time: they have neither `SO_REUSEADDR` nor `SO_REUSEPORT` | The same |
-| `/run` | Only what is listed in `sandbox/view.rs`: name resolution, the journal, drivers; with the whole view also other disks. Not the system bus (logind lets a user end all of their logins): the sandbox's init starts an empty one for the console in its runtime folder (`user_manager::empty_system_bus`), since a program that finds none may fail where it would only find a service missing. Not systemd's services, among them the user lookup (it gives a program of the user the hash of their password), or Docker | All of it |
+| `/run` | Only what is listed in `sandbox/view.rs`: name resolution, the journal, drivers; with the whole view also other disks. Not the system bus (logind lets a user end all of their logins): the sandbox's init starts an empty one for the profile in its runtime folder (`user_manager::empty_system_bus`), since a program that finds none may fail where it would only find a service missing. Not systemd's services, among them the user lookup (it gives a program of the user the hash of their password), or Docker | All of it |
 | Control groups | Read-only, but for its own. Where Pyroshine's is delegated, the user may freeze and kill the processes in all of them | Writable |
 | `/tmp`, `/dev/shm` | Its own | The host's; a profile's own |
 | `/run/lock` | Its own | The host's |
 | System V shared memory, message queues | Shared. The session's X server runs outside of the sandbox and uses shared memory with its clients, so an IPC namespace would break their pictures | Shared |
 | Abstract sockets of applications and the desktop, ports on the loopback address | Shared: there is one network namespace | Shared |
 
-A console's whole view still shows the rest of the disk, as the user sees it, with the sockets that are
+A profile's whole view still shows the rest of the disk, as the user sees it, with the sockets that are
 outside of `/run`, such as LXD's in `/var/snap`. The short view does not.
 
-Without the user lookup, programs in a console find the user's name in `/etc/passwd`. If it is not there
-(systemd-homed, a directory service), the console gets a copy of that file with a line for the user
-(`sandbox/launcher/users.rs`). Other such users have no name in a console, and neither has the user's group.
+Without the user lookup, programs in a profile find the user's name in `/etc/passwd`. If it is not there
+(systemd-homed, a directory service), the profile gets a copy of that file with a line for the user
+(`sandbox/launcher/users.rs`). Other such users have no name in a profile, and neither has the user's group.
 
 In the place of every other X socket is `/dev/null`: an X server that the application starts, such as
 Gamescope's, must not take a display number that is in use. For the same reason the lock files of X
@@ -581,7 +581,7 @@ Input routing on the host is separate from virtual-device delivery. See
 | Server configuration | `config.toml` (`$XDG_CONFIG_HOME/moonshine/` by default), read once at startup | `config.rs` and the owning subsystem's config type |
 | TLS identity | `cert.pem`, `key.pem` (default `~/.config/moonshine/`) | `tls.rs` |
 | Server UUID and paired-client trust | `state.toml` in the data directory (default `~/.local/share/moonshine/`) | `state.rs`, `clients.rs`; atomic replacement through `durable.rs` |
-| [Consoles](CONSOLES.md) | Records in `state.toml`, with a copy in `consoles.toml`; files in `profiles/`, `consoles/` and `console-icons/` beside it | `consoles.rs` |
+| [Profiles](PROFILES.md) | Records in `state.toml`, with a copy in `profiles.toml`; files in `profiles/`, `profile-layers/` and `profile-icons/` beside it | `profiles.rs` |
 | Application IDs and visibility choices | `library.toml` beside `state.toml` | `app_scanner/identity.rs`; atomic replacement through `durable.rs` |
 | Last successful scan results, rendered box art | `library-cache.json` and `boxart/` in `$XDG_CACHE_HOME/moonshine/` (regenerable) | `app_scanner/service.rs`, `app_scanner/artwork.rs` |
 | Negotiated stream properties | RTSP ANNOUNCE, per stream epoch | `rtsp/announce.rs`, session manager |

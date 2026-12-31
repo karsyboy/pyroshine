@@ -30,8 +30,6 @@ use steam::SteamApplicationScannerConfig;
 pub(crate) mod artwork;
 pub mod bottles;
 pub mod catalog;
-pub(crate) mod console;
-mod console_pictures;
 pub mod desktop;
 pub mod epic;
 pub mod faugus;
@@ -41,6 +39,8 @@ pub(crate) mod identity;
 pub mod lutris;
 pub mod overrides;
 pub(crate) mod play_data;
+pub(crate) mod profile;
+mod profile_pictures;
 pub mod service;
 pub mod steam;
 pub(crate) mod updates;
@@ -283,7 +283,7 @@ pub(crate) struct Discovered {
 	/// or cannot be decoded.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub artwork_fallbacks: Vec<PathBuf>,
-	/// Which of these are icons of installed programs that a launcher in a console named. They are
+	/// Which of these are icons of installed programs that a launcher in a profile named. They are
 	/// here by their paths without links, and no other file counts for them.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub icons_in_place: Vec<PathBuf>,
@@ -415,22 +415,22 @@ impl SourceScan {
 	}
 }
 
-/// The most games of one launcher in a console, whose files can name any number.
-pub(crate) const MOST_IN_CONSOLE: usize = 5_000;
-/// The most files of one kind that are read of a launcher in a console.
-const MOST_FILES_IN_CONSOLE: usize = 64;
+/// The most games of one launcher in a profile, whose files can name any number.
+pub(crate) const MOST_IN_PROFILE: usize = 5_000;
+/// The most files of one kind that are read of a launcher in a profile.
+const MOST_FILES_IN_PROFILE: usize = 64;
 
 /// Whether a scanner with this `profile` has found enough.
 fn is_full(profile: &Option<String>, found: usize) -> bool {
-	profile.is_some() && found >= MOST_IN_CONSOLE
+	profile.is_some() && found >= MOST_IN_PROFILE
 }
 
-/// Keep what is found in a console within limits, because it goes to clients and stays in memory.
-pub(crate) fn limit_console(scan: &mut SourceScan) {
+/// Keep what is found in a profile within limits, because it goes to clients and stays in memory.
+pub(crate) fn limit_profile(scan: &mut SourceScan) {
 	/// In bytes; no launcher has longer ones.
 	const LONGEST_NAME: usize = 1 << 10;
 	const LONGEST_COMMAND: usize = 32 << 10;
-	let mut left = MOST_IN_CONSOLE;
+	let mut left = MOST_IN_PROFILE;
 	let mut dropped = 0;
 	for entries in scan.units.iter_mut().filter_map(|unit| unit.result.as_mut().ok()) {
 		let found = entries.len();
@@ -447,7 +447,7 @@ pub(crate) fn limit_console(scan: &mut SourceScan) {
 	if dropped > 0 {
 		tracing::warn!(
 			dropped,
-			"Ignoring games of a console with too many of them or too long names"
+			"Ignoring games of a profile with too many of them or too long names"
 		);
 	}
 }
@@ -568,7 +568,7 @@ fn bottles_shortcut_target(command: &[String]) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-	/// A temporary folder that is not in the home folder, where a path would mean the console's.
+	/// A temporary folder that is not in the home folder, where a path would mean the profile's.
 	pub(crate) fn outside_home() -> tempfile::TempDir {
 		let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
 		[std::env::temp_dir(), "/var/tmp".into(), "/dev/shm".into()]
@@ -604,12 +604,12 @@ pub(crate) mod tests {
 
 	use super::*;
 
-	/// A program in a console can write any launcher's files.
+	/// A program in a profile can write any launcher's files.
 	#[test]
-	fn a_launcher_in_a_console_has_a_limited_number_of_games() {
+	fn a_launcher_in_a_profile_has_a_limited_number_of_games() {
 		let directory = outside_home();
 		let root = directory.path();
-		let games = MOST_IN_CONSOLE + 100;
+		let games = MOST_IN_PROFILE + 100;
 		let heroic: Vec<_> = (0..games)
 			.map(|index| serde_json::json!({ "app_name": format!("g{index}"), "title": "G", "runner": "legendary", "is_installed": true }))
 			.collect();
@@ -626,16 +626,16 @@ pub(crate) mod tests {
 			.collect();
 		std::fs::write(root.join("games.json"), serde_json::Value::from(faugus).to_string()).unwrap();
 		for (kind, folder) in [("heroic", "config_dir"), ("faugus", "data_dir")] {
-			let found = |console: &str| {
-				let text = format!("type = '{kind}'\n{folder} = {root:?}\ncommand = ['x']\n{console}");
+			let found = |profile: &str| {
+				let text = format!("type = '{kind}'\n{folder} = {root:?}\ncommand = ['x']\n{profile}");
 				let scanner: ApplicationScannerConfig = toml::from_str(&text).unwrap();
 				let mut scan = scanner.scan(&mut icons::IconIndex::with_roots(Vec::new()));
 				if scanner.profile().is_some() {
-					limit_console(&mut scan);
+					limit_profile(&mut scan);
 				}
 				scan.applications().len()
 			};
-			assert_eq!(found("console = 'alex'"), MOST_IN_CONSOLE, "{kind}");
+			assert_eq!(found("profile = 'alex'"), MOST_IN_PROFILE, "{kind}");
 			assert!(found("") >= games, "{kind}: no limit for this PC's own");
 		}
 
@@ -652,7 +652,7 @@ pub(crate) mod tests {
 			units: vec![Unit::ok("unit", vec![game("G".repeat(2_000)), game("G".into())])],
 			failure: None,
 		};
-		limit_console(&mut scan);
+		limit_profile(&mut scan);
 		assert_eq!(scan.applications().len(), 1);
 	}
 

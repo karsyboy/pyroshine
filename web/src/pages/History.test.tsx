@@ -143,10 +143,10 @@ describe("session detail", () => {
     expect(html).toContain("3 underruns");
   });
 
-  it("names the console only for a session that ran in one", () => {
-    expect(renderToStaticMarkup(<SessionDetail entry={entry} />)).not.toContain("Console");
-    const html = renderToStaticMarkup(<SessionDetail entry={{ ...entry, console: { id: "alex", name: "Alex" } }} />);
-    expect(html).toContain("Console</dt>");
+  it("names the profile only for a session that ran in one", () => {
+    expect(renderToStaticMarkup(<SessionDetail entry={entry} />)).not.toContain("Profile");
+    const html = renderToStaticMarkup(<SessionDetail entry={{ ...entry, profile: { id: "alex", name: "Alex" } }} />);
+    expect(html).toContain("Profile</dt>");
     expect(html).toContain("Alex</dd>");
   });
 

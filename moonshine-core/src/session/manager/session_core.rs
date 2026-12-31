@@ -113,7 +113,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				application_title: context.application.title.clone(),
 				application_id: context.application_id,
 				starts_steam: crate::session::steam_instance::runs_steam(&context.application.command),
-				console: context.application.profile.clone(),
+				profile: context.application.profile.clone(),
 				choosing: context.launch_metadata.selection.is_some(),
 				foreground_application: live.record.foreground.borrow().clone(),
 				steam_game: live.record.steam_game.as_ref().and_then(|state| state.borrow().clone()),

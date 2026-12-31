@@ -1,15 +1,15 @@
-//! A session whose player chooses the console first (`session::console_choice`).
+//! A session whose player chooses the profile first (`session::profile_choice`).
 //!
 //! It is launched and streams like any other, but without an application. The choice starts that in
-//! the same session: the record gets the console's application, and the backend starts it with what
+//! the same session: the record gets the profile's application, and the backend starts it with what
 //! the launch prepared. Whoever stops the session meanwhile stops that start first, as in a launch.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::session::application::ApplicationConfig;
-use crate::session::console_choice::{Answer, ConsoleSelection};
 use crate::session::failure::{SessionFailure, StopCause};
+use crate::session::profile_choice::{Answer, ProfileSelection};
 use crate::session::status::ClientPresence;
 use crate::session::steam_game::{self, SteamGame};
 use tokio::sync::watch;
@@ -25,7 +25,7 @@ use super::{SessionManager, SessionShutdownReason};
 /// or its network, and no longer, because nothing runs.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// What a session has for the application that the player chooses the console of.
+/// What a session has for the application that the player chooses the profile of.
 pub(super) struct Choosing<B: SessionBackend> {
 	/// Where the application starts.
 	place: Arc<B::Place>,
@@ -58,7 +58,7 @@ impl<B: SessionBackend> Choosing<B> {
 
 impl<B: SessionBackend> SessionManagerInner<B> {
 	/// The live session, if its player still makes `selection`.
-	fn choosing(&mut self, selection: &ConsoleSelection) -> Option<&mut SessionRecord<B>> {
+	fn choosing(&mut self, selection: &ProfileSelection) -> Option<&mut SessionRecord<B>> {
 		let record = &mut self.live()?.record;
 		let own = record.context.launch_metadata.selection.as_deref() == Some(selection);
 		(own && !record.stop.is_shutdown_triggered()).then_some(record)
@@ -66,11 +66,11 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 }
 
 impl<B: SessionBackend> SessionCore<B> {
-	/// Start `application`, in the console that it names, in the session of `selection`. After a failure
+	/// Start `application`, in the profile that it names, in the session of `selection`. After a failure
 	/// the player can choose again. It is finished also if nobody waits for it.
 	pub(crate) async fn launch_chosen(
 		&self,
-		selection: Arc<ConsoleSelection>,
+		selection: Arc<ProfileSelection>,
 		application: ApplicationConfig,
 	) -> Result<(), SessionFailure> {
 		let (place, context, launch_stop, held) = {
@@ -109,8 +109,8 @@ impl<B: SessionBackend> SessionCore<B> {
 			let outcome = match (guard.choosing(&selection), result) {
 				(Some(record), Ok(application)) => {
 					tracing::info!(
-						console = context.application.profile,
-						"The application runs in the chosen console"
+						profile = context.application.profile,
+						"The application runs in the chosen profile"
 					);
 					let choosing = record.choosing.as_mut().expect("nothing else takes it");
 					choosing.starting = false;
@@ -119,7 +119,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					Ok(())
 				},
 				(Some(record), Err(failure)) => {
-					tracing::warn!(code = failure.code, %failure, "The application did not start in the chosen console");
+					tracing::warn!(code = failure.code, %failure, "The application did not start in the chosen profile");
 					let choosing = record.choosing.as_mut().expect("nothing else takes it");
 					choosing.starting = false;
 					if let Some(follower) = choosing.follower.take() {
@@ -128,7 +128,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					if let Some(steam_game) = &choosing.steam_game {
 						steam_game.send_replace(None);
 					}
-					// Nothing runs in that console now.
+					// Nothing runs in that profile now.
 					record.context.application.profile = None;
 					Err(failure)
 				},
@@ -148,13 +148,13 @@ impl<B: SessionBackend> SessionCore<B> {
 			outcome
 		});
 		task.await.map_err(|error| {
-			tracing::error!("Starting the application in the chosen console failed: {error}");
+			tracing::error!("Starting the application in the chosen profile failed: {error}");
 			SessionFailure::see_log("internal_error", "Starting the application failed unexpectedly.")
 		})?
 	}
 
 	/// End the session of `selection`, whatever is being started in it. `cause` is for the operator.
-	pub(crate) async fn end_selection(&self, selection: &ConsoleSelection, cause: Option<&str>) {
+	pub(crate) async fn end_selection(&self, selection: &ProfileSelection, cause: Option<&str>) {
 		let waiter = {
 			let mut guard = self.lock().await;
 			let Some(record) = guard.choosing(selection) else {
@@ -180,7 +180,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// `None` when there is no such selection any more.
 	pub(super) async fn await_answer(
 		&self,
-		selection: &ConsoleSelection,
+		selection: &ProfileSelection,
 		mut presence: watch::Receiver<ClientPresence>,
 	) -> Option<Answer> {
 		let mut status = self.subscribe_status();
@@ -209,24 +209,24 @@ impl<B: SessionBackend> SessionCore<B> {
 }
 
 impl SessionManager {
-	pub(crate) async fn await_answer(&self, selection: &ConsoleSelection) -> Option<Answer> {
+	pub(crate) async fn await_answer(&self, selection: &ProfileSelection) -> Option<Answer> {
 		self.core.await_answer(selection, self.presence_tx.subscribe()).await
 	}
 
 	pub(crate) async fn launch_chosen(
 		&self,
-		selection: Arc<ConsoleSelection>,
+		selection: Arc<ProfileSelection>,
 		application: ApplicationConfig,
 	) -> Result<(), SessionFailure> {
 		self.core.launch_chosen(selection, application).await
 	}
 
-	pub(crate) async fn end_selection(&self, selection: &ConsoleSelection, cause: Option<&str>) {
+	pub(crate) async fn end_selection(&self, selection: &ProfileSelection, cause: Option<&str>) {
 		self.core.end_selection(selection, cause).await;
 	}
 
 	/// The selection that the player makes now, if any.
-	pub(crate) async fn selection(&self) -> Option<Arc<ConsoleSelection>> {
+	pub(crate) async fn selection(&self) -> Option<Arc<ProfileSelection>> {
 		let context = self.get_session_context().await?;
 		context.launch_metadata.selection
 	}

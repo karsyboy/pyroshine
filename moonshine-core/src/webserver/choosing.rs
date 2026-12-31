@@ -1,36 +1,36 @@
-//! What the player chooses in the stream, when a launch has several consoles
-//! (`session::console_choice`).
+//! What the player chooses in the stream, when a launch has several profiles
+//! (`session::profile_choice`).
 //!
 //! Deciding what may start stays here, as for every launch: when the player has chosen, the client's
-//! list is made again, and only what it still offers in that console starts. The operator may
+//! list is made again, and only what it still offers in that profile starts. The operator may
 //! have changed it meanwhile.
 
 use std::sync::Arc;
 
 use super::Webserver;
 use super::client_list::{Place, Read};
-use crate::session::console_choice::{Answer, Choice, ConsoleSelection, registry_icons};
 use crate::session::failure::{Problem, SessionFailure};
+use crate::session::profile_choice::{Answer, Choice, ProfileSelection, registry_icons};
 
 impl Webserver {
 	/// The selection of one of `places`, in which the client may start the application called `title`.
-	/// The one that it used last is first, then the Main console, then the others by name.
-	pub(super) fn console_selection(
+	/// The one that it used last is first, then the Main profile, then the others by name.
+	pub(super) fn profile_selection(
 		&self,
 		title: String,
 		places: Vec<Place<'_>>,
-	) -> std::io::Result<Arc<ConsoleSelection>> {
+	) -> std::io::Result<Arc<ProfileSelection>> {
 		let mut choices: Vec<_> = places
 			.into_iter()
-			.map(|Place { console, .. }| Choice {
-				name: self.consoles.name(console.as_deref()),
-				color: console.as_deref().and_then(|id| self.consoles.color(id)),
-				console,
+			.map(|Place { profile, .. }| Choice {
+				name: self.profiles.name(profile.as_deref()),
+				color: profile.as_deref().and_then(|id| self.profiles.color(id)),
+				profile,
 			})
 			.collect();
 		choices[1..].sort_by_cached_key(|choice| {
 			choice
-				.console
+				.profile
 				.as_ref()
 				.map(|id| (choice.name.to_lowercase(), id.clone()))
 		});
@@ -38,28 +38,28 @@ impl Webserver {
 		let names: Vec<_> = choices.iter().map(|choice| choice.name.to_lowercase()).collect();
 		for choice in &mut choices {
 			let same = names.iter().filter(|name| **name == choice.name.to_lowercase()).count();
-			if let Some(id) = choice.console.as_ref().filter(|_| same > 1) {
+			if let Some(id) = choice.profile.as_ref().filter(|_| same > 1) {
 				choice.name = format!("{} ({id})", choice.name);
 			}
 		}
-		ConsoleSelection::new(title, choices, registry_icons(self.consoles.registry.clone()))
+		ProfileSelection::new(title, choices, registry_icons(self.profiles.registry.clone()))
 	}
 
 	/// Do what the player of `client` wants, until the application `id` runs or there is no session
 	/// any more.
-	pub(super) async fn follow_selection(self, selection: Arc<ConsoleSelection>, client: String, id: i32) {
+	pub(super) async fn follow_selection(self, selection: Arc<ProfileSelection>, client: String, id: i32) {
 		let sessions = &self.session_manager;
 		let mut answer = sessions.await_answer(&selection).await;
 		loop {
 			let chosen = match answer {
-				Some(Answer::Console(index)) => &selection.choices[index],
+				Some(Answer::Profile(index)) => &selection.choices[index],
 				Some(Answer::Leave) => {
-					tracing::info!("The player left the selection of a console");
-					let cause = "The player left the selection of a console.";
+					tracing::info!("The player left the selection of a profile");
+					let cause = "The player left the selection of a profile.";
 					return sessions.end_selection(&selection, Some(cause)).await;
 				},
 				Some(Answer::Nobody) => {
-					let cause = "The session was ended because nobody chose a console.";
+					let cause = "The session was ended because nobody chose a profile.";
 					return sessions.end_selection(&selection, Some(cause)).await;
 				},
 				None => return,
@@ -79,7 +79,7 @@ impl Webserver {
 				},
 			};
 			match started {
-				Ok(()) => return self.remember_console(&client, chosen.console.clone()),
+				Ok(()) => return self.remember_profile(&client, chosen.profile.clone()),
 				Err(failure) => {
 					if failure.code != SessionFailure::cancelled().code {
 						let mut problem = Problem::from(&failure);
@@ -98,27 +98,27 @@ impl Webserver {
 
 	async fn start_chosen(
 		&self,
-		selection: &Arc<ConsoleSelection>,
+		selection: &Arc<ProfileSelection>,
 		chosen: &Choice,
 		client: &str,
 		id: i32,
 	) -> Result<(), SessionFailure> {
-		// As every launch: no console is reset or deleted, and no client loses its trust, before the
-		// session has its console.
+		// As every launch: no profile is reset or deleted, and no client loses its trust, before the
+		// session has its profile.
 		let _authorization = self.client_manager.authorization_gate.read().await;
 		let list = self.client_list(Some(client), Read::Now).await;
 		let mut places = list.places(id).into_iter();
-		let place = places.find(|place| place.console == chosen.console);
+		let place = places.find(|place| place.profile == chosen.profile);
 		let place = place.filter(|_| self.client_manager.permissions(client).launch);
 		let place = place.ok_or_else(|| {
 			SessionFailure::new(
-				"console_not_offered",
+				"profile_not_offered",
 				format!("This device can no longer start it in {}.", chosen.name),
 			)
 		})?;
 		let mut application = place.entry.application.clone();
-		application.profile = place.console;
-		tracing::info!(console = application.profile, "The player chose the console");
+		application.profile = place.profile;
+		tracing::info!(profile = application.profile, "The player chose the profile");
 		self.session_manager.launch_chosen(selection.clone(), application).await
 	}
 }

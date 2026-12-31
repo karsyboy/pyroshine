@@ -9,8 +9,8 @@ describe("routes", () => {
     expect(request.params.get("request")).toBe("9f2c4e1ab7d34c0e8a61f0c2b5d9e7a4");
   });
 
-  it("opens a client's settings from the page of its console", () => {
-    expect(parse("#/consoles").page).toBe("consoles");
+  it("opens a client's settings from the page of its profile", () => {
+    expect(parse("#/profiles").page).toBe("profiles");
     expect(parse("#/clients?client=abab").params.get("client")).toBe("abab");
   });
 

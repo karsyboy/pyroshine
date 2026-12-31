@@ -15,11 +15,11 @@ export function artworkUrl(key: string, version: number): string {
   return `${BASE}library/artwork?key=${encodeURIComponent(key)}&v=${version}`;
 }
 
-/// The picture of an icon that a console has. Only a built-in one shows the console's color.
+/// The picture of an icon that a profile has. Only a built-in one shows the profile's color.
 export function iconUrl(icon: string, color: string | null): string {
   const query = new URLSearchParams({ icon });
   if (color && !icon.startsWith("picture:")) query.set("color", color);
-  return `${BASE}consoles/icon?${query}`;
+  return `${BASE}profiles/icon?${query}`;
 }
 
 /** The CSRF token of the current session, from the last sign-in state. */
@@ -83,7 +83,7 @@ const EVENTS: StreamEventName[] = [
   "pairing-requested",
   "pairing-resolved",
   "clients",
-  "consoles",
+  "profiles",
   "config-saved",
   "stats",
   "server-event",
@@ -197,19 +197,19 @@ export const http: Backend = {
   restoreBackup: (backup, revision) => request("POST", "backup/restore", { backup, revision }),
   revokeClient: (fingerprint) => request("POST", "clients/revoke", { fingerprint }),
 
-  consoles: () => json("consoles"),
-  createConsole: (console) => request("POST", "consoles", console),
-  changeConsole: (id, settings) => request("POST", "consoles/change", { id, settings }),
-  resetConsole: (id, removeGames) => request("POST", "consoles/reset", { id, remove_games: removeGames }),
-  deleteConsole: (id, clearClients) => request("POST", "consoles/delete", { id, clear_clients: clearClients }),
-  setConsoleClients: (id, clients) => request("POST", "consoles/clients", { id, clients }),
-  consoleIcons: async () => (await json<{ icons: BuiltinIcon[] }>("consoles/icons")).icons,
-  addConsoleIcon: async (picture) => (await request<{ icon: string }>("POST", "consoles/icons", picture)).icon,
-  setMainConsoleIcon: (icon) => request("POST", "consoles/main-icon", { icon }),
-  copyConsole: (id, copy) => request("POST", "consoles/copy", { id, ...copy }),
-  cancelConsoleCopy: () => request("POST", "consoles/copy/cancel", {}),
-  sharedGames: () => json("consoles/games"),
-  playTimes: () => json("consoles/played"),
+  profiles: () => json("profiles"),
+  createProfile: (profile) => request("POST", "profiles", profile),
+  changeProfile: (id, settings) => request("POST", "profiles/change", { id, settings }),
+  resetProfile: (id, removeGames) => request("POST", "profiles/reset", { id, remove_games: removeGames }),
+  deleteProfile: (id, clearClients) => request("POST", "profiles/delete", { id, clear_clients: clearClients }),
+  setProfileClients: (id, clients) => request("POST", "profiles/clients", { id, clients }),
+  profileIcons: async () => (await json<{ icons: BuiltinIcon[] }>("profiles/icons")).icons,
+  addProfileIcon: async (picture) => (await request<{ icon: string }>("POST", "profiles/icons", picture)).icon,
+  setMainProfileIcon: (icon) => request("POST", "profiles/main-icon", { icon }),
+  copyProfile: (id, copy) => request("POST", "profiles/copy", { id, ...copy }),
+  cancelProfileCopy: () => request("POST", "profiles/copy/cancel", {}),
+  sharedGames: () => json("profiles/games"),
+  playTimes: () => json("profiles/played"),
 
   loadConfig: () => json("config"),
   validateConfig: (values) => request("POST", "config/validate", { values }),

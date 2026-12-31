@@ -25,8 +25,8 @@
 //!   (read-only, full disk), the error is reported to the web interface and
 //!   recording continues to be attempted; history never stops a session.
 //!
-//! A session in a console also records how long it was played, for the
-//! Consoles page ([`play`]).
+//! A session in a profile also records how long it was played, for the
+//! Profiles page ([`play`]).
 //!
 //! A session that was still open when Pyroshine stopped is closed at the
 //! next start with the reason `interrupted`.
@@ -129,7 +129,7 @@ pub(crate) struct Write {
 	/// Identifies the session's row across writes.
 	pub key: String,
 	pub entry: HistoryEntry,
-	/// Only of a session in a console. A write without one keeps what is stored.
+	/// Only of a session in a profile. A write without one keeps what is stored.
 	play: Option<Play>,
 	/// The session ended with this write.
 	pub finished: bool,
@@ -543,7 +543,7 @@ impl Recorder {
 							foreground_application: None,
 							client_address: None,
 							client_label: None,
-							console: None,
+							profile: None,
 							started_at_ms: details.started_at_ms,
 							ended_at_ms: None,
 							requested: None,
@@ -566,13 +566,13 @@ impl Recorder {
 				}
 				let mut changed = opened;
 				if let Some(open) = &mut self.open
-					&& let Some(console) = &details.console
-					&& open.entry.console.is_none()
+					&& let Some(profile) = &details.profile
+					&& open.entry.profile.is_none()
 					// The player may choose it after the session began.
-					&& !details.choosing_console
+					&& !details.choosing_profile
 				{
-					open.entry.console = Some(console.clone());
-					open.play = Some(Play::new(&console.id));
+					open.entry.profile = Some(profile.clone());
+					open.play = Some(Play::new(&profile.id));
 					changed = true;
 				}
 				let label = self.record_address.then(|| label(&details.client_address)).flatten();
@@ -605,7 +605,7 @@ impl Recorder {
 		writes
 	}
 
-	/// What is played from now on in the session `epoch`, if that is the open one and in a console.
+	/// What is played from now on in the session `epoch`, if that is the open one and in a profile.
 	fn set_game(&mut self, epoch: u64, game: Option<Game>) {
 		let open = self.open.as_mut().filter(|open| open.entry.epoch == epoch);
 		if let Some(play) = open.and_then(|open| open.play.as_mut()) {
@@ -613,10 +613,10 @@ impl Recorder {
 		}
 	}
 
-	/// `console` was deleted: its last session may still have to be written.
-	fn forget_play(&mut self, console: &str) {
+	/// `profile` was deleted: its last session may still have to be written.
+	fn forget_play(&mut self, profile: &str) {
 		if let Some(open) = &mut self.open {
-			open.play.take_if(|play| play.is_in(console));
+			open.play.take_if(|play| play.is_in(profile));
 		}
 	}
 
@@ -820,7 +820,7 @@ impl Store {
 		if let Some(play) = &write.play
 			&& let Err(error) = play::write(&self.connection, &write.key, play)
 		{
-			tracing::warn!("Cannot save the play time of a session in a console: {error}");
+			tracing::warn!("Cannot save the play time of a session in a profile: {error}");
 		}
 		Ok(())
 	}
@@ -915,7 +915,7 @@ enum Command {
 		reply: Reply<Totals>,
 	},
 	ForgetPlay {
-		console: String,
+		profile: String,
 	},
 }
 
@@ -1000,7 +1000,7 @@ impl History {
 		self.submit(recorder.observe(snapshot, unix_millis(SystemTime::now()), label));
 	}
 
-	/// What is played from now on in the session `epoch`; for one in a console.
+	/// What is played from now on in the session `epoch`; for one in a profile.
 	pub(crate) fn set_game(&self, epoch: u64, game: Option<Game>) {
 		self.recorder.lock().unwrap().set_game(epoch, game);
 	}
@@ -1069,14 +1069,14 @@ impl History {
 		self.ask(|reply| Command::Clear { reply }).await
 	}
 
-	/// How long `consoles` were played, up to now. Each comes with the time at which it was
+	/// How long `profiles` were played, up to now. Each comes with the time at which it was
 	/// created, or 0. Without a history nothing was.
 	pub(crate) async fn play_times(
 		&self,
-		consoles: impl IntoIterator<Item = (String, u64)>,
+		profiles: impl IntoIterator<Item = (String, u64)>,
 	) -> Result<PlayTimesSnapshot, ManagementError> {
 		let periods = Periods::new(self.config.retention_days, unix_millis(SystemTime::now()));
-		let mut totals = Totals::new(consoles, periods);
+		let mut totals = Totals::new(profiles, periods);
 		if self.shared.available.load(Ordering::Acquire) {
 			totals = self.ask(|reply| Command::PlayTimes { totals, reply }).await?;
 			// Afterwards, so that a session that ends meanwhile does not count twice.
@@ -1088,23 +1088,23 @@ impl History {
 		Ok(PlayTimesSnapshot {
 			recent_days: periods.recent_days,
 			days: periods.days,
-			consoles: totals.play_times(),
+			profiles: totals.play_times(),
 		})
 	}
 
-	/// What to call when a console was deleted: another one can get its id. It does not wait.
+	/// What to call when a profile was deleted: another one can get its id. It does not wait.
 	pub(crate) fn forgetting(&self) -> impl FnOnce(&str) + Send + 'static {
 		let (commands, recorder) = (self.commands.clone(), self.recorder.clone());
-		move |console| {
+		move |profile| {
 			let mut recorder = recorder.lock().unwrap();
-			recorder.forget_play(console);
+			recorder.forget_play(profile);
 			let forget = Command::ForgetPlay {
-				console: console.into(),
+				profile: profile.into(),
 			};
 			if commands.is_some_and(|commands| commands.try_send(forget).is_err()) {
 				tracing::warn!(
-					console,
-					"The play time of a deleted console stays in the session history"
+					profile,
+					"The play time of a deleted profile stays in the session history"
 				);
 			}
 		}
@@ -1213,11 +1213,11 @@ fn writer(
 				let read = play::read(&store.connection, &mut totals);
 				let _ = reply.send(read.map(|()| totals).map_err(|error| error.to_string()));
 			},
-			Command::ForgetPlay { console } => {
-				if let Err(error) = play::forget(&store.connection, &console) {
+			Command::ForgetPlay { profile } => {
+				if let Err(error) = play::forget(&store.connection, &profile) {
 					tracing::warn!(
-						console,
-						"The play time of a deleted console stays in the session history: {error}"
+						profile,
+						"The play time of a deleted profile stays in the session history: {error}"
 					);
 				}
 			},
@@ -1228,7 +1228,7 @@ fn writer(
 #[cfg(test)]
 mod tests {
 	use moonshine_management::dto::{
-		ApplicationSummary, EncoderDetails, Finding, GpuStats, LastStop, RequestedMode, SessionConsole, StageStats,
+		ApplicationSummary, EncoderDetails, Finding, GpuStats, LastStop, RequestedMode, SessionProfile, StageStats,
 		VideoDetails,
 	};
 
@@ -1236,7 +1236,7 @@ mod tests {
 
 	fn details(epoch: u64, video: bool) -> SessionDetails {
 		SessionDetails {
-			choosing_console: false,
+			choosing_profile: false,
 			epoch,
 			application: ApplicationSummary {
 				id: 7,
@@ -1244,7 +1244,7 @@ mod tests {
 			},
 			foreground_application: None,
 			steam_game: None,
-			console: None,
+			profile: None,
 			capture: None,
 			client_address: "192.168.1.50".into(),
 			started_at_ms: 1_000,
@@ -1427,45 +1427,45 @@ mod tests {
 	}
 
 	#[test]
-	fn a_record_names_the_console_and_nothing_for_the_host() {
+	fn a_record_names_the_profile_and_nothing_for_the_host() {
 		let mut recorder = Recorder::new(true);
-		let console = SessionConsole {
+		let profile = SessionProfile {
 			id: "alex".into(),
 			name: "Alex".into(),
 		};
-		let mut in_console = details(1, false);
-		in_console.console = Some(console.clone());
-		let started = snapshot(SessionPhase::Starting, Some(in_console), None);
+		let mut in_profile = details(1, false);
+		in_profile.profile = Some(profile.clone());
+		let started = snapshot(SessionPhase::Starting, Some(in_profile), None);
 		let writes = recorder.observe(&started, 1_000, no_label);
-		assert_eq!(writes[0].entry.console, Some(console));
+		assert_eq!(writes[0].entry.profile, Some(profile));
 
 		let on_host = snapshot(SessionPhase::Starting, Some(details(2, false)), None);
 		let writes = recorder.observe(&on_host, 2_000, no_label);
 		let entry = &writes.last().unwrap().entry;
-		assert_eq!((entry.epoch, &entry.console), (2, &None));
-		assert!(!serde_json::to_string(entry).unwrap().contains("console"));
+		assert_eq!((entry.epoch, &entry.profile), (2, &None));
+		assert!(!serde_json::to_string(entry).unwrap().contains("profile"));
 	}
 
-	/// The player chooses the console in the stream, and maybe another one after a failure.
+	/// The player chooses the profile in the stream, and maybe another one after a failure.
 	#[test]
-	fn a_record_gets_the_console_once_it_is_chosen() {
+	fn a_record_gets_the_profile_once_it_is_chosen() {
 		let mut recorder = Recorder::new(true);
-		let at = |console: Option<&str>, choosing_console: bool| {
+		let at = |profile: Option<&str>, choosing_profile: bool| {
 			let details = SessionDetails {
-				choosing_console,
-				console: console.and_then(|console| in_console(1, console).console),
+				choosing_profile,
+				profile: profile.and_then(|profile| in_profile(1, profile).profile),
 				..details(1, false)
 			};
 			snapshot(SessionPhase::Streaming, Some(details), None)
 		};
 		assert_eq!(
-			recorder.observe(&at(None, true), 1_000, no_label)[0].entry.console,
+			recorder.observe(&at(None, true), 1_000, no_label)[0].entry.profile,
 			None
 		);
 		assert!(recorder.observe(&at(Some("sam"), true), 2_000, no_label).is_empty());
 		assert!(recorder.observe(&at(None, true), 3_000, no_label).is_empty());
 		let writes = recorder.observe(&at(Some("alex"), false), 4_000, no_label);
-		assert_eq!(writes[0].entry.console.as_ref().unwrap().id, "alex");
+		assert_eq!(writes[0].entry.profile.as_ref().unwrap().id, "alex");
 		assert!(recorder.open.as_ref().unwrap().play.as_ref().unwrap().is_in("alex"));
 		assert!(recorder.observe(&at(Some("alex"), false), 5_000, no_label).is_empty());
 	}
@@ -1760,29 +1760,29 @@ mod tests {
 		assert_eq!(change.at_ms, 310_000);
 	}
 
-	fn in_console(epoch: u64, console: &str) -> SessionDetails {
+	fn in_profile(epoch: u64, profile: &str) -> SessionDetails {
 		SessionDetails {
-			console: Some(SessionConsole {
-				id: console.into(),
-				name: console.into(),
+			profile: Some(SessionProfile {
+				id: profile.into(),
+				name: profile.into(),
 			}),
 			..details(epoch, true)
 		}
 	}
 
-	/// A stored session of `minutes` in a console.
-	fn played(key: u64, console: &str, started: u64, minutes: u64) -> Write {
+	/// A stored session of `minutes` in a profile.
+	fn played(key: u64, profile: &str, started: u64, minutes: u64) -> Write {
 		let mut write = entry(key, started);
-		let mut play = Play::new(console);
+		let mut play = Play::new(profile);
 		play.add(started + minutes * 60_000, minutes * 60_000);
 		write.entry.ended_at_ms = Some(started + minutes * 60_000);
 		write.play = Some(play);
 		write
 	}
 
-	fn play_times(store: &Store, consoles: &[&str], now_ms: u64) -> Vec<(String, u64)> {
-		let consoles = consoles.iter().map(|id| (id.to_string(), 0));
-		let mut totals = Totals::new(consoles, Periods::new(90, now_ms));
+	fn play_times(store: &Store, profiles: &[&str], now_ms: u64) -> Vec<(String, u64)> {
+		let profiles = profiles.iter().map(|id| (id.to_string(), 0));
+		let mut totals = Totals::new(profiles, Periods::new(90, now_ms));
 		play::read(&store.connection, &mut totals).unwrap();
 		totals
 			.play_times()
@@ -1794,7 +1794,7 @@ mod tests {
 	#[test]
 	fn only_streaming_without_a_pause_is_play() {
 		let mut recorder = Recorder::new(true);
-		let streaming = snapshot(SessionPhase::Streaming, Some(in_console(1, "alex")), None);
+		let streaming = snapshot(SessionPhase::Streaming, Some(in_profile(1, "alex")), None);
 		recorder.observe(&streaming, 1_000, no_label);
 		let mut window = stats(1, 60.0);
 		window.window_ms = 60_000;
@@ -1803,7 +1803,7 @@ mod tests {
 			recorder.observe_play(&window, paused);
 		}
 		// Its client is away: there are no windows.
-		let away = snapshot(SessionPhase::ClientDisconnected, Some(in_console(1, "alex")), None);
+		let away = snapshot(SessionPhase::ClientDisconnected, Some(in_profile(1, "alex")), None);
 		let writes = recorder.observe(&away, 500_000, no_label);
 		let stored = |write: &Write| {
 			let directory = tempfile::tempdir().unwrap();
@@ -1822,7 +1822,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_history_without_consoles_is_stored_as_before() {
+	fn a_history_without_profiles_is_stored_as_before() {
 		let directory = tempfile::tempdir().unwrap();
 		let store = Store::open(
 			&directory.path().join("history.sqlite3"),
@@ -1848,8 +1848,42 @@ mod tests {
 		assert!(!serde_json::to_string(&page).unwrap().contains("play"));
 	}
 
+	/// The prereleases of 0.27 stored a profile as `console`, in the record and in the play.
 	#[test]
-	fn play_times_survive_a_restart_and_go_with_their_console() {
+	fn what_a_prerelease_recorded_of_a_console_is_read_as_a_profile() {
+		let directory = tempfile::tempdir().unwrap();
+		let now = SystemTime::now();
+		let started = unix_millis(now) - 3_600_000;
+		let store = Store::open(&directory.path().join("history.sqlite3"), &Default::default(), now).unwrap();
+		for (key, profile) in [(1, "alex"), (2, "sam")] {
+			let mut write = played(key, profile, started, 10);
+			write.entry.profile = in_profile(key, profile).profile;
+			store.write(&write).unwrap();
+		}
+		let rename = "UPDATE sessions SET record = replace(record, '\"profile\":', '\"console\":'),
+			play = replace(play, '\"profile\":', '\"console\":')";
+		assert_eq!(store.connection.execute(rename, []).unwrap(), 2);
+		let stored: String = store
+			.connection
+			.query_row("SELECT record || play FROM sessions LIMIT 1", [], |row| row.get(0))
+			.unwrap();
+		assert!(
+			stored.contains("\"console\":") && !stored.contains("\"profile\":"),
+			"{stored}"
+		);
+
+		let (_, page) = store.page(10, None).unwrap();
+		let mut ids: Vec<_> = page.iter().map(|entry| entry.profile.clone().unwrap().id).collect();
+		ids.sort();
+		assert_eq!(ids, ["alex", "sam"]);
+		let times = || play_times(&store, &["alex", "sam"], unix_millis(now));
+		assert_eq!(times(), [("alex".to_string(), 10), ("sam".to_string(), 10)]);
+		play::forget(&store.connection, "alex").unwrap();
+		assert_eq!(times(), [("sam".to_string(), 10)]);
+	}
+
+	#[test]
+	fn play_times_survive_a_restart_and_go_with_their_profile() {
 		let directory = tempfile::tempdir().unwrap();
 		let path = directory.path().join("history.sqlite3");
 		let now = SystemTime::now();
@@ -1899,7 +1933,7 @@ mod tests {
 	#[test]
 	fn a_game_of_another_session_does_not_count() {
 		let mut recorder = Recorder::new(true);
-		let streaming = snapshot(SessionPhase::Streaming, Some(in_console(1, "alex")), None);
+		let streaming = snapshot(SessionPhase::Streaming, Some(in_profile(1, "alex")), None);
 		recorder.observe(&streaming, 1_000, no_label);
 		let window = StreamStats {
 			window_ms: 60_000,
@@ -1950,11 +1984,11 @@ mod tests {
 		while !history.shared.available.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
 			tokio::time::sleep(Duration::from_millis(5)).await;
 		}
-		let consoles = || [("alex".to_string(), 0)];
-		let played = async || history.play_times(consoles()).await.unwrap().consoles;
+		let profiles = || [("alex".to_string(), 0)];
+		let played = async || history.play_times(profiles()).await.unwrap().profiles;
 		assert_eq!(played().await, []);
 
-		let mut session = in_console(1, "alex");
+		let mut session = in_profile(1, "alex");
 		session.started_at_ms = unix_millis(SystemTime::now());
 		history.observe(&snapshot(SessionPhase::Streaming, Some(session), None), no_label);
 		let mut window = stats(1, 60.0);
@@ -1970,13 +2004,13 @@ mod tests {
 		assert_eq!(played().await, []);
 
 		// Deleted after its session ended, but before that is written.
-		let mut session = in_console(2, "alex");
+		let mut session = in_profile(2, "alex");
 		session.started_at_ms = unix_millis(SystemTime::now());
 		history.observe(&snapshot(SessionPhase::Streaming, Some(session), None), no_label);
 		window.epoch = 2;
 		history.observe_stats(&window, false);
 		history.forgetting()("sam");
-		assert_eq!(played().await, running, "another console");
+		assert_eq!(played().await, running, "another profile");
 		history.forgetting()("alex");
 		history.observe(&snapshot(SessionPhase::Idle, None, None), no_label);
 		assert_eq!(played().await, []);
@@ -1992,7 +2026,7 @@ mod tests {
 		let history = History::start("/nowhere".into(), &config, |_| {});
 		history.forgetting()("alex");
 		let times = history.play_times([("alex".to_string(), 0)]).await.unwrap();
-		assert_eq!((times.recent_days, times.days, times.consoles), (7, 30, vec![]));
+		assert_eq!((times.recent_days, times.days, times.profiles), (7, 30, vec![]));
 	}
 
 	#[test]

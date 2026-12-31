@@ -353,10 +353,10 @@ fn standalone_bus_at(
 	vec![("DBUS_SESSION_BUS_ADDRESS", address)]
 }
 
-/// The socket of a console's own system bus, in its runtime folder.
+/// The socket of a profile's own system bus, in its runtime folder.
 const SYSTEM_BUS_SOCKET: &str = ".moonshine-system-bus";
 
-/// The rules of a console's own system bus at `address`: any program may connect and ask the bus
+/// The rules of a profile's own system bus at `address`: any program may connect and ask the bus
 /// itself, none may take a name, and no service starts on request. So it stays empty.
 fn system_bus_config(address: &str) -> String {
 	let address = address.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -379,7 +379,7 @@ fn system_bus_config(address: &str) -> String {
 	)
 }
 
-/// Give a console a system bus of its own with nothing on it, in place of the PC's, which it does
+/// Give a profile a system bus of its own with nothing on it, in place of the PC's, which it does
 /// not get (see `view::keep_run_entries`).
 ///
 /// A program that finds no system bus at all may leave out the parts that it would look up there
@@ -387,7 +387,7 @@ fn system_bus_config(address: &str) -> String {
 /// bus the same program learns that NetworkManager, UPower, BlueZ and logind are not there.
 ///
 /// Like the session bus, the init owns the process and stops it with the sandbox. Without
-/// `dbus-daemon` the console has no system bus, as before.
+/// `dbus-daemon` the profile has no system bus, as before.
 pub(super) fn empty_system_bus(
 	spawn: impl FnOnce(&[String], &[(&str, String)]) -> Option<i32>,
 	stop_requested: impl Fn() -> bool,
@@ -426,7 +426,7 @@ fn empty_system_bus_at(
 		}
 	}
 	if !stop_requested() {
-		eprintln!("moonshine sandbox init: no system bus of the console's own; it has none");
+		eprintln!("moonshine sandbox init: no system bus of the profile's own; it has none");
 	}
 	Vec::new()
 }
@@ -534,9 +534,9 @@ mod tests {
 		child.unwrap().kill().await.unwrap();
 	}
 
-	/// A console's own system bus answers, has no service, lets none be taken and starts none.
+	/// A profile's own system bus answers, has no service, lets none be taken and starts none.
 	#[tokio::test]
-	async fn a_console_s_system_bus_is_empty_and_stays_so() {
+	async fn a_profile_s_system_bus_is_empty_and_stays_so() {
 		let runtime = tempfile::tempdir().unwrap();
 		let mut child = None;
 		let envs = empty_system_bus_at(

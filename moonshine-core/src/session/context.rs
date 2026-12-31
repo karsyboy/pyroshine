@@ -2,8 +2,8 @@
 
 use super::application::ApplicationConfig;
 use super::keys::SessionKeyData;
-use crate::session::console_choice::ConsoleSelection;
 use crate::session::display_luminance::DisplayLuminance;
+use crate::session::profile_choice::ProfileSelection;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::control::input::gamepad::{GamepadInfo, VirtualIdentity};
@@ -52,8 +52,8 @@ pub struct LaunchMetadata {
 	/// [`SurroundParams`](crate::session::stream::audio::SurroundParams) layout
 	/// they are also the launch's Opus layout.
 	pub surround_params: String,
-	/// The player is to choose the console first. Until then the application has none, and does not run.
-	pub(crate) selection: Option<Arc<ConsoleSelection>>,
+	/// The player is to choose the profile first. Until then the application has none, and does not run.
+	pub(crate) selection: Option<Arc<ProfileSelection>>,
 	/// Original browser HDR preference before capability-based negotiation.
 	/// Other launch paths use `SessionContext::hdr_mode` (or `hdr`).
 	pub requested_hdr: Option<bool>,

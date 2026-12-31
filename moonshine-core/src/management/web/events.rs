@@ -70,7 +70,7 @@ fn overview(management: &Management) -> String {
 		"session": management.op_session(),
 		"pairing": management.op_pairing(),
 		"clients": management.op_clients().ok(),
-		"consoles": management.consoles_snapshot().ok(),
+		"profiles": management.profiles_snapshot().ok(),
 		"stats": management.op_stats(),
 		"web": { "url": management.web_url() },
 	})

@@ -21,7 +21,7 @@ state and opens the page.
 [`[management]`](CONFIGURATION.md#management).
 
 The page has seven sections in its menu: **Home** (the stream and the host at a
-glance), **Play**, **Clients**, **Consoles**, **Applications**, **Settings** (with
+glance), **Play**, **Clients**, **Profiles**, **Applications**, **Settings** (with
 **Updates** and **Maintenance** tabs) and **Logs** (with **Diagnostics** and
 **Session history** tabs). It follows the device's light or dark appearance;
 the button at the top chooses one. On a phone or tablet the menu is a bar at the
@@ -223,23 +223,23 @@ example night mode only on the TV or a lower bitrate only on the phone:
 and applies the next time the device connects; the frame limit applies to the next game it
 starts.
 
-Once there are [consoles](#consoles), each device also shows which ones it has. You change that on the
-**Consoles** page.
+Once there are [profiles](#profiles), each device also shows which ones it has. You change that on the
+**Profiles** page.
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
 
-## Consoles
+## Profiles
 
-A console is a separate Steam on this PC for one person, with its own sign-in and
+A profile is a separate Steam on this PC for one person, with its own sign-in and
 saves. It can play the games that are installed on this PC, without storing them again. You do not need
-one: without a console, everything runs in the PC's own account. Once you create one, the page calls
-that account the **Main console**. Every device keeps it until you give the device another console.
+one: without a profile, everything runs in the PC's own account. Once you create one, the page calls
+that account the **Main profile**. Every device keeps it until you give the device another profile.
 
-### Create a console
+### Create a profile
 
-1. Open **Consoles** and select **New console**.
-2. Enter a name, usually the person's, and choose a color and an [icon](#give-a-console-an-icon).
+1. Open **Profiles** and select **New profile**.
+2. Enter a name, usually the person's, and choose a color and an [icon](#give-a-profile-an-icon).
 3. Choose its **Shared games**:
 
    | Choice | What the person gets |
@@ -248,147 +248,147 @@ that account the **Main console**. Every device keeps it until you give the devi
    | **Only the games I choose** | The games you tick |
    | **None** | No games at first. The person installs their own, which take their own space |
 
-4. Select **Create console**. It appears as a card.
+4. Select **Create profile**. It appears as a card.
 5. Select **Choose devices** on the card, tick the person's device and select **Save**. See [choose the
-   devices of a console](#choose-the-devices-of-a-console).
+   devices of a profile](#choose-the-devices-of-a-profile).
 6. Start **Steam** from that device. The first start downloads Steam's own files. The
    person signs in to their own Steam account in the stream, once.
 
 It worked when Steam shows that person's account with the shared games as installed. The PC's own
 Steam can stay open on the desktop meanwhile.
 
-### Choose the devices of a console
+### Choose the devices of a profile
 
-1. In **Consoles**, select **Choose devices** on the console's card.
+1. In **Profiles**, select **Choose devices** on the profile's card.
 2. Tick the devices that get it, and clear the ones that lose it.
-3. Read the notes that appear below a device. They say what it gets or loses besides this console.
+3. Read the notes that appear below a device. They say what it gets or loses besides this profile.
 4. Select **Save**. It applies when the device asks for its list of games the next time.
 
-What a device sees follows from its consoles alone:
+What a device sees follows from its profiles alone:
 
 | The device has | It sees |
 | --- | --- |
-| The **Main console** | The PC's own Steam games, its other applications and [Desktop Mode](#choose-who-sees-desktop-mode) |
-| Another console | The Steam games of that console, and applications that the settings always run in it. Nothing else of the PC, for example on a child's tablet |
-| Several consoles | What each of them has, and every game once |
+| The **Main profile** | The PC's own Steam games, its other applications and [Desktop Mode](#choose-who-sees-desktop-mode) |
+| Another profile | The Steam games of that profile, and applications that the settings always run in it. Nothing else of the PC, for example on a child's tablet |
+| Several profiles | What each of them has, and every game once |
 
-- A device that you gave no console has the Main console. Its card lists such devices under **By default**.
-- The first console that you give a device takes the place of the Main console. So the device no longer sees the PC's own
-  Steam, its other applications and Desktop Mode. For both, tick **Keep the Main console, too** in the note.
-- A device that loses its last console has the Main console again, with everything in it. If it
-  should not have that, give it another console first.
-- To take the Main console from a device, give the device another console.
-- A device that you revoke loses its consoles. If it pairs again, it has the Main console with Desktop Mode until you
+- A device that you gave no profile has the Main profile. Its card lists such devices under **By default**.
+- The first profile that you give a device takes the place of the Main profile. So the device no longer sees the PC's own
+  Steam, its other applications and Desktop Mode. For both, tick **Keep the Main profile, too** in the note.
+- A device that loses its last profile has the Main profile again, with everything in it. If it
+  should not have that, give it another profile first.
+- To take the Main profile from a device, give the device another profile.
+- A device that you revoke loses its profiles. If it pairs again, it has the Main profile with Desktop Mode until you
   choose others. The page says so before you revoke it.
 
-### Choose a console when a game starts
+### Choose a profile when a game starts
 
-A device that several people use, such as a TV, can have a console for each of them. When a game starts,
-the stream opens and may first show the device's consoles, each with its [icon](#give-a-console-an-icon):
+A device that several people use, such as a TV, can have a profile for each of them. When a game starts,
+the stream opens and may first show the device's profiles, each with its [icon](#give-a-profile-an-icon):
 
-- If several of its consoles have the game, choose one, and the game starts in it. **Steam** itself
+- If several of its profiles have the game, choose one, and the game starts in it. **Steam** itself
   is in all of them.
 - If only one of them has the game, it starts there at once.
 - If you leave the selection, the stream ends and nothing starts.
-- If the game cannot start in that console, the screen says so. Select **Choose again** to go back to the consoles. The
+- If the game cannot start in that profile, the screen says so. Select **Choose again** to go back to the profiles. The
   reason is in Pyroshine's log.
 
 | | Move | Choose | Leave |
 | --- | --- | --- | --- |
 | Controller | D-pad or left stick | **A** | **B** |
 | Keyboard | Arrow keys | **Enter** or **Space** | **Escape** |
-| Mouse or touch | | Click or tap the console | Click or tap **Leave** |
+| Mouse or touch | | Click or tap the profile | Click or tap **Leave** |
 
-The console used last comes first. If nobody touches anything for 5 minutes, the stream ends; the screen counts
+The profile used last comes first. If nobody touches anything for 5 minutes, the stream ends; the screen counts
 down the last minute. If the device disconnects, you have 10 seconds to come back to the selection. **Home** in
-the web interface says **Choosing a console** meanwhile.
+the web interface says **Choosing a profile** meanwhile.
 
 Applications of the PC, Desktop Mode, and applications that the settings always run
-in one console start without a selection. So does a game that you continue.
+in one profile start without a selection. So does a game that you continue.
 
 ### Choose who sees Desktop Mode
 
-If you use [Desktop Mode](DESKTOP_MODE.md), every device with the Main console sees it. To keep it from one
-of them, turn the device off under **Devices that see Desktop Mode**, at the end of the **Consoles** page. The same
-switches are in **Settings → Desktop Mode**, also on a PC without consoles.
+If you use [Desktop Mode](DESKTOP_MODE.md), every device with the Main profile sees it. To keep it from one
+of them, turn the device off under **Devices that see Desktop Mode**, at the end of the **Profiles** page. The same
+switches are in **Settings → Desktop Mode**, also on a PC without profiles.
 
-A device without the Main console never sees Desktop Mode. A change is saved at once, and a stream that is running goes on.
+A device without the Main profile never sees Desktop Mode. A change is saved at once, and a stream that is running goes on.
 
-### Share this PC's games with consoles
+### Share this PC's games with profiles
 
-A console can play the Steam games that are installed on this PC without storing them again,
-on every Linux file system. A console that you create has all of them unless you choose otherwise.
+A profile can play the Steam games that are installed on this PC without storing them again,
+on every Linux file system. A profile that you create has all of them unless you choose otherwise.
 
-- Install and update games with the PC's own Steam, as always. A console has the new games and
-  versions with its next start. If its own Steam downloads an update first, the console
+- Install and update games with the PC's own Steam, as always. A profile has the new games and
+  versions with its next start. If its own Steam downloads an update first, the profile
   keeps its own copy of the changed files until the PC has the update too.
 - Each person needs the games in their own Steam account, or through Steam Families.
-- Saves, settings and Proton prefixes are each console's own. Your own are not touched, and
-  neither are the installed games: what a console changes is kept in the console.
+- Saves, settings and Proton prefixes are each profile's own. Your own are not touched, and
+  neither are the installed games: what a profile changes is kept in the profile.
 - Some old games keep saves or settings in their own folder. An update on the PC leaves a
-  console's version of such a file alone, unless the update itself changes that file: then the
-  update's file replaces it, as Steam does on any PC. The console's version also
-  stays when you take the game away from the console, or remove it from the PC, and is there again when the game is back.
-- Do not update a game on the PC while somebody plays it in a console. If it happens, **Logs**
+  profile's version of such a file alone, unless the update itself changes that file: then the
+  update's file replaces it, as Steam does on any PC. The profile's version also
+  stays when you take the game away from the profile, or remove it from the PC, and is there again when the game is back.
+- Do not update a game on the PC while somebody plays it in a profile. If it happens, **Logs**
   says so, and Nightjar when it continues the session: end the session and start the game again.
-- A new console needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows
+- A new profile needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows
   game that is played in it.
 
-`[consoles]` in the [configuration](CONFIGURATION.md#consoles) changes which libraries are shared.
+`[profiles]` in the [configuration](CONFIGURATION.md#profiles) changes which libraries are shared.
 
-### A console for visitors
+### A profile for visitors
 
-Tick **Empties itself after each use** when you create or change a console. When a session in it has ended,
+Tick **Empties itself after each use** when you create or change a profile. When a session in it has ended,
 Pyroshine then does what **Reset** does when you also tick the games:
 
 | Deleted | Kept |
 | --- | --- |
-| The Steam sign-in, all settings, all saves and the games it installed itself. Saves in Steam Cloud are there again wherever the person signs in | The console's name, devices and settings. This PC's own games never change, and the shared ones are there for the next visitor |
+| The Steam sign-in, all settings, all saves and the games it installed itself. Saves in Steam Cloud are there again wherever the person signs in | The profile's name, devices and settings. This PC's own games never change, and the shared ones are there for the next visitor |
 
 - A break does not end a session: disconnecting, a lost connection or a paused game deletes nothing. Quitting
   the game in Nightjar or Moonlight and **End session** do, and so does **End the game after a disconnect**
   if you set it.
 - The next visitor signs in to Steam again, and waits some minutes: Steam first downloads about 1 GB of its own
   files again.
-- If the PC was turned off during a session, the console is emptied when Pyroshine starts again.
-- If you turn this on for a console that somebody used, what is in it now goes after its next session. The page
+- If the PC was turned off during a session, the profile is emptied when Pyroshine starts again.
+- If you turn this on for a profile that somebody used, what is in it now goes after its next session. The page
   says how much that is and asks first.
-- It works only for a console that sees **Only its own files**, because what a visitor leaves elsewhere on the PC
-  would stay. That includes folders that you add under **Settings → Consoles** with write access.
+- It works only for a profile that sees **Only its own files**, because what a visitor leaves elsewhere on the PC
+  would stay. That includes folders that you add under **Settings → Profiles** with write access.
 
-The bell at the top of the page says when a console was emptied.
+The bell at the top of the page says when a profile was emptied.
 
-### Change, copy, reset or delete a console
+### Change, copy, reset or delete a profile
 
-Each card shows the devices that have the console, its shared games and the space it
+Each card shows the devices that have the profile, its shared games and the space it
 takes. The space is measured while nothing streams.
 
-Once a console was played, its card also shows for how long in the last 7 and 30 days, and
+Once a profile was played, its card also shows for how long in the last 7 and 30 days, and
 its most played games. Time counts while a device streams and the game is not paused. It comes
 from the [session history](#session-history), so there is none while that is off or after you
 clear it, and with a history that is kept for less than 30 days the card shows fewer days.
 
-The **Main console** is the PC itself, so you can only choose its devices and its icon.
+The **Main profile** is the PC itself, so you can only choose its devices and its icon.
 
 | Button | What it does |
 | --- | --- |
-| **Choose devices** | Which devices have it. See [choose the devices of a console](#choose-the-devices-of-a-console) |
-| **Change** | Its name, color, [icon](#give-a-console-an-icon) and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
-| **Copy** | Makes a new console with the same settings, games, sign-in and saves. See [copy a console](#copy-a-console) |
-| **Reset** | Deletes its Steam sign-in, settings and saves. The console, its devices and its play times stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the console goes to somebody else. The person signs in again |
-| **Delete** | Deletes the console with everything in it. A device that has no other console gets the Main console, with the PC's own Steam, its other applications and Desktop Mode. The page names these devices first |
+| **Choose devices** | Which devices have it. See [choose the devices of a profile](#choose-the-devices-of-a-profile) |
+| **Change** | Its name, color, [icon](#give-a-profile-an-icon) and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
+| **Copy** | Makes a new profile with the same settings, games, sign-in and saves. See [copy a profile](#copy-a-profile) |
+| **Reset** | Deletes its Steam sign-in, settings and saves. The profile, its devices and its play times stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the profile goes to somebody else. The person signs in again |
+| **Delete** | Deletes the profile with everything in it. A device that has no other profile gets the Main profile, with the PC's own Steam, its other applications and Desktop Mode. The page names these devices first |
 
 Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's
-own games and saves are never touched. Both wait until the session in the console has
-ended. A console that an application or launcher in the settings always uses can be
+own games and saves are never touched. Both wait until the session in the profile has
+ended. A profile that an application or launcher in the settings always uses can be
 deleted only after you change that entry under **Applications** and restart Pyroshine.
 
-### Give a console an icon
+### Give a profile an icon
 
-1. Select **Change** on the console's card, or **Change icon** on the card of the Main console.
+1. Select **Change** on the profile's card, or **Change icon** on the card of the Main profile.
 2. Under **Icon**, choose one:
 
-   | Choice | What the console shows |
+   | Choice | What the profile shows |
    | --- | --- |
    | **Letter** | The first letter of its name, on its color |
    | One of the built-in icons, such as **Rocket** or **Cat** | That icon, on its color |
@@ -401,51 +401,51 @@ For a picture of your own:
 - It can be a PNG, JPEG or WebP file with up to 8 MB, 40 megapixels and 8192 pixels on each side. Of an animation,
   the first picture is used.
 - The whole picture is fitted into a square, so a square one fills the icon. Pyroshine stores only that small copy.
-- **Remove picture**, or choosing another icon, deletes that copy once no other console has it.
+- **Remove picture**, or choosing another icon, deletes that copy once no other profile has it.
 
-An icon stays when you reset the console, and goes when you delete it. A copy of the console has it too.
-A [backup](#back-up-and-restore-the-settings) says which built-in icon a console has, but does not hold your own
-pictures: a restored console shows its letter if this PC does not have the picture any more. Choose it again then.
+An icon stays when you reset the profile, and goes when you delete it. A copy of the profile has it too.
+A [backup](#back-up-and-restore-the-settings) says which built-in icon a profile has, but does not hold your own
+pictures: a restored profile shows its letter if this PC does not have the picture any more. Choose it again then.
 
-### Copy a console
+### Copy a profile
 
-1. End the session in the console, if there is one.
+1. End the session in the profile, if there is one.
 2. Select **Copy** on its card and choose a name.
-3. Read how much space the copy takes. On btrfs and XFS it is usually none at first: both consoles use the
+3. Read how much space the copy takes. On btrfs and XFS it is usually none at first: both profiles use the
    same files on the disk until one of them changes them. On ext4 every file is stored again. A copy
    leaves at least 1 GiB free: if the disk runs short, it stops, and nothing is left of it.
-4. Select **Copy**. The card shows how far it is, and the new console appears when it is complete.
+4. Select **Copy**. The card shows how far it is, and the new profile appears when it is complete.
 5. Select **Choose devices** on its card. It has none yet.
 
 The copy is signed in with the same Steam account, and Steam may ask to sign in again. For another person,
 tick **Copy without the Steam sign-in, settings and saves**: the copy then has what a
-[reset](#change-copy-reset-or-delete-a-console) keeps, such as the games that the console installed.
+[reset](#change-copy-reset-or-delete-a-profile) keeps, such as the games that the profile installed.
 
 The games come with everything in their folders. A program that the first person's games or Steam put there
 can run when the next person starts such a game, and Steam's file for each game names the
 account that installed it. So use this for people who trust each other; for somebody you do not know, create a new
-console instead.
+profile instead.
 
-A copy of a [console for visitors](#a-console-for-visitors) empties itself, too. While such a console still has the
+A copy of a [profile for visitors](#a-profile-for-visitors) empties itself, too. While such a profile still has the
 files of its last visitor, it is not copied; try again once it was emptied.
 
-You can go on using the PC meanwhile. While something streams, the copy waits. Starting the console
+You can go on using the PC meanwhile. While something streams, the copy waits. Starting the profile
 that is copied stops the copy, and so does **Stop copying**; nothing is left of it then. Until it is
-done, that console cannot be reset or deleted.
+done, that profile cannot be reset or deleted.
 
 | Problem | What to do |
 | --- | --- |
-| **This PC cannot share its games with consoles** | The message says why. Once that is solved, open the page again. Until then, set the console's shared games to **None** and install games in its own Steam |
-| A console does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
-| A device lists no Steam games | Its console does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
-| **… is offered nothing** | The device has no console, not even the Main console. This comes from settings of an earlier version, or damaged ones. Select **Give it the Main console**, or choose the device on the card of another one |
-| A device does not see Desktop Mode or the PC's applications | It does not have the Main console. Select **Choose devices** on the card of the Main console. For Desktop Mode, also check its switch |
-| A console you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |
-| Two consoles have the same name | A restored backup can cause this. The page then adds each console's own ID; give one another name with **Change** |
+| **This PC cannot share its games with profiles** | The message says why. Once that is solved, open the page again. Until then, set the profile's shared games to **None** and install games in its own Steam |
+| A profile does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
+| A device lists no Steam games | Its profile does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
+| **… is offered nothing** | The device has no profile, not even the Main profile. This comes from settings of an earlier version, or damaged ones. Select **Give it the Main profile**, or choose the device on the card of another one |
+| A device does not see Desktop Mode or the PC's applications | It does not have the Main profile. Select **Choose devices** on the card of the Main profile. For Desktop Mode, also check its switch |
+| A profile you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |
+| Two profiles have the same name | A restored backup can cause this. The page then adds each profile's own ID; give one another name with **Change** |
 
-Which folders are shared, and extra folders that consoles see, are under **Settings →
-Consoles** ([configuration](CONFIGURATION.md#consoles)). To run one application always
-in a console, see [use another Steam account in the
+Which folders are shared, and extra folders that profiles see, are under **Settings →
+Profiles** ([configuration](CONFIGURATION.md#profiles)). To run one application always
+in a profile, see [use another Steam account in the
 stream](TIPS.md#use-another-steam-account-in-the-stream).
 
 ## Play in the browser
@@ -803,8 +803,8 @@ settings.
 A backup has no passwords, keys or certificates, so it pairs no devices: pair them with
 the other PC first, and then restore. It does hold the commands you configured, so
 restore only files that you made. Each PC keeps its own certificate files and web
-interface folder. A console is in the backup with its name and settings only: its files, with
-the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-console-an-icon).
+interface folder. A profile is in the backup with its name and settings only: its files, with
+the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-profile-an-icon).
 
 The settings from before a restore stay on this PC, in
 `~/.local/share/moonshine/backups/` (the newest five). Restore such a file the same way

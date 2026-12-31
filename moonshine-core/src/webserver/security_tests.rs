@@ -76,7 +76,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 			..Default::default()
 		},
 		library: crate::app_scanner::Library::fixed(&[]),
-		consoles: super::client_list::ClientConsoles::new(client_manager.persistent_state(), &Default::default()),
+		profiles: super::client_list::ClientProfiles::new(client_manager.persistent_state(), &Default::default()),
 		unique_id: "test".into(),
 		client_manager: client_manager.clone(),
 		session_manager: SessionManager::for_test(shutdown.clone()),
@@ -2437,7 +2437,7 @@ async fn a_client_can_have_a_steam_of_its_own() {
 		clients.persistent_state().add_paired_cert(client.into()).unwrap();
 	}
 	let settings = moonshine_management::dto::ClientSettings {
-		console_choices: vec!["alice".into(), moonshine_management::dto::HOST_CONSOLE.into()],
+		profile_choices: vec!["alice".into(), moonshine_management::dto::HOST_PROFILE.into()],
 		..Default::default()
 	};
 	clients.set_settings("a", &settings).unwrap();
@@ -2446,7 +2446,7 @@ async fn a_client_can_have_a_steam_of_its_own() {
 		let id = crate::app_scanner::legacy_id(&application.title);
 		let places = list.places(id).into_iter();
 		places
-			.map(|place| place.console.unwrap_or("this PC".into()))
+			.map(|place| place.profile.unwrap_or("this PC".into()))
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(profile(&game, Some("a")).await, ["this PC", "alice"]);
@@ -2494,7 +2494,7 @@ async fn a_client_can_have_a_steam_of_its_own() {
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
-/// A game changed on this PC under the console that a client comes back to.
+/// A game changed on this PC under the profile that a client comes back to.
 #[tokio::test]
 async fn a_client_is_told_about_a_shared_game_that_changed() {
 	use crate::session::manager::SessionManagerConfig;
@@ -2506,9 +2506,9 @@ async fn a_client_is_told_about_a_shared_game_that_changed() {
 		..Default::default()
 	};
 	fixture.server.library = crate::app_scanner::Library::fixed(std::slice::from_ref(&game));
-	let consoles = crate::consoles::ConsoleUpkeep::open(fixture.client_manager.persistent_state(), &Default::default());
+	let profiles = crate::profiles::ProfileUpkeep::open(fixture.client_manager.persistent_state(), &Default::default());
 	let config = SessionManagerConfig {
-		consoles: Some(consoles.clone()),
+		profiles: Some(profiles.clone()),
 		..Default::default()
 	};
 	fixture.server.session_manager = SessionManager::new(config, fixture.server.shutdown.clone()).unwrap();
@@ -2518,9 +2518,9 @@ async fn a_client_is_told_about_a_shared_game_that_changed() {
 	context.application = game;
 	let _foreground = server.session_manager.reporting_session_for_test(context).await;
 	assert!(server.resume_warning("a").await.is_none());
-	consoles.replaced_for_test("sam", &["Meadow Racer"]);
-	assert!(server.resume_warning("a").await.is_none(), "another console's");
-	consoles.replaced_for_test("alex", &["Star Kitchen", "Meadow Racer"]);
+	profiles.replaced_for_test("sam", &["Meadow Racer"]);
+	assert!(server.resume_warning("a").await.is_none(), "another profile's");
+	profiles.replaced_for_test("alex", &["Star Kitchen", "Meadow Racer"]);
 	let warning = server.resume_warning("a").await.unwrap();
 	assert_eq!(warning.code, "shared_game_changed");
 	assert!(

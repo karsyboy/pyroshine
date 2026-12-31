@@ -50,7 +50,7 @@ interface DaemonState extends Overview {
   refresh: () => Promise<void>;
 }
 
-const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, consoles: null, stats: null };
+const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null };
 
 const Context = createContext<DaemonState | null>(null);
 
@@ -133,7 +133,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         setOverview((current) => ({ ...current, session, stats: session.phase === "streaming" ? current.stats : null })),
       pairing: (pairing) => setOverview((current) => ({ ...current, pairing })),
       clients: (clients) => setOverview((current) => ({ ...current, clients })),
-      consoles: (consoles) => setOverview((current) => ({ ...current, consoles })),
+      profiles: (profiles) => setOverview((current) => ({ ...current, profiles })),
       stats: (stats) => {
         setOverview((current) => ({ ...current, stats }));
         setHistory((current) => [...current.filter((s) => s.epoch === stats.epoch).slice(-(HISTORY - 1)), stats]);

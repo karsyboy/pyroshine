@@ -92,7 +92,7 @@ struct TempProbeFile(PathBuf);
 impl TempProbeFile {
 	fn create() -> std::io::Result<Self> {
 		use std::os::unix::fs::OpenOptionsExt;
-		// Not in `/tmp`, which applications outside of consoles share: one could put a link there.
+		// Not in `/tmp`, which applications outside of profiles share: one could put a link there.
 		let dir = std::env::var_os("XDG_RUNTIME_DIR")
 			.map(PathBuf::from)
 			.filter(|dir| dir.is_absolute() && dir.is_dir())

@@ -121,7 +121,7 @@ impl KeyboardTarget<MoonshineCompositor> for KeyboardFocusTarget {
 /// Mirrors the relevant fields from `steamcompmgr_win_t` in gamescope.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WindowMetadata {
-	/// A window of Pyroshine's own (`session::console_choice`), which any other one is in front of.
+	/// A window of Pyroshine's own (`session::profile_choice`), which any other one is in front of.
 	pub gives_way: bool,
 
 	/// Application/game ID (0 = not a game). Mirrors `steamcompmgr_win_t::appID`.

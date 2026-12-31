@@ -1,4 +1,4 @@
-// Which devices are offered Desktop Mode: on the Consoles page, and in Settings, also without consoles.
+// Which devices are offered Desktop Mode: on the Profiles page, and in Settings, also without profiles.
 
 import Box from "@mui/material/Box";
 import Card from "@mui/material/Card";
@@ -8,12 +8,12 @@ import Switch from "@mui/material/Switch";
 import Typography from "@mui/material/Typography";
 import { api, errorMessage } from "../api/client";
 import type { PairedClient } from "../api/types";
-import { deviceName, hasMainConsole, list } from "../state/consoles";
+import { deviceName, hasMainProfile, list } from "../state/profiles";
 import { useDaemon } from "../state/daemon";
 
 export function DesktopDevices({ clients, onChange }: { clients: PairedClient[]; onChange: (client: PairedClient, allowed: boolean) => void }) {
-  const offered = clients.filter(hasMainConsole);
-  const others = clients.filter((client) => !hasMainConsole(client)).map((client) => deviceName(client, clients));
+  const offered = clients.filter(hasMainProfile);
+  const others = clients.filter((client) => !hasMainProfile(client)).map((client) => deviceName(client, clients));
   if (clients.length === 0) return <Typography variant="body2">No device is paired yet.</Typography>;
   return (
     <>
@@ -29,7 +29,7 @@ export function DesktopDevices({ clients, onChange }: { clients: PairedClient[];
       </Box>
       {others.length > 0 && (
         <Typography variant="body2" color="text.secondary" sx={{ mt: offered.length > 0 ? 1.5 : 0, overflowWrap: "anywhere" }}>
-          Never for {list(others)}: {others.length === 1 ? "it does" : "they do"} not have the Main console.
+          Never for {list(others)}: {others.length === 1 ? "it does" : "they do"} not have the Main profile.
         </Typography>
       )}
     </>
@@ -40,7 +40,7 @@ export function DesktopDevices({ clients, onChange }: { clients: PairedClient[];
 export function DesktopDevicesCard({ off = false }: { off?: boolean }) {
   const daemon = useDaemon();
   const clients = daemon.clients?.clients ?? [];
-  const consoles = daemon.consoles?.consoles ?? [];
+  const profiles = daemon.profiles?.profiles ?? [];
   const change = async (client: PairedClient, allowed: boolean) => {
     try {
       await api.allowDesktopMode(client.fingerprint, allowed);
@@ -55,7 +55,7 @@ export function DesktopDevicesCard({ off = false }: { off?: boolean }) {
           Devices that see Desktop Mode
         </Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5, maxWidth: "75ch" }}>
-          Desktop Mode shows this PC's own desktop. {consoles.length > 0 ? "Only a device with the Main console can have it." : "Every paired device has it unless you turn it off here."} A change is saved at
+          Desktop Mode shows this PC's own desktop. {profiles.length > 0 ? "Only a device with the Main profile can have it." : "Every paired device has it unless you turn it off here."} A change is saved at
           once, and a stream that is running goes on.
           {off && " Desktop Mode is off on this PC now, so no device sees it. Turn it on in Settings, Desktop Mode."}
         </Typography>

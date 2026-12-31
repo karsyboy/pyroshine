@@ -16,7 +16,7 @@ use hyper::{
 	body::Bytes,
 	header::{self, HeaderValue},
 };
-use moonshine_management::dto::HOST_CONSOLE;
+use moonshine_management::dto::HOST_PROFILE;
 use std::{
 	borrow::Cow,
 	collections::HashMap,
@@ -104,7 +104,7 @@ impl Webserver {
 
 	/// What `client`, which resumed the session, should know: Steam runs with
 	/// another account than if this client had started it, or games changed on
-	/// this PC under the session's console.
+	/// this PC under the session's profile.
 	pub(super) async fn resume_warning(&self, client: &str) -> Option<ClientWarning> {
 		let session = self.session_manager.get_session_context().await?;
 		let list = self.client_list(Some(client), Read::Last).await;
@@ -112,8 +112,8 @@ impl Webserver {
 		if differs && runs_steam(&session.application.command) {
 			return Some(STEAM_ACCOUNT_KEPT);
 		}
-		let consoles = self.session_manager.consoles()?;
-		let games = consoles.replaced_games(session.application.profile.as_deref());
+		let profiles = self.session_manager.profiles()?;
+		let games = profiles.replaced_games(session.application.profile.as_deref());
 		(!games.is_empty()).then(|| ClientWarning {
 			code: "shared_game_changed",
 			message: format!(
@@ -273,28 +273,28 @@ impl Webserver {
 		let place = match places.len() {
 			0 => return Err(unknown_application(application_id).into()),
 			1 => places.remove(0),
-			// The player chooses in the stream. Until then it is the first one's, in no console.
+			// The player chooses in the stream. Until then it is the first one's, in no profile.
 			_ => Place {
-				console: None,
+				profile: None,
 				entry: places[0].entry,
 			},
 		};
 		let entry = place.entry;
 		let mut application = entry.application.clone();
-		if application.profile != place.console {
-			tracing::info!(console = place.console, "Steam runs in this client's console");
-			application.profile = place.console;
+		if application.profile != place.profile {
+			tracing::info!(profile = place.profile, "Steam runs in this client's profile");
+			application.profile = place.profile;
 		}
 		let mut launch_metadata = request.metadata;
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 		let client = client_identity.clone().unwrap_or_default();
 		let selection = (places.len() > 1)
-			.then(|| self.console_selection(application.title.clone(), places))
+			.then(|| self.profile_selection(application.title.clone(), places))
 			.transpose()
 			.map_err(|error| {
-				tracing::error!(%error, "Cannot prepare the selection of a console");
-				Rejection::new(503, "The selection of a console could not be shown")
+				tracing::error!(%error, "Cannot prepare the selection of a profile");
+				Rejection::new(503, "The selection of a profile could not be shown")
 			})?;
 		launch_metadata.selection.clone_from(&selection);
 
@@ -393,27 +393,27 @@ impl Webserver {
 			let _ = self.session_manager.stop_session().await;
 			return Err(failed(failure));
 		}
-		if let Some(console) = used.filter(|_| !chooses) {
-			self.remember_console(&client, console);
+		if let Some(profile) = used.filter(|_| !chooses) {
+			self.remember_profile(&client, profile);
 		}
 		Ok(())
 	}
 
-	/// Note that the client used `console` last, or the Main console, if it has the choice.
-	pub(super) fn remember_console(&self, client: &str, console: Option<String>) {
+	/// Note that the client used `profile` last, or the Main profile, if it has the choice.
+	pub(super) fn remember_profile(&self, client: &str, profile: Option<String>) {
 		let settings = self.client_manager.settings(client);
-		if settings.console == console || settings.console_choices.len() < 2 {
+		if settings.profile == profile || settings.profile_choices.len() < 2 {
 			return;
 		}
 		let changed = self.client_manager.change_settings(client, |settings| {
 			// The operator may have taken it away meanwhile.
-			if settings.is_assigned_to(console.as_deref().unwrap_or(HOST_CONSOLE)) {
-				settings.console = console;
+			if settings.is_assigned_to(profile.as_deref().unwrap_or(HOST_PROFILE)) {
+				settings.profile = profile;
 			}
 		});
 		if let Err(error) = changed {
 			// It plays all the same.
-			tracing::error!(%error, "Cannot save which console a client used last");
+			tracing::error!(%error, "Cannot save which profile a client used last");
 		}
 	}
 
@@ -522,7 +522,7 @@ impl Webserver {
 	/// End the session, if it is the client's own or its permissions cover
 	/// other clients' sessions and it is one of [`Self::sessions_of`].
 	pub(super) async fn cancel(&self, client: &str) -> Response<Full<Bytes>> {
-		// Nothing runs while the player still chooses a console, so whoever may end the sessions of others
+		// Nothing runs while the player still chooses a profile, so whoever may end the sessions of others
 		// may end that: some clients do so before they start something themselves.
 		let sessions = match self.session_manager.selection().await {
 			Some(_) => Ok(self.session_scope(Some(client))),

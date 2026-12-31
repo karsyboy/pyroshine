@@ -28,7 +28,7 @@ nothing.
 | Step | Owner and contract |
 | --- | --- |
 | HTTP launch | Authenticated GameStream API initializes and launches the application and compositor |
-| Choice of a console | Only if a launch has [several consoles](CONSOLES.md#the-selection-in-the-stream): it launches the compositor alone, and the application starts later in the running session, whatever its streams do meanwhile (`manager/choosing.rs`) |
+| Choice of a profile | Only if a launch has [several profiles](PROFILES.md#the-selection-in-the-stream): it launches the compositor alone, and the application starts later in the running session, whatever its streams do meanwhile (`manager/choosing.rs`) |
 | RTSP ANNOUNCE | Validates negotiated formats and numeric domains; for an active session, pauses the live epoch, then publishes pending video/audio contexts |
 | RTSP PLAY | After checking every prerequisite, constructs initial streams or commits a reconnect transition. The first PLAY applies the ANNOUNCE output mode (resolution, refresh rate, HDR) to the running compositor before starting streams, or fails; the session context then reports the negotiated mode, as after a reconnect |
 | Control `StartB` | Opens the persistent audio/video start latches; tools open the same latches through the manager |
@@ -250,7 +250,7 @@ transition, or service shutdown. In order, it stops the application's sandbox
 while the compositor and audio still serve it. An in-flight Game Mode launch
 has its own cancellation boundary: it stops the application owner while retaining
 capture/audio handles, then hands back to teardown. The start of an application after the
-[choice of its console](CONSOLES.md#the-selection-in-the-stream) is no transition, because streams start and resume
+[choice of its profile](PROFILES.md#the-selection-in-the-stream) is no transition, because streams start and resume
 beside it. It has the same boundary: teardown cancels it and waits for it first. Other in-flight transitions
 retain their worker cancellation boundary. Teardown triggers the session stop,
 drops the owned state, waits for every worker and transition,

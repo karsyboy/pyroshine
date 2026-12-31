@@ -1,7 +1,6 @@
 pub mod app_scanner;
 pub mod clients;
 pub mod config;
-pub mod consoles;
 pub(crate) mod crypto;
 pub mod desktop;
 pub mod discovery;
@@ -16,6 +15,7 @@ pub(crate) mod ingress;
 pub mod kept;
 pub mod management;
 pub(crate) mod power;
+pub mod profiles;
 pub mod rtsp;
 pub mod runtime;
 pub mod sandbox;

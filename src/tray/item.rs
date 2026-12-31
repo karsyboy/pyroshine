@@ -88,7 +88,7 @@ impl View {
 		};
 		let title = &session.application.title;
 		let mut lines = vec![match &session.foreground_application {
-			_ if session.choosing_console => format!("Choosing a console for {title}"),
+			_ if session.choosing_profile => format!("Choosing a profile for {title}"),
 			Some(application) => application.title.clone(),
 			None => title.clone(),
 		}];
@@ -249,7 +249,7 @@ impl Tray for PyroTray {
 		if self.view.connected && self.view.phase.can_end() {
 			let closes = match &self.view.session {
 				// Nothing runs yet.
-				Some(session) if session.choosing_console => String::new(),
+				Some(session) if session.choosing_profile => String::new(),
 				Some(session) => format!(" (closes {})", session.application.title.replace('_', "__")),
 				None => " (closes the application)".into(),
 			};
@@ -460,7 +460,7 @@ mod tests {
 		assert_eq!(session.application.id, 42);
 		session.foreground_application = None;
 		assert_eq!(view.session_lines()[0], "Steam");
-		view.session.as_mut().unwrap().choosing_console = true;
-		assert_eq!(view.session_lines()[0], "Choosing a console for Steam");
+		view.session.as_mut().unwrap().choosing_profile = true;
+		assert_eq!(view.session_lines()[0], "Choosing a profile for Steam");
 	}
 }

@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use moonshine_management::dto::{
-	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, Console,
-	ConsolesSnapshot, PairingOutcome, PairingResolution, PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo,
+	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome,
+	PairingResolution, PairingSnapshot, PendingPairing, Profile, ProfilesSnapshot, SaveOutcome, ServerInfo,
 	SessionPhase, SessionSnapshot,
 };
 use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
@@ -134,7 +134,7 @@ impl Harness {
 		let clients = ClientManager::isolated(directory.path().join("state.toml"));
 		clients.ensure_cleanup(shutdown.clone());
 		let mut config = Config::default();
-		config.consoles.shared_libraries = crate::consoles::SharedLibraries::Folders(Vec::new());
+		config.profiles.shared_libraries = crate::profiles::SharedLibraries::Folders(Vec::new());
 		config.webserver.enable_pairing = true;
 		config.stream.timeout = 60;
 		let facts = ServerFacts {
@@ -576,8 +576,8 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 		"{\"steam_profile\":\"\"}",
 		"{\"steam_profile\":\"a\\u0000\"}",
 		"{\"steam_profile\":\"../../etc\"}",
-		"{\"console\":\"nobody\"}",
-		"{\"console_choices\":[\"nobody\"]}",
+		"{\"profile\":\"nobody\"}",
+		"{\"profile_choices\":[\"nobody\"]}",
 	] {
 		assert_eq!(
 			error_kind(proxy.set_client_settings(&fingerprint, refused).await.unwrap_err()),
@@ -653,89 +653,89 @@ async fn revocation_ends_the_revoked_clients_session() {
 }
 
 #[tokio::test]
-async fn consoles_are_managed_and_announced() {
+async fn profiles_are_managed_and_announced() {
 	let harness = Harness::start().await;
 	let proxy = &harness.proxy;
 	let mut changed = proxy
-		.receive_consoles_changed()
+		.receive_profiles_changed()
 		.await
 		.unwrap()
 		.map(|signal| signal.args().unwrap().snapshot().clone());
-	let list = async || serde_json::from_str::<ConsolesSnapshot>(&proxy.get_consoles().await.unwrap()).unwrap();
-	assert_eq!(list().await, ConsolesSnapshot::default());
+	let list = async || serde_json::from_str::<ProfilesSnapshot>(&proxy.get_profiles().await.unwrap()).unwrap();
+	assert_eq!(list().await, ProfilesSnapshot::default());
 
-	let alex: Console = serde_json::from_str(&proxy.create_console("{\"name\":\"Alex\"}").await.unwrap()).unwrap();
+	let alex: Profile = serde_json::from_str(&proxy.create_profile("{\"name\":\"Alex\"}").await.unwrap()).unwrap();
 	assert_eq!(alex.id, "alex");
 	assert_eq!(
-		next::<ConsolesSnapshot>(&mut changed).await.consoles,
+		next::<ProfilesSnapshot>(&mut changed).await.profiles,
 		vec![alex.clone()]
 	);
-	// Asking for the consoles measures them.
-	assert_eq!(list().await.consoles, [alex]);
-	let measured: ConsolesSnapshot = next(&mut changed).await;
-	assert_eq!(measured.consoles[0].sizes.unwrap().home_bytes, 0);
+	// Asking for the profiles measures them.
+	assert_eq!(list().await.profiles, [alex]);
+	let measured: ProfilesSnapshot = next(&mut changed).await;
+	assert_eq!(measured.profiles[0].sizes.unwrap().home_bytes, 0);
 
 	let settings = "{\"name\":\"Sam\",\"view\":\"whole\",\"shared_games\":\"none\"}";
-	let sam: Console = serde_json::from_str(&proxy.change_console("alex", settings).await.unwrap()).unwrap();
+	let sam: Profile = serde_json::from_str(&proxy.change_profile("alex", settings).await.unwrap()).unwrap();
 	assert_eq!((sam.id.as_str(), sam.settings.name.as_str()), ("alex", "Sam"));
-	assert_eq!(next::<ConsolesSnapshot>(&mut changed).await.consoles, [sam]);
+	assert_eq!(next::<ProfilesSnapshot>(&mut changed).await.profiles, [sam]);
 	assert_eq!(
-		error_kind(proxy.change_console("alex", "{\"name\":\"Sam\"}").await.unwrap_err()),
+		error_kind(proxy.change_profile("alex", "{\"name\":\"Sam\"}").await.unwrap_err()),
 		"invalid"
 	);
 	assert_eq!(
-		error_kind(proxy.create_console("{\"name\":\"sam\"}").await.unwrap_err()),
+		error_kind(proxy.create_profile("{\"name\":\"sam\"}").await.unwrap_err()),
 		"conflict"
 	);
 	assert_eq!(
-		error_kind(proxy.reset_console("nobody", false).await.unwrap_err()),
+		error_kind(proxy.reset_profile("nobody", false).await.unwrap_err()),
 		"not_found"
 	);
 	assert_eq!(proxy.get_shared_games().await.unwrap(), "{\"games\":[]}");
 
 	assert_eq!(
-		error_kind(proxy.copy_console("nobody", "{\"name\":\"Alex\"}").await.unwrap_err()),
+		error_kind(proxy.copy_profile("nobody", "{\"name\":\"Alex\"}").await.unwrap_err()),
 		"not_found"
 	);
 	proxy
-		.copy_console("alex", "{\"name\":\"Alex\",\"reset\":true}")
+		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
 		.await
 		.unwrap();
-	let copied = async { while next::<ConsolesSnapshot>(&mut changed).await.consoles.len() < 2 {} };
+	let copied = async { while next::<ProfilesSnapshot>(&mut changed).await.profiles.len() < 2 {} };
 	tokio::time::timeout(Duration::from_secs(5), copied).await.unwrap();
 	assert_eq!(
 		list().await.copy.unwrap().id.as_deref(),
 		Some("alex-2"),
 		"the first name of the other one is its id"
 	);
-	proxy.cancel_console_copy().await.unwrap();
+	proxy.cancel_profile_copy().await.unwrap();
 	assert_eq!(list().await.copy, None);
-	proxy.delete_console("alex-2", false).await.unwrap();
+	proxy.delete_profile("alex-2", false).await.unwrap();
 
 	let tv = "ab".repeat(32);
 	let state = harness.clients.persistent_state();
 	state.pair("0123456789ABCDEF".into(), tv.clone()).unwrap();
 	let clients = [tv.clone()];
-	proxy.set_console_clients("alex", &clients).await.unwrap();
-	assert_eq!(list().await.consoles[0].clients[0].fingerprint, tv);
+	proxy.set_profile_clients("alex", &clients).await.unwrap();
+	assert_eq!(list().await.profiles[0].clients[0].fingerprint, tv);
 	assert_eq!(
-		error_kind(proxy.set_console_clients("nobody", &clients).await.unwrap_err()),
+		error_kind(proxy.set_profile_clients("nobody", &clients).await.unwrap_err()),
 		"not_found"
 	);
 	proxy.allow_desktop_mode(&tv, false).await.unwrap();
 	let settings = state.client_settings(&tv).unwrap();
 	assert_eq!(
-		(&settings.console_choices[..], settings.desktop_mode),
+		(&settings.profile_choices[..], settings.desktop_mode),
 		(&["alex".to_string()][..], false)
 	);
-	proxy.set_console_clients("alex", &[]).await.unwrap();
+	proxy.set_profile_clients("alex", &[]).await.unwrap();
 
-	proxy.reset_console("alex", true).await.unwrap();
-	proxy.delete_console("alex", false).await.unwrap();
-	let gone = async { while !next::<ConsolesSnapshot>(&mut changed).await.consoles.is_empty() {} };
+	proxy.reset_profile("alex", true).await.unwrap();
+	proxy.delete_profile("alex", false).await.unwrap();
+	let gone = async { while !next::<ProfilesSnapshot>(&mut changed).await.profiles.is_empty() {} };
 	tokio::time::timeout(Duration::from_secs(5), gone).await.unwrap();
 	assert_eq!(
-		error_kind(proxy.delete_console("alex", false).await.unwrap_err()),
+		error_kind(proxy.delete_profile("alex", false).await.unwrap_err()),
 		"not_found"
 	);
 }

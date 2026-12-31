@@ -28,7 +28,7 @@ import { useDaemon, useNow } from "./state/daemon";
 import { useRoute, type Page } from "./state/route";
 import { DashboardPage } from "./pages/Dashboard";
 import { ClientsPage } from "./pages/Clients";
-import { ConsolesPage } from "./pages/Consoles";
+import { ProfilesPage } from "./pages/Profiles";
 import { LibraryPage } from "./pages/Library";
 import { PlayPage } from "./pages/Play";
 import { SettingsHub } from "./pages/SettingsHub";
@@ -44,7 +44,7 @@ const destinations: { page: Page; label: string; short?: string; icon: typeof Ho
   { page: "dashboard", label: "Home", icon: HomeOutlined },
   { page: "play", label: "Play", icon: SportsEsportsOutlined },
   { page: "clients", label: "Clients", icon: DevicesOther },
-  { page: "consoles", label: "Consoles", icon: VideogameAssetOutlined },
+  { page: "profiles", label: "Profiles", icon: VideogameAssetOutlined },
   { page: "library", label: "Applications", short: "Apps", icon: AppsIcon },
   { page: "settings", label: "Settings", icon: SettingsOutlined },
   { page: "logs", label: "Logs", icon: ArticleOutlined },
@@ -375,8 +375,8 @@ function Content({ page, params, navigate }: { page: Page; params: URLSearchPara
       return <PlayPage />;
     case "clients":
       return <ClientsPage request={params.get("request")} opened={params.get("client")} />;
-    case "consoles":
-      return <ConsolesPage navigate={navigate} />;
+    case "profiles":
+      return <ProfilesPage navigate={navigate} />;
     case "library":
       return <LibraryPage navigate={navigate} />;
     case "settings":

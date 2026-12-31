@@ -1,17 +1,17 @@
-//! How long each console was played, and which games.
+//! How long each profile was played, and which games.
 //!
 //! An entry of the history tells when a session began and ended, which includes the time that its
 //! client was away or the game was paused, and the last window that was in front, which may be
-//! Steam's own. So the session of a console also records its [`Play`]: the streaming time without
+//! Steam's own. So the session of a profile also records its [`Play`]: the streaming time without
 //! pauses, by hour and by game. It is stored like the timeline, in a column of its own that no
 //! page of the history reads.
 //!
-//! The titles of windows come from programs in the console. They are only ever text to show, and
+//! The titles of windows come from programs in the profile. They are only ever text to show, and
 //! [`Play`] bounds their length and number.
 
 use std::collections::{HashMap, VecDeque};
 
-use moonshine_management::dto::{ConsolePlayTime, PlayedGame};
+use moonshine_management::dto::{PlayedGame, ProfilePlayTime};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ const DAYS: u32 = 30;
 /// The hours of [`DAYS`], and the one that has begun.
 const HOURS: u64 = DAYS as u64 * 24 + 1;
 
-/// Games that one session names. Time in others counts only for the console.
+/// Games that one session names. Time in others counts only for the profile.
 const MOST_GAMES: usize = 32;
 /// Characters of a title.
 const LONGEST_TITLE: usize = 100;
@@ -34,7 +34,7 @@ const LONGEST_TITLE: usize = 100;
 const MOST_PARTS: usize = 2_000;
 /// Sessions that are added up, newest first: one every two minutes for a month.
 const MOST_SESSIONS: u32 = 20_000;
-/// Games that are listed for a console.
+/// Games that are listed for a profile.
 const LISTED_GAMES: usize = 3;
 /// Less is not worth a line.
 const SHORTEST_MS: u64 = 60_000;
@@ -98,10 +98,12 @@ impl Game {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Part(u64, Option<usize>, u64);
 
-/// What was played in one session of a console.
+/// What was played in one session of a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Play {
-	console: String,
+	/// `console`: its name in what a prerelease of 0.27 stored.
+	#[serde(alias = "console")]
+	profile: String,
 	games: Vec<Game>,
 	/// By hour.
 	parts: VecDeque<Part>,
@@ -110,17 +112,17 @@ pub(super) struct Play {
 }
 
 impl Play {
-	pub(super) fn new(console: &str) -> Self {
+	pub(super) fn new(profile: &str) -> Self {
 		Self {
-			console: console.into(),
+			profile: profile.into(),
 			games: Vec::new(),
 			parts: VecDeque::new(),
 			now: None,
 		}
 	}
 
-	pub(super) fn is_in(&self, console: &str) -> bool {
-		self.console == console
+	pub(super) fn is_in(&self, profile: &str) -> bool {
+		self.profile == profile
 	}
 
 	/// What is played from now on.
@@ -176,7 +178,7 @@ impl Periods {
 	}
 }
 
-/// The play of all sessions of one console.
+/// The play of all sessions of one profile.
 #[derive(Default)]
 pub(super) struct Total {
 	recent_ms: u64,
@@ -206,7 +208,7 @@ impl Total {
 	}
 
 	/// `None`: not worth mentioning.
-	fn play_time(self, id: String) -> Option<ConsolePlayTime> {
+	fn play_time(self, id: String) -> Option<ProfilePlayTime> {
 		let mut games: Vec<_> = self
 			.games
 			.into_values()
@@ -215,7 +217,7 @@ impl Total {
 			.collect();
 		games.sort_by(|a, b| b.played_ms.cmp(&a.played_ms).then_with(|| a.title.cmp(&b.title)));
 		games.truncate(LISTED_GAMES);
-		(self.played_ms >= SHORTEST_MS).then_some(ConsolePlayTime {
+		(self.played_ms >= SHORTEST_MS).then_some(ProfilePlayTime {
 			id,
 			recent_ms: self.recent_ms,
 			played_ms: self.played_ms,
@@ -224,18 +226,18 @@ impl Total {
 	}
 }
 
-/// The consoles to add up, by id.
+/// The profiles to add up, by id.
 pub(super) struct Totals {
-	/// With the time at which each was created: an earlier session was in another console with
+	/// With the time at which each was created: an earlier session was in another profile with
 	/// the same id.
-	consoles: HashMap<String, (u64, Total)>,
+	profiles: HashMap<String, (u64, Total)>,
 	periods: Periods,
 }
 
 impl Totals {
-	pub(super) fn new(consoles: impl IntoIterator<Item = (String, u64)>, periods: Periods) -> Self {
+	pub(super) fn new(profiles: impl IntoIterator<Item = (String, u64)>, periods: Periods) -> Self {
 		Self {
-			consoles: consoles
+			profiles: profiles
 				.into_iter()
 				.map(|(id, created_at_ms)| (id, (created_at_ms, Total::default())))
 				.collect(),
@@ -245,26 +247,26 @@ impl Totals {
 
 	/// Add a session.
 	pub(super) fn add(&mut self, started_at_ms: u64, play: Play) {
-		if let Some((created_at_ms, total)) = self.consoles.get_mut(&play.console)
+		if let Some((created_at_ms, total)) = self.profiles.get_mut(&play.profile)
 			&& started_at_ms >= *created_at_ms
 		{
 			total.add(play, self.periods);
 		}
 	}
 
-	/// By id. Consoles that were not played are left out.
-	pub(super) fn play_times(self) -> Vec<ConsolePlayTime> {
-		let mut consoles: Vec<_> = self
-			.consoles
+	/// By id. Profiles that were not played are left out.
+	pub(super) fn play_times(self) -> Vec<ProfilePlayTime> {
+		let mut profiles: Vec<_> = self
+			.profiles
 			.into_iter()
 			.filter_map(|(id, (_, total))| total.play_time(id))
 			.collect();
-		consoles.sort_by(|a, b| a.id.cmp(&b.id));
-		consoles
+		profiles.sort_by(|a, b| a.id.cmp(&b.id));
+		profiles
 	}
 }
 
-/// Whether a session in a console was ever recorded. Until then the database has nothing of this.
+/// Whether a session in a profile was ever recorded. Until then the database has nothing of this.
 fn is_kept(connection: &Connection) -> rusqlite::Result<bool> {
 	connection
 		.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'sessions_played'")?
@@ -311,14 +313,15 @@ pub(super) fn read(connection: &Connection, totals: &mut Totals) -> rusqlite::Re
 	Ok(())
 }
 
-/// Forget what was played in `console`. The sessions stay in the history. What cannot be read is
+/// Forget what was played in `profile`. The sessions stay in the history. What cannot be read is
 /// passed over: without the check, one such row would fail them all.
-pub(super) fn forget(connection: &Connection, console: &str) -> rusqlite::Result<()> {
+pub(super) fn forget(connection: &Connection, profile: &str) -> rusqlite::Result<()> {
 	if is_kept(connection)? {
 		connection.execute(
 			"UPDATE sessions SET play = NULL WHERE play IS NOT NULL
-			 AND CASE WHEN json_valid(play) THEN json_extract(play, '$.console') END = ?1",
-			params![console],
+			 AND CASE WHEN json_valid(play)
+			     THEN coalesce(json_extract(play, '$.profile'), json_extract(play, '$.console')) END = ?1",
+			params![profile],
 		)?;
 	}
 	Ok(())
@@ -336,9 +339,9 @@ mod tests {
 		Game::new(app_id, title)
 	}
 
-	/// A session in `console` that played `games`, each `(ended at, minutes, game)`.
-	fn play(console: &str, games: &[(u64, u64, Option<Game>)]) -> Play {
-		let mut play = Play::new(console);
+	/// A session in `profile` that played `games`, each `(ended at, minutes, game)`.
+	fn play(profile: &str, games: &[(u64, u64, Option<Game>)]) -> Play {
+		let mut play = Play::new(profile);
 		for (at_ms, minutes, game) in games {
 			play.set_game(game.clone());
 			play.add(*at_ms, minutes * MINUTE_MS);
@@ -350,7 +353,7 @@ mod tests {
 		Totals::new([("alex".to_string(), 0)], Periods::new(90, NOW))
 	}
 
-	fn listed(time: &ConsolePlayTime) -> Vec<(&str, u64)> {
+	fn listed(time: &ProfilePlayTime) -> Vec<(&str, u64)> {
 		let minutes = |game: &PlayedGame| game.played_ms / MINUTE_MS;
 		time.games
 			.iter()
@@ -473,7 +476,7 @@ mod tests {
 	}
 
 	#[test]
-	fn another_console_with_the_same_id_starts_at_nothing() {
+	fn another_profile_with_the_same_id_starts_at_nothing() {
 		let mut totals = Totals::new(
 			[("alex".to_string(), NOW - DAY_MS), ("sam".to_string(), 0)],
 			Periods::new(90, NOW),

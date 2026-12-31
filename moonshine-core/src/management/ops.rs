@@ -25,7 +25,7 @@ use super::hub::EventKind;
 use super::observers::json;
 use crate::ShutdownReason;
 use crate::clients::{RevokeError, normalize_client_label};
-use crate::consoles::ConsoleError;
+use crate::profiles::ProfileError;
 
 /// How long a restart waits after answering, so the caller gets the answer.
 const RESTART_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -268,17 +268,17 @@ impl Management {
 		let fingerprint = self::fingerprint(fingerprint)?;
 		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
 		let current = self.clients.settings(&fingerprint);
-		self.consoles
+		self.profiles
 			.registry
 			.check_client_settings(&settings, &current)
 			.map_err(|error| match error {
-				ConsoleError::Unknown(_) => ManagementError::Invalid(error.to_string()),
+				ProfileError::Unknown(_) => ManagementError::Invalid(error.to_string()),
 				error => error.into(),
 			})?;
 		self.store_client_settings(&fingerprint, &settings, actor)
 	}
 
-	/// Whether a paired client is offered Desktop Mode, if it has the Main console. Leaves its other
+	/// Whether a paired client is offered Desktop Mode, if it has the Main profile. Leaves its other
 	/// settings as they are.
 	pub(crate) fn op_allow_desktop_mode(
 		&self,
@@ -294,7 +294,7 @@ impl Management {
 		Ok(())
 	}
 
-	/// Store checked settings, also ones that name a console this PC does not have, as a backup
+	/// Store checked settings, also ones that name a profile this PC does not have, as a backup
 	/// may. Its first launch makes that one.
 	pub(super) fn store_client_settings(
 		&self,

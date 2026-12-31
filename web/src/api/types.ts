@@ -37,13 +37,13 @@ export interface SessionDetails {
   audio: AudioDetails | null;
   /** What the session streams; absent from older daemons and before capture runs. */
   capture?: CaptureDetails | null;
-  /** The console it runs in; absent when it runs in this PC's own account. */
-  console?: SessionConsole | null;
-  /** The player still chooses the console in the stream, or it is being started. Absent when not. */
-  choosing_console?: boolean;
+  /** The profile it runs in; absent when it runs in this PC's own account. */
+  profile?: SessionProfile | null;
+  /** The player still chooses the profile in the stream, or it is being started. Absent when not. */
+  choosing_profile?: boolean;
 }
 
-export interface SessionConsole {
+export interface SessionProfile {
   id: string;
   name: string;
 }
@@ -241,11 +241,11 @@ export interface ClientPermissions {
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
 
-/// Stands for the Main console, this PC's own account, in a list of console ids.
-export const HOST_CONSOLE = "@host";
+/// Stands for the Main profile, this PC's own account, in a list of profile ids.
+export const HOST_PROFILE = "@host";
 
-/// In place of the consoles of a device that has none at all and is offered nothing. Assigning it to one ends that.
-export const NO_CONSOLE = "@none";
+/// In place of the profiles of a device that has none at all and is offered nothing. Assigning it to one ends that.
+export const NO_PROFILE = "@none";
 
 /// How a client's streams differ from the settings; `null` is as they say.
 export interface ClientSettings {
@@ -255,11 +255,11 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
-  /** The id of the console that it used last, or if it used none yet of its first; `null` is the Main console. */
-  console: string | null;
-  /** The consoles it is assigned to, by id or `HOST_CONSOLE`. Empty: to none, and it has the Main console. Only `NO_CONSOLE`: it has not even that. */
-  console_choices: string[];
-  /** Whether it is offered Desktop Mode. Only a device that has the Main console ever is. */
+  /** The id of the profile that it used last, or if it used none yet of its first; `null` is the Main profile. */
+  profile: string | null;
+  /** The profiles it is assigned to, by id or `HOST_PROFILE`. Empty: to none, and it has the Main profile. Only `NO_PROFILE`: it has not even that. */
+  profile_choices: string[];
+  /** Whether it is offered Desktop Mode. Only a device that has the Main profile ever is. */
   desktop_mode: boolean;
 }
 
@@ -289,8 +289,8 @@ export interface RestorePlan {
   changed_paths: string[];
   /** Paired clients that change, by name. */
   clients: string[];
-  /** Consoles that are added or change, by name. */
-  consoles: string[];
+  /** Profiles that are added or change, by name. */
+  profiles: string[];
   /** Clients in the backup that are not paired with this PC. */
   unknown_clients: number;
   /** Applications that become hidden or visible. */
@@ -308,58 +308,58 @@ export interface ClientsSnapshot {
   legacy_client_ids: string[];
 }
 
-/// How much of this PC a console sees: everything but the home folder, or only the system, its own
-/// home folder and the folders that `consoles.extra_folders` adds.
-export type ConsoleView = "whole" | "short";
+/// How much of this PC a profile sees: everything but the home folder, or only the system, its own
+/// home folder and the folders that `profiles.extra_folders` adds.
+export type ProfileView = "whole" | "short";
 
-/// The games of the shared Steam libraries that a console has; a list holds Steam app IDs.
+/// The games of the shared Steam libraries that a profile has; a list holds Steam app IDs.
 export type SharedGames = "all" | "none" | number[];
 
-/// What a change of a console sends, complete.
-export interface ConsoleSettings {
-  /** 1 to 40 characters; two consoles cannot have the same. */
+/// What a change of a profile sends, complete.
+export interface ProfileSettings {
+  /** 1 to 40 characters; two profiles cannot have the same. */
   name: string;
   /** `#rrggbb`. */
   color: string | null;
   /** The name of a built-in icon, or `picture:` and the hash of an uploaded one. Absent: the first letter of the name. */
   icon?: string;
-  view: ConsoleView;
+  view: ProfileView;
   shared_games: SharedGames;
   /** After each session in it that ended, it is reset without its games. Absent when it is not. */
   empties_itself?: boolean;
 }
 
-/// A console to create. The server makes its id, and chooses `short` and `all` unless told.
-export type NewConsole = Pick<ConsoleSettings, "name"> & Partial<ConsoleSettings>;
+/// A profile to create. The server makes its id, and chooses `short` and `all` unless told.
+export type NewProfile = Pick<ProfileSettings, "name"> & Partial<ProfileSettings>;
 
-export interface Console extends ConsoleSettings {
-  /** Never changes; `ClientSettings.console` and an application's `console` refer to it. */
+export interface Profile extends ProfileSettings {
+  /** Never changes; `ClientSettings.profile` and an application's `profile` refer to it. */
   id: string;
-  /** Null for a home folder from before there were consoles. */
+  /** Null for a home folder from before 0.27. */
   created_at_ms: number | null;
   /** Its home folder on this PC, which its first session makes. */
   home: string;
-  /** Null until measured. Loading the consoles starts that, and a `consoles` event brings it. */
-  sizes: ConsoleSizes | null;
+  /** Null until measured. Loading the profiles starts that, and a `profiles` event brings it. */
+  sizes: ProfileSizes | null;
   /** The devices that are assigned to it. */
-  clients: ConsoleClient[];
+  clients: ProfileClient[];
   /** What the settings always run in it. While there is any, it cannot be deleted. */
   applications: string[];
   /** A session runs in it: it can be neither reset nor deleted. */
   in_session: boolean;
 }
 
-export interface ConsoleSizes {
+export interface ProfileSizes {
   /** Settings, saves and the launchers themselves: what a reset deletes. */
   home_bytes: number;
   /** Games it installed and its changes to shared ones: what a reset keeps unless told. */
   games_bytes: number;
-  /** What a copy takes at most; 0 where both consoles usually share their files on the disk. */
+  /** What a copy takes at most; 0 where both profiles usually share their files on the disk. */
   copy_bytes: number;
   measured_at_ms: number;
 }
 
-export interface NewConsoleCopy {
+export interface NewProfileCopy {
   name: string;
   /** Without one, the original's. */
   color?: string;
@@ -367,17 +367,17 @@ export interface NewConsoleCopy {
   reset: boolean;
 }
 
-export interface ConsoleCopy {
-  /** The id of the console that is copied. */
+export interface ProfileCopy {
+  /** The id of the profile that is copied. */
   source: string;
-  /** What the new console is called. */
+  /** What the new profile is called. */
   name: string;
   /** `waiting`: until a session ends. */
   state: "copying" | "waiting" | "finished" | "failed";
   done_bytes: number;
   /** 0 until it is known. */
   total_bytes: number;
-  /** The new console, once it is finished. */
+  /** The new profile, once it is finished. */
   id: string | null;
   /** Files that cannot be copied: pipes, sockets, and what nobody may read. */
     left_out: number;
@@ -386,22 +386,22 @@ export interface ConsoleCopy {
   error: string | null;
 }
 
-export interface ConsoleClient {
+export interface ProfileClient {
   fingerprint: string;
   label: string | null;
   /** It used this one last. */
   current: boolean;
-  /** Only in the Main console: it is assigned to no console, and so has this one. Absent when not. */
+  /** Only in the Main profile: it is assigned to no profile, and so has this one. Absent when not. */
   by_default?: boolean;
 }
 
 /// The account that runs Pyroshine, with its own Steam and all its applications.
-export interface MainConsole {
+export interface MainProfile {
   /** The devices that have it. Only these can have Desktop Mode, unless `ClientSettings.desktop_mode` says no. */
-  clients: ConsoleClient[];
+  clients: ProfileClient[];
   /** A session runs in it, which may be Desktop Mode. */
   in_session: boolean;
-  /** As `ConsoleSettings.icon`. */
+  /** As `ProfileSettings.icon`. */
   icon?: string;
 }
 
@@ -411,18 +411,18 @@ export interface BuiltinIcon {
   label: string;
 }
 
-export interface ConsolesSnapshot {
-  /** By name, without the Main console. */
-  consoles: Console[];
-  /** Absent without other consoles: every device has it then. */
-  main_console?: MainConsole;
+export interface ProfilesSnapshot {
+  /** By name, without the Main profile. */
+  profiles: Profile[];
+  /** Absent without other profiles: every device has it then. */
+  main_profile?: MainProfile;
   /** The copy that runs, or how the last one ended until it is dismissed. Absent without one. */
-  copy?: ConsoleCopy | null;
-  /** Why this PC cannot give consoles the shared games; null when it can or that was not checked. */
+  copy?: ProfileCopy | null;
+  /** Why this PC cannot give profiles the shared games; null when it can or that was not checked. */
   shared_games_unavailable: string | null;
 }
 
-/// How long the consoles were played, from the session history: while a device streamed and the
+/// How long the profiles were played, from the session history: while a device streamed and the
 /// game was not paused.
 export interface PlayTimesSnapshot {
   /** The shorter period: 7 days up to now, or less if the history keeps less. */
@@ -430,10 +430,10 @@ export interface PlayTimesSnapshot {
   /** The longer one: 30 days, or less. */
   days: number;
   /** Only those that were played in the longer period. */
-  consoles: ConsolePlayTime[];
+  profiles: ProfilePlayTime[];
 }
 
-export interface ConsolePlayTime {
+export interface ProfilePlayTime {
   id: string;
   recent_ms: number;
   /** In the longer period, which includes the shorter one. */
@@ -442,7 +442,7 @@ export interface ConsolePlayTime {
   games: { title: string; played_ms: number }[];
 }
 
-/// The games that consoles can share, by title.
+/// The games that profiles can share, by title.
 export interface SharedGamesSnapshot {
   games: SharedGame[];
 }
@@ -609,7 +609,7 @@ export interface Overview {
   session: SessionSnapshot | null;
   pairing: PairingSnapshot | null;
   clients: ClientsSnapshot | null;
-  consoles: ConsolesSnapshot | null;
+  profiles: ProfilesSnapshot | null;
   stats: StreamStats | null;
   /** The web interface itself: its address and the version its files were built for. */
   web?: { url: string | null; assets_version?: string | null } | null;
@@ -781,8 +781,8 @@ export interface HistoryEntry {
   foreground_application?: string | null;
   client_address?: string | null;
   client_label?: string | null;
-  /** The console it ran in, by the name it had then; absent when it ran in this PC's own account. */
-  console?: SessionConsole | null;
+  /** The profile it ran in, by the name it had then; absent when it ran in this PC's own account. */
+  profile?: SessionProfile | null;
   started_at_ms: number;
   ended_at_ms?: number | null;
   requested?: { width: number; height: number; refresh_rate: number; hdr: boolean } | null;

@@ -8,7 +8,7 @@
 //! 1. starts the sandbox's own systemd user manager, when Pyroshine asks for one (see
 //!    `user_manager.rs`), and waits until it is ready. When Pyroshine sends SIGTERM meanwhile, the
 //!    application does not start;
-//!    A console also gets a system bus of its own with nothing on it;
+//!    A profile also gets a system bus of its own with nothing on it;
 //! 2. runs the application, and reaps every process that is orphaned in the namespace;
 //! 3. when the application exits, or Pyroshine sends SIGTERM: sends SIGTERM to every process in the
 //!    namespace (the user manager too), and SIGKILL after the stop timeout (`stop_timeout_secs` in
@@ -43,7 +43,7 @@ pub(super) struct InitSpec {
 	/// The sandbox's own systemd user manager, if it gets one.
 	#[serde(default)]
 	pub user_manager: Option<UserManagerSpec>,
-	/// Whether it gets a system bus of its own with nothing on it: a console, which does not get
+	/// Whether it gets a system bus of its own with nothing on it: a profile, which does not get
 	/// the PC's.
 	#[serde(default)]
 	pub empty_system_bus: bool,

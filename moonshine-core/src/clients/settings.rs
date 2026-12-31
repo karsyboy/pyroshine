@@ -4,30 +4,30 @@
 //! request, and what it switches during a stream, still comes first; the bitrate limit always
 //! holds.
 
-use moonshine_management::dto::{ClientFrameLimit, ClientSettings, HOST_CONSOLE, NO_CONSOLE};
+use moonshine_management::dto::{ClientFrameLimit, ClientSettings, HOST_PROFILE, NO_PROFILE};
 
-use crate::consoles;
+use crate::profiles;
 use crate::session::frame_limit;
 use crate::session::stream::audio::ListeningChoice;
 
 /// In kbit/s. Less is no picture, more no network.
 const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
-/// The most consoles that one client is assigned to.
-const MAX_CONSOLE_CHOICES: usize = 32;
-/// The name of `console` in the state file: the one from before Pyroshine had consoles, so that an
+/// The most profiles that one client is assigned to.
+const MAX_PROFILE_CHOICES: usize = 32;
+/// The name of `profile` in the state file: the one from before Pyroshine had profiles, so that an
 /// older version still runs Steam there.
-const STORED_CONSOLE: &str = "steam_profile";
-const CONSOLE: &str = "console";
-const CHOICES: &str = "console_choices";
+const STORED_PROFILE: &str = "steam_profile";
+const PROFILE: &str = "profile";
+const CHOICES: &str = "profile_choices";
 const DESKTOP_MODE: &str = "desktop_mode";
-/// True for a client that has no console at all, not even the Main console; the versions before the
-/// consoles that a client is assigned to were one list limited a client to its consoles with it.
-/// Written even if false when there is a copy of the consoles' settings. A version that knows
-/// [`STORED_CONSOLE`] keeps it, so without it a missing console was not cleared but dropped.
-const ONLY: &str = "console_only";
+/// True for a client that has no profile at all, not even the Main profile; the versions before the
+/// profiles that a client is assigned to were one list limited a client to its profiles with it.
+/// Written even if false when there is a copy of the profiles' settings. A version that knows
+/// [`STORED_PROFILE`] keeps it, so without it a missing profile was not cleared but dropped.
+const ONLY: &str = "profile_only";
 
-/// Check what the settings say by themselves. Whether their consoles exist is up to
-/// [`crate::consoles`]: a backup may name ones that this PC gets later.
+/// Check what the settings say by themselves. Whether their profiles exist is up to
+/// [`crate::profiles`]: a backup may name ones that this PC gets later.
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 	if settings
 		.max_bitrate_kbps
@@ -43,27 +43,27 @@ pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 		frame_limit::validate_fps("The frame limit", fps)?;
 	}
 	// Whoever shows this ends the sentence.
-	let validate_id = |id: &String| consoles::validate_id(id).map_err(|error| error.trim_end_matches('.').to_owned());
-	settings.console.iter().try_for_each(validate_id)?;
-	let choices = &settings.console_choices;
-	if choices.len() > MAX_CONSOLE_CHOICES {
-		return Err(format!("A client can have at most {MAX_CONSOLE_CHOICES} consoles"));
+	let validate_id = |id: &String| profiles::validate_id(id).map_err(|error| error.trim_end_matches('.').to_owned());
+	settings.profile.iter().try_for_each(validate_id)?;
+	let choices = &settings.profile_choices;
+	if choices.len() > MAX_PROFILE_CHOICES {
+		return Err(format!("A client can have at most {MAX_PROFILE_CHOICES} profiles"));
 	}
 	let named = choices
 		.iter()
-		.filter(|choice| *choice != HOST_CONSOLE && *choice != NO_CONSOLE);
+		.filter(|choice| *choice != HOST_PROFILE && *choice != NO_PROFILE);
 	named.cloned().try_for_each(|choice| validate_id(&choice))
 }
 
 /// The settings in `stored`, a table of the state file. They are not trust: ones that cannot be
 /// read leave the client with the configuration's instead of refusing it. But they never give it
-/// the Main console or Desktop Mode, which it may have been kept from.
+/// the Main profile or Desktop Mode, which it may have been kept from.
 pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	let Some(stored) = stored else {
 		return ClientSettings::default();
 	};
 	let mut current = stored.clone();
-	for name in [STORED_CONSOLE, CONSOLE, CHOICES, ONLY] {
+	for name in [STORED_PROFILE, PROFILE, CHOICES, ONLY] {
 		current.remove(name);
 	}
 	let settings = current
@@ -78,27 +78,27 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 				..Default::default()
 			}
 		});
-	let (console, console_choices) = read_consoles(stored);
+	let (profile, profile_choices) = read_profiles(stored);
 	let mut settings = ClientSettings {
-		console,
-		console_choices,
+		profile,
+		profile_choices,
 		..settings
 	};
 	settings.settle();
 	settings
 }
 
-/// The console that the client in `stored` used last, and those that it is assigned to. Also
-/// from before these were one list, when it could have the applications of the Main console beside another
-/// console: it never gets more than it had, and does not keep those.
-fn read_consoles(stored: &toml::Table) -> (Option<String>, Vec<String>) {
+/// The profile that the client in `stored` used last, and those that it is assigned to. Also
+/// from before these were one list, when it could have the applications of the Main profile beside another
+/// profile: it never gets more than it had, and does not keep those.
+fn read_profiles(stored: &toml::Table) -> (Option<String>, Vec<String>) {
 	let id = |value: &toml::Value| {
 		let id = value
 			.as_str()
-			.filter(|id| *id == HOST_CONSOLE || consoles::validate_id(id).is_ok());
+			.filter(|id| *id == HOST_PROFILE || profiles::validate_id(id).is_ok());
 		id.map(str::to_owned)
 	};
-	let last = stored.get(STORED_CONSOLE).or_else(|| stored.get(CONSOLE));
+	let last = stored.get(STORED_PROFILE).or_else(|| stored.get(PROFILE));
 	let choices = stored.get(CHOICES);
 	let limited = stored.get(ONLY).is_some_and(|only| only.as_bool() != Some(false));
 	let mut assigned: Vec<_> = choices
@@ -106,45 +106,45 @@ fn read_consoles(stored: &toml::Table) -> (Option<String>, Vec<String>) {
 		.into_iter()
 		.flatten()
 		.filter_map(id)
-		.take(MAX_CONSOLE_CHOICES)
+		.take(MAX_PROFILE_CHOICES)
 		.collect();
 	if limited {
-		assigned.retain(|choice| choice != HOST_CONSOLE);
-	} else if last.is_none() && !assigned.is_empty() && !assigned.iter().any(|choice| choice == HOST_CONSOLE) {
-		// It was in the Main console, before or because an older version put it there: with other
-		// consoles alone, the last one is always named.
-		assigned.push(HOST_CONSOLE.into());
+		assigned.retain(|choice| choice != HOST_PROFILE);
+	} else if last.is_none() && !assigned.is_empty() && !assigned.iter().any(|choice| choice == HOST_PROFILE) {
+		// It was in the Main profile, before or because an older version put it there: with other
+		// profiles alone, the last one is always named.
+		assigned.push(HOST_PROFILE.into());
 	}
-	let console = last.and_then(id);
+	let profile = last.and_then(id);
 	let says_nothing = last.is_none() && choices.is_none_or(|choices| choices.as_array().is_some_and(Vec::is_empty));
-	if console.is_none() && assigned.is_empty() && (limited || !says_nothing) {
+	if profile.is_none() && assigned.is_empty() && (limited || !says_nothing) {
 		if !limited {
-			tracing::warn!("The consoles of a client cannot be read. It is offered nothing until it is given one");
+			tracing::warn!("The profiles of a client cannot be read. It is offered nothing until it is given one");
 		}
-		assigned.push(NO_CONSOLE.into());
+		assigned.push(NO_PROFILE.into());
 	}
-	(console, assigned)
+	(profile, assigned)
 }
 
 /// Put what `settings` say into `stored`: the ones at their default are left out. Names this
 /// version does not know stay for the version that does.
 pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Result<(), toml::ser::Error> {
-	for name in ClientSettings::NAMES.into_iter().chain([STORED_CONSOLE, ONLY]) {
+	for name in ClientSettings::NAMES.into_iter().chain([STORED_PROFILE, ONLY]) {
 		stored.remove(name);
 	}
-	let is_only = |console: &str| settings.console_choices == [console];
+	let is_only = |profile: &str| settings.profile_choices == [profile];
 	let defaults = toml::Table::try_from(ClientSettings::default())?;
 	let mut table = toml::Table::try_from(settings)?;
-	if is_only(NO_CONSOLE) {
+	if is_only(NO_PROFILE) {
 		table.remove(CHOICES);
 		table.insert(ONLY.into(), true.into());
 	}
-	// An older version that gives such a client another console, or none, changes all there is.
-	if settings.console.as_deref().is_some_and(is_only) {
+	// An older version that gives such a client another profile, or none, changes all there is.
+	if settings.profile.as_deref().is_some_and(is_only) {
 		table.remove(CHOICES);
 	}
-	if let Some(console) = table.remove(CONSOLE) {
-		table.insert(STORED_CONSOLE.into(), console);
+	if let Some(profile) = table.remove(PROFILE) {
+		table.insert(STORED_PROFILE.into(), profile);
 	}
 	stored.extend(
 		table
@@ -154,14 +154,14 @@ pub(crate) fn write(stored: &mut toml::Table, settings: &ClientSettings) -> Resu
 	Ok(())
 }
 
-/// The settings about consoles in `stored`, a table of the state file.
-pub(crate) fn about_consoles(stored: &toml::Table) -> toml::Table {
-	let names = [STORED_CONSOLE, CONSOLE, CHOICES, ONLY, DESKTOP_MODE];
+/// The settings about profiles in `stored`, a table of the state file.
+pub(crate) fn about_profiles(stored: &toml::Table) -> toml::Table {
+	let names = [STORED_PROFILE, PROFILE, CHOICES, ONLY, DESKTOP_MODE];
 	let settings = names.into_iter().filter_map(|name| stored.get_key_value(name));
 	settings.map(|(name, value)| (name.clone(), value.clone())).collect()
 }
 
-/// Whether `stored` says anything about consoles that versions before them do not know.
+/// Whether `stored` says anything about profiles that versions before them do not know.
 pub(crate) fn is_new_to_older_versions(stored: &toml::Table) -> bool {
 	stored.contains_key(CHOICES) || stored.get(ONLY).and_then(toml::Value::as_bool) == Some(true)
 }
@@ -173,20 +173,20 @@ pub(crate) fn mark(stored: &mut toml::Table, in_full: bool) {
 		return;
 	}
 	stored.remove(ONLY);
-	if in_full && !about_consoles(stored).is_empty() {
+	if in_full && !about_profiles(stored).is_empty() {
 		stored.insert(ONLY.into(), false.into());
 	}
 }
 
-/// Put back into `stored` what an older version dropped of `saved`, [`about_consoles`] from before.
-/// Its own change of the console counts. Returns whether anything was missing.
+/// Put back into `stored` what an older version dropped of `saved`, [`about_profiles`] from before.
+/// Its own change of the profile counts. Returns whether anything was missing.
 pub(crate) fn recover(stored: &mut toml::Table, saved: toml::Table) -> bool {
 	if stored.contains_key(ONLY) {
 		return false;
 	}
-	let changed = stored.contains_key(STORED_CONSOLE) || stored.contains_key(CONSOLE);
-	let is_console = |name: &str| name == STORED_CONSOLE || name == CONSOLE;
-	let missing = saved.into_iter().filter(|(name, _)| !(changed && is_console(name)));
+	let changed = stored.contains_key(STORED_PROFILE) || stored.contains_key(PROFILE);
+	let is_profile = |name: &str| name == STORED_PROFILE || name == PROFILE;
+	let missing = saved.into_iter().filter(|(name, _)| !(changed && is_profile(name)));
 	let before = stored.len();
 	stored.extend(missing);
 	stored.len() > before
@@ -217,8 +217,8 @@ mod tests {
 			frame_limit: Some(ClientFrameLimit::Fps(60)),
 			night_mode: Some(true),
 			headphone_surround: Some(false),
-			console: Some("alex".into()),
-			console_choices: vec!["alex".into(), HOST_CONSOLE.into()],
+			profile: Some("alex".into()),
+			profile_choices: vec!["alex".into(), HOST_PROFILE.into()],
 			desktop_mode: false,
 		}
 	}
@@ -228,7 +228,7 @@ mod tests {
 		let mut stored = toml::Table::new();
 		write(&mut stored, &all()).unwrap();
 		let mut names: Vec<_> = stored.keys().map(String::as_str).collect();
-		let mut expected = ClientSettings::NAMES.map(|name| if name == CONSOLE { STORED_CONSOLE } else { name });
+		let mut expected = ClientSettings::NAMES.map(|name| if name == PROFILE { STORED_PROFILE } else { name });
 		names.sort_unstable();
 		expected.sort_unstable();
 		assert_eq!(names, expected);
@@ -254,21 +254,21 @@ mod tests {
 			"max_bitrate_kbps = 'fast'",
 			"frame_limit = 'sometimes'",
 			"frame_limit = { fps = 1 }",
-			"console = '@host'",
-			"console_choices = []",
-			"console_only = false",
+			"profile = '@host'",
+			"profile_choices = []",
+			"profile_only = false",
 		] {
 			let stored = toml::from_str(text).unwrap();
 			assert_eq!(read(Some(&stored)), ClientSettings::default(), "{text}");
 		}
-		let choices: Vec<_> = (0..=MAX_CONSOLE_CHOICES).map(|index| format!("c{index}")).collect();
+		let choices: Vec<_> = (0..=MAX_PROFILE_CHOICES).map(|index| format!("c{index}")).collect();
 		let many = ClientSettings {
-			console_choices: choices,
+			profile_choices: choices,
 			..Default::default()
 		};
 		assert!(validate(&many).is_err());
 		let unknown_word = ClientSettings {
-			console_choices: vec!["@other".into()],
+			profile_choices: vec!["@other".into()],
 			..Default::default()
 		};
 		assert!(validate(&unknown_word).is_err());
@@ -277,84 +277,84 @@ mod tests {
 	}
 
 	#[test]
-	fn the_console_is_stored_by_the_name_that_older_versions_read() {
-		for name in ["steam_profile", "console"] {
+	fn the_profile_is_stored_by_the_name_that_older_versions_read() {
+		for name in ["steam_profile", "profile"] {
 			let mut stored = toml::from_str(&format!("{name} = 'alex'\nfuture = 1")).unwrap();
 			let settings = read(Some(&stored));
-			assert_eq!(settings.console.as_deref(), Some("alex"));
+			assert_eq!(settings.profile.as_deref(), Some("alex"));
 			write(&mut stored, &settings).unwrap();
 			assert_eq!(stored, toml::from_str("steam_profile = 'alex'\nfuture = 1").unwrap());
 		}
-		let both = toml::from_str("console = 'alex'\nsteam_profile = 'sam'").unwrap();
-		assert_eq!(read(Some(&both)).console.as_deref(), Some("sam"));
+		let both = toml::from_str("profile = 'alex'\nsteam_profile = 'sam'").unwrap();
+		assert_eq!(read(Some(&both)).profile.as_deref(), Some("sam"));
 	}
 
-	/// The console used last, and those that the client is assigned to, in the settings `text`.
-	fn consoles_in(text: &str) -> (Option<String>, Vec<String>) {
+	/// The profile used last, and those that the client is assigned to, in the settings `text`.
+	fn profiles_in(text: &str) -> (Option<String>, Vec<String>) {
 		let stored = toml::from_str(text).unwrap();
 		let settings = read(Some(&stored));
 		let mut written = stored;
 		write(&mut written, &settings).unwrap();
 		assert_eq!(read(Some(&written)), settings, "{text} becomes {written}");
-		(settings.console, settings.console_choices)
+		(settings.profile, settings.profile_choices)
 	}
 
 	/// Every form that the versions before wrote. No client gets more of this PC than it had there.
 	#[test]
-	fn the_consoles_of_older_versions_are_read() {
+	fn the_profiles_of_older_versions_are_read() {
 		for (text, last, assigned) in [
 			("steam_profile = 'alex'", Some("alex"), &["alex"][..]),
-			("steam_profile = 'alex'\nconsole_only = false", Some("alex"), &["alex"]),
-			("steam_profile = 'alex'\nconsole_only = true", Some("alex"), &["alex"]),
+			("steam_profile = 'alex'\nprofile_only = false", Some("alex"), &["alex"]),
+			("steam_profile = 'alex'\nprofile_only = true", Some("alex"), &["alex"]),
 			(
-				"steam_profile = 'alex'\nconsole_choices = ['alex', 'sam']",
+				"steam_profile = 'alex'\nprofile_choices = ['alex', 'sam']",
 				Some("alex"),
 				&["alex", "sam"],
 			),
 			(
-				"steam_profile = 'robin'\nconsole_choices = ['alex']",
+				"steam_profile = 'robin'\nprofile_choices = ['alex']",
 				Some("robin"),
 				&["robin", "alex"],
 			),
 			(
-				"steam_profile = 'alex'\nconsole_choices = ['alex', '@host']",
+				"steam_profile = 'alex'\nprofile_choices = ['alex', '@host']",
 				Some("alex"),
 				&["alex", "@host"],
 			),
 			// Its entry for this PC was Steam alone.
 			(
-				"steam_profile = 'alex'\nconsole_choices = ['alex', '@host']\nconsole_only = true",
+				"steam_profile = 'alex'\nprofile_choices = ['alex', '@host']\nprofile_only = true",
 				Some("alex"),
 				&["alex"],
 			),
 			// It was in this PC, with or without an entry that went back there.
-			("console_choices = ['alex', '@host']", None, &["alex", "@host"]),
-			("console_choices = ['alex']", None, &["alex", "@host"]),
+			("profile_choices = ['alex', '@host']", None, &["alex", "@host"]),
+			("profile_choices = ['alex']", None, &["alex", "@host"]),
 			(
-				"console_choices = ['alex']\nconsole_only = true",
+				"profile_choices = ['alex']\nprofile_only = true",
 				Some("alex"),
 				&["alex"],
 			),
-			("console_choices = ['@host']", None, &["@host"]),
+			("profile_choices = ['@host']", None, &["@host"]),
 			// It was offered nothing, or only this PC's Steam.
-			("console_only = true", None, &["@none"]),
-			("console_choices = ['@host']\nconsole_only = true", None, &["@none"]),
+			("profile_only = true", None, &["@none"]),
+			("profile_choices = ['@host']\nprofile_only = true", None, &["@none"]),
 		] {
 			let assigned = assigned.iter().map(|id| id.to_string()).collect();
-			assert_eq!(consoles_in(text), (last.map(Into::into), assigned), "{text}");
+			assert_eq!(profiles_in(text), (last.map(Into::into), assigned), "{text}");
 		}
 	}
 
 	#[test]
-	fn unreadable_consoles_do_not_give_a_client_the_main_console() {
+	fn unreadable_profiles_do_not_give_a_client_the_main_profile() {
 		for (text, last, assigned) in [
 			("steam_profile = '../alex'", None, &["@none"][..]),
 			("steam_profile = ''", None, &["@none"]),
 			("steam_profile = 5", None, &["@none"]),
-			("console_choices = ['../alex']", None, &["@none"]),
-			("console_choices = 'alex'", None, &["@none"]),
+			("profile_choices = ['../alex']", None, &["@none"]),
+			("profile_choices = 'alex'", None, &["@none"]),
 			(
-				"steam_profile = '../alex'\nconsole_choices = ['sam', 5]",
+				"steam_profile = '../alex'\nprofile_choices = ['sam', 5]",
 				Some("sam"),
 				&["sam"],
 			),
@@ -363,11 +363,11 @@ mod tests {
 				Some("alex"),
 				&["alex"],
 			),
-			("steam_profile = 'alex'\nconsole_only = 'yes'", Some("alex"), &["alex"]),
-			("console_only = 'yes'", None, &["@none"]),
+			("steam_profile = 'alex'\nprofile_only = 'yes'", Some("alex"), &["alex"]),
+			("profile_only = 'yes'", None, &["@none"]),
 		] {
 			let assigned = assigned.iter().map(|id| id.to_string()).collect();
-			assert_eq!(consoles_in(text), (last.map(Into::into), assigned), "{text}");
+			assert_eq!(profiles_in(text), (last.map(Into::into), assigned), "{text}");
 		}
 		for text in ["desktop_mode = false\nmax_bitrate_kbps = 'fast'", "desktop_mode = 'no'"] {
 			assert!(!read(Some(&toml::from_str(text).unwrap())).desktop_mode, "{text}");
@@ -375,7 +375,7 @@ mod tests {
 		assert!(read(Some(&toml::from_str("max_bitrate_kbps = 'fast'").unwrap())).desktop_mode);
 	}
 
-	/// One console is stored as the versions know it that had one Steam profile for each client.
+	/// One profile is stored as the versions know it that had one Steam profile for each client.
 	#[test]
 	fn only_what_differs_is_stored() {
 		let stored = |assigned: &[&str]| {
@@ -389,15 +389,15 @@ mod tests {
 		assert_eq!(stored(&["alex"]), toml::from_str("steam_profile = 'alex'").unwrap());
 		assert_eq!(
 			stored(&["alex", "sam"]),
-			toml::from_str("steam_profile = 'alex'\nconsole_choices = ['alex', 'sam']").unwrap()
+			toml::from_str("steam_profile = 'alex'\nprofile_choices = ['alex', 'sam']").unwrap()
 		);
 		assert_eq!(
 			stored(&["@host"]),
-			toml::from_str("console_choices = ['@host']").unwrap()
+			toml::from_str("profile_choices = ['@host']").unwrap()
 		);
 		assert_eq!(
 			stored(&["@host", "alex"]),
-			toml::from_str("console_choices = ['@host', 'alex']").unwrap()
+			toml::from_str("profile_choices = ['@host', 'alex']").unwrap()
 		);
 	}
 }

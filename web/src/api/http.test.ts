@@ -39,25 +39,25 @@ describe("HTTP backend", () => {
     const calls = server([json(signedIn), json({ icon: "picture:ab" })]);
     await http.auth();
     const picture = new Blob([new Uint8Array([1, 2, 3])]);
-    expect(await http.addConsoleIcon(picture)).toBe("picture:ab");
+    expect(await http.addProfileIcon(picture)).toBe("picture:ab");
     const { url, init } = calls[1];
-    expect([url, init.method, init.body]).toEqual(["/api/v1/consoles/icons", "POST", picture]);
+    expect([url, init.method, init.body]).toEqual(["/api/v1/profiles/icons", "POST", picture]);
     expect(init.headers).toMatchObject({ "Content-Type": "application/octet-stream", "X-CSRF-Token": signedIn.csrf_token });
   });
 
   it("names an icon with the color that it is drawn on", () => {
-    expect(iconUrl("star", "#3f7fd0")).toBe("/api/v1/consoles/icon?icon=star&color=%233f7fd0");
-    expect(iconUrl("star", null)).toBe("/api/v1/consoles/icon?icon=star");
+    expect(iconUrl("star", "#3f7fd0")).toBe("/api/v1/profiles/icon?icon=star&color=%233f7fd0");
+    expect(iconUrl("star", null)).toBe("/api/v1/profiles/icon?icon=star");
     // An uploaded one is the same on every color, so the browser has it once.
-    expect(iconUrl("picture:ab", "#3f7fd0")).toBe("/api/v1/consoles/icon?icon=picture%3Aab");
+    expect(iconUrl("picture:ab", "#3f7fd0")).toBe("/api/v1/profiles/icon?icon=picture%3Aab");
   });
 
-  it("names the console with all its devices, and the device of Desktop Mode", async () => {
+  it("names the profile with all its devices, and the device of Desktop Mode", async () => {
     const calls = server([]);
-    await http.setConsoleClients("@host", ["ab", "cd"]);
+    await http.setProfileClients("@host", ["ab", "cd"]);
     await http.allowDesktopMode("ab", false);
     expect(calls.map(({ url, init }) => [url, init.method, JSON.parse(String(init.body))])).toEqual([
-      ["/api/v1/consoles/clients", "POST", { id: "@host", clients: ["ab", "cd"] }],
+      ["/api/v1/profiles/clients", "POST", { id: "@host", clients: ["ab", "cd"] }],
       ["/api/v1/clients/desktop-mode", "POST", { fingerprint: "ab", allowed: false }],
     ]);
   });

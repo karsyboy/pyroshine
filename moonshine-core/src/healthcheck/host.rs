@@ -224,17 +224,17 @@ pub(super) fn check_sandbox(report: &mut HealthReport) {
 	}
 }
 
-/// The layers over the shared games, if a console has any.
+/// The layers over the shared games, if a profile has any.
 pub(super) fn check_shared_games(report: &mut HealthReport, config: &Config) {
 	let start = Instant::now();
-	let checked = crate::state::state_path().and_then(|state| crate::consoles::check_layers(&state, &config.consoles));
+	let checked = crate::state::state_path().and_then(|state| crate::profiles::check_layers(&state, &config.profiles));
 	let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 	match checked {
 		None => {},
-		Some(Ok(())) => report.add_passed("Shared games", "Consoles can use this PC's games".into(), elapsed),
+		Some(Ok(())) => report.add_passed("Shared games", "Profiles can use this PC's games".into(), elapsed),
 		Some(Err(reason)) => report.add_warn(
 			"Shared games",
-			format!("  {reason}\n  Until that is solved, a console starts only with its shared games set to none."),
+			format!("  {reason}\n  Until that is solved, a profile starts only with its shared games set to none."),
 			elapsed,
 		),
 	}

@@ -1,5 +1,5 @@
 //! The settings in one file: the configuration, the applications hidden from clients, and what
-//! the operator set for each paired client and each console. A console's files are not in it.
+//! the operator set for each paired client and each profile. A profile's files are not in it.
 //!
 //! A backup holds no trust and no secrets: no certificates or keys, no administrator password.
 //! Restoring one therefore pairs nobody; what it says about a client applies only if that client
@@ -11,14 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, SaveOutcome};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, ProfileSettings, SaveOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::Management;
 use crate::app_scanner::HiddenApplication;
 use crate::clients::{normalize_client_label, settings};
-use crate::consoles::{self, ConsoleRecord};
+use crate::profiles::{self, ProfileRecord};
 use crate::state::PairedCredential;
 
 const FORMAT: &str = "pyroshine-settings";
@@ -51,18 +51,18 @@ pub(crate) struct Backup {
 	/// By certificate fingerprint.
 	#[serde(default)]
 	clients: BTreeMap<String, ClientBackup>,
-	/// By id.
-	#[serde(default)]
-	consoles: BTreeMap<String, ConsoleBackup>,
+	/// By id. The aliases here are the names in a backup of a prerelease of 0.27.
+	#[serde(default, alias = "consoles")]
+	profiles: BTreeMap<String, ProfileBackup>,
 	/// Absent also in a backup of a version without icons, so that a restore leaves the icon then.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	main_console_icon: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none", alias = "main_console_icon")]
+	main_profile_icon: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct ConsoleBackup {
+struct ProfileBackup {
 	#[serde(flatten)]
-	settings: ConsoleSettings,
+	settings: ProfileSettings,
 	/// In seconds since 1970.
 	#[serde(default)]
 	created_at: Option<u64>,
@@ -89,8 +89,8 @@ pub(crate) struct RestorePlan {
 	changed_paths: Vec<String>,
 	/// The clients paired here that change, by name or fingerprint.
 	clients: Vec<String>,
-	/// The consoles that are added or change, by name.
-	consoles: Vec<String>,
+	/// The profiles that are added or change, by name.
+	profiles: Vec<String>,
 	/// Clients in the backup that are not paired here.
 	unknown_clients: usize,
 	/// Applications that become hidden or visible.
@@ -169,18 +169,18 @@ impl Backup {
 		for client in backup.clients.values_mut() {
 			*client = client.checked()?;
 		}
-		for (id, console) in &mut backup.consoles {
+		for (id, profile) in &mut backup.profiles {
 			// These end their sentences themselves.
 			let refused = |reason: String| invalid(reason.trim_end_matches('.'));
-			consoles::validate_id(id).map_err(refused)?;
-			console.settings = consoles::checked(console.settings.clone()).map_err(refused)?;
+			profiles::validate_id(id).map_err(refused)?;
+			profile.settings = profiles::checked(profile.settings.clone()).map_err(refused)?;
 		}
 		if backup
-			.main_console_icon
+			.main_profile_icon
 			.as_deref()
-			.is_some_and(|icon| !consoles::is_icon(icon))
+			.is_some_and(|icon| !profiles::is_icon(icon))
 		{
-			return Err(invalid("the icon of the Main console has no valid name"));
+			return Err(invalid("the icon of the Main profile has no valid name"));
 		}
 		Ok(backup)
 	}
@@ -239,22 +239,22 @@ impl Management {
 		Ok(clients)
 	}
 
-	fn recorded_consoles(&self) -> Result<BTreeMap<String, ConsoleBackup>, ManagementError> {
-		let consoles = consoles::recorded(self.clients.persistent_state())
-			.map_err(|error| failed("The consoles could not be read", error))?;
-		let backup = |console: ConsoleRecord| ConsoleBackup {
-			settings: console.settings,
-			created_at: console.created_at,
+	fn recorded_profiles(&self) -> Result<BTreeMap<String, ProfileBackup>, ManagementError> {
+		let profiles = profiles::recorded(self.clients.persistent_state())
+			.map_err(|error| failed("The profiles could not be read", error))?;
+		let backup = |profile: ProfileRecord| ProfileBackup {
+			settings: profile.settings,
+			created_at: profile.created_at,
 		};
-		Ok(consoles
+		Ok(profiles
 			.into_iter()
-			.map(|(id, console)| (id, backup(console)))
+			.map(|(id, profile)| (id, backup(profile)))
 			.collect())
 	}
 
-	fn main_console_icon(&self) -> Result<Option<String>, ManagementError> {
-		let icon = self.clients.persistent_state().main_console_icon();
-		icon.map_err(|error| failed("The consoles could not be read", error))
+	fn main_profile_icon(&self) -> Result<Option<String>, ManagementError> {
+		let icon = self.clients.persistent_state().main_profile_icon();
+		icon.map_err(|error| failed("The profiles could not be read", error))
 	}
 
 	pub(crate) async fn op_backup(&self) -> Result<Backup, ManagementError> {
@@ -270,8 +270,8 @@ impl Management {
 				.iter()
 				.map(|client| (client.fingerprint.clone(), ClientBackup::of(client)))
 				.collect(),
-			consoles: self.recorded_consoles()?,
-			main_console_icon: self.main_console_icon()?,
+			profiles: self.recorded_profiles()?,
+			main_profile_icon: self.main_profile_icon()?,
 		})
 	}
 
@@ -295,9 +295,9 @@ impl Management {
 			applications.iter().map(|application| application.key.clone()).collect()
 		};
 		let hidden = keys(&self.library.hidden().await?);
-		let consoles = self.recorded_consoles()?;
-		let main_console_changes =
-			backup.main_console_icon.is_some() && backup.main_console_icon != self.main_console_icon()?;
+		let profiles = self.recorded_profiles()?;
+		let main_profile_changes =
+			backup.main_profile_icon.is_some() && backup.main_profile_icon != self.main_profile_icon()?;
 		Ok(RestorePlan {
 			created_at_ms: backup.created_at_ms,
 			server: backup.server.clone(),
@@ -311,12 +311,12 @@ impl Management {
 				})
 				.map(|client| client.label.clone().unwrap_or_else(|| client.fingerprint.clone()))
 				.collect(),
-			consoles: backup
-				.consoles
+			profiles: backup
+				.profiles
 				.iter()
-				.filter(|(id, saved)| consoles.get(*id) != Some(saved))
+				.filter(|(id, saved)| profiles.get(*id) != Some(saved))
 				.map(|(_, saved)| saved.settings.name.clone())
-				.chain(main_console_changes.then(|| consoles::MAIN_CONSOLE.into()))
+				.chain(main_profile_changes.then(|| profiles::MAIN_PROFILE.into()))
 				.collect(),
 			unknown_clients: backup
 				.clients
@@ -344,13 +344,13 @@ impl Management {
 		let config = backup.config_for(&self.op_config()?.values).to_string();
 		let SaveOutcome { restart_required, .. } = self.op_save_config(&config, revision, actor).await?;
 
-		for (id, console) in &backup.consoles {
-			self.consoles
+		for (id, profile) in &backup.profiles {
+			self.profiles
 				.registry
-				.restore(id, &console.settings, console.created_at)?;
+				.restore(id, &profile.settings, profile.created_at)?;
 		}
-		if let Some(icon) = &backup.main_console_icon {
-			self.consoles.registry.restore_main_icon(icon)?;
+		if let Some(icon) = &backup.main_profile_icon {
+			self.profiles.registry.restore_main_icon(icon)?;
 		}
 		for client in self.paired_clients()? {
 			let Some(saved) = backup.clients.get(&client.fingerprint) else {
@@ -362,7 +362,7 @@ impl Management {
 				.await?;
 			self.store_client_settings(&client.fingerprint, &saved.settings, actor)?;
 		}
-		self.publish_consoles();
+		self.publish_profiles();
 		self.library.restore_hidden(backup.hidden_applications.clone()).await?;
 		tracing::info!(actor, copy = %copy.display(), "Settings restored from a backup");
 		Ok(Restored {
@@ -412,7 +412,7 @@ mod tests {
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
 		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
 		assert_eq!(
-			profile("alice").unwrap().clients["ab"].settings.console.as_deref(),
+			profile("alice").unwrap().clients["ab"].settings.profile.as_deref(),
 			Some("alice")
 		);
 		for name in ["", "..", "/etc", "a/../b", "a b", "é", &"a".repeat(65)] {

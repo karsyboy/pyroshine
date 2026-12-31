@@ -5,7 +5,7 @@
 //! moonshine-sandbox-test --add-after 2 --remove-after 6 -- sh -c 'ls /dev/input; sleep 10'
 //! ```
 //!
-//! With a home folder of its own, the short view and a layer over a shared folder, as a console has:
+//! With a home folder of its own, the short view and a layer over a shared folder, as a profile has:
 //!
 //! ```sh
 //! moonshine-sandbox-test --no-pads --home /tmp/home --short --extra /mnt/films \
@@ -53,9 +53,9 @@ struct Args {
 	#[arg(long)]
 	home: Option<PathBuf>,
 
-	/// Keep the command from the services of the PC, as in a console. Needs `--home`.
+	/// Keep the command from the services of the PC, as a profile is. Needs `--home`.
 	#[arg(long, requires = "home")]
-	console: bool,
+	kept_apart: bool,
 
 	/// Show only the system's files, the home folder and the folders below. Needs `--home`.
 	#[arg(long, requires = "home")]
@@ -170,7 +170,7 @@ fn main() -> std::process::ExitCode {
 		post_commands: shell(&args.post),
 		command: args.command,
 		home: args.home,
-		console: args.console || args.short,
+		kept_apart: args.kept_apart || args.short,
 		view: if args.short {
 			View::Short { extra: args.extra }
 		} else {

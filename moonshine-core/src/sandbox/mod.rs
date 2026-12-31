@@ -281,8 +281,8 @@ pub struct TestSandbox {
 	pub post_commands: Vec<Vec<String>>,
 	/// The home folder of a profile.
 	pub home: Option<PathBuf>,
-	/// Whether it is a console, not a profile.
-	pub console: bool,
+	/// Whether the profile is kept from the services of the PC, unlike one of a version before 0.27.
+	pub kept_apart: bool,
 	pub view: view::View,
 	pub folders: Vec<view::OwnFolder>,
 	pub layers: Vec<layers::LayerMount>,
@@ -322,7 +322,7 @@ pub async fn run_test_sandbox(
 		host_gamepads: test.host_gamepads,
 		steam_integration: test.steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
-		console: test.console,
+		kept_apart: test.kept_apart,
 		profile_home: test.home,
 		view: test.view,
 		covered: Vec::new(),

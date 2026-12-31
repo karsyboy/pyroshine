@@ -35,77 +35,77 @@
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
 
 [[test]]
-name = "consoles::copy::tests::a_copied_layer_shows_the_same_game"
+name = "profiles::copy::tests::a_copied_layer_shows_the_same_game"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 120
 
 [[test]]
-name = "consoles::sync_tests::a_console_that_updated_first_gets_every_file_of_the_newer_build"
+name = "profiles::sync_tests::a_profile_that_updated_first_gets_every_file_of_the_newer_build"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::an_update_keeps_the_players_files_that_it_did_not_change"
+name = "profiles::sync_tests::an_update_keeps_the_players_files_that_it_did_not_change"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::an_update_during_a_session_keeps_what_it_did_not_change"
+name = "profiles::sync_tests::an_update_during_a_session_keeps_what_it_did_not_change"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::a_long_file_outlasts_a_new_installation_of_the_game"
+name = "profiles::sync_tests::a_long_file_outlasts_a_new_installation_of_the_game"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::a_game_installed_again_in_a_console_gives_its_space_back"
+name = "profiles::sync_tests::a_game_installed_again_in_a_profile_gives_its_space_back"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::a_layer_is_cleaned_by_the_rules"
+name = "profiles::sync_tests::a_layer_is_cleaned_by_the_rules"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::a_players_files_outlast_the_game"
+name = "profiles::sync_tests::a_players_files_outlast_the_game"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::hostile::the_kernels_folder_is_the_consoles"
+name = "profiles::sync_tests::hostile::the_kernels_folder_is_the_profiles"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::files::tests::a_game_that_cannot_be_taken_out_is_not_deleted"
+name = "profiles::files::tests::a_game_that_cannot_be_taken_out_is_not_deleted"
 requires = ["btrfs"]
 timeout = 60
 
 [[test]]
-name = "consoles::tests::read_only_subvolumes_go_and_stay_like_folders"
+name = "profiles::tests::read_only_subvolumes_go_and_stay_like_folders"
 requires = ["btrfs"]
 timeout = 60
 
 [[test]]
-name = "consoles::upkeep::tests::a_visitors_changes_to_shared_games_go_with_them"
+name = "profiles::upkeep::tests::a_visitors_changes_to_shared_games_go_with_them"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "consoles::sync_tests::a_runtimes_copies_stay_until_it_changes"
+name = "profiles::sync_tests::a_runtimes_copies_stay_until_it_changes"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
@@ -129,25 +129,25 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_console_cannot_freeze_or_kill_another_session"
+name = "sandbox::launcher::view_tests::a_profile_cannot_freeze_or_kill_another_session"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_console_does_not_reach_the_files_of_another_through_an_extra_folder"
+name = "sandbox::launcher::view_tests::a_profile_does_not_reach_the_files_of_another_through_an_extra_folder"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_console_has_an_empty_system_bus_and_a_profile_keeps_the_pc_s"
+name = "sandbox::launcher::view_tests::a_profile_has_an_empty_system_bus_and_an_earlier_one_keeps_the_pc_s"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_console_knows_the_name_of_its_user"
+name = "sandbox::launcher::view_tests::a_profile_knows_the_name_of_its_user"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
@@ -189,7 +189,7 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
-name = "sandbox::launcher::view_tests::a_console_has_its_own_folder_for_locks"
+name = "sandbox::launcher::view_tests::a_profile_has_its_own_folder_for_locks"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
@@ -431,12 +431,12 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
-name = "session::compositor::xwayland_tests::the_selection_of_a_console_is_seen_steered_and_gives_way"
+name = "session::compositor::xwayland_tests::the_selection_of_a_profile_is_seen_steered_and_gives_way"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
-name = "session::compositor::xwayland_tests::the_selection_of_a_console_is_sdr_in_an_hdr_stream"
+name = "session::compositor::xwayland_tests::the_selection_of_a_profile_is_sdr_in_an_hdr_stream"
 requires = ["render-node", "xwayland"]
 timeout = 120
 

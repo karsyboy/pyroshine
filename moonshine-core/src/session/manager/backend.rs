@@ -103,7 +103,7 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> impl Future<Output = Result<Self::Launched, SessionFailure>> + Send;
 
-	/// For a session whose player is to choose the console: where its application starts then.
+	/// For a session whose player is to choose the profile: where its application starts then.
 	/// [`Self::launch`] started none.
 	fn place(launched: &Self::Launched) -> Option<Self::Place>;
 

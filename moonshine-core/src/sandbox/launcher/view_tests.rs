@@ -12,13 +12,13 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 
 /// A profile's home, and a shared folder with one game, in a temporary folder.
-struct Console {
+struct Profile {
 	root: tempfile::TempDir,
 	/// The user's home, whose path the profile's home has in the sandbox.
 	home: PathBuf,
 }
 
-impl Console {
+impl Profile {
 	fn new() -> Self {
 		let root = tempfile::tempdir().unwrap();
 		let game = root.path().join("shared/Game");
@@ -56,7 +56,7 @@ impl Console {
 		spec.command = vec!["bash".into(), "-c".into(), script.into()];
 		spec.envs.push(format!("HOME={}", self.home.display()));
 		spec.profile_home = Some(self.path("home"));
-		spec.console = true;
+		spec.kept_apart = true;
 		if short {
 			spec.view = View::Short { extra: Vec::new() };
 		}
@@ -113,26 +113,26 @@ const KINDS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), 
 
 #[test]
 fn an_application_starts_in_a_folder_that_only_a_layer_has() {
-	let console = Console::new();
-	let mut spec = console.spec(true, true, "");
-	let game = console.home.join("library/common/Game");
+	let profile = Profile::new();
+	let mut spec = profile.spec(true, true, "");
+	let game = profile.home.join("library/common/Game");
 	spec.working_directory = Some(game.to_str().unwrap().into());
-	assert_eq!(start_directory(&spec, &console.home), spec.working_directory);
+	assert_eq!(start_directory(&spec, &profile.home), spec.working_directory);
 	assert_eq!(
-		Sight::new(&spec, &console.home).working_directory,
+		Sight::new(&spec, &profile.home).working_directory,
 		spec.working_directory
 	);
 	spec.working_directory = Some(game.join("missing").to_str().unwrap().into());
-	assert_eq!(start_directory(&spec, &console.home), None);
+	assert_eq!(start_directory(&spec, &profile.home), None);
 }
 
 #[test]
 fn a_working_directory_out_of_sight_is_not_used() {
-	let console = Console::new();
-	let mut spec = console.spec(true, false, "");
-	let directory = console.path("shared").canonicalize().unwrap();
+	let profile = Profile::new();
+	let mut spec = profile.spec(true, false, "");
+	let directory = profile.path("shared").canonicalize().unwrap();
 	spec.working_directory = Some(directory.to_str().unwrap().into());
-	assert_eq!(Sight::new(&spec, &console.home).working_directory, None);
+	assert_eq!(Sight::new(&spec, &profile.home).working_directory, None);
 	spec.view = View::Short {
 		extra: vec![ExtraFolder {
 			path: directory,
@@ -140,27 +140,27 @@ fn a_working_directory_out_of_sight_is_not_used() {
 		}],
 	};
 	assert_eq!(
-		Sight::new(&spec, &console.home).working_directory,
+		Sight::new(&spec, &profile.home).working_directory,
 		spec.working_directory
 	);
 	spec.working_directory = Some("/usr".into());
 	assert_eq!(
-		Sight::new(&spec, &console.home).working_directory,
+		Sight::new(&spec, &profile.home).working_directory,
 		spec.working_directory
 	);
 }
 
 #[test]
 fn hidden_paths_stay_hidden_in_a_layer_and_add_nothing_to_the_short_view() {
-	let console = Console::new();
-	let mut spec = console.spec(true, true, "");
+	let profile = Profile::new();
+	let mut spec = profile.spec(true, true, "");
 	spec.sandbox.hide = vec![
-		console.path("shared/Game/sub"),
-		console.path("home"),
+		profile.path("shared/Game/sub"),
+		profile.path("home"),
 		"/etc/hostname".into(),
 	];
-	let hidden = Sight::new(&spec, &console.home).hidden;
-	let layered = Hidden::Folder(console.home.join("library/common/Game/sub"));
+	let hidden = Sight::new(&spec, &profile.home).hidden;
+	let layered = Hidden::Folder(profile.home.join("library/common/Game/sub"));
 	assert!(hidden.contains(&layered), "{hidden:?}");
 	assert!(
 		hidden
@@ -177,9 +177,9 @@ fn read_only(path: PathBuf) -> ExtraFolder {
 /// What the `hide` setting names stays hidden in the folders that the administrator adds.
 #[test]
 fn hidden_paths_stay_hidden_in_extra_folders() {
-	let console = Console::new();
-	let home = console.path("user");
-	let data = console.path("data").canonicalize().unwrap_or(console.path("data"));
+	let profile = Profile::new();
+	let home = profile.path("user");
+	let data = profile.path("data").canonicalize().unwrap_or(profile.path("data"));
 	for folder in [
 		"user/Music/private",
 		"user/other",
@@ -187,38 +187,38 @@ fn hidden_paths_stay_hidden_in_extra_folders() {
 		"data/pub",
 		"closed/open",
 	] {
-		std::fs::create_dir_all(console.path(folder)).unwrap();
+		std::fs::create_dir_all(profile.path(folder)).unwrap();
 	}
-	std::fs::write(console.path("data/key.pem"), "").unwrap();
-	std::os::unix::fs::symlink(&data, console.path("link")).unwrap();
-	let mut spec = console.spec(true, false, "");
+	std::fs::write(profile.path("data/key.pem"), "").unwrap();
+	std::os::unix::fs::symlink(&data, profile.path("link")).unwrap();
+	let mut spec = profile.spec(true, false, "");
 	let mut sight = |hide: &[&str], extra: &[&str]| {
-		spec.sandbox.hide = hide.iter().map(|path| console.path(path)).collect();
+		spec.sandbox.hide = hide.iter().map(|path| profile.path(path)).collect();
 		spec.view = View::Short {
-			extra: extra.iter().map(|path| read_only(console.path(path))).collect(),
+			extra: extra.iter().map(|path| read_only(profile.path(path))).collect(),
 		};
 		Sight::new(&spec, &home)
 	};
-	let folder = |path: &str| Hidden::Folder(console.path(path));
+	let folder = |path: &str| Hidden::Folder(profile.path(path));
 
-	// In the host's home, of which the console sees a part.
+	// In the host's home, of which the profile sees a part.
 	let hide = ["user/Music/private", "user/other"];
 	assert_eq!(sight(&hide, &["user/Music"]).hidden, [folder("user/Music/private")]);
 	assert_eq!(sight(&hide, &[]).hidden, [], "its own home has none of them");
-	// Of the folder above it, the console has a home of its own on top.
+	// Of the folder above it, the profile has a home of its own on top.
 	for extra in [".", "user"] {
 		assert_eq!(sight(&hide, &[extra]).hidden, [], "mount points would go into its home");
 	}
 
-	// Added or hidden by a link: hidden where the console sees it.
+	// Added or hidden by a link: hidden where the profile sees it.
 	assert_eq!(sight(&["link/secret"], &["link"]).hidden, [folder("link/secret")]);
 	assert_eq!(sight(&["data/secret"], &["link"]).hidden, [folder("link/secret")]);
 	assert_eq!(sight(&["link/secret"], &["data"]).hidden, [folder("data/secret")]);
 	assert_eq!(
 		sight(&["data/key.pem"], &["link", "data"]).hidden,
 		[
-			Hidden::File(console.path("link/key.pem")),
-			Hidden::File(console.path("data/key.pem"))
+			Hidden::File(profile.path("link/key.pem")),
+			Hidden::File(profile.path("data/key.pem"))
 		]
 	);
 
@@ -236,33 +236,33 @@ fn hidden_paths_stay_hidden_in_extra_folders() {
 			.into_iter()
 			.map(|folder| folder.path)
 			.collect();
-		assert!(!shown.contains(&console.path(extra)), "{hide}: {shown:?}");
+		assert!(!shown.contains(&profile.path(extra)), "{hide}: {shown:?}");
 		assert_eq!(sight.hidden, [], "{hide}");
 	}
 }
 
 #[test]
 fn an_application_starts_in_an_extra_folder_by_its_link_but_not_in_a_hidden_one() {
-	let console = Console::new();
-	std::os::unix::fs::symlink(console.path("shared"), console.path("link")).unwrap();
-	let mut spec = console.spec(true, false, "");
+	let profile = Profile::new();
+	std::os::unix::fs::symlink(profile.path("shared"), profile.path("link")).unwrap();
+	let mut spec = profile.spec(true, false, "");
 	spec.view = View::Short {
-		extra: vec![read_only(console.path("link"))],
+		extra: vec![read_only(profile.path("link"))],
 	};
-	let game = console.path("link/Game").to_str().unwrap().to_string();
+	let game = profile.path("link/Game").to_str().unwrap().to_string();
 	spec.working_directory = Some(game.clone());
-	assert_eq!(Sight::new(&spec, &console.home).working_directory, Some(game));
-	spec.sandbox.hide = vec![console.path("shared/Game")];
-	assert_eq!(Sight::new(&spec, &console.home).working_directory, None);
+	assert_eq!(Sight::new(&spec, &profile.home).working_directory, Some(game));
+	spec.sandbox.hide = vec![profile.path("shared/Game")];
+	assert_eq!(Sight::new(&spec, &profile.home).working_directory, None);
 }
 
 #[tokio::test]
 async fn the_short_view_needs_a_home_of_its_own() {
-	let console = Console::new();
-	let mut spec = console.spec(true, false, "exit 0");
+	let profile = Profile::new();
+	let mut spec = profile.spec(true, false, "exit 0");
 	spec.profile_home = None;
 	assert!(matches!(
-		SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), console.home.clone()).await,
+		SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), profile.home.clone()).await,
 		Err(LaunchError::Setup(reason)) if reason.contains("home")
 	));
 }
@@ -271,27 +271,27 @@ async fn the_short_view_needs_a_home_of_its_own() {
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
 async fn an_extra_folder_shows_nothing_that_is_hidden() {
 	require_sandbox();
-	let console = Console::new();
-	std::fs::write(console.path("shared/key"), "secret").unwrap();
-	std::os::unix::fs::symlink(console.path("shared"), console.path("link")).unwrap();
+	let profile = Profile::new();
+	std::fs::write(profile.path("shared/key"), "secret").unwrap();
+	std::os::unix::fs::symlink(profile.path("shared"), profile.path("link")).unwrap();
 	let script = format!(
 		"cd {root}/link || exit; cat Game/data.bin; ls -A Game/sub; cat key; ls {root}; echo end",
-		root = console.root.path().display()
+		root = profile.root.path().display()
 	);
-	let mut spec = console.spec(true, false, &script);
+	let mut spec = profile.spec(true, false, &script);
 	spec.view = View::Short {
-		extra: vec![read_only(console.path("link"))],
+		extra: vec![read_only(profile.path("link"))],
 	};
-	spec.sandbox.hide = vec![console.path("shared/Game/sub"), console.path("link/key")];
-	assert_eq!(console.finish(spec).await, "datalink\nend\n");
+	spec.sandbox.hide = vec![profile.path("shared/Game/sub"), profile.path("link/key")];
+	assert_eq!(profile.finish(spec).await, "datalink\nend\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
 async fn the_short_view_shows_the_system_and_its_own_home_only() {
 	require_sandbox();
-	let console = Console::new();
-	std::fs::write(console.path("home/mine"), "").unwrap();
+	let profile = Profile::new();
+	std::fs::write(profile.path("home/mine"), "").unwrap();
 	let script = format!(
 		"for path in ~/mine /usr/bin/env /etc/passwd /bin/sh /sys/class /proc/self /var/run/user; do
 			[ -e $path ] || echo missing $path; done
@@ -302,10 +302,10 @@ async fn the_short_view_shows_the_system_and_its_own_home_only() {
 		for path in / /usr /etc; do touch $path/pyroshine-test 2>/dev/null && echo writable $path; done
 		for path in ~ /tmp /var/tmp /dev/shm; do touch $path/pyroshine-test || echo read-only $path; done
 		echo end",
-		root = console.root.path().display()
+		root = profile.root.path().display()
 	);
-	assert_eq!(console.run(true, false, &script).await, "end\n");
-	assert!(console.path("home/pyroshine-test").exists());
+	assert_eq!(profile.run(true, false, &script).await, "end\n");
+	assert!(profile.path("home/pyroshine-test").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -324,29 +324,29 @@ async fn a_layer_never_changes_the_shared_folder() {
 		try rename perl -e 'rename(\"Game/sub\", \"Game/sub2\") or exit 1'
 		try move mv Game/sub Game/sub2";
 	for short in [false, true] {
-		let console = Console::new();
-		let before = files(&console.path("shared"));
-		let output = console.run(short, true, script).await;
+		let profile = Profile::new();
+		let before = files(&profile.path("shared"));
+		let output = profile.run(short, true, script).await;
 		assert_eq!(
 			output,
 			"read yes\nchange yes\nreplace yes\nadd yes\ninstall yes\ndelete yes\nlink yes\nrename no\nmove yes\n"
 		);
-		assert_eq!(files(&console.path("shared")), before);
-		let own = |name: &str| std::fs::read_to_string(console.path("home/library/common").join(name)).unwrap();
+		assert_eq!(files(&profile.path("shared")), before);
+		let own = |name: &str| std::fs::read_to_string(profile.path("home/library/common").join(name)).unwrap();
 		assert_eq!(own("Game/data.bin"), "datamore\n");
 		assert_eq!(own("Game/game.cfg"), "new\n");
 		assert_eq!(own("Other/x"), "x\n");
 
 		// The next start finds the same state, and a file the shared folder got meanwhile.
-		std::fs::write(console.path("shared/Game/update"), "").unwrap();
-		let output = console
+		std::fs::write(profile.path("shared/Game/update"), "").unwrap();
+		let output = profile
 			.run(short, true, "cd ~/library/common/Game && ls && cat data.bin")
 			.await;
 		assert_eq!(
 			output,
 			"big.link\nbig.pak\ndata.bin\ngame.cfg\nsave\nsub2\nupdate\ndatamore\n"
 		);
-		super::super::layers::remove_work_folder(&console.path("work")).unwrap();
+		super::super::layers::remove_work_folder(&profile.path("work")).unwrap();
 	}
 }
 
@@ -356,7 +356,7 @@ async fn a_layer_never_changes_the_shared_folder() {
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
 async fn a_shared_library_outside_the_home_keeps_its_path() {
 	require_sandbox();
-	let console = Console::new();
+	let profile = Profile::new();
 	let library = PathBuf::from("/run/media/pyroshine-test/library");
 	let script = format!(
 		"cd {}/steamapps && echo manifest > game.acf && ls . common && echo save > common/Game/save
@@ -364,36 +364,36 @@ async fn a_shared_library_outside_the_home_keeps_its_path() {
 		library.display(),
 		library.display()
 	);
-	let mut spec = console.spec(true, false, &script);
+	let mut spec = profile.spec(true, false, &script);
 	spec.folders = vec![OwnFolder {
-		own: console.path("layers/steamapps"),
+		own: profile.path("layers/steamapps"),
 		at: library.join("steamapps"),
 	}];
 	spec.layers = vec![LayerMount {
-		shared: console.path("shared"),
-		own: console.path("layers/steamapps/common"),
-		work: console.path("layers/work"),
+		shared: profile.path("shared"),
+		own: profile.path("layers/steamapps/common"),
+		work: profile.path("layers/work"),
 		at: library.join("steamapps/common"),
 	}];
 	assert_eq!(
-		console.finish(spec).await,
+		profile.finish(spec).await,
 		format!(
 			".:\ncommon\ngame.acf\n\ncommon:\nGame\n/run/media:\npyroshine-test\n\n{}:\nsteamapps\n",
 			library.display()
 		)
 	);
-	assert!(console.path("layers/steamapps/game.acf").exists());
-	assert!(console.path("layers/steamapps/common/Game/save").exists());
-	assert!(!console.path("shared/Game/save").exists());
+	assert!(profile.path("layers/steamapps/game.acf").exists());
+	assert!(profile.path("layers/steamapps/common/Game/save").exists());
+	assert!(!profile.path("shared/Game/save").exists());
 }
 
-/// The changes of all consoles are in a folder that every console may write to, and so are their homes.
+/// The changes of all profiles are in a folder that every profile may write to, and so are their homes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder() {
+async fn a_profile_does_not_reach_the_files_of_another_through_an_extra_folder() {
 	require_sandbox();
-	let console = Console::new();
-	let disk = console.path("disk");
+	let profile = Profile::new();
+	let disk = profile.path("disk");
 	let game = disk.join("steamapps/common/Meadow Racer");
 	std::fs::create_dir_all(&game).unwrap();
 	std::fs::write(game.join("game"), "v1\n").unwrap();
@@ -402,35 +402,35 @@ async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder()
 		"\"AppState\" { \"appid\" \"10\" \"name\" \"Meadow Racer\" \"installdir\" \"Meadow Racer\" \"StateFlags\" \"4\" }",
 	)
 	.unwrap();
-	let alex = disk.join("consoles/alex/layers/disk/steamapps/common/Meadow Racer");
+	let alex = disk.join("profile-layers/alex/layers/disk/steamapps/common/Meadow Racer");
 	let alex_home = disk.join("data/profiles/alex");
 	for folder in [&alex, &alex_home] {
 		std::fs::create_dir_all(folder).unwrap();
 		std::fs::write(folder.join("save"), "Alex's").unwrap();
 	}
-	let record = |id: &str| format!("[consoles.{id}]\nview = 'short'\nshared_games = 'all'\n");
+	let record = |id: &str| format!("[profiles.{id}]\nview = 'short'\nshared_games = 'all'\n");
 	let state = format!("unique_id = 'u'\n{}{}", record("alex"), record("guest"));
 	std::fs::write(disk.join("data/state.toml"), state).unwrap();
-	std::os::unix::fs::symlink(&disk, console.path("link")).unwrap();
+	std::os::unix::fs::symlink(&disk, profile.path("link")).unwrap();
 	let config = format!(
-		"[consoles]\nshared_libraries = ['{0}']\nextra_folders = ['{0}:rw', '{1}', '{0}/consoles/alex:rw']\n\
-		 layers_dir = '{0}/consoles'\n",
+		"[profiles]\nshared_libraries = ['{0}']\nextra_folders = ['{0}:rw', '{1}', '{0}/profile-layers/alex:rw']\n\
+		 layers_dir = '{0}/profile-layers'\n",
 		disk.display(),
-		console.path("link").display()
+		profile.path("link").display()
 	);
 	let state = crate::state::PersistentState::load(disk.join("data/state.toml")).unwrap();
-	let consoles = crate::consoles::ConsoleUpkeep::open(&state, &toml::from_str(&config).unwrap());
-	let folders = consoles.prepare("guest").await.unwrap();
+	let profiles = crate::profiles::ProfileUpkeep::open(&state, &toml::from_str(&config).unwrap());
+	let folders = profiles.prepare("guest").await.unwrap();
 	let script = format!(
-		"for at in {disk} {link}; do ls -A $at $at/consoles $at/data; done
-		for path in consoles/alex/layers/disk/steamapps/common consoles/evil data/profiles/alex data; do
+		"for at in {disk} {link}; do ls -A $at $at/profiles $at/data; done
+		for path in profile-layers/alex/layers/disk/steamapps/common profile-layers/evil data/profiles/alex data; do
 			mkdir -p {disk}/$path; echo evil > {disk}/$path/evil; done
 		cat '{game}/game'; echo mine > '{game}/save'; echo seen > {disk}/note; echo end",
 		disk = disk.display(),
-		link = console.path("link").display(),
+		link = profile.path("link").display(),
 		game = game.display(),
 	);
-	let mut spec = console.spec(true, false, &script);
+	let mut spec = profile.spec(true, false, &script);
 	spec.view = folders.view;
 	spec.folders = folders.folders;
 	spec.layers = folders.layers;
@@ -438,20 +438,20 @@ async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder()
 	spec.profile_home = Some(disk.join("data/profiles/guest"));
 	let list = |at: &Path| {
 		let at = at.display();
-		format!("{at}:\nconsoles\ndata\nsteamapps\n\n{at}/consoles:\n\n{at}/data:\n")
+		format!("{at}:\nprofiles\ndata\nsteamapps\n\n{at}/profiles:\n\n{at}/data:\n")
 	};
 	assert_eq!(
-		console.finish(spec).await,
-		format!("{}{}v1\nend\n", list(&disk), list(&console.path("link")))
+		profile.finish(spec).await,
+		format!("{}{}v1\nend\n", list(&disk), list(&profile.path("link")))
 	);
-	assert_eq!(files(&disk.join("consoles/alex")).len(), 1, "Alex's own save");
+	assert_eq!(files(&disk.join("profile-layers/alex")).len(), 1, "Alex's own save");
 	assert_eq!(files(&alex_home).len(), 1);
-	assert!(!disk.join("consoles/evil").exists() && !disk.join("data/evil").exists());
+	assert!(!disk.join("profile-layers/evil").exists() && !disk.join("data/evil").exists());
 	assert!(
 		disk.join("note").exists(),
 		"the rest of the folder is as the administrator wants"
 	);
-	let layers = disk.join("consoles/guest/layers");
+	let layers = disk.join("profile-layers/guest/layers");
 	// The kernel leaves a folder that nobody may look into.
 	crate::sandbox::layers::remove_work_folder(&layers.join("work")).unwrap();
 	let own = files(&layers);
@@ -463,11 +463,11 @@ async fn a_console_does_not_reach_the_files_of_another_through_an_extra_folder()
 	assert!(!game.join("save").exists());
 }
 
-/// A shared library in the folder that also has the consoles' changes: the console sees the library, and
+/// A shared library in the folder that also has the profiles' changes: the profile sees the library, and
 /// nothing else of that folder.
 async fn see_a_library_beside_the_layers(extra: Option<&str>) {
-	let console = Console::new();
-	let disk = console.path("disk");
+	let profile = Profile::new();
+	let disk = profile.path("disk");
 	let game = disk.join("games/Library/steamapps/common/Meadow Racer");
 	let alex = disk.join("games/alex/layers/Library/save");
 	for (file, content) in [
@@ -478,21 +478,21 @@ async fn see_a_library_beside_the_layers(extra: Option<&str>) {
 			"\"AppState\" { \"appid\" \"10\" \"name\" \"Racer\" \"installdir\" \"Meadow Racer\" \"StateFlags\" \"4\" }",
 		),
 		(
-			console.path("data/state.toml"),
-			"unique_id = 'u'\n[consoles.guest]\nview = 'short'\nshared_games = 'all'\n",
+			profile.path("data/state.toml"),
+			"unique_id = 'u'\n[profiles.guest]\nview = 'short'\nshared_games = 'all'\n",
 		),
 	] {
 		std::fs::create_dir_all(file.parent().unwrap()).unwrap();
 		std::fs::write(file, content).unwrap();
 	}
 	let config = format!(
-		"[consoles]\nshared_libraries = ['{0}/games/Library']\nextra_folders = [{1}]\nlayers_dir = '{0}/games'\n",
+		"[profiles]\nshared_libraries = ['{0}/games/Library']\nextra_folders = [{1}]\nlayers_dir = '{0}/games'\n",
 		disk.display(),
 		extra.map_or_else(String::new, |mode| format!("'{}{mode}'", disk.display()))
 	);
-	let state = crate::state::PersistentState::load(console.path("data/state.toml")).unwrap();
-	let consoles = crate::consoles::ConsoleUpkeep::open(&state, &toml::from_str(&config).unwrap());
-	let folders = consoles.prepare("guest").await.unwrap();
+	let state = crate::state::PersistentState::load(profile.path("data/state.toml")).unwrap();
+	let profiles = crate::profiles::ProfileUpkeep::open(&state, &toml::from_str(&config).unwrap());
+	let folders = profiles.prepare("guest").await.unwrap();
 	let script = format!(
 		"cat '{}/game'; ls {disk}/games; cat {} 2>/dev/null; echo mine > '{}/save'; echo end",
 		game.display(),
@@ -500,13 +500,13 @@ async fn see_a_library_beside_the_layers(extra: Option<&str>) {
 		game.display(),
 		disk = disk.display(),
 	);
-	let mut spec = console.spec(true, false, &script);
+	let mut spec = profile.spec(true, false, &script);
 	spec.view = folders.view;
 	spec.covered = folders.covered;
 	spec.folders = folders.folders;
 	spec.layers = folders.layers;
-	spec.profile_home = Some(console.path("data/profiles/guest"));
-	assert_eq!(console.finish(spec).await, "v1\nLibrary\nend\n", "{extra:?}");
+	spec.profile_home = Some(profile.path("data/profiles/guest"));
+	assert_eq!(profile.finish(spec).await, "v1\nLibrary\nend\n", "{extra:?}");
 	assert!(!game.join("save").exists());
 	// The kernel leaves a folder that nobody may look into.
 	crate::sandbox::layers::remove_work_folder(&disk.join("games/guest/layers/work")).unwrap();
@@ -548,15 +548,15 @@ async fn a_library_beside_the_layers_is_seen_among_the_systems_folders() {
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
 async fn a_layer_that_the_kernel_refuses_fails_the_launch() {
 	require_sandbox();
-	let console = Console::new();
-	let mut spec = console.spec(true, true, "exit 0");
+	let profile = Profile::new();
+	let mut spec = profile.spec(true, true, "exit 0");
 	spec.layers[0].work = spec.layers[0].own.join("work");
 	let name = spec.registry_name.clone();
 	let error = SandboxedApplication::spawn(spec).await.err();
 	let Some(LaunchError::Layers(LayerError::Mount { shared, .. })) = error else {
 		panic!("{error:?}");
 	};
-	assert_eq!(shared, console.path("shared"));
+	assert_eq!(shared, profile.path("shared"));
 	assert!(!is_running(&name));
 }
 
@@ -570,11 +570,11 @@ async fn every_view_has_a_user_manager_and_can_be_paused_and_stopped() {
 		bwrap --unshare-user --unshare-pid --dev-bind / / true && echo > ~/nested
 		while :; do echo >> ~/progress; sleep 0.02; done";
 	for (short, layered) in KINDS {
-		let console = Console::new();
-		let spec = console.spec(short, layered, script);
+		let profile = Profile::new();
+		let spec = profile.spec(short, layered, script);
 		let name = spec.registry_name.clone();
 		let _application = SandboxedApplication::spawn(spec).await.unwrap();
-		let progress = console.path("home/progress");
+		let progress = profile.path("home/progress");
 		let length = || std::fs::metadata(&progress).map_or(0, |file| file.len());
 		let moves = || async {
 			let before = length();
@@ -590,12 +590,12 @@ async fn every_view_has_a_user_manager_and_can_be_paused_and_stopped() {
 		let kind = format!("short: {short}, layered: {layered}");
 		assert!(moves().await, "{kind}");
 		assert_ne!(
-			std::fs::read_to_string(console.path("home/manager")).unwrap_or_default(),
+			std::fs::read_to_string(profile.path("home/manager")).unwrap_or_default(),
 			"",
 			"no user manager ({kind}): is this service delegated?"
 		);
 		assert!(
-			console.path("home/nested").exists(),
+			profile.path("home/nested").exists(),
 			"no sandbox in the sandbox ({kind})"
 		);
 		pause(&name).unwrap();
@@ -606,7 +606,7 @@ async fn every_view_has_a_user_manager_and_can_be_paused_and_stopped() {
 		let started = std::time::Instant::now();
 		stop_named(&name).await.unwrap();
 		assert!(started.elapsed() < Duration::from_secs(3), "it was killed ({kind})");
-		assert!(console.path("home/saved").exists(), "{kind}");
+		assert!(profile.path("home/saved").exists(), "{kind}");
 	}
 }
 
@@ -622,13 +622,13 @@ async fn every_view_gets_the_pads_of_its_session() {
 			mv $0.new $0; sleep 0.05; done'
 		sh -c \"$watch\" ~/outer & exec bwrap --unshare-user --dev-bind / / sh -c \"$watch\" ~/inner";
 	for (short, layered) in KINDS {
-		let console = Console::new();
-		let spec = console.spec(short, layered, script);
+		let profile = Profile::new();
+		let spec = profile.spec(short, layered, script);
 		let (name, device_name) = (spec.registry_name.clone(), spec.device_name.clone());
 		let _application = SandboxedApplication::spawn(spec).await.unwrap();
 		// Whether both namespaces get to show, or not show, all of `nodes`.
 		let shows = |nodes: Vec<String>, expected: bool| {
-			let lists = ["home/outer", "home/inner"].map(|file| console.path(file));
+			let lists = ["home/outer", "home/inner"].map(|file| profile.path(file));
 			async move {
 				for _ in 0..100 {
 					let done = lists.iter().all(|list| {
@@ -738,12 +738,12 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 		Sockets::new(first + 1, true),
 		Sockets::new(first + 2, false),
 	);
-	for (profile, short) in [(false, false), (true, false), (true, true)] {
-		let console = Console::new();
-		let mut spec = console.spec(short, false, "");
-		if !profile {
+	for (kept_apart, short) in [(false, false), (true, false), (true, true)] {
+		let profile = Profile::new();
+		let mut spec = profile.spec(short, false, "");
+		if !kept_apart {
 			spec.profile_home = None;
-			spec.console = false;
+			spec.kept_apart = false;
 		}
 		spec.runtime_folder = Some(dirs::runtime_dir().unwrap().join(&own.tag));
 		spec.x11_display = Some(own.display);
@@ -751,7 +751,7 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 		spec.command = vec!["python3".into(), "-c".into(), CONNECT.into()];
 		spec.command
 			.extend([&own, &other, &desktop].map(|sockets| sockets.display.to_string()));
-		let output = console.finish(spec).await;
+		let output = profile.finish(spec).await;
 		let reached: std::collections::BTreeSet<_> = output.lines().map(PathBuf::from).collect();
 
 		let mut expected: std::collections::BTreeSet<_> = own.paths[..3].iter().cloned().collect();
@@ -771,7 +771,7 @@ async fn an_application_reaches_the_sockets_of_its_own_session_only() {
 					.map_or(path.clone(), |path| runtime.join(path))
 			})
 			.collect();
-		assert_eq!(reached, expected, "profile {profile}, short {short}");
+		assert_eq!(reached, expected, "kept apart {kept_apart}, short {short}");
 	}
 }
 
@@ -802,19 +802,19 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 		"cd {}; find moonshine-* -mindepth 1; [ -S \"$0/pulse/native\" ] && echo sound",
 		runtime.display()
 	);
-	for (profile, short) in [(false, false), (true, false), (true, true)] {
+	for (kept_apart, short) in [(false, false), (true, false), (true, true)] {
 		for spoil in [
 			"echo left > left".to_string(),
 			"rm pulse/native; mkdir -p pulse/native/full; chmod 000 pulse/native".into(),
 			format!("rm -r pulse; ln -s {} pulse", target.path().display()),
 			"chmod 000 .".into(),
 		] {
-			let console = Console::new();
+			let profile = Profile::new();
 			let spec = |script: &str, folder: &Path| {
-				let mut spec = console.spec(short, false, "");
-				if !profile {
+				let mut spec = profile.spec(short, false, "");
+				if !kept_apart {
 					spec.profile_home = None;
-					spec.console = false;
+					spec.kept_apart = false;
 				}
 				spec.command = vec![
 					"bash".into(),
@@ -828,7 +828,7 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 			let (folder, sound) = session().await;
 			let script = format!("cd \"$0\" && {spoil} && echo spoilt");
 			assert_eq!(
-				console.finish(spec(&script, folder.path())).await,
+				profile.finish(spec(&script, folder.path())).await,
 				"spoilt\n",
 				"{spoil}"
 			);
@@ -837,7 +837,7 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 			drop((sound, folder));
 			let name = next_folder.path().file_name().unwrap().to_str().unwrap();
 			assert_eq!(
-				console.finish(spec(&show, next_folder.path())).await,
+				profile.finish(spec(&show, next_folder.path())).await,
 				format!("{name}/pulse\n{name}/pulse/native\nsound\n"),
 				"{spoil}"
 			);
@@ -863,13 +863,13 @@ async fn the_next_session_sees_nothing_of_the_last_ones_runtime_folder() {
 /// control groups are the same user's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs bubblewrap and a delegated cgroup: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_console_cannot_freeze_or_kill_another_session() {
+async fn a_profile_cannot_freeze_or_kill_another_session() {
 	require_sandbox();
 	let other = SandboxCgroup::create("other-session").expect("a delegated cgroup");
 	let mut process = std::process::Command::new("sleep").arg("60").spawn().unwrap();
 	std::fs::write(other.path().join("cgroup.procs"), process.id().to_string()).unwrap();
 	for short in [false, true] {
-		let console = Console::new();
+		let profile = Profile::new();
 		let script = format!(
 			"own=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)
 			mkdir $own/below && rmdir $own/below && echo own
@@ -887,7 +887,7 @@ async fn a_console_cannot_freeze_or_kill_another_session() {
 			other.path().display()
 		);
 		assert_eq!(
-			console.run(short, false, &script).await,
+			profile.run(short, false, &script).await,
 			"own\ndone\n",
 			"short: {short}"
 		);
@@ -901,7 +901,7 @@ async fn a_console_cannot_freeze_or_kill_another_session() {
 /// Looks for the sockets only: a test must not talk to the real system bus.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_console_has_an_empty_system_bus_and_a_profile_keeps_the_pc_s() {
+async fn a_profile_has_an_empty_system_bus_and_an_earlier_one_keeps_the_pc_s() {
 	require_sandbox();
 	let script = "for path in /run/pyroshine-*; do [ -e $path ] && echo $path; done
 		cd /run; command ls -A | sort > ~/run; cd systemd; command ls -A > ~/systemd
@@ -913,16 +913,20 @@ async fn a_console_has_an_empty_system_bus_and_a_profile_keeps_the_pc_s() {
 		let names = std::fs::read_dir(folder).unwrap().flatten();
 		names.map(|entry| entry.file_name().into_string().unwrap()).collect()
 	};
-	for (kind, console, short) in [("profile", false, false), ("whole", true, false), ("short", true, true)] {
-		let files = Console::new();
+	for (kind, kept_apart, short) in [
+		("an earlier version's", false, false),
+		("whole", true, false),
+		("short", true, true),
+	] {
+		let files = Profile::new();
 		let mut spec = files.spec(short, false, script);
-		spec.console = console;
+		spec.kept_apart = kept_apart;
 		spec.envs.push("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/srv/bus".into());
 		let output = files.finish(spec).await;
 		let shown = std::fs::read_to_string(files.path("home/run")).unwrap();
 		let shown: Vec<&str> = shown.lines().collect();
 		let systemd = std::fs::read_to_string(files.path("home/systemd")).unwrap();
-		if console {
+		if kept_apart {
 			assert_eq!(output, "address=.moonshine-system-bus\nown\n", "{kind}");
 			assert!(
 				!systemd.contains("userdb") && !systemd.contains("io.systemd.") && systemd.contains("system\n"),
@@ -948,9 +952,9 @@ async fn a_console_has_an_empty_system_bus_and_a_profile_keeps_the_pc_s() {
 /// Also on a PC whose user is not in `/etc/passwd`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_console_knows_the_name_of_its_user() {
+async fn a_profile_knows_the_name_of_its_user() {
 	require_sandbox();
-	let console = Console::new();
+	let profile = Profile::new();
 	let name = crate::runtime::account(|user| {
 		// SAFETY: the record has a C string.
 		let name = unsafe { std::ffi::CStr::from_ptr(user.pw_name) };
@@ -960,7 +964,7 @@ async fn a_console_knows_the_name_of_its_user() {
 	let script = "id -un; getent passwd $(id -u) | cut -d: -f1,2; getent passwd $(id -un) | cut -d: -f3";
 	for short in [false, true] {
 		assert_eq!(
-			console.run(short, false, script).await,
+			profile.run(short, false, script).await,
 			format!("{name}\n{name}:x\n{}\n", crate::runtime::uid()),
 			"short: {short}"
 		);
@@ -969,12 +973,12 @@ async fn a_console_knows_the_name_of_its_user() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
-async fn a_console_has_its_own_folder_for_locks() {
+async fn a_profile_has_its_own_folder_for_locks() {
 	require_sandbox();
-	let console = Console::new();
+	let profile = Profile::new();
 	let script = "ls -A /run/lock; echo > /var/lock/own && ls /run/lock; stat -c %a /run/lock";
 	for short in [false, true] {
-		assert_eq!(console.run(short, false, script).await, "own\n1777\n", "short: {short}");
+		assert_eq!(profile.run(short, false, script).await, "own\n1777\n", "short: {short}");
 	}
 	assert!(!Path::new("/run/lock/own").exists());
 }
@@ -1001,20 +1005,20 @@ async fn lock_files_of_x_servers_may_go_away_during_a_launch() {
 	std::fs::write(lock(0), "  12345678\n").unwrap();
 	let mut results = Vec::new();
 	for _ in 0..30 {
-		let console = Console::new();
-		let mut spec = console.spec(false, false, "");
+		let profile = Profile::new();
+		let mut spec = profile.spec(false, false, "");
 		spec.profile_home = None;
 		let kept = lock(0).display().to_string();
 		let script = format!("rm -f {kept}; echo > {kept}; cat {kept}");
 		spec.command = vec!["bash".into(), "-c".into(), script];
 		let name = spec.registry_name.clone();
-		spec.stdout = Some(format!("truncate:{}", console.path("output").display()));
+		spec.stdout = Some(format!("truncate:{}", profile.path("output").display()));
 		let result = SandboxedApplication::spawn(spec).await;
 		if let Ok(application) = &result {
 			let _ = application.exited().wait_for(Option::is_some).await;
 		}
 		stop_named(&name).await.unwrap();
-		let output = std::fs::read_to_string(console.path("output")).unwrap_or_default();
+		let output = std::fs::read_to_string(profile.path("output")).unwrap_or_default();
 		results.push((result.err().map(|e| format!("{e:?}")), output));
 	}
 	stop.store(true, Ordering::Relaxed);

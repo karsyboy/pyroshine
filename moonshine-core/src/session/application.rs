@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use tokio::task::JoinHandle;
 
-use crate::consoles::{ConsoleUpkeep, LaunchFolders};
+use crate::profiles::{LaunchFolders, ProfileUpkeep};
 use crate::sandbox::{LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
 
 use crate::session::failure::{SessionFailure, StopCauseSlot};
@@ -54,8 +54,8 @@ pub(crate) struct ApplicationContext {
 	pub extra_env: HashMap<String, String>,
 	/// Frame limit for this launch (`None`: the application launches unchanged).
 	pub frame_limit: Option<crate::session::frame_limit::FrameLimit>,
-	/// What consoles see of this PC. `None`: what applications outside of consoles see.
-	pub consoles: Option<ConsoleUpkeep>,
+	/// What profiles see of this PC. `None`: what applications outside of profiles see.
+	pub profiles: Option<ProfileUpkeep>,
 }
 
 /// A launched application in its sandbox, and its exit monitor.
@@ -148,12 +148,12 @@ impl Application {
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
 		let LaunchFolders {
-			console,
+			kept_apart,
 			view,
 			folders,
 			layers,
 			covered,
-		} = launch_folders(&config, context.consoles.as_ref()).await?;
+		} = launch_folders(&config, context.profiles.as_ref()).await?;
 
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
@@ -176,7 +176,7 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
-			console,
+			kept_apart,
 			view,
 			covered,
 			folders,
@@ -216,13 +216,13 @@ impl Drop for Application {
 }
 
 /// What the application sees of this PC's files besides its home folder: for one outside of
-/// consoles, and in a console from before there were any, everything.
+/// profiles, and in a sandbox profile from before 0.27, everything.
 async fn launch_folders(
 	config: &ApplicationConfig,
-	consoles: Option<&ConsoleUpkeep>,
+	profiles: Option<&ProfileUpkeep>,
 ) -> Result<LaunchFolders, SessionFailure> {
-	match (consoles, &config.profile) {
-		(Some(consoles), Some(console)) => consoles.prepare(console).await,
+	match (profiles, &config.profile) {
+		(Some(profiles), Some(profile)) => profiles.prepare(profile).await,
 		_ => Ok(LaunchFolders::default()),
 	}
 }
@@ -255,7 +255,7 @@ fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: I
 				),
 			)
 			.with_hint(
-				"Set the console's shared games to none to start it without them. Pyroshine's log has the details.",
+				"Set the profile's shared games to none to start it without them. Pyroshine's log has the details.",
 			)
 		},
 		LaunchError::Cancelled => SessionFailure::cancelled(),
@@ -379,7 +379,7 @@ mod tests {
 			hdr: true,
 			extra_env: Default::default(),
 			frame_limit: None,
-			consoles: None,
+			profiles: None,
 		}
 	}
 
@@ -519,7 +519,7 @@ mod tests {
 				hdr: false,
 				extra_env: Default::default(),
 				frame_limit: None,
-				consoles: None,
+				profiles: None,
 			}
 		}
 
@@ -888,21 +888,21 @@ mod tests {
 		);
 	}
 
-	/// Outside of consoles nothing about the sandbox depends on them.
+	/// Outside of profiles nothing about the sandbox depends on them.
 	#[tokio::test]
 	async fn an_application_of_the_host_sees_everything() {
 		let folder = tempfile::tempdir().unwrap();
 		let state = crate::state::PersistentState::isolated(folder.path().join("state.toml"));
-		let consoles = crate::consoles::ConsoleUpkeep::open(&state, &Default::default());
+		let profiles = crate::profiles::ProfileUpkeep::open(&state, &Default::default());
 		// A profile of an earlier version.
 		std::fs::create_dir_all(folder.path().join("profiles/bob")).unwrap();
 		let mut config = ApplicationConfig::default();
 		for profile in [None, Some("bob".to_string())] {
 			config.profile = profile;
-			for consoles in [None, Some(&consoles)] {
-				let folders = super::launch_folders(&config, consoles).await.unwrap();
+			for profiles in [None, Some(&profiles)] {
+				let folders = super::launch_folders(&config, profiles).await.unwrap();
 				assert_eq!(folders.view, crate::sandbox::view::View::Whole);
-				assert!(!folders.console);
+				assert!(!folders.kept_apart);
 				assert_eq!((folders.folders, folders.layers), (Vec::new(), Vec::new()));
 			}
 		}
