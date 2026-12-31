@@ -1430,7 +1430,8 @@ async fn a_backup_brings_profiles_back_and_an_old_one_still_works() {
 	assert_eq!(restored.status, 200, "{}", restored.body);
 	assert_eq!(state.profile("alex").unwrap(), Some(record.clone()));
 
-	// From before 0.27, with a profile that this PC does not have.
+	// From a prerelease of 0.27 whose backups had no profiles yet, with a profile that this PC
+	// does not have.
 	let mut old = backup.clone();
 	old.as_object_mut().unwrap().remove("profiles");
 	old["clients"][&fingerprint]["settings"] = json!({
