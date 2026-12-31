@@ -95,6 +95,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Smaller downloads.** The packages are compressed harder: about 15.5 MiB instead of 19.5 MiB for the tarball and the Arch package, and about 17.4 MiB instead of 20.5 to 21 MiB for the deb and rpm packages. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
 - **The web interface loads faster.** Its files are now sent compressed, about a third of the size, and the browser no longer loads again what it already has. They also take about 0.9 MiB less room on disk. A directory of your own for `web_root` works as before.
 
+### Deprecated
+
+- **These go in 0.28.** The installer's `--linger` and `--no-linger` options, which Pyroshine does not need; the NixOS option `services.moonshine.uid`, which nothing reads any more; and `start-pyroshine.sh`, the start wrapper that the service has not used since 0.25.0. Remove them from your own scripts and configuration. Nothing changes in this release.
+
 ### Fixed
 
 - **The bitrate can be changed again after a short disconnect with PyroWave.** When a client came back to a running PyroWave stream with the same settings within a minute, every later change of the bitrate from the client's stream menu was refused, and so was each step of the automatic bitrate. Pyroshine also went on showing the bitrate of before the disconnect.

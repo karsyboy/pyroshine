@@ -41,6 +41,10 @@ Related repositories:
   (`nix/package.nix`). The packaged service and the Nix module both run in the
   `pyroshine` group. Upstream's `moonshine-*` copies are not kept.
 - Preserve license notices and attribution.
+- Code that reads an older form (a former name, a file of an older version)
+  is marked `UPGRADE: from <version>, remove in <version>` and kept by the
+  rules in `docs/RELEASING.md` ("How long upgrade code is kept"). It never
+  goes in a way that gives a client more access.
 
 ## Repository map
 
