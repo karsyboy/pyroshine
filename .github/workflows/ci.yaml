@@ -127,6 +127,11 @@ jobs:
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
 
+      # A full disk stops a job without a word, so every run says how close it came.
+      - name: Disk space left
+        if: always()
+        run: df -h / "$RUNNER_TEMP"
+
       # Named gates for the session state machine (lifecycle, teardown
       # ownership, authorization generations) and wire/protocol contracts.
       # They also run above; a failure here names the regressed contract.

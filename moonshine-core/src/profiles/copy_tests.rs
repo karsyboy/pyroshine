@@ -35,9 +35,16 @@ thread_local! {
 	static INTERRUPT: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(super) fn free(folder: &Folder) -> Option<u64> {
+/// What a disk has free when no test says otherwise, on any thread: far more than a test copies and
+/// the reserve together.
+const PLENTY: u64 = 1 << 40;
+
+/// How much is free in `folder` for a test: what it set for its own thread, or [`PLENTY`]. A build
+/// machine may have less than the reserve left, and its disk is not what the tests are about.
+pub(super) fn free(folder: &Folder) -> u64 {
 	let path = folder.real_path().unwrap();
-	FREE.with_borrow(|free| Some(free.iter().find(|(inside, _)| path.starts_with(inside))?.1))
+	let set = FREE.with_borrow(|free| Some(free.iter().find(|(inside, _)| path.starts_with(inside))?.1));
+	set.unwrap_or(PLENTY)
 }
 
 pub(super) fn interrupt() -> io::Result<()> {

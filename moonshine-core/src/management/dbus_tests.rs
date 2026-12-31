@@ -701,8 +701,21 @@ async fn profiles_are_managed_and_announced() {
 		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
 		.await
 		.unwrap();
-	let copied = async { while next::<ProfilesSnapshot>(&mut changed).await.profiles.len() < 2 {} };
-	tokio::time::timeout(Duration::from_secs(5), copied).await.unwrap();
+	// Until the copy is a profile. A copy ends with a sync of the whole file system, which takes as
+	// long as everything else that is being written to the disk, so this waits longer than for a
+	// signal. When no word of it comes, say where the copy stands instead of only that.
+	let started = std::time::Instant::now();
+	loop {
+		let word = tokio::time::timeout(Duration::from_secs(60), changed.next()).await;
+		let Ok(Some(word)) = word else {
+			panic!("no word of the copy after {:?}: {:?}", started.elapsed(), list().await);
+		};
+		let now: ProfilesSnapshot = serde_json::from_str(&word).unwrap();
+		if now.profiles.len() >= 2 {
+			break;
+		}
+		assert_eq!(now.copy.and_then(|copy| copy.error), None, "the copy failed");
+	}
 	assert_eq!(
 		list().await.copy.unwrap().id.as_deref(),
 		Some("alex-2"),

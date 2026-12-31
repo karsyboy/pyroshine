@@ -500,9 +500,11 @@ impl Disk {
 	fn room(folder: &Folder) -> io::Result<rustix::fs::StatVfs> {
 		#[allow(unused_mut, reason = "only a test changes it")]
 		let mut room = rustix::fs::fstatvfs(folder)?;
+		// A test says how much is free, or has plenty: what it finds must not depend on the disk
+		// of the machine that runs it.
 		#[cfg(test)]
-		if let Some(free) = tests::free(folder) {
-			room.f_bavail = free / room.f_frsize;
+		if let Some(blocks) = tests::free(folder).checked_div(room.f_frsize) {
+			room.f_bavail = blocks;
 		}
 		Ok(room)
 	}
