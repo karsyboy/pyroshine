@@ -102,6 +102,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **The tarball no longer contains the documents** (0.3 MiB less to download). The install script never used them. The links in the tarball's `README.md` and `CONTRIBUTING.md` open the documents of that release on GitHub.
 - **The Nix package contains only the server**, like the other packages. `moonshine-bench` and four more developer tools are no longer in it; see [how to run them from a checkout](NIXOS.md#package-only-builds-and-development).
 
+- **Pyroshine no longer needs PulseAudio's library** (`libpulse`), and the packages no longer install it. For the desktop's sound, Desktop Mode now talks to PipeWire or PulseAudio itself, through the sound server's socket on this PC. It no longer works with a sound server on another computer (`PULSE_SERVER=tcp:…`) and does not read PulseAudio's `client.conf`; with `[desktop].audio = false`, Desktop Mode leaves the sound alone.
+
 ### Deprecated
 
 - **These go in 0.28.** The installer's `--linger` and `--no-linger` options, which Pyroshine does not need; the NixOS option `services.moonshine.uid`, which nothing reads any more; and `start-pyroshine.sh`, the start wrapper that the service has not used since 0.25.0. Remove them from your own scripts and configuration. Nothing changes in this release.

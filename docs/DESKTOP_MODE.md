@@ -23,7 +23,11 @@ No virtual-display kernel module is used.
 Install Pyroshine normally, including its user service
 `pyroshine-desktop-guard.service`. Sign in to exactly one Wayland session as the
 same user that runs Pyroshine. PipeWire and a PulseAudio-compatible control
-server (normally `pipewire-pulse`) must be running for desktop audio.
+server (normally `pipewire-pulse`) must be running for desktop audio. The guard
+reaches that server through its socket on this PC: the one that `PULSE_SERVER`
+names, else `native` in `$PULSE_RUNTIME_PATH` or `$XDG_RUNTIME_DIR/pulse`, else a
+system-wide PulseAudio. A `PULSE_SERVER` on the network is refused, and
+PulseAudio's `client.conf` is not read.
 
 ```toml
 [desktop]
@@ -214,7 +218,8 @@ in `session/capture/portal/`:
 | Recovery journal and the login it belongs to | `desktop/guard/journal.rs` |
 | Socket, caller checks and service loop | `desktop/guard/{requests,process,server}.rs` |
 | KDE and GNOME adapters | `desktop/native.rs`, `desktop/native/` |
-| Desktop audio routing, saved scales, reconnect grace | `desktop/{audio,preferences,grace}.rs` |
+| Desktop audio routing: finding the sound server, its connection and what it lists | `desktop/audio.rs`, `desktop/audio/{server,connection,info}.rs` |
+| Saved scales, reconnect grace | `desktop/{preferences,grace}.rs` |
 | Consent, PipeWire negotiation and the capture thread | `session/capture/portal/{setup,negotiate,capture_loop}.rs` |
 | Portal revocation, screen lock and remote input | `session/capture/portal/{watcher,input}.rs` |
 
@@ -289,7 +294,9 @@ failures, as well as durable snapshots before mutation, prepare/commit faults,
 failed restoration, helper restart, missing monitors and reconnect, stale
 leases/deadlines, capture-owner loss, grace expiry, configuration and management
 protection. These tests use an injected platform; passing them does not validate
-real compositor protocols or GPU capture.
+real compositor protocols or GPU capture. Audio takeover, restoration, a sound
+server that restarts and refused commands are tested against a sound server
+inside the test process, not against PipeWire or PulseAudio.
 
 The opt-in KDE capture test adds one virtual output, checks 2880×1920 at
 120 Hz (within native timing rounding), applies 125%, 175%, 200% and 100% UI

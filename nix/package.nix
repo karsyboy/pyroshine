@@ -5,7 +5,6 @@
   cmake,
   pkg-config,
   libdrm,
-  libpulseaudio,
   pipewire,
   libxkbcommon,
   libgbm,
@@ -76,7 +75,6 @@ rustPlatform.buildRustPackage {
 
   buildInputs = [
     libdrm
-    libpulseaudio
     pipewire
     libxkbcommon
     libgbm # smithay's GPU buffer allocation (split out of mesa in nixpkgs)

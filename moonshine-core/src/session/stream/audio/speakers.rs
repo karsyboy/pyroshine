@@ -18,13 +18,6 @@ use pulseaudio::{AsPlaybackSource as _, Client, ClientError, PlaybackStream};
 
 use super::pulse_server::{CAPTURE_SAMPLE_RATE, sink_channel_map};
 
-/// The sound server of the user's desktop. The environment does not name it: this
-/// process has a runtime directory of its own.
-pub(super) fn desktop_server() -> PathBuf {
-	crate::runtime::desktop_runtime_dir().join("pulse/native")
-}
-
-const COOKIE_BYTES: usize = 256;
 /// The most sound that waits for the speakers.
 const MAX_QUEUED: Duration = Duration::from_millis(150);
 /// What the PC's sound server buffers.
@@ -130,13 +123,7 @@ fn play(
 
 async fn open(channels: u8, server: PathBuf, queue: Arc<Queue>) -> Result<(Client, PlaybackStream), SpeakersError> {
 	let socket = std::os::unix::net::UnixStream::connect(server).map_err(ClientError::from)?;
-	// PulseAudio lets the same user in without a cookie, or with a wrong one.
-	// PipeWire ignores what it says, but refuses one of another length.
-	let cookie = pulseaudio::cookie_path_from_env()
-		.and_then(|path| std::fs::read(path).ok())
-		.filter(|cookie| cookie.len() == COOKIE_BYTES)
-		.unwrap_or_else(|| vec![0; COOKIE_BYTES]);
-	let client = Client::new_unix(c"Pyroshine", socket, Some(cookie))?;
+	let client = Client::new_unix(c"Pyroshine", socket, Some(crate::runtime::desktop_sound_cookie()))?;
 	let output = client
 		.server_info()
 		.await?
