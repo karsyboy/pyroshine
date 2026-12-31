@@ -43,6 +43,10 @@ impl From<StartupError> for Failure {
 }
 
 fn main() -> ExitCode {
+	// A capability that the service manager gave the server is not for the programs it starts.
+	// Before any thread starts: a thread's set goes to the threads that it makes.
+	moonshine_core::service_capabilities::keep_from_children();
+
 	// The sandbox's helper processes are this binary too. They must start before any thread does:
 	// the device helper enters the sandbox's namespaces, which needs a single-threaded process.
 	moonshine_core::sandbox::run_helper_if_requested();

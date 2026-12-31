@@ -105,11 +105,7 @@ pub(super) fn is_hidden(name: &str, host_gamepads: bool) -> bool {
 		return true;
 	}
 	if name.starts_with("hidraw") {
-		let device = Path::new("/sys/class/hidraw").join(name).join("device");
-		if hid_phys(&device).is_some_and(|phys| phys.starts_with(MOONSHINE_PHYS)) {
-			return true;
-		}
-		return !host_gamepads && hid_is_gamepad(&device);
+		return hides_raw_node(&Path::new("/sys/class/hidraw").join(name).join("device"), host_gamepads);
 	}
 	false
 }
@@ -129,6 +125,21 @@ pub(super) fn is_host_gamepad(sysfs_node: &Path) -> bool {
 		return false;
 	}
 	has_gamepad_buttons(&device)
+}
+
+/// Whether the sandbox must not get the `hidraw` node of this HID device (its sysfs folder).
+fn hides_raw_node(device: &Path, host_gamepads: bool) -> bool {
+	if hid_phys(device).is_some_and(|phys| phys.starts_with(MOONSHINE_PHYS)) {
+		return true;
+	}
+	// A controller first: some have a keyboard or mouse part as well (Valve's), and Steam reads
+	// all of their nodes.
+	if hid_is_gamepad(device) {
+		return !host_gamepads;
+	}
+	// The PC's keyboards and mice: whoever reads such a node sees every key that the PC's user
+	// types, and the applications in the sandbox get their input from the stream.
+	hid_is_keyboard_or_mouse(device)
 }
 
 /// Whether a host input node (by its sysfs folder) is a controller that a program made through
@@ -187,11 +198,30 @@ fn hid_is_gamepad(hid_device: &Path) -> bool {
 		.any(|input| has_gamepad_buttons(&input.path()))
 }
 
+/// Whether a HID device is a keyboard, a keypad or a mouse, by its report descriptor. A device
+/// with several interfaces has a node for each: the ones without keys or movement (lighting, a
+/// vendor's settings) stay.
+fn hid_is_keyboard_or_mouse(hid_device: &Path) -> bool {
+	std::fs::read(hid_device.join("report_descriptor"))
+		.is_ok_and(|descriptor| descriptor_is_keyboard_or_mouse(&descriptor))
+}
+
 /// Whether a HID report descriptor has an application collection for a joystick (0x04), a game pad
 /// (0x05) or a multi-axis controller (0x08) of the Generic Desktop page (0x01).
 fn descriptor_is_gamepad(descriptor: &[u8]) -> bool {
+	descriptor_has_application(descriptor, &[0x04, 0x05, 0x08])
+}
+
+/// Whether a HID report descriptor has an application collection for a pointer (0x01), a mouse
+/// (0x02), a keyboard (0x06) or a keypad (0x07) of the Generic Desktop page.
+fn descriptor_is_keyboard_or_mouse(descriptor: &[u8]) -> bool {
+	descriptor_has_application(descriptor, &[0x01, 0x02, 0x06, 0x07])
+}
+
+/// Whether a HID report descriptor has an application collection with one of these usages of the
+/// Generic Desktop page (0x01).
+fn descriptor_has_application(descriptor: &[u8], wanted: &[u32]) -> bool {
 	const GENERIC_DESKTOP: u32 = 0x01;
-	const GAMEPAD_USAGES: [u32; 3] = [0x04, 0x05, 0x08];
 	let mut usage_page = 0u32;
 	let mut usages: Vec<u32> = Vec::new();
 	let mut i = 0;
@@ -218,16 +248,16 @@ fn descriptor_is_gamepad(descriptor: &[u8]) -> bool {
 			// Main items: a collection uses the usages before it; every main item clears them.
 			0 => {
 				if prefix >> 4 == 0x0a && value == 0x01 {
-					let gamepad = usages.iter().any(|&usage| {
+					let found = usages.iter().any(|&usage| {
 						// A 4-byte usage has its own page in the high 16 bits.
 						let (page, id) = if usage > 0xffff {
 							(usage >> 16, usage & 0xffff)
 						} else {
 							(usage_page, usage)
 						};
-						page == GENERIC_DESKTOP && GAMEPAD_USAGES.contains(&id)
+						page == GENERIC_DESKTOP && wanted.contains(&id)
 					});
-					if gamepad {
+					if found {
 						return true;
 					}
 				}
@@ -253,7 +283,7 @@ fn has_gamepad_buttons(input_device: &Path) -> bool {
 
 /// Whether a sysfs bitmap (hexadecimal words, the most significant first, each one
 /// `unsigned long`) has a bit.
-fn bitmap_has(bitmap: &str, bit: usize) -> bool {
+pub(super) fn bitmap_has(bitmap: &str, bit: usize) -> bool {
 	let bits = usize::BITS as usize;
 	let words: Vec<&str> = bitmap.split_whitespace().collect();
 	let index = bit / bits;
@@ -299,6 +329,87 @@ mod tests {
 		// A game pad usage in a physical collection (0x00) is not an application.
 		assert!(!descriptor_is_gamepad(&[0x05, 0x01, 0x09, 0x05, 0xa1, 0x00, 0xc0]));
 		assert!(!descriptor_is_gamepad(&[0x05]));
+	}
+
+	/// The report descriptor of a USB boot keyboard (HID 1.11, appendix E.6).
+	const KEYBOARD: [u8; 63] = [
+		0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+		0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01,
+		0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+		0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
+	];
+	/// The report descriptor of a USB boot mouse (appendix E.10): a mouse with a pointer inside.
+	const MOUSE: [u8; 50] = [
+		0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00,
+		0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30,
+		0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xc0, 0xc0,
+	];
+	/// A vendor's own interface, as a keyboard has for its lighting.
+	const VENDOR: [u8; 21] = [
+		0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x08,
+		0x81, 0x02, 0xc0,
+	];
+	/// A game pad with 16 buttons.
+	const GAMEPAD: [u8; 23] = [
+		0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+		0x95, 0x10, 0x81, 0x02, 0xc0,
+	];
+
+	#[test]
+	fn tells_keyboards_and_mice_by_their_report_descriptors() {
+		assert!(descriptor_is_keyboard_or_mouse(&KEYBOARD));
+		assert!(descriptor_is_keyboard_or_mouse(&MOUSE));
+		// A keypad (usage 7), and a keyboard after the media keys of the same interface (Consumer
+		// Control, page 0x0c usage 1).
+		assert!(descriptor_is_keyboard_or_mouse(&[
+			0x05, 0x01, 0x09, 0x07, 0xa1, 0x01, 0xc0
+		]));
+		let mut both = vec![0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0xc0];
+		both.extend_from_slice(&KEYBOARD);
+		assert!(descriptor_is_keyboard_or_mouse(&both));
+		assert!(!descriptor_is_keyboard_or_mouse(&VENDOR));
+		assert!(!descriptor_is_keyboard_or_mouse(&GAMEPAD));
+		// Media keys alone (their usage 1 is not the Generic Desktop page's pointer), and a mouse
+		// usage in a physical collection.
+		assert!(!descriptor_is_keyboard_or_mouse(&[
+			0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0xc0
+		]));
+		assert!(!descriptor_is_keyboard_or_mouse(&[
+			0x05, 0x01, 0x09, 0x02, 0xa1, 0x00, 0xc0
+		]));
+		assert!(!descriptor_is_gamepad(&KEYBOARD) && !descriptor_is_gamepad(&MOUSE));
+	}
+
+	/// A HID device's sysfs folder.
+	fn hid_device(id: &str, phys: &str, descriptor: &[u8]) -> tempfile::TempDir {
+		let folder = tempfile::tempdir().unwrap();
+		let uevent = format!("DRIVER=hid-generic\nHID_ID={id}\nHID_NAME=A device\nHID_PHYS={phys}\nHID_UNIQ=\n");
+		std::fs::write(folder.path().join("uevent"), uevent).unwrap();
+		std::fs::write(folder.path().join("report_descriptor"), descriptor).unwrap();
+		folder
+	}
+
+	#[test]
+	fn the_pcs_keyboards_and_mice_stay_out_of_the_sandbox() {
+		const USB: &str = "usb-0000:00:14.0-2/input0";
+		// A Bluetooth keyboard: a uhid device, whose phys is the adapter's address.
+		const BLUETOOTH: &str = "a0:b1:c2:d3:e4:f5";
+		for host_gamepads in [false, true] {
+			let hides = |id: &str, phys: &str, descriptor: &[u8]| {
+				hides_raw_node(hid_device(id, phys, descriptor).path(), host_gamepads)
+			};
+			assert!(hides("0003:0000046D:0000C31C", USB, &KEYBOARD));
+			assert!(hides("0005:0000046D:0000B35B", BLUETOOTH, &KEYBOARD));
+			assert!(hides("0003:0000046D:0000C077", USB, &MOUSE));
+			// The same keyboard's lighting interface.
+			assert!(!hides("0003:0000046D:0000C31C", USB, &VENDOR));
+			// A controller follows the setting, also Valve's, which have a keyboard and a mouse part.
+			assert_eq!(hides("0003:0000054C:00000CE6", USB, &GAMEPAD), !host_gamepads);
+			assert_eq!(hides("0003:000028DE:00001205", USB, &KEYBOARD), !host_gamepads);
+			assert_eq!(hides("0003:000028DE:00001205", USB, &MOUSE), !host_gamepads);
+			// Pyroshine's own pads come through the device task.
+			assert!(hides("0003:0000054C:00000CE6", "moonshine/session/0", &GAMEPAD));
+		}
 	}
 
 	#[test]

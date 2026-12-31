@@ -35,6 +35,16 @@
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
 
 [[test]]
+name = "service_capabilities::tests::what_the_server_starts_has_no_capability_and_a_restart_keeps_it"
+requires = ["sandbox"]
+timeout = 60
+
+[[test]]
+name = "sandbox::uinput_proxy::tests::the_real_device_has_no_power_key_and_no_lid"
+requires = ["input-devices"]
+timeout = 60
+
+[[test]]
 name = "profiles::copy::tests::a_copied_layer_shows_the_same_game"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

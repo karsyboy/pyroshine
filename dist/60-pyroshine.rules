@@ -1,6 +1,14 @@
 KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess", GROUP="input", MODE="0660"
 KERNEL=="uhid", TAG+="uaccess", GROUP="input", MODE="0660"
-SUBSYSTEM=="hidraw", KERNELS=="uhid", TAG+="uaccess", GROUP="input", MODE="0660"
+# The raw (hidraw) nodes of Pyroshine's own virtual controllers, which Steam and SDL read. Not those
+# of every uhid device: a Bluetooth LE keyboard is one too, and its raw node shows every key that is
+# typed. Pyroshine's controllers have a HID `phys` that starts with "moonshine/" (in the sandbox;
+# 72-pyroshine-isolation.rules then takes those from the desktop's user) or is the fixed address
+# 00:11:22:33:<number>:00 (Desktop Mode). The uhid device and the HID device with the `phys` are
+# two parents, and one rule can match only one parent, so the first rule marks the node.
+SUBSYSTEM=="hidraw", KERNELS=="uhid", ENV{.PYROSHINE_UHID}="1"
+ENV{.PYROSHINE_UHID}=="1", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG+="uaccess", GROUP="input", MODE="0660"
+ENV{.PYROSHINE_UHID}=="1", ATTRS{uevent}=="*HID_PHYS=00:11:22:33:??:00*", TAG+="uaccess", GROUP="input", MODE="0660"
 SUBSYSTEMS=="input", ATTRS{name}=="Moonshine *", TAG+="uaccess", GROUP="input", MODE="0660"
 # Pyroshine's uinput proxy for the sandbox: Pyroshine creates a CUSE device per session and binds
 # it at /dev/uinput in the sandbox.
