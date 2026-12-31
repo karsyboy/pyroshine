@@ -22,13 +22,6 @@ pub enum VirtualConnectorStrategy {
 	PerWindow,
 }
 
-impl VirtualConnectorStrategy {
-	/// Strategies that only ever drive a single output/connector.
-	pub fn is_single_output(self) -> bool {
-		matches!(self, Self::SingleApplication | Self::SteamControlled)
-	}
-}
-
 /// Select complete-scene capture; auto preserves the zero-copy fast path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

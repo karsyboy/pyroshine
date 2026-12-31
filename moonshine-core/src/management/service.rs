@@ -19,7 +19,6 @@ use super::{Management, ServerFacts, auth, dbus, local_bus, profiles, web};
 /// releases the bus name and stops its tasks; it never affects sessions.
 pub struct ManagementService {
 	tasks: Vec<JoinHandle<()>>,
-	web_url: Option<String>,
 	tray_requests: Arc<Notify>,
 }
 
@@ -32,11 +31,6 @@ impl Drop for ManagementService {
 }
 
 impl ManagementService {
-	/// The web interface's address, for the server's own pairing notice.
-	pub fn web_url(&self) -> Option<String> {
-		self.web_url.clone()
-	}
-
 	/// Notified when a management client asks for the desktop tray
 	/// (`ShowTray`); the server's tray launcher waits on it.
 	pub fn tray_requests(&self) -> Arc<Notify> {
@@ -67,7 +61,7 @@ impl ManagementService {
 				clients,
 				auth,
 			},
-			web_url.clone(),
+			web_url,
 			shutdown.clone(),
 		));
 		let tray_requests = management.tray_requests.clone();
@@ -125,11 +119,7 @@ impl ManagementService {
 				let _ = shutdown.clone().wrap_cancel(web.serve(management, shutdown)).await;
 			}));
 		}
-		Self {
-			tasks,
-			web_url,
-			tray_requests,
-		}
+		Self { tasks, tray_requests }
 	}
 }
 

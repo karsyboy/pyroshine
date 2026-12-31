@@ -13,8 +13,7 @@ mod ports;
 mod report;
 
 pub use self::codecs::{
-	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_H264_HIGH_8444,
-	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444, CODEC_PROFILES, CODEC_PYROWAVE,
+	CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_PROFILES, CODEC_PYROWAVE,
 	CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, LEGACY_CODEC_PYROWAVE, LEGACY_CODEC_PYROWAVE_444,
 	LEGACY_CODEC_PYROWAVE_HDR, LEGACY_CODEC_PYROWAVE_RECORD_HDR444, codec_profile_labels, legacy_pyrowave_modes,
 	profile_bit, server_codec_mode_support, supports_video_format,
@@ -28,10 +27,7 @@ use self::host::{
 	check_shared_games, check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
 };
 use self::ports::{check_ports, check_ports_in_server};
-pub use self::report::{
-	Capabilities, CheckOutcome, CheckResult, GpuDetails, HealthReport, ProfileProbe, health_summary, log_health_report,
-	print_health_report,
-};
+pub use self::report::{Capabilities, CheckOutcome, CheckResult, HealthReport, log_health_report, print_health_report};
 
 /// Probe GPU capabilities and HDR support without the full health check.
 ///

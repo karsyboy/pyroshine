@@ -53,7 +53,7 @@ pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
 pub(crate) use self::identity::app_uuid;
 pub use self::identity::{HiddenApplication, legacy_id};
-pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth, SourceStatus};
+pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]

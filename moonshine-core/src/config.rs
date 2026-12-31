@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 pub use crate::app_scanner::ApplicationScannerConfig;
 pub use crate::app_scanner::LibraryConfig;
-pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::overrides::ApplicationOverride;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
@@ -15,7 +14,6 @@ pub use crate::session::capture::portal::DesktopConfig;
 use crate::session::compositor::CompositorConfig;
 pub use crate::session::frame_limit::FrameLimitConfig;
 use crate::session::stream::StreamConfig;
-pub use crate::session::stream::control::input::gamepad::GamepadConfig;
 use crate::session::stream::video::EncoderTable;
 use crate::webserver::WebserverConfig;
 
