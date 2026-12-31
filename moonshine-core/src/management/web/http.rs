@@ -227,14 +227,11 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
 	})
 }
 
-/// Read a file of at most `limit` bytes; `too_large` is the answer to a longer one. Only as
-/// `application/octet-stream`, which an HTML form cannot send either.
+/// Read the file of a picture for an icon. Only as `application/octet-stream`, which an HTML form
+/// cannot send either.
 #[allow(clippy::result_large_err)]
-pub(crate) async fn read_file(
-	request: Request<Incoming>,
-	limit: usize,
-	too_large: &str,
-) -> Result<Bytes, Response<Body>> {
+pub(crate) async fn read_picture(request: Request<Incoming>) -> Result<Bytes, Response<Body>> {
+	const TOO_LARGE: &str = "This file is too large. A picture for an icon can have 8 MB.";
 	let kind = request.headers().get(header::CONTENT_TYPE);
 	if kind.is_none_or(|kind| kind.as_bytes() != b"application/octet-stream") {
 		return Err(error(
@@ -243,7 +240,7 @@ pub(crate) async fn read_file(
 			"Send the file as application/octet-stream.",
 		));
 	}
-	read_body(request, limit, FILE_TIMEOUT, too_large).await
+	read_body(request, crate::profiles::MAX_UPLOAD, FILE_TIMEOUT, TOO_LARGE).await
 }
 
 #[allow(clippy::result_large_err)]

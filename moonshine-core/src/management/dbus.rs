@@ -624,7 +624,6 @@ pub(super) async fn serve_transport(
 				}
 				if desktop {
 					management.clients.set_operator_ui_present(false);
-					management.hub.set_desktop_present(false);
 				}
 				tracing::debug!(desktop, "Management bus disconnected; reconnecting");
 			},
@@ -701,11 +700,10 @@ async fn follow_desktop(connection: &zbus::Connection, management: &Management) 
 	};
 	let name = zbus::names::BusName::try_from(UI_BUS_NAME).expect("valid bus name");
 	let set = |owned: bool| {
-		if management.hub.desktop_present() != owned {
+		if management.clients.operator_ui_present() != owned {
 			tracing::debug!(present = owned, "Desktop tray presence changed");
 		}
 		management.clients.set_operator_ui_present(owned);
-		management.hub.set_desktop_present(owned);
 	};
 	set(proxy.name_has_owner(name).await.unwrap_or(false));
 	while let Some(change) = changes.next().await {

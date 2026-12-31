@@ -546,7 +546,7 @@ impl SessionManager {
 	/// End another client's stream for `client`, which resumes the session next.
 	/// A client whose connection merely breaks would come back and take the
 	/// stream away again, so it has to be told while its keys are still in use.
-	pub(crate) async fn make_way(&self, client: Option<&str>) -> Result<(), SessionError> {
+	pub(crate) async fn make_way(&self, client: &str) -> Result<(), SessionError> {
 		let mut presence = self.presence_tx.subscribe();
 		if self.core.make_way(client).await? {
 			let gone = presence.wait_for(|presence| !presence.attached);

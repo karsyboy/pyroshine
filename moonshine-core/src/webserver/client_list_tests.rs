@@ -229,7 +229,7 @@ async fn a_client_without_settings_gets_the_lists_from_before_profiles() {
 	// Nor does it make a difference to say that it has the Main profile.
 	host.set(assigned(&["@host"]));
 	assert_eq!(host.read("/applist?uniqueid=1").await, (200, APP_LIST.into()));
-	let list = host.server.client_list(Some("tv"), Read::Now).await;
+	let list = host.server.client_list("tv", Read::Now).await;
 	assert!(std::sync::Arc::ptr_eq(&list.catalog, &host.server.library.catalog()));
 }
 
@@ -291,7 +291,7 @@ async fn games_of_two_people_with_one_title_are_told_apart() {
 	let titles = host.titles().await;
 	assert_eq!(titles[4..], ["Toolbox (Alex)", "Toolbox (Sam)"], "{titles:?}");
 	let id = host.id("Toolbox (Sam)").await as i32;
-	let list = host.server.client_list(Some("tv"), Read::Last).await;
+	let list = host.server.client_list("tv", Read::Last).await;
 	let [place] = &list.places(id)[..] else { panic!() };
 	assert_eq!(place.profile.as_deref(), Some("sam"));
 	assert_eq!(place.entry.application.title, "Toolbox");
@@ -378,7 +378,7 @@ async fn a_launch_has_the_profiles_that_have_the_game() {
 		(&["sam"], "steam:7004", &[]),
 	] {
 		host.set(assigned(profiles));
-		let list = host.server.client_list(Some("tv"), Read::Now).await;
+		let list = host.server.client_list("tv", Read::Now).await;
 		let found = list.places(id(key)).into_iter();
 		let found: Vec<_> = found.map(|place| place.profile.unwrap_or("@host".into())).collect();
 		assert_eq!(found, places, "{key} for {profiles:?}");
@@ -391,7 +391,7 @@ async fn a_launch_has_the_profiles_that_have_the_game() {
 		"Lantern",
 	);
 	host.set(assigned(&["alex", "sam"]));
-	let list = host.server.client_list(Some("tv"), Read::Now).await;
+	let list = host.server.client_list("tv", Read::Now).await;
 	let places = list.places(id("manual:1"));
 	assert_eq!(places.len(), 1);
 	assert_eq!(places[0].profile.as_deref(), Some("sam"));
@@ -432,7 +432,7 @@ async fn a_resumed_session_in_another_profile_is_told() {
 	host.client_manager
 		.set_settings("phone", &assigned(&["alex", "@host"]))
 		.unwrap();
-	let list = server.client_list(Some("phone"), Read::Now).await;
+	let list = server.client_list("phone", Read::Now).await;
 	for (key, tv, told) in [
 		("manual:0", assigned(&[]), true),
 		("manual:0", assigned(&["alex"]), false),
@@ -465,7 +465,7 @@ async fn play(host: &Fixture, settings: ClientSettings, key: &str) -> impl Sized
 	let server = &host.server;
 	let _ = server.client_manager.persistent_state().add_paired_cert("phone".into());
 	server.client_manager.set_settings("phone", &settings).unwrap();
-	let list = server.client_list(Some("phone"), Read::Now).await;
+	let list = server.client_list("phone", Read::Now).await;
 	let id = list.catalog.find_key(key).unwrap().id;
 	let place = list.places(id).remove(0);
 	let mut context = session_context("192.168.1.60".parse().unwrap());
@@ -747,7 +747,7 @@ async fn the_selection_begins_with_the_profile_used_last() {
 	let steam = host.id("Steam").await as i32;
 	let offered = async |profiles: &[&str]| {
 		host.set(assigned(profiles));
-		let list = host.server.client_list(Some("tv"), Read::Now).await;
+		let list = host.server.client_list("tv", Read::Now).await;
 		let selection = host
 			.server
 			.profile_selection("Steam".into(), list.places(steam))
@@ -788,7 +788,7 @@ async fn nothing_starts_in_a_profile_without_its_pin() {
 	let set = |profile, digits: &str| registry.set_pin(profile, Some(stored(pin(digits)).unwrap())).unwrap();
 	let asks = async |profiles: &[&str], application| {
 		host.set(assigned(profiles));
-		let list = server.client_list(Some("tv"), Read::Now).await;
+		let list = server.client_list("tv", Read::Now).await;
 		server.asks(&list.places(application))
 	};
 	assert!(!asks(&["alex"], steam).await && !asks(&["@host"], steam).await);
@@ -802,7 +802,7 @@ async fn nothing_starts_in_a_profile_without_its_pin() {
 	assert!(!asks(&["@host"], desktop).await);
 
 	host.set(assigned(&["alex", "sam"]));
-	let list = server.client_list(Some("tv"), Read::Now).await;
+	let list = server.client_list("tv", Read::Now).await;
 	let selection = server.profile_selection("Steam".into(), list.places(steam)).unwrap();
 	let locked: Vec<_> = selection
 		.choices
@@ -861,7 +861,7 @@ async fn a_selection_is_only_for_the_client_that_makes_it() {
 	let steam = host.id("Steam").await as i32;
 	let _ = server.client_manager.persistent_state().add_paired_cert("phone".into());
 	let choosing = async |owner: &str| {
-		let list = server.client_list(Some(owner), Read::Now).await;
+		let list = server.client_list(owner, Read::Now).await;
 		let selection = server.profile_selection("Steam".into(), list.places(steam)).unwrap();
 		let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
 		context.application_id = steam;

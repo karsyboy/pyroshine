@@ -181,7 +181,7 @@ fn command(desktop: &Desktop) -> tokio::process::Command {
 		))
 	});
 	if let Some(address) = management {
-		command.env("PYROSHINE_MANAGEMENT_BUS", address);
+		command.env("MOONSHINE_MANAGEMENT_BUS", address);
 	}
 	let mut command = tokio::process::Command::from(command);
 	command.kill_on_drop(true);
