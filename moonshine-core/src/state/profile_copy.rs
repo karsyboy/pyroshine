@@ -77,13 +77,8 @@ fn read(state: &Path) -> Option<ProfileCopy> {
 	if stale_mark(&path).exists() {
 		return None;
 	}
-	let parse = |text: String| {
-		let mut copy: toml::Table = toml::from_str(&text)?;
-		super::former_names::in_copy(&mut copy);
-		copy.try_into()
-	};
 	let copy = read_text(&path, LONGEST)
-		.and_then(|text| parse(text).map_err(|error: toml::de::Error| Error::other(error.to_string())));
+		.and_then(|text| toml::from_str(&text).map_err(|error: toml::de::Error| Error::other(error.to_string())));
 	copy.inspect_err(|error| {
 		if error.kind() != ErrorKind::NotFound {
 			tracing::warn!(path = %path.display(), %error, "Cannot read the copy of the profiles' settings");
@@ -98,7 +93,6 @@ fn read(state: &Path) -> Option<ProfileCopy> {
 pub(crate) fn profiles_in(state: &Path) -> BTreeMap<String, toml::Table> {
 	let text = std::fs::read_to_string(state).unwrap_or_default();
 	let mut state_file: toml::Table = text.parse().unwrap_or_default();
-	super::former_names::in_state_in(&mut state_file, state.parent());
 	let saved = state_file.contains_key("profiles_saved");
 	let mut profiles = if saved {
 		BTreeMap::new()
@@ -323,120 +317,6 @@ mod tests {
 		}
 	}
 
-	/// What a prerelease of 0.27 left, which called profiles consoles: the state file, the copy and
-	/// the folder of the layers, each by its former name.
-	fn as_a_prerelease_wrote_it(fixture: &Fixture) {
-		let former = |text: String| {
-			text.replace("profiles", "consoles")
-				.replace("profile_", "console_")
-				.replace("steam_console", "steam_profile")
-		};
-		for file in [fixture.path(), fixture.copy()] {
-			std::fs::write(&file, former(std::fs::read_to_string(&file).unwrap())).unwrap();
-		}
-		let folder = fixture.folder.path();
-		std::fs::rename(fixture.copy(), folder.join("consoles.toml")).unwrap();
-		std::fs::create_dir_all(folder.join("consoles/alex/layers")).unwrap();
-	}
-
-	#[test]
-	fn what_a_prerelease_called_consoles_is_loaded_as_profiles() {
-		let fixture = Fixture::new();
-		let state = fixture.load();
-		let (profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
-		drop(state);
-		as_a_prerelease_wrote_it(&fixture);
-		let text = std::fs::read_to_string(fixture.path()).unwrap();
-		assert!(
-			text.contains("[consoles.alex]") && text.contains("console_choices"),
-			"{text}"
-		);
-		assert!(
-			text.contains("consoles_saved = true") && !text.contains("profiles"),
-			"{text}"
-		);
-
-		let state = fixture.load();
-		assert_eq!(state.profiles().unwrap(), profiles);
-		assert_eq!(settings_of(&state), settings);
-		let folder = fixture.folder.path();
-		assert!(fixture.copy().exists() && !folder.join("consoles.toml").exists());
-		assert!(folder.join("profile-layers/alex/layers").is_dir() && !folder.join("consoles").exists());
-
-		// The first change writes today's names, and nothing of the former ones.
-		state.set_client_settings("other", &client(Some("sam"), &[])).unwrap();
-		for file in [fixture.path(), fixture.copy()] {
-			let text = std::fs::read_to_string(file).unwrap();
-			assert!(text.contains("profiles") && !text.contains("console"), "{text}");
-		}
-		assert_eq!(state.profiles().unwrap(), profiles);
-	}
-
-	/// A stable version ran after the prerelease, and dropped what it did not know.
-	#[test]
-	fn what_an_older_version_dropped_comes_back_from_the_copy_of_a_prerelease() {
-		let fixture = Fixture::new();
-		let state = fixture.load();
-		let (profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
-		drop(state);
-		as_a_prerelease_wrote_it(&fixture);
-		fixture.edit(|state| {
-			for name in ["consoles", "consoles_saved", "client_settings"] {
-				state.remove(name).unwrap();
-			}
-		});
-		let state = fixture.load();
-		assert_eq!(state.profiles().unwrap(), profiles);
-		// The bitrate is not in the copy.
-		let settings = settings.map(|settings| ClientSettings {
-			max_bitrate_kbps: None,
-			..settings
-		});
-		assert_eq!(settings_of(&state), settings);
-	}
-
-	/// A prerelease ran after this version. It did not know today's profiles and dropped them, and
-	/// made a console of its own, with its mark and its copy. Its mark says nothing about our copy.
-	#[test]
-	fn what_a_prerelease_dropped_after_this_version_comes_back_beside_what_it_made() {
-		let fixture = Fixture::new();
-		let state = fixture.load();
-		let (mut profiles, settings) = (state.profiles().unwrap(), settings_of(&state));
-		drop(state);
-		let robin: toml::Table = toml::from_str("name = 'Robin'").unwrap();
-		fixture.edit(|state| {
-			for name in ["profiles", "profiles_saved", "client_settings"] {
-				state.remove(name).unwrap();
-			}
-			state.insert("consoles_saved".into(), true.into());
-			let consoles = toml::Table::from_iter([("robin".to_owned(), robin.clone().into())]);
-			state.insert("consoles".into(), consoles.into());
-		});
-		let folder = fixture.folder.path();
-		std::fs::write(folder.join("consoles.toml"), "[consoles.robin]\nname = 'Robin'\n").unwrap();
-
-		profiles.insert("robin".into(), robin);
-		assert_eq!(profiles_in(&fixture.path()), profiles, "also for who only reads");
-		let state = fixture.load();
-		assert_eq!(state.profiles().unwrap(), profiles);
-		let settings = settings.map(|settings| ClientSettings {
-			max_bitrate_kbps: None,
-			..settings
-		});
-		assert_eq!(settings_of(&state), settings);
-		assert!(state.data.read().unwrap().profiles_saved);
-		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
-		assert!(
-			copy.contains("[profiles.robin]") && copy.contains("[profiles.alex]"),
-			"{copy}"
-		);
-		drop(state);
-		// Today's mark is there now, and counts whatever the prerelease left.
-		assert!(folder.join("consoles.toml").exists());
-		fixture.load().remove_profile("robin", false).unwrap();
-		assert_eq!(fixture.load().profiles().unwrap().len(), 2);
-	}
-
 	#[test]
 	fn what_a_version_before_profiles_drops_comes_back() {
 		let fixture = Fixture::new();
@@ -516,7 +396,7 @@ mod tests {
 		let fixture = Fixture::new();
 		let state = fixture.load();
 		state.remove_profile("alex", false).unwrap();
-		state.revoke(None, Some("phone")).unwrap();
+		state.revoke("phone").unwrap();
 		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
 		assert!(!copy.contains("alex") && !copy.contains("phone"), "{copy}");
 		fixture.before_client_settings();

@@ -93,7 +93,7 @@ fn surround_audio(params: &mut HashMap<String, String>) -> Result<Option<(AudioC
 /// The session-level values of a `/resume` request.
 pub(super) fn resume_parameters(
 	params: &mut HashMap<String, String>,
-	client_identity: Option<String>,
+	client: &str,
 	scope: SessionScope,
 ) -> Result<ResumeRequest, Rejection> {
 	let display = params
@@ -112,7 +112,7 @@ pub(super) fn resume_parameters(
 		.remove("surroundParams")
 		.and_then(|value| surround_layout(&value));
 	Ok(ResumeRequest {
-		client_identity,
+		client_identity: Some(client.to_owned()),
 		scope,
 		resolution: display.as_ref().map(|mode| (mode.width, mode.height)),
 		refresh_rate: display.as_ref().map(|mode| mode.refresh_rate),

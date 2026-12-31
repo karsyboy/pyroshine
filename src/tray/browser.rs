@@ -107,7 +107,9 @@ pub async fn open(
 	command
 		.arg(address)
 		.kill_on_drop(false)
-		.env_remove("DESKTOP_STARTUP_ID");
+		.env_remove("DESKTOP_STARTUP_ID")
+		// A server started from the browser would take itself for a test instance.
+		.env_remove("MOONSHINE_MANAGEMENT_BUS");
 	match activation {
 		Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
 		None => command.env_remove("XDG_ACTIVATION_TOKEN"),

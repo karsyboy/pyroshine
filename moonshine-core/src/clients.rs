@@ -485,19 +485,14 @@ impl ClientManager {
 		fingerprint: &str,
 	) -> Result<(), RevokeError> {
 		let _authorization = self.authorization_gate.write().await;
-		let revoked = self
-			.revoke(None, Some(fingerprint))
-			.map_err(|_| RevokeError::NotRevoked)?;
-		if revoked.is_empty() {
+		if !self.revoke(fingerprint).map_err(|_| RevokeError::NotRevoked)? {
 			return Err(RevokeError::NotRevoked);
 		}
-		for client in revoked {
-			match sessions.stop_session_in_scope(&SessionScope::OwnedBy(client)).await {
-				Ok(()) | Err(SessionError::OtherOwner) => {},
-				Err(_) => return Err(RevokeError::SessionStopFailed),
-			}
+		let own = SessionScope::OwnedBy(fingerprint.to_owned());
+		match sessions.stop_session_in_scope(&own).await {
+			Ok(()) | Err(SessionError::OtherOwner) => Ok(()),
+			Err(_) => Err(RevokeError::SessionStopFailed),
 		}
-		Ok(())
 	}
 
 	pub fn persistent_state(&self) -> &PersistentState {
@@ -651,12 +646,12 @@ impl ClientManager {
 		})
 	}
 
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<Vec<String>, StateError> {
+	pub(crate) fn revoke(&self, fingerprint: &str) -> Result<bool, StateError> {
 		// Serializes against completion: an already-approved transaction cannot
 		// restore the credential just revoked. New requests need new approval.
 		let mut inner = self.pending_clients.write().map_err(|_| StateError::Poisoned)?;
-		let revoked = self.state.revoke(id, fingerprint)?;
-		if !revoked.is_empty() {
+		let revoked = self.state.revoke(fingerprint)?;
+		if revoked {
 			Self::clear_pending(&mut inner, &self.events);
 			if let Ok(mut seen) = self.last_seen.lock() {
 				seen.retain(|fingerprint, _| self.state.has_paired_cert(fingerprint.clone()).unwrap_or(false));

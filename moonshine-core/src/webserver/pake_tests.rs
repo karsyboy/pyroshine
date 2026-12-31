@@ -375,7 +375,7 @@ async fn requests_end_with_the_operator_the_time_and_the_client() {
 	let answer = new.await.unwrap().1;
 	// Trust that is taken away ends what is under way.
 	clients.persistent_state().add_paired_cert("other".into()).unwrap();
-	clients.revoke(None, Some("other")).unwrap();
+	clients.revoke("other").unwrap();
 	let right = proof(exchange, &answer).unwrap();
 	assert_eq!(finish(&host, TV, &answer, &right).await.0, 403);
 	assert!(!paired(&host, TV));

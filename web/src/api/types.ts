@@ -61,7 +61,7 @@ export interface CaptureDetails {
   /** `kde`, `gnome` or `other`. */
   desktop?: string | null;
   current_desktop?: string | null;
-  /** `libei`, `portal` or `none` (view-only). */
+  /** `libei` or `none` (view-only). */
   input?: string | null;
   /** `restored` or `requested`. */
   consent?: string | null;

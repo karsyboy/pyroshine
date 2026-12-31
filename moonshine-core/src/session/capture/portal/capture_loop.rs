@@ -213,8 +213,6 @@ impl Capture<'_> {
 			target
 		};
 		*live.takeover.lock().unwrap_or_else(|e| e.into_inner()) = takeover;
-		*live.size.lock().unwrap_or_else(|e| e.into_inner()) = (format.width, format.height);
-		input.set_view(live.view.clone());
 		input.set_suspended(!takeover.committed);
 		stream.observe_output(target.observed_mode);
 		stream.set_active(takeover.committed);
@@ -290,8 +288,6 @@ impl Capture<'_> {
 					.framerate
 					.or(format.max_framerate)
 					.map(|rate| (u64::from(rate.num) * 1000 / u64::from(rate.denom.max(1))) as u32),
-				logical_position: (!self.config.defer_takeover).then_some((0, 0)),
-				logical_size: (!self.config.defer_takeover).then_some((format.width as i32, format.height as i32)),
 			},
 			input: input.transport(),
 			consent: self.consent,
@@ -549,7 +545,6 @@ impl CaptureLoop {
 	}
 
 	fn finish_takeover(&mut self, mode: Mode) {
-		*self.live.size.lock().unwrap_or_else(|e| e.into_inner()) = (mode.width, mode.height);
 		self.takeover = Takeover { mode, committed: true };
 		*self.live.takeover.lock().unwrap_or_else(|e| e.into_inner()) = self.takeover;
 		self.input_readiness = input::Readiness::default();
@@ -698,7 +693,7 @@ impl CaptureLoop {
 			width = self.format.width,
 			height = self.format.height,
 			render_node = %ready.capabilities.render_node.display(),
-			input = self.input.transport().as_str(),
+			input = self.input.transport(),
 			sync_mode = %self.stream.report().sync_mode,
 			takeover_committed = self.takeover.committed,
 			"Desktop capture ready"
@@ -766,10 +761,6 @@ fn geometry(target: &Target) -> OutputGeometry {
 	OutputGeometry {
 		width: target.mode.width,
 		height: target.mode.height,
-		logical_position: Some((0, 0)),
-		logical_size: Some((target.mode.width as i32, target.mode.height as i32)),
-		mapping_id: None,
-		follow_scale: true,
 	}
 }
 

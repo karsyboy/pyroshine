@@ -20,7 +20,7 @@ function Frame({ title, children }: { title: string; children: React.ReactNode }
         <CardContent sx={{ p: { xs: 3, sm: 4 } }}>
           <Stack sx={{ gap: 2.5 }}>
             <Stack direction="row" sx={{ gap: 1.5, alignItems: "center" }}>
-              <Box component="img" src="/logo.png" alt="" sx={{ width: 40, height: 40 }} />
+              <Box component="img" src="/icons/icon-192.png" alt="" sx={{ width: 40, height: 40 }} />
               <Typography variant="h5" component="h1">
                 {title}
               </Typography>
