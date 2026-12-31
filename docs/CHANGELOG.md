@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
+### Removed
+
+- **PyroWave clients must announce the feature bit.** Until now Pyroshine also accepted a client that sent only the adaptive error correction attribute of Nonary's Moonlight fork (`pyrowaveAdaptiveFec`). Nightjar sends the bit (`pyrowaveFeatures`), and nothing changes for it, Moonlight or the browser. HDR streams to builds of Nonary's fork that send both keep their colors.
+
 ### Added
 
 - **The web interface works like an app on a phone.** Added to the home screen, it has Pyroshine's icon and opens without the browser's bars (on Android, only with a certificate the phone trusts). The pages have a navigation bar at the bottom and keep clear of the notch. See [add it to a phone's home screen](MANAGEMENT.md#add-it-to-a-phones-home-screen).

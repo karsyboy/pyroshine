@@ -100,9 +100,8 @@ The DESCRIBE response advertises the `PYROWAVE/90000` rtpmap, the verified
 `186f0393` block-format family (`x-ss-pyrowave.bitstream`) and only the
 profiles that passed startup probes (`x-ss-pyrowave.profiles`). A client's
 ANNOUNCE declares record framing by feature bit 1
-(`x-ss-video[0].pyrowaveFeatures`, Nightjar) or Nonary's adaptive-FEC
-attribute. An ANNOUNCE without either, an unknown bitstream, and duplicate or
-malformed markers are rejected. See [compatibility](PYROWAVE_COMPATIBILITY.md).
+(`x-ss-video[0].pyrowaveFeatures`). An ANNOUNCE without it, an unknown
+bitstream, and duplicate or malformed markers are rejected. See [compatibility](PYROWAVE_COMPATIBILITY.md).
 
 A compatible client selects the following ANNOUNCE SDP attributes:
 
