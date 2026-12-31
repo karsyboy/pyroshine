@@ -352,8 +352,9 @@ install_opt() {
 
     # The application-menu entry for the web interface (the server shows the tray itself)
     "sed 's|^Exec=pyroshine |Exec=${PYROSHINE_HOME}/bin/pyroshine |' '${S}/share/pyroshine/pyroshine.desktop' > /usr/local/share/applications/pyroshine.desktop"
-    # Its icons. The new time of the theme's folder tells desktops to read it again.
-    "for icon in '${S}'/share/icons/hicolor/*/apps/pyroshine.png; do install -Dm644 \"\$icon\" \"/usr/local/share/\${icon##*/share/}\"; done"
+    # Its icons, which a tarball before 0.27 does not have. The new time of the theme's folder
+    # tells desktops to read it again.
+    "for icon in '${S}'/share/icons/hicolor/*/apps/pyroshine.png; do [[ -e \"\$icon\" ]] || continue; install -Dm644 \"\$icon\" \"/usr/local/share/\${icon##*/share/}\"; done"
     "touch /usr/local/share/icons/hicolor"
 
     # The licenses of the server and of the font that is built into it
