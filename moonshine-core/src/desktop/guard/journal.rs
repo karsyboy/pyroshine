@@ -32,7 +32,6 @@ pub(super) struct Journal {
 	pub active_target: Option<String>,
 	pub client: Option<String>,
 	/// Save only a scale belonging to a fully committed client/output pair.
-	#[serde(default)]
 	pub scale_ready: bool,
 }
 
