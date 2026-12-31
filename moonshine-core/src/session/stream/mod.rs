@@ -280,7 +280,7 @@ mod readable_udp_tests {
 		};
 		fill();
 		let attempts = Cell::new(0);
-		let mut send = Box::pin(socket.async_write_io(|| {
+		let mut send = std::pin::pin!(socket.async_write_io(|| {
 			attempts.set(attempts.get() + 1);
 			// Fail promptly if a regression starts spinning inside a single poll.
 			assert!(attempts.get() <= 16, "raw send spun on stale readiness");
