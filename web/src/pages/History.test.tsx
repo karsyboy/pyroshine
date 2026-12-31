@@ -15,6 +15,8 @@ const fec = (percent: number, lost: number): FecStats => ({
   client_missing_packets: lost * 16,
   client_recovered_blocks: 0,
   client_unrecoverable_blocks: lost,
+  client_worst_block_loss_percent: 0,
+  client_block_data_packets: 0,
 });
 
 const point = (second: number, percent: number, lost: number): TimelinePoint => ({
@@ -36,6 +38,7 @@ const point = (second: number, percent: number, lost: number): TimelinePoint => 
   discarded_packets: 0,
   composited_frames: 0,
   fec: fec(percent, lost),
+  network: null,
   gpu_busy_percent: 80,
   encoder_busy_percent: null,
   gpu_temperature_c: 60,
@@ -47,8 +50,10 @@ const entry: HistoryEntry = {
   application: "Steam",
   foreground_application: "UNCHARTED",
   client_address: "10.0.0.2",
+  client_label: null,
   started_at_ms: 1_000,
   ended_at_ms: 61_000,
+  requested: null,
   video: {
     codec: "pyrowave",
     codec_label: "PyroWave",
@@ -59,6 +64,8 @@ const entry: HistoryEntry = {
     height: 2160,
     fps: 120,
     bitrate_bps: 1e9,
+    encoder: null,
+    gpu: null,
     packet_size: 1392,
     encrypted: false,
     transport: {
@@ -71,13 +78,15 @@ const entry: HistoryEntry = {
       client_link_mbps: 5000,
     },
   },
+  audio_channels: null,
   disconnects: 1,
   reconnects: 1,
   events: [
-    { at_ms: 20_000, kind: "disconnected" },
-    { at_ms: 30_000, kind: "reconnected" },
+    { at_ms: 20_000, kind: "disconnected", detail: null },
+    { at_ms: 30_000, kind: "reconnected", detail: null },
     { at_ms: 30_000, kind: "video_changed", detail: "2880×1920 @ 120 fps → 3840×2160 @ 120 fps" },
   ],
+  stop: null,
   performance: {
     windows: 50,
     streaming_ms: 50_000,
@@ -90,6 +99,9 @@ const entry: HistoryEntry = {
     failed_packets: 0,
     discarded_packets: 0,
     stages: [{ id: "send", label: "Socket send", avg_us: 4800, p95_max_us: 5500 }],
+    gpu_busy_avg_percent: null,
+    encoder_busy_avg_percent: null,
+    gpu_temperature_max_c: null,
     findings: [],
     key_frames: 6000,
     source_fps_avg: 90,

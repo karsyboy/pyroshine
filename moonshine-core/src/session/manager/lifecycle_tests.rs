@@ -1819,10 +1819,7 @@ async fn hung_application_stop_is_bounded() {
 	assert_eq!(h.counters().resources.load(Ordering::SeqCst), 0);
 }
 
-// Review 2026-10-05 characterizations. Each test states the corrected
-// contract and is ignored with a "known defect" reason until the batch that
-// fixes it; `scripts/known_defects.py` checks they still fail for the
-// recorded reason (see `scripts/known_defects.toml`).
+// Regression tests for the findings of the 2026-10-05 review.
 
 /// Review 2026-10-05 STAB-003: a failed application stop leaves the unit's
 /// termination unverified. Teardown must not report success or Idle, and a new

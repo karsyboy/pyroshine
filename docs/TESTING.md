@@ -30,7 +30,6 @@ CI (`.github/workflows/ci.yaml`) runs on every pull request to `dev` or `main`:
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features` |
 | Unused dependencies | `cargo machete` |
 | Pinned PyroWave ABI | the `ffi_loads_pinned_api` test, [below](#hardware-tests) |
-| Known defects | `python3 scripts/known_defects.py` |
 | Changelog and release tooling | `python3 scripts/changelog.py check`, and `python3 -m unittest discover -s scripts -p '<file>'` for `test_changelog.py` and `test_nightly_releases.py` |
 | Vendored sources | `scripts/vendor-pixelforge.sh --check`/`--test`, `scripts/vendor-pyrowave.sh --check`, `scripts/vendor-tokio-enet.sh --check`/`--test`, and `python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'` |
 | Web interface | in `web/`: `npm ci && npm run typecheck && npm test && npm run build` |
@@ -54,11 +53,6 @@ pick another reproducible seed:
 MOONSHINE_FUZZ_ITERATIONS=50 MOONSHINE_FUZZ_SEED=7 \
   cargo test -p moonshine-core --lib -- mutated_ arbitrary_bytes_never_panic
 ```
-
-A confirmed defect that is not fixed yet can have an ignored test that states
-the correct behavior, listed in `scripts/known_defects.toml`. The known-defects
-gate requires that test to keep failing for its recorded reason; the fix removes
-its `#[ignore]` and its entry together.
 
 Managed Desktop Mode has a separate [physical KDE/GNOME acceptance matrix](DESKTOP_MODE.md#validation).
 Its injected-platform recovery tests do not establish compositor or audio compatibility.

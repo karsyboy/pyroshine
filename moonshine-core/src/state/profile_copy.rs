@@ -67,7 +67,7 @@ struct ProfileCopy {
 	clients: BTreeMap<String, toml::Table>,
 	/// The PIN of the Main profile, as the state file has it. Without it, an older version would
 	/// leave the Main profile open.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 }
 
@@ -154,8 +154,7 @@ impl StateData {
 	pub(super) fn prepare_copy(&mut self) -> Result<Option<String>, toml::ser::Error> {
 		let needed = self.needs_copy();
 		let mut clients = BTreeMap::new();
-		for (client, stored) in &mut self.client_settings {
-			settings::mark(stored, needed);
+		for (client, stored) in &self.client_settings {
 			if needed && self.paired_certs.contains(client) {
 				let about_profiles = settings::about_profiles(stored);
 				if !about_profiles.is_empty() {
@@ -307,13 +306,20 @@ mod tests {
 	}
 
 	#[test]
-	fn an_older_version_finds_the_profile_under_the_name_it_knows() {
+	fn the_state_file_and_the_copy_have_todays_names() {
 		let fixture = Fixture::new();
+		for path in [fixture.path(), fixture.copy()] {
+			let text = std::fs::read_to_string(path).unwrap();
+			assert!(
+				!text.contains("steam_profile") && !text.contains("profile_only"),
+				"{text}"
+			);
+		}
 		let state: toml::Table = std::fs::read_to_string(fixture.path()).unwrap().parse().unwrap();
 		for (client, profile) in [("tv", "alex"), ("phone", "sam")] {
 			let stored = state["client_settings"][client].as_table().unwrap();
-			assert_eq!(stored["steam_profile"].as_str(), Some(profile));
-			assert!(!stored.contains_key("profile"));
+			assert_eq!(stored["profile"].as_str(), Some(profile));
+			assert!(stored["profile_choices"].as_array().unwrap().contains(&profile.into()));
 		}
 	}
 
@@ -330,39 +336,6 @@ mod tests {
 		assert_eq!(settings_of(&state), settings);
 		assert!(state.data.read().unwrap().profiles_saved);
 		assert_eq!(std::fs::read_to_string(fixture.copy()).unwrap(), copy);
-	}
-
-	#[test]
-	fn the_profile_that_an_older_version_set_counts() {
-		let fixture = Fixture::new();
-		fixture.before_profiles(|settings| {
-			settings["tv"]["steam_profile"] = "robin".into();
-			settings["phone"]
-				.as_table_mut()
-				.unwrap()
-				.remove("steam_profile")
-				.unwrap();
-			settings["other"]
-				.as_table_mut()
-				.unwrap()
-				.insert("steam_profile".into(), "alex".into());
-		});
-		let [tv, phone, other] = settings_of(&fixture.load());
-		let robin = ClientSettings {
-			desktop_mode: false,
-			..client(Some("robin"), &["alex", "sam"])
-		};
-		assert_eq!(tv, robin);
-		assert_eq!(phone, client(None, &[]), "it was cleared");
-		assert_eq!(other, client(Some("alex"), &[]));
-		// Also if that version drops the names it does not know.
-		let fixture = Fixture::new();
-		fixture.before_profiles(|settings| {
-			settings["tv"] = toml::Value::Table(toml::from_str("steam_profile = 'robin'").unwrap());
-		});
-		let [tv, ..] = settings_of(&fixture.load());
-		assert_eq!((tv.profile.as_deref(), tv.desktop_mode), (Some("robin"), false));
-		assert_eq!(tv.profile_choices, ["robin", "alex", "sam"]);
 	}
 
 	#[test]
@@ -422,7 +395,7 @@ mod tests {
 	fn without_profiles_the_copy_goes_and_the_state_is_as_before() {
 		let fixture = Fixture::new();
 		let state = fixture.load();
-		let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
+		let nothing: ClientSettings = toml::from_str("profile_choices = ['@none']").unwrap();
 		state.set_client_settings("other", &nothing).unwrap();
 		state.remove_profile("alex", false).unwrap();
 		state.remove_profile("sam", false).unwrap();
@@ -430,18 +403,29 @@ mod tests {
 		state
 			.change_client_settings("other", |settings| *settings = ClientSettings::default())
 			.unwrap();
-		assert!(!fixture.copy().exists());
 		let tv = state.client_settings("tv").unwrap();
 		assert!(tv.has_main_profile() && !tv.desktop_mode);
+		assert!(
+			fixture.copy().exists(),
+			"0.26 would drop that the client is kept from Desktop Mode"
+		);
+		state
+			.change_client_settings("tv", |settings| settings.desktop_mode = true)
+			.unwrap();
+		assert!(!fixture.copy().exists());
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(!text.contains("profile"), "{text}");
 
-		// A device with a profile alone is what older versions know.
+		// Also a client with one profile needs the copy: 0.26 knows no settings of clients.
 		state.set_client_settings("tv", &client(Some("alex"), &[])).unwrap();
-		assert!(!fixture.copy().exists());
+		assert!(fixture.copy().exists());
 		let text = std::fs::read_to_string(fixture.path()).unwrap();
 		assert!(
-			text.contains("steam_profile") && !text.contains("profile_") && !text.contains("profiles"),
+			text.contains("profile = \"alex\"") && text.contains("profile_choices = [\"alex\"]"),
+			"{text}"
+		);
+		assert!(
+			!text.contains("steam_profile") && !text.contains("profile_only"),
 			"{text}"
 		);
 	}
@@ -451,7 +435,7 @@ mod tests {
 	fn an_interrupted_change_brings_nothing_back() {
 		let fixture = Fixture::new();
 		// Without this client there would be no copy any more in the end.
-		let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
+		let nothing: ClientSettings = toml::from_str("profile_choices = ['@none']").unwrap();
 		fixture.load().set_client_settings("other", &nothing).unwrap();
 		let old = std::fs::read_to_string(fixture.copy()).unwrap();
 		fixture.load().remove_profile("alex", false).unwrap();

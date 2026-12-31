@@ -92,9 +92,9 @@ the client's [statistics overlay](CLIENT_INTEGRATION.md#statistics-overlay). Tim
 wrap at 32 bits, and restart near zero when a reconnecting client starts a new
 epoch; replays of the last frame (static-scene IDR, PyroWave resend) are stamped
 when they are sent. Moonlight clients use RTP only as frame PTS; loss detection
-uses sequence and frame numbers. Earlier releases synthesized RTP from the
-frame count and negotiated FPS, which made RTP time run faster than real time
-whenever captures were skipped.
+uses sequence and frame numbers. Do not derive RTP from a frame counter and the
+negotiated FPS: that claims one period per sent frame, so RTP time would run
+faster than real time whenever captures are skipped.
 
 With `log_stats`, the five-second `Video capture cadence` summary reports
 capture spacing (min/p50/p95/p99/max), lateness against the sampled deadline,
@@ -727,7 +727,7 @@ forces an IDR. An NVENC color change stays pending until NVENC accepts the
 reconfiguration, so no frame converted for a new color description is encoded
 under the previous one.
 
-PyroWave is a separate codec (`bitStreamFormat` 100, older 16 and 3); it never impersonates a
+PyroWave is a separate codec (`bitStreamFormat` 3); it never impersonates a
 conventional codec and has no CPU or alternate-codec fallback. `pyrowave.rs` and
 `pyrowave/` own the C API's unsafe boundary: exact ABI checks, handle ownership, and
 destroying child resources before the device and library. See

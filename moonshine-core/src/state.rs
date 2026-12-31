@@ -25,10 +25,10 @@ struct StateData {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	profiles_saved: bool,
 	/// As [`moonshine_management::dto::ProfileSettings::icon`], for the Main profile, which has no record.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_icon: Option<String>,
 	/// What [`crate::profiles`] stores of the PIN of the Main profile, which has no record.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
@@ -88,10 +88,10 @@ fn resolve_permissions(overrides: Option<&PermissionOverrides>) -> Result<Client
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ClientMetadata {
 	/// Name assigned by the host operator.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	label: Option<String>,
 	/// Unix time of the most recent completed pairing, in seconds.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	paired_at: Option<u64>,
 }
 
@@ -135,9 +135,7 @@ impl StateData {
 		if !self.paired_certs.contains(fingerprint) {
 			return Err(StateError::UnknownClient);
 		}
-		let mut before = self.client_settings.remove(fingerprint).unwrap_or_default();
-		// Writing the state marks them again, which is no change of theirs.
-		settings::mark(&mut before, false);
+		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
 		let mut settings = settings::read(Some(&before));
 		change(&mut settings);
 		settings.settle();
@@ -399,6 +397,19 @@ impl PersistentState {
 					profiles = recovered.profiles,
 					clients = recovered.clients,
 					"An older Pyroshine ran with this state and dropped settings of profiles and clients; they are back"
+				);
+			}
+			// UPGRADE: from the nightlies of 0.27, remove in 0.28.
+			let unread = data
+				.client_settings
+				.values()
+				.filter(|stored| settings::has_nightly_names(stored));
+			let unread = unread.count();
+			if unread > 0 {
+				tracing::warn!(
+					clients = unread,
+					"A nightly build of 0.27 stored the profiles of these clients under names that are no longer read. \
+					 They are offered nothing until they are given a profile on the Clients page"
 				);
 			}
 
@@ -958,7 +969,7 @@ mod tests {
 				std::fs::write(
 					&path,
 					"unique_id = 'u'\npaired_certs = ['tv']\n[profiles.alex]\n[profiles.sam]\n\
-					 [client_settings.tv]\nsteam_profile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
+					 [client_settings.tv]\nprofile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
 				)
 				.unwrap();
 				let state = PersistentState::load(path).unwrap();
@@ -979,7 +990,7 @@ mod tests {
 		std::fs::write(
 			&path,
 			"unique_id = 'u'\npaired_certs = ['a', 'b', 'c']\n[profiles.alex]\n\
-			 [client_settings.a]\nsteam_profile = 'alex'\nprofile_choices = ['alex']\n",
+			 [client_settings.a]\nprofile = 'alex'\nprofile_choices = ['alex']\n",
 		)
 		.unwrap();
 		crate::durable::set_disk_full(true);
@@ -1108,38 +1119,90 @@ mod tests {
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
 	}
 
-	/// Written by the versions before 0.27. Reading it changes nothing, neither what a client
-	/// gets nor the file.
+	/// UPGRADE: from the nightlies of 0.27, remove in 0.28. A client whose profiles they stored under
+	/// their own names is offered nothing, and the file stays as it is until the client is given a
+	/// profile.
 	#[test]
-	fn a_state_file_from_before_profiles_stays_as_it_is() {
+	fn the_names_of_the_nightlies_leave_a_client_with_nothing() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("state.toml");
 		let text = r#"unique_id = "u"
 clients = []
-paired_certs = ["a"]
+paired_certs = ["a", "b", "c", "d"]
 
 [client_certs]
 
 [client_settings.a]
 max_bitrate_kbps = 20000
 steam_profile = "alex"
+
+[client_settings.b]
+profile = "alex"
+profile_choices = ["alex", "@host"]
+profile_only = false
+desktop_mode = false
+
+[client_settings.c]
+night_mode = true
+profile_only = false
+
+[client_settings.d]
+profile = "alex"
+profile_choices = ["alex", "@host"]
+
+[profiles.alex]
 "#;
 		std::fs::write(&path, text).unwrap();
-		let state = PersistentState::load(path.clone()).unwrap();
-		assert_eq!(
-			state.client_settings("a").unwrap(),
+		let nothing = ClientSettings {
+			profile_choices: vec!["@none".into()],
+			..Default::default()
+		};
+		let expected = [
 			ClientSettings {
 				max_bitrate_kbps: Some(20_000),
+				..nothing.clone()
+			},
+			ClientSettings {
+				desktop_mode: false,
+				..nothing.clone()
+			},
+			ClientSettings {
+				night_mode: Some(true),
+				..nothing.clone()
+			},
+			// Today's names alone are read.
+			ClientSettings {
 				profile: Some("alex".into()),
-				profile_choices: vec!["alex".into()],
+				profile_choices: vec!["alex".into(), "@host".into()],
 				..Default::default()
-			}
+			},
+		];
+		let stored = || -> toml::Table {
+			let state: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+			state["client_settings"].as_table().unwrap().clone()
+		};
+		let before = stored();
+		for _ in 0..2 {
+			let state = PersistentState::load(path.clone()).unwrap();
+			let settings = ["a", "b", "c", "d"].map(|client| state.client_settings(client).unwrap());
+			assert_eq!(settings, expected);
+			// A write of something else keeps the names, for the nightly that can replace them.
+			state.set_label("d", Some("TV".into())).unwrap();
+			state.set_label("d", None).unwrap();
+			assert_eq!(stored(), before);
+		}
+		let state = PersistentState::load(path.clone()).unwrap();
+		let mut given = state.client_settings("a").unwrap();
+		given.assign("alex", true);
+		state.set_client_settings("a", &given).unwrap();
+		assert_eq!(
+			stored()["a"],
+			toml::Value::Table(
+				toml::from_str("max_bitrate_kbps = 20000\nprofile = 'alex'\nprofile_choices = ['alex']").unwrap()
+			)
 		);
-		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-		// Nor does a write of something else.
-		state.set_label("a", Some("TV".into())).unwrap();
-		state.set_label("a", None).unwrap();
-		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+		let restarted = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(restarted.client_settings("a").unwrap(), given);
 	}
 
 	#[test]

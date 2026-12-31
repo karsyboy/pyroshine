@@ -69,12 +69,12 @@ describe("recent problems", () => {
     daemon.server = server;
     daemon.events = [
       { level: "error", code: "codec_unsupported", message: "Older problem", at_ms: 1_000_000 - 120_000, hint: "Choose H.264." },
-      { level: "warning", code: "application_stopped", message: "Newer problem", at_ms: 1_000_000 - 5_000 },
+      { level: "warning", code: "application_stopped", message: "Newer problem", at_ms: 1_000_000 - 5_000, hint: null },
     ];
     const html = renderToStaticMarkup(<DiagnosticsPage />);
     expect(html.indexOf("Newer problem")).toBeLessThan(html.indexOf("Older problem"));
     expect(html).toContain("Choose H.264.");
-    daemon.events = [{ level: "info", code: "profile_emptied", message: "The profile was emptied.", at_ms: 1_000_000 }];
+    daemon.events = [{ level: "info", code: "profile_emptied", message: "The profile was emptied.", at_ms: 1_000_000, hint: null }];
     expect(renderToStaticMarkup(<DiagnosticsPage />)).toContain("No problems since Pyroshine started");
   });
 });

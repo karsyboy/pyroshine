@@ -47,8 +47,8 @@ describe("foreground session display", () => {
     expect(session.application).toEqual({ id: 42, title: "Steam" });
   });
 
-  it.each([null, undefined])("falls back for unavailable metadata or an older daemon (%s)", (foreground) => {
-    const html = render({ ...snapshot, session: { ...snapshot.session!, foreground_application: foreground } });
+  it("falls back while the foreground is unknown", () => {
+    const html = render({ ...snapshot, session: { ...snapshot.session!, foreground_application: null } });
     expect(html).toMatch(/<h5[^>]*>Steam<\/h5>/);
   });
 });
@@ -99,8 +99,8 @@ describe("Steam game state", () => {
     expect(html).toContain(`${label} (app 892970)`);
   });
 
-  it.each([null, undefined])("omits the row for other applications and older daemons (%s)", (steamGame) => {
-    const html = render({ ...snapshot, session: { ...snapshot.session!, steam_game: steamGame } });
+  it("omits the row for other applications", () => {
+    const html = render({ ...snapshot, session: { ...snapshot.session!, steam_game: undefined } });
     expect(html).not.toContain("Steam game");
   });
 });
@@ -123,6 +123,11 @@ describe("frame pacing", () => {
     stale_frames_dropped: 0,
     samples_dropped: 0,
     stages: [],
+    capture: null,
+    findings: [],
+    gpu: null,
+    fec: null,
+    network: null,
   };
   const capture: CaptureStats = {
     pacing: "vrr",
@@ -135,6 +140,7 @@ describe("frame pacing", () => {
     uneven_percent: 0.4,
     content_age_p50_us: 6,
     content_age_p95_us: 14,
+    path: null,
   };
 
   function renderStats(stats: StreamStats) {
@@ -162,7 +168,7 @@ describe("frame pacing", () => {
     expect(html).not.toMatch(/>VRR capture</);
   });
 
-  it("omits the section for a daemon without capture statistics", () => {
+  it("omits the section when no frame was captured", () => {
     const html = renderStats(base);
     expect(html).toContain("Performance");
     expect(html).not.toContain("Frame pacing");
@@ -187,6 +193,11 @@ describe("GPU", () => {
     stale_frames_dropped: 0,
     samples_dropped: 0,
     stages: [],
+    capture: null,
+    findings: [],
+    gpu: null,
+    fec: null,
+    network: null,
   };
   const gpu: GpuStats = {
     driver: "amdgpu",
@@ -207,7 +218,7 @@ describe("GPU", () => {
     ],
   };
 
-  function renderGpu(value: GpuStats | undefined) {
+  function renderGpu(value: GpuStats | null) {
     daemon.stats = { ...base, gpu: value } as never;
     try {
       return render(snapshot);
@@ -230,7 +241,7 @@ describe("GPU", () => {
     expect(html).toContain("No recent sample");
   });
 
-  it("shows only the sensors a driver reports, and nothing for an older daemon", () => {
+  it("shows only the sensors a driver reports, and nothing without any", () => {
     const sparse: GpuStats = {
       ...gpu,
       driver: "i915",
@@ -247,7 +258,7 @@ describe("GPU", () => {
     expect(html).toContain("1650 MHz");
     expect(html).not.toContain("GPU busy");
     expect(html).not.toContain("Temperature");
-    expect(renderGpu(undefined)).not.toContain("Video encoder");
+    expect(renderGpu(null)).not.toContain("Video encoder");
   });
 });
 
@@ -264,6 +275,7 @@ describe("audio stream", () => {
     opus_streams: 1,
     opus_coupled_streams: 1,
     sample_rate_hz: 48_000,
+    codec: "opus",
   };
   const withAudio = (audio: AudioDetails | null) => render({ ...snapshot, session: { ...snapshot.session!, audio } });
 
@@ -302,12 +314,7 @@ describe("audio stream", () => {
     expect(html).not.toContain("Opus");
   });
 
-  it("falls back for an older daemon and while negotiating", () => {
-    const { quality: _q, opus_streams: _s, opus_coupled_streams: _c, sample_rate_hz: _h, ...older } = stereo;
-    const html = withAudio({ ...older, opus_bitrate_bps: 96_000 });
-    expect(html).toContain("96 kb/s");
-    expect(html).toMatch(/>Opus layout<\/dt><dd[^>]*>Standard</);
-    expect(html).not.toContain("requested by the client");
+  it("names the requested layout while negotiating", () => {
     expect(withAudio(null)).toContain("Negotiating stereo…");
   });
 });
@@ -325,6 +332,7 @@ describe("diagnosis and capture path", () => {
     uneven_percent: 0,
     content_age_p50_us: 900,
     content_age_p95_us: 1_400,
+    path: null,
   };
   const stats = (extra: Partial<StreamStats>): StreamStats => ({
     epoch: snapshot.session!.epoch,
@@ -342,6 +350,11 @@ describe("diagnosis and capture path", () => {
     stale_frames_dropped: 0,
     samples_dropped: 0,
     stages: [],
+    capture: null,
+    findings: [],
+    gpu: null,
+    fec: null,
+    network: null,
     ...extra,
   });
 
@@ -399,9 +412,8 @@ describe("diagnosis and capture path", () => {
     }
   });
 
-  it("says when nothing on the host limits the stream, and stays silent for older daemons", () => {
-    expect(renderStats(stats({ findings: [] }))).toContain("No problems on the host");
-    expect(renderStats(stats({}))).not.toContain("Diagnosis");
+  it("says when nothing on the host limits the stream", () => {
+    expect(renderStats(stats({}))).toContain("No problems on the host");
   });
 
   it("names the capture path and the main reason frames are composited", () => {
@@ -460,6 +472,7 @@ describe("diagnosis and capture path", () => {
           max_reference_frames: 1,
           pyrowave_dialect: null,
           encoder: { backend: "vulkan_video", backend_label: "Vulkan Video", gpu: "Intel Arc B390" },
+          transport: null,
         },
       },
     });
@@ -519,7 +532,7 @@ describe("capture mode display", () => {
     expect(html).toContain("XDG Desktop Portal");
   });
 
-  it("shows Game Mode without desktop rows, and nothing for older daemons", () => {
+  it("shows Game Mode without desktop rows, and nothing before capture runs", () => {
     const game = render({
       ...snapshot,
       session: {
@@ -530,6 +543,11 @@ describe("capture mode display", () => {
           backend: "isolated",
           render_node: "/dev/dri/renderD128",
           dynamic_range: "HDR",
+          output: null,
+          desktop: null,
+          current_desktop: null,
+          input: null,
+          consent: null,
         },
       },
     });
@@ -560,6 +578,11 @@ describe("live graphs", () => {
       { id: "encode", label: "Encode", avg_us: 2_000, p50_us: 2_000, p95_us: 2_400, max_us: 2_600 },
       { id: "total", label: "Total pipeline", avg_us: 2_500, p50_us: 2_500, p95_us: 2_900, max_us: 3_100 },
     ],
+    capture: null,
+    findings: [],
+    gpu: null,
+    fec: null,
+    network: null,
     ...extra,
   });
 
