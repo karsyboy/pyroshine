@@ -94,6 +94,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **The deb and rpm packages suggest MangoHud**, which the optional [`mangohud` frame limiter](CONFIGURATION.md#frame_limit) needs. Nothing is installed by itself.
 - **Smaller downloads.** The packages are compressed harder: about 15.5 MiB instead of 19.5 MiB for the tarball and the Arch package, and about 17.4 MiB instead of 20.5 to 21 MiB for the deb and rpm packages. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
 
+### Removed
+
+- **Settings that did nothing useful.** A configuration file that still has one keeps working: the setting is ignored, and the log names it. `compositor.virtual_connector_strategy` is gone, and `compositor.steam_mode` alone decides whether Steam chooses the focused window. `stream.video.log_frame_spikes` is gone; `log_stats` still logs how long the frames take. `management.web_root` is gone; the environment variable `MOONSHINE_WEB_ROOT` still does the same. `stream.video.encrypt` is no longer in the web interface, because **LAN encryption** replaced it, but a file with `encrypt = true` still encrypts as before. The environment variables `MOONSHINE_UPSCALE_SCALER`, `MOONSHINE_DISABLE_READY_LATCH` and `MOONSHINE_WAYLAND_DEBUG` have no effect any more. One thing to check: `touchpad_options_switch` no longer takes `"on"` and `"off"`, which no guide named, and Pyroshine does not start with them. Write `"options"` and `"disabled"`.
+
 ### Fixed
 
 - **The bitrate can be changed again after a short disconnect with PyroWave.** When a client came back to a running PyroWave stream with the same settings within a minute, every later change of the bitrate from the client's stream menu was refused, and so was each step of the automatic bitrate. Pyroshine also went on showing the bitrate of before the disconnect.
