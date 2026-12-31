@@ -56,7 +56,8 @@ fn calls() -> Vec<&'static str> {
 }
 
 const OBJECT: *mut c_void = std::ptr::without_provenance_mut(0x10);
-static BITSTREAM: [u32; 4] = [0; 4];
+/// One record of block 0, four words long: what its first word says.
+static BITSTREAM: [u32; 4] = [4 << 16, 0, 0, 0];
 static META: [RawBitstreamPacket; 1] = [RawBitstreamPacket {
 	offset_u32: 0,
 	num_words: 4,

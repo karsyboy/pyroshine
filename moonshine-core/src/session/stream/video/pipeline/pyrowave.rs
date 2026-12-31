@@ -36,7 +36,7 @@ use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::link_budget::fec_ceiling;
 use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::transport::packetizer::{
-	FecWarnings, FrameInfo, FrameType, Packetizer, PyroWaveFraming, prepare_pyrowave_mapped,
+	FecWarnings, FrameInfo, FrameType, Packetizer, prepare_pyrowave_mapped,
 };
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{
@@ -113,10 +113,6 @@ impl FramePreparer<'_> {
 			PyroWavePayload::Browser(mapped.to_vec())
 		} else {
 			let ctx = self.ctx;
-			let framing = PyroWaveFraming {
-				dialect: ctx.pyrowave_dialect,
-				encrypt: ctx.encrypt_video,
-			};
 			let frame = FrameInfo {
 				// Every PyroWave frame is intra-coded.
 				frame_type: FrameType::Key,
@@ -133,7 +129,7 @@ impl FramePreparer<'_> {
 			};
 			let prepared = prepare_pyrowave_mapped(
 				mapped,
-				framing,
+				ctx.encrypt_video,
 				frame,
 				&self.shard_pool,
 				&mut self.sequence_number,
@@ -318,7 +314,6 @@ impl<'a> PyroWaveEpoch<'a> {
 		);
 		tracing::info!(
 			codec = "PyroWave",
-			dialect = ?ctx.pyrowave_dialect,
 			gpu = encoder.device_name(),
 			visible_width = ctx.width,
 			visible_height = ctx.height,

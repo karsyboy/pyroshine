@@ -3,7 +3,7 @@ use super::reference_frames;
 use crate::healthcheck::CODEC_PYROWAVE;
 use crate::healthcheck::CODEC_PYROWAVE_444;
 use crate::healthcheck::CODEC_PYROWAVE_HDR;
-use crate::rtsp::announce::negotiated_pyrowave_dialect;
+use crate::rtsp::announce::check_pyrowave_client;
 use crate::rtsp::announce::negotiated_pyrowave_sdr_as_sdr;
 use crate::rtsp::announce::negotiated_video_axes;
 use crate::rtsp::announce::{has_large_receive_buffer, negotiated_client_link_mbps};
@@ -11,7 +11,6 @@ use crate::session::stream::video::BitDepth;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoCodec;
 use crate::session::stream::video::VideoDynamicRange;
-use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 
 #[test]
 fn host_choice_holds_the_invalidation_window() {
@@ -981,23 +980,14 @@ mod server {
 fn negotiation_fixtures_and_conventional_isolation() {
 	use super::*;
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=fixture\r\nt=0 0\r\n";
-	for (attributes, expected) in [
-		(
-			include_str!("../../tests/protocol/nonary-announce.sdp"),
-			PyroWaveDialect::RecordFramed,
-		),
+	for attributes in [
+		include_str!("../../tests/protocol/nonary-announce.sdp"),
 		// Nightjar (Android): records by feature bit, plus pacing and link
 		// hints Pyroshine does not use.
-		(
-			include_str!("../../tests/protocol/nightjar-announce.sdp"),
-			PyroWaveDialect::RecordFramed,
-		),
+		include_str!("../../tests/protocol/nightjar-announce.sdp"),
 	] {
 		let session = sdp_types::Session::parse(attributes.as_bytes()).unwrap();
-		assert_eq!(
-			negotiated_pyrowave_dialect(VideoCodec::PyroWave, &session),
-			Ok(Some(expected))
-		);
+		assert_eq!(check_pyrowave_client(VideoCodec::PyroWave, &session), Ok(()));
 	}
 	// Without record markers there is no PyroWave client to serve: a
 	// native wire v1 (version 1 alone) included.
@@ -1012,9 +1002,9 @@ fn negotiation_fixtures_and_conventional_isolation() {
 		"a=x-ss-video[0].pyrowaveAdaptiveFec:1\r\n",
 	] {
 		let session = sdp_types::Session::parse(format!("{base}{attributes}").as_bytes()).unwrap();
-		assert!(negotiated_pyrowave_dialect(VideoCodec::PyroWave, &session).is_err());
+		assert!(check_pyrowave_client(VideoCodec::PyroWave, &session).is_err());
 		for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
-			assert_eq!(negotiated_pyrowave_dialect(codec, &session), Ok(None));
+			assert_eq!(check_pyrowave_client(codec, &session), Ok(()));
 		}
 	}
 	assert_eq!(pyrowave_profiles(CODEC_PYROWAVE), "420-sdr8");
@@ -1058,9 +1048,9 @@ fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 		),
 	] {
 		let session = sdp_types::Session::parse(attributes.as_bytes()).unwrap();
-		let dialect = negotiated_pyrowave_dialect(codec, &session).unwrap();
+		check_pyrowave_client(codec, &session).unwrap();
 		assert_eq!(
-			negotiated_pyrowave_sdr_as_sdr(dialect, &session),
+			negotiated_pyrowave_sdr_as_sdr(codec, &session),
 			expected,
 			"{codec:?} {attributes}"
 		);

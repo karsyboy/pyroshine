@@ -14,11 +14,6 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
-### Removed
-
-- **PyroWave clients must announce the feature bit.** Until now Pyroshine also accepted a client that sent only the adaptive error correction attribute of Nonary's Moonlight fork (`pyrowaveAdaptiveFec`). Nightjar sends the bit (`pyrowaveFeatures`), and nothing changes for it, Moonlight or the browser. HDR streams to builds of Nonary's fork that send both keep their colors.
-- **One log summary less for H.264, HEVC and AV1.** The debug log no longer has the line "Frame enqueue latency summary" every five seconds. "Video pipeline summary" already gives the average and the maximum of the same steps, and the Dashboard shows the median and the 95th percentile of each step while a stream runs. 99th percentiles are now only in the benchmark tool's reports, for the whole pipeline, the encoder and handing it a picture.
-
 ### Added
 
 - **The web interface works like an app on a phone.** Added to the home screen, it has Pyroshine's icon and opens without the browser's bars (on Android, only with a certificate the phone trusts). The pages have a navigation bar at the bottom and keep clear of the notch. See [add it to a phone's home screen](MANAGEMENT.md#add-it-to-a-phones-home-screen).
@@ -82,6 +77,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Changed
 
+- **The Dashboard no longer shows "(record framed)" after PyroWave.** Pyroshine has sent PyroWave in one way only since 0.26.0, so the note said nothing.
 - **Pixelforge v0.18.1.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.18.1 (by Hans Gaiser, with changes by @hypertxtc and @freender; fixes #48). AV1 streams now state the level that their size and frame rate need. Before, they always stated level 3.1, and Chrome refused AV1 above 720p. This applies to AMD and Intel GPUs, and to NVIDIA GPUs that encode through Vulkan. Pyroshine's own Pixelforge changes are carried forward.
 - **HDR games look right on SDR devices** (Game Mode). When a game shows HDR and the device you stream to does not, bright skies, fire and lamps keep their color and detail instead of turning into white or yellow patches. Plain white is slightly less bright than before in such games. SDR games and HDR streams are unchanged.
 - **A picture that stops moving gets sharp at once.** H.264, HEVC and AV1 streams sharpened a still picture by one step a second, so it stayed blurred for several seconds at low bitrates. The last picture is now sent again at the stream's frame rate for half a second.
@@ -112,6 +108,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 - **Most D-Bus methods of the management interface.** Nothing in Pyroshine used them. This matters only if you call them from a script of your own, for example with `busctl`. What the methods did is on the web interface: use its page, or its API under `/api/v1/`, which needs the administrator's sign-in. Listing and revoking paired devices still works over D-Bus, with `GetClients` and `RevokeClient`: see [revoke a client](SECURITY_ADMINISTRATION.md#revoke-a-client). These methods of 0.26.0 are gone: `GetDesktop`, `AuthorizeDesktop`, `RestoreDesktop`, `Restart`, `RejectPairing`, `RenameClient`, `GetConfig`, `GetConfigSchema`, `ValidateConfig`, `SaveConfig`, `GetStats`, `GetEvents`, `RunHealthCheck`, `GetDiagnosticReport`, `GetLibrary`, `RescanLibrary` and `SetApplicationHidden`; and these signals: `PairingRequested`, `ClientsChanged`, `ConfigSaved`, `StatsUpdated`, `HealthChanged` and `LibraryChanged`. The `pyroshine` commands and the tray work as before, but restart Pyroshine after the update before you use `pyroshine pair`.
 - **Settings that did nothing useful.** A configuration file that still has one keeps working: the setting is ignored, and the log names it. `compositor.virtual_connector_strategy` is gone, and `compositor.steam_mode` alone decides whether Steam chooses the focused window. `stream.video.log_frame_spikes` is gone; `log_stats` still logs how long the frames take. `management.web_root` is gone; the environment variable `MOONSHINE_WEB_ROOT` still does the same. `stream.video.encrypt` is no longer in the web interface, because **LAN encryption** replaced it, but a file with `encrypt = true` still encrypts as before. The environment variables `MOONSHINE_UPSCALE_SCALER`, `MOONSHINE_DISABLE_READY_LATCH` and `MOONSHINE_WAYLAND_DEBUG` have no effect any more.
+- **PyroWave clients must announce the feature bit.** Until now Pyroshine also accepted a client that sent only the adaptive error correction attribute of Nonary's Moonlight fork (`pyrowaveAdaptiveFec`). Nightjar sends the bit (`pyrowaveFeatures`), and nothing changes for it, Moonlight or the browser. HDR streams to builds of Nonary's fork that send both keep their colors.
+- **One log summary less for H.264, HEVC and AV1.** The debug log no longer has the line "Frame enqueue latency summary" every five seconds. "Video pipeline summary" already gives the average and the maximum of the same steps, and the Dashboard shows the median and the 95th percentile of each step while a stream runs. 99th percentiles are now only in the benchmark tool's reports, for the whole pipeline, the encoder and handing it a picture.
 
 ### Fixed
 
