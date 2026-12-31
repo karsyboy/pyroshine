@@ -12,7 +12,7 @@
 //! | `GET auth`, `POST auth/setup`, `POST auth/login` | Sign-in state, first-run setup, sign-in |
 //! | `POST auth/logout`, `POST auth/password` | Sign out; change the password (signs out other browsers) |
 //! | `GET auth/sessions`, `DELETE auth/sessions/{id}` | Signed-in browsers; sign one out |
-//! | `GET overview` | Server, session, pairing, clients and statistics at once |
+//! | `GET overview` | Server, session, pairing, clients, statistics and update status at once |
 //! | `GET server`, `POST server/restart`, `GET session`, `POST session/end` | |
 //! | `POST pairing/link`, `DELETE pairing/link` | A link that lets one client pair without a PIN |
 //! | `GET pairing`, `POST pairing/approve`, `POST pairing/reject` | Exact request token required |
@@ -40,7 +40,9 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, NewProfile, NewProfileCopy, ProfileSettings};
+use moonshine_management::dto::{
+	ClientPermissions, ClientSettings, NewProfile, NewProfileCopy, ProfileSettings, UpdateStatus,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -52,6 +54,7 @@ use super::http::{
 use crate::management::Management;
 use crate::management::auth::{Auth, AuthError, AuthStatus, MAX_LIFETIME, NewSession, Session};
 use crate::management::backup::Backup;
+use crate::management::hub::EventKind;
 
 /// Body limit of everything but configuration saves.
 const SMALL_BODY: usize = 16 * 1024;
@@ -512,16 +515,16 @@ impl SignedIn<'_> {
 			(&Method::GET, "updates") => Ok(json(&management.updates.status())),
 			(&Method::POST, "updates/check") => {
 				audit!(self, "check_updates");
-				Ok(json(&management.updates.check().await))
+				Ok(self.updated(&management.updates.check().await))
 			},
 			(&Method::PUT, "updates/settings") => {
 				let settings: UpdateSettings = read_json(request, SMALL_BODY).await?;
 				audit!(self, "update_settings", automatic = settings.automatic);
-				Ok(json(&management.updates.set(settings.automatic, &settings.channel)?))
+				Ok(self.updated(&management.updates.set(settings.automatic, &settings.channel)?))
 			},
 			(&Method::POST, "updates/dismiss") => {
 				let dismiss: DismissRequest = read_json(request, SMALL_BODY).await?;
-				Ok(json(&management.updates.dismiss(&dismiss.version)?))
+				Ok(self.updated(&management.updates.dismiss(&dismiss.version)?))
 			},
 
 			(&Method::GET, "stream") => Ok(super::events::stream(self.context, self.session).await),
@@ -564,11 +567,19 @@ impl SignedIn<'_> {
 			"clients": management.op_clients().ok(),
 			"profiles": management.profiles_snapshot().ok(),
 			"stats": management.op_stats(),
+			"update": management.updates.status(),
 			"web": {
 				"url": management.web_url(),
 				"assets_version": self.context.assets.version(),
 			},
 		}))
+	}
+
+	/// Answers with the update status, and tells every open page about it.
+	fn updated(&self, status: &UpdateStatus) -> Response<Body> {
+		let document = serde_json::to_string(status).expect("management documents serialize");
+		self.management.hub.publish(EventKind::Update, document);
+		json(status)
 	}
 
 	/// A single-use token for the WebTransport endpoint that streams to this browser.

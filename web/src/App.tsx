@@ -26,6 +26,7 @@ import NotificationsNone from "@mui/icons-material/NotificationsNone";
 import { useAuth } from "./state/auth";
 import { useDaemon, useNow } from "./state/daemon";
 import { useRoute, type Page } from "./state/route";
+import { waitingUpdate } from "./state/updates";
 import { DashboardPage } from "./pages/Dashboard";
 import { ClientsPage } from "./pages/Clients";
 import { ProfilesPage } from "./pages/Profiles";
@@ -262,7 +263,7 @@ function Notifications({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const pending = daemon.pairing?.requests.filter((request) => !request.approved) ?? [];
-  const update = daemon.update?.update_available && !daemon.update.dismissed ? daemon.update : null;
+  const update = waitingUpdate(daemon);
   const events = [...daemon.events].reverse().slice(0, 5);
   const count = pending.length + (update ? 1 : 0);
   const go = (to: string) => {
@@ -398,8 +399,7 @@ export function App() {
   if (!auth.state?.authenticated) return <SignInPage />;
 
   const pending = daemon.pairing?.requests.filter((request) => !request.approved).length ?? 0;
-  const updateWaiting = daemon.update?.update_available && !daemon.update.dismissed ? 1 : 0;
-  const badges: Partial<Record<Page, number>> = { clients: pending, settings: updateWaiting };
+  const badges: Partial<Record<Page, number>> = { clients: pending, settings: waitingUpdate(daemon) ? 1 : 0 };
   // A tab left open across an upgrade runs the old page against the new server.
   const stale = daemon.server && daemon.server.version !== "test" && __APP_VERSION__ !== daemon.server.version;
   const assets = daemon.web?.assets_version;

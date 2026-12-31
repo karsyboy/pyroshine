@@ -1,7 +1,7 @@
 //! The parts of Xlib and XRes this connection uses, loaded at run time.
 
 use libc::{RTLD_LAZY, c_long as libc_c_long, c_ulong as libc_c_ulong, dlopen, dlsym, pid_t};
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -261,19 +261,34 @@ macro_rules! sym {
 	}};
 }
 
+/// `dlopen`, with a warning that says what does not work `without` the library.
+///
+/// The warning has this module's target and not `focus`, which the packaged service's log filter leaves out.
+fn open_library(name: &CStr, without: &str) -> *mut c_void {
+	// SAFETY: `name` ends with a zero. `dlerror` returns null or a string that is valid until this thread's next call.
+	unsafe {
+		libc::dlerror();
+		let library = dlopen(name.as_ptr(), RTLD_LAZY);
+		if library.is_null() {
+			let error = libc::dlerror();
+			let error = if error.is_null() {
+				"unknown error".into()
+			} else {
+				CStr::from_ptr(error).to_string_lossy()
+			};
+			tracing::warn!("Cannot load {}: {error}. Without it, {without}", name.to_string_lossy());
+		}
+		library
+	}
+}
+
 pub(super) fn load_xres() {
 	LOADED_XRES.get_or_init(|| unsafe {
-		libc::dlerror();
-		let lib_ptr = dlopen(c"libXRes.so.1".as_ptr(), RTLD_LAZY);
+		let lib_ptr = open_library(
+			c"libXRes.so.1",
+			"Steam's window switcher may miss windows, or show them under another game",
+		);
 		if lib_ptr.is_null() {
-			let err = libc::dlerror();
-			if !err.is_null() {
-				tracing::debug!(
-					target: "focus",
-					"dlopen(libXRes.so.1) failed: {}",
-					std::ffi::CStr::from_ptr(err).to_string_lossy()
-				);
-			}
 			return LoadedXRes {
 				xresqueryclientids: None,
 				xresgetclientpid: None,
@@ -369,17 +384,8 @@ pub(super) extern "C" fn nonfatal_x11_error(_dpy: *mut XDisplay, err: *mut c_voi
 
 pub(super) fn load_xlib() {
 	LOADED_XLIB.get_or_init(|| unsafe {
-		libc::dlerror();
-		let lib_ptr = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
+		let lib_ptr = open_library(c"libX11.so.6", "the focus of X11 windows cannot be controlled");
 		if lib_ptr.is_null() {
-			let err = libc::dlerror();
-			if !err.is_null() {
-				tracing::warn!(
-					target: "focus",
-					"dlopen(libX11.so.6) failed: {}",
-					std::ffi::CStr::from_ptr(err).to_string_lossy()
-				);
-			}
 			return LoadedXlib {
 				xopendisplay: None,
 				xclosedisplay: None,
@@ -463,4 +469,65 @@ pub(super) fn load_xlib() {
 			xgetinputfocus: sym!(xgetinputfocus_ptr, FnXGetInputFocus),
 		}
 	});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::{Arc, Mutex};
+
+	/// The level, target and text of an event.
+	type Logged = (tracing::Level, &'static str, String);
+
+	/// Keeps each event.
+	#[derive(Clone, Default)]
+	struct Events(Arc<Mutex<Vec<Logged>>>);
+
+	impl tracing::Subscriber for Events {
+		fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+			true
+		}
+		fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+			tracing::span::Id::from_u64(1)
+		}
+		fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+		fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+		fn event(&self, event: &tracing::Event<'_>) {
+			struct Message(String);
+			impl tracing::field::Visit for Message {
+				fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+					if field.name() == "message" {
+						self.0 = format!("{value:?}");
+					}
+				}
+			}
+			let mut message = Message(String::new());
+			event.record(&mut message);
+			let metadata = event.metadata();
+			self.0
+				.lock()
+				.unwrap()
+				.push((*metadata.level(), metadata.target(), message.0));
+		}
+		fn enter(&self, _: &tracing::span::Id) {}
+		fn exit(&self, _: &tracing::span::Id) {}
+	}
+
+	#[test]
+	fn a_missing_library_is_a_warning_that_the_service_log_shows() {
+		let events = Events::default();
+		let library = tracing::subscriber::with_default(events.clone(), || {
+			open_library(c"libpyroshine-does-not-exist.so.1", "nothing here works")
+		});
+		assert!(library.is_null());
+		let events = events.0.lock().unwrap();
+		let [(level, target, message)] = events.as_slice() else {
+			panic!("one event: {events:?}");
+		};
+		assert_eq!(*level, tracing::Level::WARN);
+		// The packaged service logs `moonshine=info`.
+		assert!(target.starts_with("moonshine"), "{target}");
+		assert!(message.contains("libpyroshine-does-not-exist.so.1"), "{message}");
+		assert!(message.ends_with("Without it, nothing here works"), "{message}");
+	}
 }

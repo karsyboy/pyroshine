@@ -346,8 +346,15 @@ only when the operator asks or enabled daily checks (preferences in
 `updates.json`, not configuration). Versions are compared by semver precedence
 on the stable or prerelease channel; the release link is built from the
 validated version, never taken from the response. Update steps follow the
-detected installation (package databases, executable location). Nothing is
-downloaded or installed.
+detected installation (`Installation::detect`: package databases, executable
+location, distribution) and whether the release is a prerelease; an installation
+that cannot be told gets general steps without a package manager's command.
+Nothing is downloaded or installed.
+
+The status is part of the overview that every connection of the web interface
+starts with, so a result from while no page was open still shows. The `update`
+event follows each check, change of the settings and dismissal. The tray does not
+show updates.
 
 ## Notifications
 

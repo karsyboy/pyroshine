@@ -72,6 +72,7 @@ fn overview(management: &Management) -> String {
 		"clients": management.op_clients().ok(),
 		"profiles": management.profiles_snapshot().ok(),
 		"stats": management.op_stats(),
+		"update": management.updates.status(),
 		"web": { "url": management.web_url() },
 	})
 	.to_string()

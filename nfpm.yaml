@@ -123,7 +123,8 @@ archlinux:
   scripts:
     postupgrade: ./dist/nfpm/pyroshine-postinstall.sh
 
-# Dependency names differ per distro.
+# Dependency names differ per distro. moonshine-core/tests/packaging.rs checks
+# that the libraries loaded at runtime are listed.
 overrides:
   deb:
     depends:
@@ -137,6 +138,10 @@ overrides:
       - libgcc-s1
       - libvulkan1
       - libwayland-client0
+      # Loaded at runtime: OpenGL, and the focus of X11 windows.
+      - libegl1
+      - libx11-6
+      - libxres1
       - xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
@@ -165,6 +170,10 @@ overrides:
       - libgcc
       - libwayland-client
       - vulkan-loader
+      # Loaded at runtime: OpenGL, and the focus of X11 windows.
+      - libglvnd-egl
+      - libX11
+      - libXres
       - xorg-x11-server-Xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
@@ -190,6 +199,10 @@ overrides:
       - opus
       - vulkan-icd-loader
       - wayland
+      # Loaded at runtime: OpenGL, and the focus of X11 windows.
+      - libglvnd
+      - libx11
+      - libxres
       - xorg-xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap

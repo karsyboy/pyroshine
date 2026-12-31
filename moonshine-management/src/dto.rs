@@ -1871,7 +1871,7 @@ pub struct ReleaseInfo {
 /// How this installation is updated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallGuidance {
-	/// `arch`, `debian`, `rpm`, `nix`, `portable` or `unknown`.
+	/// `arch`, `debian`, `rpm`, `ostree`, `nix`, `portable` or `unknown`.
 	pub kind: String,
 	pub label: String,
 	/// Commands or steps, in order.

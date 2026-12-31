@@ -37,14 +37,14 @@ function Step({ text }: { text: string }) {
 
 export function UpdatesPage() {
   const { update, notify } = useDaemon();
-  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [status, setStatus] = useState<UpdateStatus | null>(update);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     api.updates().then(setStatus, (e) => setError(errorMessage(e)));
   }, []);
-  // An automatic check reports its result over the event stream.
+  // The daily check, and what other pages do here, arrive over the event stream.
   useEffect(() => {
     if (update) setStatus(update);
   }, [update]);
@@ -78,6 +78,7 @@ export function UpdatesPage() {
     }
   };
 
+  const newest = status?.channel === "stable" ? "stable release" : "release";
   return (
     <>
       <PageHeader
@@ -137,7 +138,11 @@ export function UpdatesPage() {
             </Card>
           )}
           {!status.update_available && status.latest && !status.last_error && (
-            <Alert severity="success">Pyroshine {status.current_version} is the newest {status.channel} release.</Alert>
+            <Alert severity="success">
+              {status.latest.version === status.current_version
+                ? `Pyroshine ${status.current_version} is the newest ${newest}.`
+                : `Pyroshine ${status.current_version} is newer than the newest ${newest}, ${status.latest.version}.`}
+            </Alert>
           )}
           {status.last_error && <Alert severity="warning">The last check failed: {status.last_error}</Alert>}
 

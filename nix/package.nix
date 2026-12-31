@@ -14,6 +14,8 @@
   wayland,
   libglvnd,
   libva,
+  libx11,
+  libxres,
   callPackage,
   pyrowave ? callPackage ./pyrowave.nix { },
   pyroshine-web ? callPackage ./web.nix { },
@@ -122,8 +124,9 @@ rustPlatform.buildRustPackage {
     # dlopen (ash's "loaded" feature) and smithay's GL renderer does the
     # same for libEGL, so neither lands in DT_NEEDED and the automatic
     # buildInputs RUNPATH doesn't cover them. The VA-API encoder opens
-    # libva.so.2 the same way. Add the Vulkan loader, glvnd dispatch and
-    # libva explicitly, and /run/opengl-driver/lib (addDriverRunpath) so the
+    # libva.so.2 the same way, and the focus of X11 windows libX11 and
+    # libXRes. Add the Vulkan loader, glvnd dispatch, libva and the X11
+    # libraries explicitly, and /run/opengl-driver/lib (addDriverRunpath) so the
     # NVIDIA userspace driver (its Vulkan ICD, libcuda, libnvidia-encode)
     # resolves at runtime; libva finds VA drivers (hardware.graphics.
     # extraPackages, e.g. intel-media-driver) under /run/opengl-driver.
@@ -132,6 +135,8 @@ rustPlatform.buildRustPackage {
         vulkan-loader
         libglvnd
         libva
+        libx11
+        libxres
         pyrowave
       ]
     } $out/bin/moonshine

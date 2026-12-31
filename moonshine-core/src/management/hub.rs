@@ -48,7 +48,8 @@ pub(crate) enum EventKind {
 	Library,
 	/// [`moonshine_management::dto::HistoryEntry`] of a session that ended.
 	History,
-	/// [`moonshine_management::dto::UpdateStatus`] after an automatic check.
+	/// [`moonshine_management::dto::UpdateStatus`] after a check, a change of
+	/// its settings and a dismissal.
 	Update,
 }
 
