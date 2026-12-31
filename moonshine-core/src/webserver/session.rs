@@ -514,13 +514,13 @@ impl Webserver {
 	}
 
 	/// End the session, if it is the client's own or its permissions cover
-	/// other clients' sessions and it is one of [`Self::sessions_of`].
+	/// other clients' sessions and it is one of [`Self::sessions_to_end`].
 	pub(super) async fn cancel(&self, client: &str) -> Response<Full<Bytes>> {
 		// Nothing runs while the player still chooses a profile, so whoever may end the sessions of others
 		// may end that: some clients do so before they start something themselves.
 		let sessions = match self.session_manager.selection().await {
 			Some(_) => Ok(self.session_scope(Some(client))),
-			None => self.sessions_of(client).await,
+			None => self.sessions_to_end(client).await,
 		};
 		let (scope, refusal) = match sessions {
 			Ok(scope) => (scope, other_owner()),

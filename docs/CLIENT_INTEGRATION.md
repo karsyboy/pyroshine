@@ -260,9 +260,10 @@ so it works with every client:
 - `/applist` and the native library differ from client to client. They have the games of all its
   profiles, each once. A game has the same ID in every profile, so a client's saved settings stay valid.
 - `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
-  an application that is not in it, when another client started it. For a client that is not assigned to the
-  profile of a session, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
-  an unknown application. The same goes for Desktop Mode, which the operator can take from single clients.
+  an application that is not in it, when another client started it. For a client that has neither the
+  profile of a session nor the Main profile, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
+  an unknown application. If the profile has a PIN, `/resume` answers a client with the Main profile like that too,
+  unless it started the session; `/cancel` ends it. The same goes for Desktop Mode, which the operator can take from single clients.
 - `/launch` of something that several of its profiles have answers as always, and the stream then begins with
   [the selection of a profile](PROFILES.md#the-selection-in-the-stream). A client needs nothing for that but to send its
   input. `currentgame` is the launched application meanwhile, and the stream ends like any other
@@ -629,7 +630,7 @@ still gets the pointer's state.
 | `POST session/continue-here` | [Moves the game to this client](#continuing-on-another-device), which resumes it next |
 | `POST session/disconnect` | Ends this client's stream. The session goes on; only a resume lets a client stream again. |
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
-| `POST session/close-game` | Ends the session and its game, like `/cancel` |
+| `POST session/close-game` | Ends the session and its game, like `/cancel`, also [one behind a PIN](PROFILES.md#who-may-go-on-with-a-session) that is shown as `other_device` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
 | `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it. Only with `[stream].launch_curtain`. |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |

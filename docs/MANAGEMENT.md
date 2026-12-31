@@ -341,8 +341,9 @@ wait a minute; the screen counts it down.
 - The **Main profile** can have a PIN once there is another profile. Its PIN is not asked for
   [Desktop Mode](#choose-who-sees-desktop-mode), nor on the **Play** page of the web interface. It is removed
   when you delete the last other profile.
-- A game that already runs is not asked for the PIN again when its device comes back, or when another device
-  of the profile continues it. End the session when you leave if that matters.
+- A game that already runs is not asked for the PIN again when the device that started it comes back, or when
+  another device of the profile continues it. End the session when you leave if that matters. No other device can
+  continue it, also not one with the Main profile. Such a device can only end it, for example by starting something else.
 - A copy of a profile has no PIN, and a [backup](#back-up-and-restore-the-settings) has none: set them again after
   a restore on a new PC.
 - A PIN has only 10,000 possibilities. It stops family members, not somebody who has the device for days. To keep
@@ -585,7 +586,8 @@ codes.
 **Sessions.** The browser is a client like Moonlight. A Nightjar or Moonlight
 client that resumes the session takes it over, and **Resume here** continues
 a session whose client left. A session that another device is streaming is not
-taken over: end that stream first.
+taken over: end that stream first. Nor is one that a device started in a profile with a
+[PIN](#protect-a-profile-with-a-pin): continue it on a device of that profile, or end it.
 
 **Network.** The stream uses the page's port over UDP (47990 by default) with
 WebTransport, encrypted with a certificate the page pins. The page's address

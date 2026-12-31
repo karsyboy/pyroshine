@@ -999,6 +999,20 @@ fn the_main_profiles_pin_counts_only_while_there_are_other_profiles() {
 	assert_eq!(fixture.state.main_profile_pin().unwrap(), None);
 }
 
+/// A profile may have no record: only a folder, the configuration or a client names it.
+#[test]
+fn the_main_profiles_pin_stays_while_a_profile_without_a_record_does() {
+	let fixture = fixture("", "");
+	std::fs::create_dir_all(fixture.profiles.home("robin")).unwrap();
+	fixture.profiles.create(named("Alex")).unwrap();
+	let stored = pin::stored(pin("1234")).unwrap();
+	fixture.profiles.set_pin(None, Some(stored)).unwrap();
+	fixture.profiles.remove("alex", false).unwrap().delete();
+	assert!(fixture.profiles.has_pin(None));
+	fixture.profiles.remove("robin", false).unwrap().delete();
+	assert_eq!(fixture.state.main_profile_pin().unwrap(), None);
+}
+
 /// A PIN that cannot be read opens nothing: the profile stays closed until the operator sets it again.
 #[test]
 fn a_damaged_pin_matches_nothing_and_a_new_id_with_a_pin_is_a_new_profile() {

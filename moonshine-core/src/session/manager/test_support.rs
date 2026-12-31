@@ -93,6 +93,12 @@ impl SessionManager {
 		});
 	}
 
+	/// `client` has the live test session now, as after its resume.
+	pub(crate) async fn taken_over_for_test(&self, client: &str) {
+		let mut guard = self.core.lock().await;
+		guard.live().expect("a live test session").record.owner = Some(client.into());
+	}
+
 	/// Ask the live test session to stop, as its application's exit does,
 	/// before any teardown takes it over.
 	pub(crate) async fn request_stop_for_test(&self) {

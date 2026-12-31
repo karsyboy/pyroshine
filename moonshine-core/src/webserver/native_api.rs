@@ -191,7 +191,12 @@ impl Webserver {
 					_ => self.end_stream(client, permissions).await,
 				}
 			},
-			(Method::POST, "session/close-game") => self.end_session(client, permissions, &sessions).await,
+			(Method::POST, "session/close-game") => {
+				// As for `/cancel`, that may be one that the client cannot go on with.
+				let sessions = self.sessions_to_end(client).await;
+				let sessions = sessions.unwrap_or_else(|_| SessionScope::OwnedBy(client.to_owned()));
+				self.end_session(client, permissions, &sessions).await
+			},
 			(Method::GET, "session/suspend") => {
 				let (_, session) = self.session_manager.client_session(client).await;
 				let session = session.filter(|session| may_act(session, permissions));

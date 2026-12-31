@@ -446,10 +446,14 @@ impl Screen {
 		Some(Answer::Profile(selected, Pin::from_digits(digits)))
 	}
 
-	/// Back from the PIN: to the choices, or out of a selection that has none.
+	/// Back from the PIN: to the choices, or out of a selection that has none. Not to the choices while
+	/// the PIN is checked: if it is right, the application starts, and another choice would come too late.
 	fn leave_pin(&mut self, now: Instant) -> Option<Answer> {
 		if self.choices().len() < 2 {
 			return Some(Answer::Leave);
+		}
+		if matches!(&self.view, View::Pin(entry) if entry.state == PinState::Checking) {
+			return None;
 		}
 		self.show(View::Choices, now);
 		None
@@ -935,6 +939,36 @@ mod tests {
 		assert_eq!(screen.view, View::Choices);
 	}
 
+	/// If the PIN is right, the application starts, and a second choice would only fail.
+	#[test]
+	fn nothing_else_is_chosen_while_a_pin_is_checked() {
+		let (mut screen, now) = locked(&["Alex", "Sam"], (1280, 720));
+		screen.act(Action::Confirm, now);
+		for digit in [1, 2, 3, 4] {
+			screen.act(Action::Digit(digit), now);
+		}
+		let back = middle(screen.layout.button(0, 1));
+		assert_eq!(screen.act(Action::Back, now), None);
+		screen.press(back, now);
+		assert_eq!(screen.release(back, now), None);
+		for action in [Action::Right, Action::Confirm] {
+			assert_eq!(screen.act(action, now), None);
+		}
+		assert_eq!(entry(&screen).state, PinState::Checking);
+		assert_eq!(screen.selected, 0);
+		// If it was wrong, the way back is open again.
+		screen.hear(Message::Pin(0, PinReply::Wrong), now);
+		assert_eq!(screen.act(Action::Back, now), None);
+		assert_eq!(screen.view, View::Choices);
+
+		// With one profile, back means to leave, which ends the start too.
+		let (mut screen, now) = locked(&["Alex"], (1280, 720));
+		for digit in [1, 2, 3, 4] {
+			screen.act(Action::Digit(digit), now);
+		}
+		assert_eq!(screen.act(Action::Back, now), Some(Answer::Leave));
+	}
+
 	/// The check takes a moment, and the player may be somewhere else when its answer comes.
 	#[test]
 	fn what_is_said_of_a_pin_is_only_for_the_pad_that_sent_it() {
@@ -944,7 +978,8 @@ mod tests {
 		for digit in [1, 2, 3, 4] {
 			screen.act(Action::Digit(digit), now);
 		}
-		// Back while Alex's PIN is checked, and on to Sam's pad.
+		// On to Sam's pad after the answer, which then comes once more.
+		screen.hear(Message::Pin(0, PinReply::Wrong), now);
 		assert_eq!(screen.act(Action::Back, now), None);
 		screen.act(Action::Right, now);
 		screen.act(Action::Confirm, now);

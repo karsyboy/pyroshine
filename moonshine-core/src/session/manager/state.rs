@@ -128,6 +128,8 @@ pub(crate) struct SessionView {
 	pub starts_steam: bool,
 	/// The profile it runs in, by id.
 	pub profile: Option<String>,
+	/// The paired client that launched it, whoever has it now. `None` for a browser or a local tool.
+	pub started_by: Option<String>,
 	/// The player still chooses the profile. Nothing runs.
 	pub choosing: bool,
 	pub foreground_application: Option<crate::session::status::ForegroundApplication>,

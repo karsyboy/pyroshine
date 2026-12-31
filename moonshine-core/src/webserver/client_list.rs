@@ -304,13 +304,26 @@ impl Webserver {
 		}
 	}
 
-	/// The sessions that `client` may resume or end. For one without the Main profile, or without
+	/// The sessions that `client` may resume, take over, pause or see. For one without the Main profile, or without
 	/// Desktop Mode, that is besides its permissions only a session of an application that it could
 	/// start in that profile. The same game in another profile is not that application. Its own
 	/// session in one of its profiles needs no entry: its game may have been uninstalled or hidden
 	/// meanwhile. While its player still chooses the profile, a session is only for the client that started
-	/// it. The error is the refusal; the client may then still end a session of its own.
+	/// it. A session in a profile with a PIN is only for the clients that are assigned to the profile, and
+	/// for the one that started it, whose player typed the PIN: the Main profile is not enough.
+	/// The error is the refusal; the client may then still end a session of its own.
 	pub(super) async fn sessions_of(&self, client: &str) -> Result<SessionScope, Rejection> {
+		self.sessions_for(client, false).await
+	}
+
+	/// The sessions that `client` may end: those of [`Self::sessions_of`], and for a client with the
+	/// Main profile also one behind a PIN. Otherwise a session that somebody left would keep the
+	/// owner of this PC from playing.
+	pub(super) async fn sessions_to_end(&self, client: &str) -> Result<SessionScope, Rejection> {
+		self.sessions_for(client, true).await
+	}
+
+	async fn sessions_for(&self, client: &str, only_to_end: bool) -> Result<SessionScope, Rejection> {
 		let scope = self.session_scope(Some(client));
 		let settings = self.client_manager.settings(client);
 		let session = self.session_manager.session_view().await;
@@ -323,12 +336,24 @@ impl Webserver {
 				false => Err(other_owner()),
 			};
 		}
-		if settings.has_main_profile() && settings.desktop_mode {
-			return Ok(scope);
-		}
 		let Some(session) = session else {
 			return Ok(scope);
 		};
+		let behind_pin = session
+			.profile
+			.as_deref()
+			.is_some_and(|profile| !settings.is_assigned_to(profile) && self.profiles.registry.has_pin(Some(profile)));
+		if behind_pin && !only_to_end && session.started_by.as_deref() != Some(client) {
+			return Err(unknown_application(session.application_id));
+		}
+		// Not one that takes its place meanwhile, which may be behind a PIN.
+		let scope = match scope {
+			SessionScope::Any if !only_to_end => SessionScope::Session(session.epoch),
+			scope => scope,
+		};
+		if settings.has_main_profile() && settings.desktop_mode {
+			return Ok(scope);
+		}
 		let (_, running) = self.session_manager.client_session(client).await;
 		let desktop = running.as_ref().is_some_and(|running| running.desktop);
 		if settings.has_main_profile() && !desktop {
