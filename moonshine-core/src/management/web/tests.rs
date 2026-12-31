@@ -15,6 +15,7 @@ use crate::clients::{ClientManager, PendingClient, new_approval_token};
 use crate::config::Config;
 use crate::management::auth::Auth;
 use crate::management::hub::EventKind;
+use crate::management::updates::{Installation, Updates};
 use crate::management::{Management, ServerFacts};
 use crate::session::manager::SessionManager;
 
@@ -62,7 +63,7 @@ async fn start() -> Server {
 	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 	listener.set_nonblocking(true).unwrap();
 	let address = listener.local_addr().unwrap();
-	let management = Arc::new(Management::new(
+	let mut management = Management::new(
 		facts,
 		&config,
 		crate::management::Services {
@@ -73,7 +74,15 @@ async fn start() -> Server {
 		},
 		Some(format!("http://{address}/")),
 		shutdown.clone(),
+	);
+	// Never asks the real release server.
+	management.updates = Arc::new(Updates::with(
+		directory.path().join("updates.json"),
+		env!("CARGO_PKG_VERSION"),
+		Installation::Portable,
+		Arc::new(|| Box::pin(async { Ok(br#"[{"tag_name":"v999.0.0"}]"#.to_vec()) })),
 	));
+	let management = Arc::new(management);
 	let server = WebServer {
 		listener,
 		address,
@@ -1701,11 +1710,8 @@ async fn read_until(reader: &mut BufReader<TcpStream>, seen: &mut String, needle
 	assert!(seen.contains(needle), "stream ended before {needle}: {seen}");
 }
 
-#[tokio::test]
-async fn the_event_stream_starts_with_state_and_ends_with_the_session() {
-	let server = start().await;
-	let mut browser = Browser::new(&server);
-	browser.sign_in(&server).await;
+/// The event stream of a signed-in browser, and what was read of it.
+async fn open_stream(server: &Server, browser: &Browser) -> (BufReader<TcpStream>, String) {
 	let mut stream = TcpStream::connect(server.address).await.unwrap();
 	let request = format!(
 		"GET /api/v1/stream HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nAccept: text/event-stream\r\n\r\n",
@@ -1713,8 +1719,24 @@ async fn the_event_stream_starts_with_state_and_ends_with_the_session() {
 		browser.cookie.as_ref().unwrap()
 	);
 	stream.write_all(request.as_bytes()).await.unwrap();
-	let mut reader = BufReader::new(stream);
-	let mut seen = String::new();
+	(BufReader::new(stream), String::new())
+}
+
+/// The document of the next event with this name.
+async fn next_event(reader: &mut BufReader<TcpStream>, seen: &mut String, name: &str) -> Value {
+	seen.clear();
+	read_until(reader, seen, &format!("event: {name}\n")).await;
+	seen.clear();
+	read_until(reader, seen, "data: ").await;
+	serde_json::from_str(seen.trim_start_matches("data: ")).unwrap()
+}
+
+#[tokio::test]
+async fn the_event_stream_starts_with_state_and_ends_with_the_session() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let (mut reader, mut seen) = open_stream(&server, &browser).await;
 	read_until(&mut reader, &mut seen, "event: overview").await;
 	assert!(seen.contains("text/event-stream"));
 	assert!(
@@ -1842,6 +1864,46 @@ async fn history_and_updates_are_served_to_the_signed_in_operator() {
 		.post("/api/v1/updates/dismiss", json!({ "version": "../etc" }))
 		.await;
 	assert_eq!(dismiss.status, 422);
+}
+
+#[tokio::test]
+async fn every_page_learns_of_an_update_whenever_it_opens() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+
+	// The daily check runs while no page is open.
+	server.management.updates.check().await;
+	let (mut reader, mut seen) = open_stream(&server, &browser).await;
+	let first = next_event(&mut reader, &mut seen, "overview").await;
+	assert_eq!(first["update"]["update_available"], true);
+	assert_eq!(first["update"]["latest"]["version"], "999.0.0");
+	let update = browser.get("/api/v1/overview").await.json()["update"].clone();
+	assert_eq!(update, first["update"]);
+
+	// What one page does, the others see.
+	let reply = browser
+		.post("/api/v1/updates/dismiss", json!({ "version": "999.0.0" }))
+		.await;
+	assert_eq!(reply.status, 200);
+	let dismissed = next_event(&mut reader, &mut seen, "update").await;
+	assert_eq!(dismissed["dismissed"], true);
+	assert_eq!(dismissed, reply.json());
+
+	let reply = browser
+		.put(
+			"/api/v1/updates/settings",
+			json!({ "automatic": false, "channel": "prerelease" }),
+		)
+		.await;
+	assert_eq!(reply.status, 200);
+	let changed = next_event(&mut reader, &mut seen, "update").await;
+	assert_eq!(changed["channel"], "prerelease");
+	assert_eq!(changed["update_available"], false, "not known yet for this channel");
+
+	assert_eq!(browser.post("/api/v1/updates/check", json!({})).await.status, 200);
+	let checked = next_event(&mut reader, &mut seen, "update").await;
+	assert_eq!(checked["update_available"], true);
 }
 
 /// The service may start before a VPN or DHCP has assigned the configured

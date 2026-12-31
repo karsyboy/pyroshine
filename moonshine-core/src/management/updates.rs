@@ -168,82 +168,184 @@ fn newest(releases: &[GithubRelease], prerelease: bool) -> Option<ReleaseInfo> {
 		})
 }
 
-/// How this installation is updated, from the package databases and the
-/// executable's location.
-pub(crate) fn install_guidance(executable: &Path, root: &Path) -> InstallGuidance {
-	let exists = |path: &str| root.join(path.trim_start_matches('/')).exists();
-	let pacman = std::fs::read_dir(root.join("var/lib/pacman/local"))
-		.map(|entries| {
-			entries
-				.filter_map(Result::ok)
-				.any(|entry| entry.file_name().to_string_lossy().starts_with("pyroshine"))
-		})
-		.unwrap_or(false);
-	let restart = "Restart the service to run the new version: sudo systemctl restart \"pyroshine@$USER\"".to_string();
-	let (kind, label, steps) = if executable.starts_with("/nix/store") {
-		(
-			"nix",
-			"NixOS / Nix",
-			vec![
-				"Update the flake input that provides Pyroshine (nix flake update), then rebuild (sudo nixos-rebuild switch).".to_string(),
-			],
-		)
-	} else if executable.starts_with("/usr") && pacman {
-		(
-			"arch",
-			"Arch Linux / CachyOS package",
-			vec![
-				"Update from the [pyrowave] repository: sudo pacman -Syu".to_string(),
-				restart,
-			],
-		)
-	} else if executable.starts_with("/usr") && exists("/var/lib/dpkg/info/pyroshine.list") {
-		(
-			"debian",
-			"Debian / Ubuntu package",
-			vec![
-				"Download pyroshine_<version>_amd64.deb from the release page and verify it against SHA256SUMS."
-					.to_string(),
-				"Install it: sudo apt install ./pyroshine_<version>_amd64.deb".to_string(),
-				restart,
-			],
-		)
-	} else if executable.starts_with("/usr") && (exists("/var/lib/rpm") || exists("/usr/lib/sysimage/rpm")) {
-		(
-			"rpm",
-			"Fedora / openSUSE package",
-			vec![
-				"Download pyroshine-<version>-1.x86_64.rpm from the release page and verify it against SHA256SUMS."
-					.to_string(),
-				"Install it: sudo dnf install ./pyroshine-<version>-1.x86_64.rpm".to_string(),
-				restart,
-			],
-		)
-	} else if executable.starts_with("/usr") {
-		(
-			"unknown",
-			"System installation",
-			vec![
-				"Install the new release the same way you installed this one.".to_string(),
-				restart,
-			],
-		)
-	} else {
-		(
-			"portable",
-			"Portable installation",
-			vec![
-				"Download pyroshine-install.sh from the release page and run it again; it replaces this installation."
-					.to_string(),
-				restart,
-			],
-		)
-	};
-	InstallGuidance {
-		kind: kind.into(),
-		label: label.into(),
-		steps,
+/// How Pyroshine was installed, as far as the files of the system tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Installation {
+	Nix,
+	/// `pyroshine-bin` from the `[pyrowave]` pacman repository.
+	Pacman {
+		/// `/etc/pacman.conf` names the repository.
+		repository: bool,
+	},
+	/// `pyroshine-prerelease-bin` from the same repository.
+	PacmanPrerelease {
+		repository: bool,
+	},
+	/// The release's own Arch package, `pyroshine`, which no repository has.
+	ArchFile,
+	Debian,
+	Rpm,
+	/// The release's `.rpm`, layered on Fedora Atomic.
+	Ostree,
+	/// Under `/usr` in a way that the release has no package for, or that cannot be told.
+	System,
+	Portable,
+}
+
+impl Installation {
+	/// From the location of the `executable` and the package databases under `root`.
+	pub(crate) fn detect(executable: &Path, root: &Path) -> Self {
+		let exists = |path: &str| root.join(path).exists();
+		if executable.starts_with("/nix/store") {
+			return Self::Nix;
+		}
+		if !executable.starts_with("/usr") {
+			return Self::Portable;
+		}
+		let pacman = pacman_packages(root);
+		let installed = |name: &str| pacman.iter().any(|package| package == name);
+		if installed("pyroshine-bin") {
+			Self::Pacman {
+				repository: has_pyrowave_repository(root),
+			}
+		} else if installed("pyroshine-prerelease-bin") {
+			Self::PacmanPrerelease {
+				repository: has_pyrowave_repository(root),
+			}
+		} else if installed("pyroshine") {
+			Self::ArchFile
+		} else if exists("var/lib/dpkg/info/pyroshine.list") {
+			Self::Debian
+		} else if exists("run/ostree-booted") {
+			// `dnf` changes nothing there. Without rpm-ostree it is another image-based system.
+			if exists("usr/bin/rpm-ostree") {
+				Self::Ostree
+			} else {
+				Self::System
+			}
+		} else if (exists("var/lib/rpm") || exists("usr/lib/sysimage/rpm")) && is_fedora_family(root) {
+			Self::Rpm
+		} else {
+			Self::System
+		}
 	}
+
+	/// The steps to the newest release. `prerelease`: that release is one.
+	pub(crate) fn guidance(self, prerelease: bool) -> InstallGuidance {
+		const ADD_REPOSITORY: &str = "Add the [pyrowave] repository, which /etc/pacman.conf does not name: follow https://github.com/karsyboy/pyrowave-packages#setup";
+		let restart = "Restart the service to run the new version: sudo systemctl restart \"pyroshine@$USER\"";
+		let (kind, label, steps): (_, _, Vec<&str>) = match self {
+			Self::Nix => (
+				"nix",
+				"NixOS / Nix",
+				vec![
+					"Update the flake input that provides Pyroshine (nix flake update), then rebuild (sudo nixos-rebuild switch).",
+				],
+			),
+			Self::Pacman { repository } | Self::PacmanPrerelease { repository } => {
+				let mut steps = Vec::new();
+				if !repository {
+					steps.push(ADD_REPOSITORY);
+				}
+				// pyroshine-bin never gets a prerelease. pyroshine-prerelease-bin gets the stable releases too.
+				steps.push(if prerelease && matches!(self, Self::Pacman { .. }) {
+					"Prereleases are in a package of their own, which replaces pyroshine-bin: sudo pacman -Syu pyroshine-prerelease-bin"
+				} else {
+					"Update from the [pyrowave] repository: sudo pacman -Syu"
+				});
+				steps.push(restart);
+				("arch", "Arch Linux / CachyOS package", steps)
+			},
+			Self::ArchFile => (
+				"arch",
+				"Arch Linux / CachyOS package, installed from a file",
+				vec![
+					"Download pyroshine-<version>-1-x86_64.pkg.tar.zst from the release page and verify it against SHA256SUMS.",
+					"Install it: sudo pacman -U ./pyroshine-<version>-1-x86_64.pkg.tar.zst",
+					restart,
+				],
+			),
+			Self::Debian => (
+				"debian",
+				"Debian / Ubuntu package",
+				vec![
+					"Download pyroshine_<version>_amd64.deb from the release page and verify it against SHA256SUMS.",
+					"Install it: sudo apt install ./pyroshine_<version>_amd64.deb",
+					restart,
+				],
+			),
+			Self::Rpm => (
+				"rpm",
+				"Fedora / RHEL package",
+				vec![
+					"Download pyroshine-<version>-1.x86_64.rpm from the release page and verify it against SHA256SUMS.",
+					"Install it: sudo dnf install ./pyroshine-<version>-1.x86_64.rpm",
+					restart,
+				],
+			),
+			Self::Ostree => (
+				"ostree",
+				"Fedora Atomic package",
+				vec![
+					"Download pyroshine-<version>-1.x86_64.rpm from the release page and verify it against SHA256SUMS.",
+					// As dist/pyroshine-install.sh: a layered package cannot be installed again.
+					"Replace the layered package: sudo rpm-ostree uninstall pyroshine --install ./pyroshine-<version>-1.x86_64.rpm",
+					"Restart the computer to run the new version: sudo systemctl reboot",
+				],
+			),
+			Self::System => (
+				"unknown",
+				"System installation",
+				vec![
+					"Get the new release from the release page and install it the same way you installed this one.",
+					restart,
+				],
+			),
+			Self::Portable => (
+				"portable",
+				"Portable installation",
+				vec![
+					"Download pyroshine-install.sh from the release page and run it again; it replaces this installation.",
+					restart,
+				],
+			),
+		};
+		InstallGuidance {
+			kind: kind.into(),
+			label: label.into(),
+			steps: steps.into_iter().map(String::from).collect(),
+		}
+	}
+}
+
+/// The names of the installed pacman packages. An entry of the database is `<name>-<version>-<release>`.
+fn pacman_packages(root: &Path) -> Vec<String> {
+	std::fs::read_dir(root.join("var/lib/pacman/local"))
+		.into_iter()
+		.flatten()
+		.filter_map(Result::ok)
+		.filter_map(|entry| {
+			let entry = entry.file_name().into_string().ok()?;
+			entry.rsplitn(3, '-').nth(2).map(str::to_string)
+		})
+		.collect()
+}
+
+fn has_pyrowave_repository(root: &Path) -> bool {
+	std::fs::read_to_string(root.join("etc/pacman.conf"))
+		.is_ok_and(|text| text.lines().any(|line| line.trim() == "[pyrowave]"))
+}
+
+/// Whether the release's `.rpm` is for this distribution. openSUSE has other names for its dependencies.
+fn is_fedora_family(root: &Path) -> bool {
+	let text = ["etc/os-release", "usr/lib/os-release"]
+		.iter()
+		.find_map(|path| std::fs::read_to_string(root.join(path)).ok())
+		.unwrap_or_default();
+	text.lines()
+		.filter_map(|line| line.strip_prefix("ID=").or_else(|| line.strip_prefix("ID_LIKE=")))
+		.flat_map(|value| value.trim().trim_matches(['"', '\'']).split_whitespace())
+		.any(|id| matches!(id, "fedora" | "rhel" | "centos"))
 }
 
 struct State {
@@ -261,7 +363,7 @@ pub(crate) type Fetch =
 pub(crate) struct Updates {
 	path: PathBuf,
 	current: Version,
-	install: InstallGuidance,
+	install: Installation,
 	state: Mutex<State>,
 	/// Wakes the automatic checker after a preference change.
 	wake: Notify,
@@ -274,12 +376,12 @@ impl Updates {
 		Self::with(
 			path,
 			env!("CARGO_PKG_VERSION"),
-			install_guidance(&executable, Path::new("/")),
+			Installation::detect(&executable, Path::new("/")),
 			Arc::new(|| Box::pin(fetch_releases())),
 		)
 	}
 
-	pub(crate) fn with(path: PathBuf, current: &str, install: InstallGuidance, fetch: Fetch) -> Self {
+	pub(crate) fn with(path: PathBuf, current: &str, install: Installation, fetch: Fetch) -> Self {
 		let preferences = std::fs::read(&path)
 			.ok()
 			.and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -326,7 +428,9 @@ impl Updates {
 			dismissed: newer
 				&& state.latest.as_ref().map(|latest| &latest.version) == state.preferences.dismissed.as_ref(),
 			latest: state.latest.clone(),
-			install: self.install.clone(),
+			install: self
+				.install
+				.guidance(state.latest.as_ref().is_some_and(|latest| latest.prerelease)),
 		}
 	}
 
@@ -539,16 +643,12 @@ mod tests {
 		Arc::new(move || Box::pin(async move { Ok(body.as_bytes().to_vec()) }))
 	}
 
-	fn guidance() -> InstallGuidance {
-		install_guidance(Path::new("/opt/pyroshine/bin/pyroshine"), Path::new("/nonexistent"))
-	}
-
 	#[tokio::test]
 	async fn checks_report_updates_dismissal_and_failures() {
 		let directory = tempfile::tempdir().unwrap();
 		let path = directory.path().join("updates.json");
 		let body = r#"[{"tag_name":"v0.18.1"},{"tag_name":"v0.19.0-rc.1","prerelease":true}]"#;
-		let updates = Updates::with(path.clone(), "0.18.0", guidance(), fixed(body));
+		let updates = Updates::with(path.clone(), "0.18.0", Installation::Portable, fixed(body));
 		let status = updates.status();
 		assert!(!status.automatic && status.latest.is_none() && !status.update_available);
 		let status = updates.check().await;
@@ -561,23 +661,33 @@ mod tests {
 		assert_eq!(updates.check().await.latest.unwrap().version, "0.19.0-rc.1");
 		assert!(updates.set(true, "nightly").is_err());
 		// Preferences persist.
-		let reopened = Updates::with(path, "0.18.0", guidance(), fixed("[]"));
+		let reopened = Updates::with(path, "0.18.0", Installation::Portable, fixed("[]"));
 		assert!(reopened.status().automatic);
 		assert_eq!(reopened.status().channel, "prerelease");
 
 		let offline = Updates::with(
 			directory.path().join("offline.json"),
 			"0.18.0",
-			guidance(),
+			Installation::Portable,
 			Arc::new(|| Box::pin(async { Err("Cannot reach api.github.com: no route".to_string()) })),
 		);
 		let status = offline.check().await;
 		assert!(status.last_error.unwrap().contains("Cannot reach"));
 		assert!(status.last_checked_ms.is_some() && !status.update_available);
-		let garbage = Updates::with(directory.path().join("g.json"), "0.18.0", guidance(), fixed("<html>"));
+		let garbage = Updates::with(
+			directory.path().join("g.json"),
+			"0.18.0",
+			Installation::Portable,
+			fixed("<html>"),
+		);
 		assert!(garbage.check().await.last_error.unwrap().contains("Unexpected"));
 		// The running version is never offered as an update.
-		let current = Updates::with(directory.path().join("c.json"), "0.18.1", guidance(), fixed(body));
+		let current = Updates::with(
+			directory.path().join("c.json"),
+			"0.18.1",
+			Installation::Portable,
+			fixed(body),
+		);
 		assert!(!current.check().await.update_available);
 	}
 
@@ -600,7 +710,12 @@ mod tests {
 					})
 				})
 			};
-			let updates = Updates::with(directory.path().join("updates.json"), "0.18.0", guidance(), fetch);
+			let updates = Updates::with(
+				directory.path().join("updates.json"),
+				"0.18.0",
+				Installation::Portable,
+				fetch,
+			);
 			updates.set(false, before).unwrap();
 			let (status, ()) = tokio::join!(updates.check(), async {
 				asked.notified().await;
@@ -613,20 +728,120 @@ mod tests {
 		}
 	}
 
+	/// A system with these files, and what is detected on it for an executable in `/usr/bin`.
+	fn detected(files: &[(&str, &str)]) -> Installation {
+		let root = tempfile::tempdir().unwrap();
+		for (path, text) in files {
+			let path = root.path().join(path);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		}
+		Installation::detect(Path::new("/usr/bin/pyroshine"), root.path())
+	}
+
+	const REPOSITORY_CONF: (&str, &str) = (
+		"etc/pacman.conf",
+		"[options]\n[core]\nInclude = x\n\n[pyrowave]\nServer = https://repository.example\n",
+	);
+	const OTHER_CONF: (&str, &str) = ("etc/pacman.conf", "[options]\n#[pyrowave]\n[core]\nInclude = x\n");
+	const FEDORA: (&str, &str) = ("etc/os-release", "NAME=\"Fedora Linux\"\nID=fedora\n");
+	const RPM_DATABASE: (&str, &str) = ("usr/lib/sysimage/rpm/rpmdb.sqlite", "");
+
+	#[test]
+	fn the_installation_is_detected() {
+		let empty = tempfile::tempdir().unwrap();
+		for (executable, expected) in [
+			("/opt/pyroshine/bin/pyroshine", Installation::Portable),
+			("/nix/store/abc-moonshine/bin/moonshine", Installation::Nix),
+			("/usr/bin/pyroshine", Installation::System),
+		] {
+			assert_eq!(Installation::detect(Path::new(executable), empty.path()), expected);
+		}
+
+		let stable = ("var/lib/pacman/local/pyroshine-bin-0.18.0-1/desc", "");
+		let prerelease = (
+			"var/lib/pacman/local/pyroshine-prerelease-bin-0.18.0prerelease.1-1/desc",
+			"",
+		);
+		let by_hand = ("var/lib/pacman/local/pyroshine-0.18.0-1/desc", "");
+		let own_build = ("var/lib/pacman/local/pyroshine-git-0.18.0-1/desc", "");
+		let debian = ("var/lib/dpkg/info/pyroshine.list", "");
+		let atomic = ("run/ostree-booted", "");
+		let rpm_ostree = ("usr/bin/rpm-ostree", "");
+		let rocky = ("etc/os-release", "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n");
+		let suse = (
+			"etc/os-release",
+			"ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n",
+		);
+		for (files, expected) in [
+			(vec![stable, REPOSITORY_CONF], Installation::Pacman { repository: true }),
+			(vec![stable, OTHER_CONF], Installation::Pacman { repository: false }),
+			(
+				vec![prerelease, REPOSITORY_CONF],
+				Installation::PacmanPrerelease { repository: true },
+			),
+			(vec![by_hand, REPOSITORY_CONF], Installation::ArchFile),
+			(vec![own_build, REPOSITORY_CONF], Installation::System),
+			(vec![debian], Installation::Debian),
+			(vec![RPM_DATABASE, FEDORA], Installation::Rpm),
+			(vec![RPM_DATABASE, rocky], Installation::Rpm),
+			(vec![RPM_DATABASE, FEDORA, atomic, rpm_ostree], Installation::Ostree),
+			(vec![RPM_DATABASE, FEDORA, atomic], Installation::System),
+			(vec![RPM_DATABASE, suse], Installation::System),
+			(vec![RPM_DATABASE], Installation::System),
+		] {
+			assert_eq!(detected(&files), expected, "{files:?}");
+		}
+	}
+
 	#[test]
 	fn guidance_follows_the_installation() {
+		let steps = |installation: Installation, prerelease| installation.guidance(prerelease).steps.join("\n");
+		for prerelease in [false, true] {
+			let atomic = steps(Installation::Ostree, prerelease);
+			assert!(atomic.contains("sudo rpm-ostree uninstall pyroshine --install ./pyroshine-"));
+			assert!(atomic.contains("reboot") && !atomic.contains("dnf") && !atomic.contains("systemctl restart"));
+
+			let by_hand = steps(Installation::ArchFile, prerelease);
+			assert!(by_hand.contains("sudo pacman -U ./pyroshine-") && !by_hand.contains("-Syu"));
+
+			// The same commands for every system without a package, and none of a package manager.
+			let system = steps(Installation::System, prerelease);
+			assert!(system.contains("release page"));
+			for manager in ["dnf", "zypper", "pacman", "apt"] {
+				assert!(!system.contains(manager), "{system}");
+			}
+			assert!(!Installation::Rpm.guidance(prerelease).label.contains("openSUSE"));
+
+			let channel = steps(Installation::PacmanPrerelease { repository: true }, prerelease);
+			assert!(channel.contains("sudo pacman -Syu\n"), "{channel}");
+		}
+
+		let stable = Installation::Pacman { repository: true };
+		assert!(steps(stable, false).contains("sudo pacman -Syu\n"));
+		assert!(steps(stable, true).contains("sudo pacman -Syu pyroshine-prerelease-bin\n"));
+		assert!(!steps(stable, true).contains("pyrowave-packages#setup"));
+		let without = Installation::Pacman { repository: false };
+		assert!(without.guidance(false).steps[0].contains("pyrowave-packages#setup"));
+	}
+
+	#[tokio::test]
+	async fn the_steps_are_for_the_release_that_was_found() {
 		let directory = tempfile::tempdir().unwrap();
-		let root = directory.path();
-		assert_eq!(guidance().kind, "portable");
-		assert_eq!(
-			install_guidance(Path::new("/nix/store/abc-moonshine/bin/moonshine"), root).kind,
-			"nix"
+		let body = r#"[{"tag_name":"v0.18.1"},{"tag_name":"v0.19.0-rc.1","prerelease":true}]"#;
+		let installation = Installation::Pacman { repository: true };
+		let updates = Updates::with(
+			directory.path().join("updates.json"),
+			"0.18.0",
+			installation,
+			fixed(body),
 		);
-		std::fs::create_dir_all(root.join("var/lib/pacman/local/pyroshine-bin-0.18.0-1")).unwrap();
-		assert_eq!(install_guidance(Path::new("/usr/bin/pyroshine"), root).kind, "arch");
-		std::fs::remove_dir_all(root.join("var/lib/pacman")).unwrap();
-		std::fs::create_dir_all(root.join("var/lib/dpkg/info")).unwrap();
-		std::fs::write(root.join("var/lib/dpkg/info/pyroshine.list"), "").unwrap();
-		assert_eq!(install_guidance(Path::new("/usr/bin/pyroshine"), root).kind, "debian");
+		let asks_for_the_other_package = |status: UpdateStatus| {
+			let steps = status.install.steps.join("\n");
+			steps.contains("pyroshine-prerelease-bin")
+		};
+		assert!(!asks_for_the_other_package(updates.check().await));
+		updates.set(false, "prerelease").unwrap();
+		assert!(asks_for_the_other_package(updates.check().await));
 	}
 }

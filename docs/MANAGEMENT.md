@@ -820,9 +820,11 @@ affected.
 **Settings → Updates** checks the project's GitHub releases: once a day when
 you turn on automatic checks (off by default), or when you select **Check
 now**. Choose stable releases only, or include prereleases. When a newer
-release exists, the page links to its release notes and shows the update
-steps for how this host was installed. Pyroshine never downloads or installs
-anything itself. Dismiss a release to stop reminders about it.
+release exists, **Settings** and the bell show it on every page, and the
+**Updates** tab links to its release notes and shows the update steps for how
+this host was installed, or general ones if Pyroshine cannot tell. Pyroshine
+never downloads or installs anything itself. Dismiss a release to stop reminders
+about it.
 
 ## Maintenance
 

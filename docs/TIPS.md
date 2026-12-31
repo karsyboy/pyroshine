@@ -122,7 +122,7 @@ is missing, package users should check that the package manager installed the
 dependencies; portable users must install the
 [host libraries](INSTALLATION.md#run-the-script). For a portable install,
 `ldd /opt/pyroshine/bin/pyroshine` lists missing direct libraries; Vulkan,
-EGL and encoder libraries loaded at runtime must also work.
+EGL, libX11, libXRes and encoder libraries loaded at runtime must also work.
 
 ### Ubuntu: allow the application sandbox
 

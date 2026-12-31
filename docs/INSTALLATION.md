@@ -182,8 +182,8 @@ updates when `/etc/atomic-update.conf.d` exists. Compatibility with every
 future SteamOS update is not guaranteed.
 
 The portable release relies on the host for Opus, libxkbcommon,
-GBM/EGL, Wayland, Vulkan and the GPU driver, the C++ runtime, Xwayland and
-bubblewrap. Install missing ones with your system's package mechanism; see
+GBM/EGL, Wayland, libX11, libXRes, Vulkan and the GPU driver, the C++ runtime,
+Xwayland and bubblewrap. Install missing ones with your system's package mechanism; see
 [missing libraries](TIPS.md#missing-libraries-or-an-older-system).
 
 ### Options
@@ -277,9 +277,10 @@ sudo ufw allow from 192.168.1.0/24 to any port 47998:48001 proto udp
 Discovery uses multicast, which may not cross VLANs, subnets or VPNs. Adding
 the host's IP address by hand in the client works without it. Guest Wi-Fi
 isolation can block the host completely. Changed ports need matching firewall
-and client settings. The NixOS module's `openFirewall` opens the streaming
-ports on every interface and does not open the microphone port; see
-[NixOS](NIXOS.md#install-and-configure).
+and client settings. The NixOS module's `openFirewall` opens the streaming,
+microphone and discovery ports on every interface, and the web interface's
+(47990) only when `settings.management.address` lets other computers reach it;
+see [NixOS](NIXOS.md#install-and-configure).
 
 The default streaming policy permits unencrypted media. The LAN/WAN encryption
 options are documented in [Configuration](CONFIGURATION.md#stream); mode `2`
@@ -314,6 +315,16 @@ still uses them. The packaged unit always reads
 [service override](CONFIGURATION.md#file-location-and-loading). Hosts upgraded
 from builds with a presentation layer need the
 [presentation migration](NATIVE_PRESENTATION.md#upgrade-migration).
+
+### Go back to an older version
+
+Stable 0.26.0 and older know neither the permissions nor the stream settings of
+your devices, and drop both. Each device then has full access again, also after
+you return to this version. Before you go back, save a backup under
+**Settings → Maintenance**, and
+[restore it](MANAGEMENT.md#back-up-and-restore-the-settings) when you return.
+Profiles, with their settings and PINs, come back by themselves; see
+[running an older version](PROFILES.md#running-an-older-version).
 
 ### Roll back a nightly
 

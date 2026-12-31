@@ -615,6 +615,8 @@ export interface Overview {
   clients: ClientsSnapshot | null;
   profiles: ProfilesSnapshot | null;
   stats: StreamStats | null;
+  /** The result of the last update check, and its settings. */
+  update: UpdateStatus | null;
   /** The web interface itself: its address and the version its files were built for. */
   web?: { url: string | null; assets_version?: string | null } | null;
 }

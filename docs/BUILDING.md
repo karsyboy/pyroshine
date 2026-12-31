@@ -21,8 +21,8 @@ sudo apt-get install -y --no-install-recommends \
 Other distributions need the matching development packages. With Nix,
 `nix develop` provides the Rust build environment.
 
-To run your build, the host also needs bubblewrap, `dbus-daemon`, Xwayland and
-a working GPU driver; see
+To run your build, the host also needs bubblewrap, `dbus-daemon`, Xwayland,
+libX11, libXRes and a working GPU driver with EGL and Vulkan; see
 [platform compatibility](INSTALLATION.md#platform-compatibility).
 
 ## Build
@@ -77,6 +77,7 @@ or `/opt/pyroshine` installation first. On SteamOS, use the
    sudo install -Dm755 target/release/moonshine /usr/bin/pyroshine
    sudo install -Dm755 dist/start-pyroshine.sh /usr/bin/start-pyroshine.sh
    sudo install -Dm755 dist/pyroshine-gamescope /usr/bin/pyroshine-gamescope
+   sudo ln -sfn pyroshine-gamescope /usr/bin/moonshine-gamescope
    sudo install -Dm755 /tmp/pyrowave-install/lib/libpyrowave-shared.so.1 /usr/lib/libpyrowave-shared.so.1
    sudo install -Dm644 dist/pyroshine@.service /usr/lib/systemd/system/pyroshine@.service
    sudo install -Dm644 dist/pyroshine-desktop-guard.service /usr/lib/systemd/user/pyroshine-desktop-guard.service
@@ -85,13 +86,18 @@ or `/opt/pyroshine` installation first. On SteamOS, use the
    sudo install -Dm644 dist/pyroshine-modules.conf /usr/lib/modules-load.d/pyroshine.conf
    sudo install -Dm644 dist/pyroshine-sysusers.conf /usr/lib/sysusers.d/pyroshine.conf
    sudo install -Dm644 dist/50-pyroshine-inhibit-sleep.rules /usr/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
+   sudo install -Dm644 dist/51-pyroshine-power.rules /usr/share/pyroshine/51-pyroshine-power.rules
    sudo install -Dm644 dist/pyroshine.desktop /usr/share/applications/pyroshine.desktop
    sudo mkdir -p /usr/share/icons /usr/share/pyroshine
    sudo cp -R dist/icons/hicolor /usr/share/icons/
    sudo rm -rf /usr/share/pyroshine/web
    sudo cp -R web/dist /usr/share/pyroshine/web
    sudo install -Dm644 LICENSE /usr/share/licenses/pyroshine/LICENSE
+   sudo install -Dm644 moonshine-core/assets/fonts/OFL.txt /usr/share/licenses/pyroshine/NotoSans-OFL.txt
    ```
+
+   The rule in `/usr/share/pyroshine` is not active until you
+   [allow devices to turn the PC off](TIPS.md#turn-the-pc-off-from-a-device).
 
 3. Load them:
 
