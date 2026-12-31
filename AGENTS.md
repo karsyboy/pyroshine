@@ -170,7 +170,8 @@ Other areas:
 - Vendor trees are generated: never edit them by hand. Change a numbered patch
   in `vendor/pixelforge-patches/`, `vendor/tokio-enet-patches/` or `vendor/pyrowave-patches/` (Granite
   changes are patches inside the PyroWave series) and run the matching
-  `scripts/vendor-*.sh`. `--check` verifies the reconstruction and pins;
+  `scripts/vendor-*.sh`. PyroWave's compiled shader headers are not in the patches;
+  regenerate them as `vendor/README.md` describes. `--check` verifies the reconstruction and pins;
   `--test` runs the dependency's tests. Follow each `LOCAL_CHANGES.md` and
   `vendor/README.md`, and keep Nix in step.
 - The core crate uses the patched tokio-enet path dependency. Verify it with
