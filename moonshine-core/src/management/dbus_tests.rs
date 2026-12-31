@@ -701,18 +701,19 @@ async fn profiles_are_managed_and_announced() {
 		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
 		.await
 		.unwrap();
-	let copied = async {
-		loop {
-			let now: ProfilesSnapshot = next(&mut changed).await;
-			if now.profiles.len() >= 2 {
-				break;
-			}
-			// Say why, instead of waiting for a signal that never comes.
-			let error = now.copy.and_then(|copy| copy.error);
-			assert_eq!(error, None, "the copy failed");
+	// Until the copy is a profile. When no word of it comes, say where it stands instead of only that.
+	let started = std::time::Instant::now();
+	loop {
+		let word = tokio::time::timeout(Duration::from_secs(5), changed.next()).await;
+		let Ok(Some(word)) = word else {
+			panic!("no word of the copy after {:?}: {:?}", started.elapsed(), list().await);
+		};
+		let now: ProfilesSnapshot = serde_json::from_str(&word).unwrap();
+		if now.profiles.len() >= 2 {
+			break;
 		}
-	};
-	tokio::time::timeout(Duration::from_secs(5), copied).await.unwrap();
+		assert_eq!(now.copy.and_then(|copy| copy.error), None, "the copy failed");
+	}
 	assert_eq!(
 		list().await.copy.unwrap().id.as_deref(),
 		Some("alex-2"),
