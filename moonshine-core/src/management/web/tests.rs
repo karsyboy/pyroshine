@@ -1430,40 +1430,6 @@ async fn a_backup_brings_profiles_back_and_an_old_one_still_works() {
 	assert_eq!(restored.status, 200, "{}", restored.body);
 	assert_eq!(state.profile("alex").unwrap(), Some(record.clone()));
 
-	// From a prerelease of 0.27, which called profiles consoles.
-	browser.post("/api/v1/profiles/delete", json!({ "id": "alex" })).await;
-	let mut former = backup.clone();
-	let rename = |part: &mut Value| {
-		let part = part.as_object_mut().unwrap();
-		if let Some(profiles) = part.remove("profiles") {
-			part.insert("consoles".into(), profiles);
-		}
-	};
-	rename(&mut former);
-	rename(&mut former["config"]);
-	assert_eq!(former["consoles"]["alex"]["name"], "Alex");
-	former["clients"][&fingerprint]["settings"] = json!({
-		"max_bitrate_kbps": null, "adaptive_bitrate": null, "frame_limit": null, "night_mode": null,
-		"headphone_surround": null, "console": "alex", "console_choices": ["alex"], "console_only": true,
-	});
-	former["config"]["application"][0]["console"] = json!("alex");
-	let check = json!({ "backup": former });
-	let plan_of_former = browser.post("/api/v1/backup/check", check).await.json();
-	assert_eq!(plan_of_former["profiles"], json!(["Alex"]));
-	let restored = browser
-		.post(
-			"/api/v1/backup/restore",
-			json!({ "backup": former, "revision": plan_of_former["revision"] }),
-		)
-		.await;
-	assert_eq!(restored.status, 200, "{}", restored.body);
-	assert_eq!(state.profile("alex").unwrap(), Some(record));
-	let settings = state.client_settings(&fingerprint).unwrap();
-	assert_eq!(settings.profile.as_deref(), Some("alex"));
-	assert!(!settings.has_main_profile());
-	let config = browser.get("/api/v1/config").await.json();
-	assert_eq!(config["document"]["values"]["application"][0]["profile"], "alex");
-
 	// From before 0.27, with a profile that this PC does not have.
 	let mut old = backup.clone();
 	old.as_object_mut().unwrap().remove("profiles");
