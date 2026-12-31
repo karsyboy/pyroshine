@@ -224,10 +224,10 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// Make way for `client`, which resumes the session next: another client's
 	/// stream ends. The session stays that client's until then. Returns whether
 	/// there was one to end.
-	pub(crate) async fn make_way(&self, client: Option<&str>) -> Result<bool, SessionError> {
+	pub(crate) async fn make_way(&self, client: &str) -> Result<bool, SessionError> {
 		let mut guard = self.lock().await;
 		let live = guard.live().ok_or(SessionError::NoSession)?;
-		let Some(moved) = StreamMove::between(live.record.owner.clone(), client.map(str::to_owned)) else {
+		let Some(moved) = StreamMove::between(live.record.owner.clone(), Some(client.to_owned())) else {
 			return Ok(false);
 		};
 		// It asked before, and is still on its way.

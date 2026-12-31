@@ -50,28 +50,11 @@ struct Installation {
 	failure: Option<UnitError>,
 }
 
-/// A Steam scanner, with all that read the same profile in the order of the configuration.
+/// A Steam scanner, with all that read the same profile, this one too, in the order of the configuration.
 #[derive(Clone, Copy)]
 pub(crate) struct Scanner<'a> {
 	pub config: &'a SteamApplicationScannerConfig,
 	pub beside: &'a [&'a SteamApplicationScannerConfig],
-}
-
-impl<'a> Scanner<'a> {
-	fn all(&self) -> Vec<&'a SteamApplicationScannerConfig> {
-		if self.beside.is_empty() {
-			vec![self.config]
-		} else {
-			self.beside.to_vec()
-		}
-	}
-}
-
-/// The only one.
-impl<'a> From<&'a SteamApplicationScannerConfig> for Scanner<'a> {
-	fn from(config: &'a SteamApplicationScannerConfig) -> Self {
-		Self { config, beside: &[] }
-	}
 }
 
 /// The Steams in a profile, and whether there is a list of libraries in each.
@@ -210,7 +193,7 @@ impl ProfileFolders {
 	/// starts such a Steam, else to the first one. The folder that a scanner reads can also be there
 	/// as the profile's part of a shared library.
 	fn steams(&self, scanner: Scanner) -> Steams {
-		let beside = scanner.all();
+		let beside = scanner.beside;
 		let own = beside.iter().position(|config| std::ptr::eq(*config, scanner.config));
 		let scanned: Vec<_> = beside.iter().map(|config| self.scanned(config)).collect();
 		let roots: Vec<_> = scanned
@@ -388,12 +371,8 @@ impl ProfileFolders {
 	}
 
 	/// Everything that [`Self::scan`] reads.
-	pub(super) fn watch_targets<'a>(
-		&self,
-		scanner: impl Into<Scanner<'a>>,
-		host_libraries: &[PathBuf],
-	) -> Vec<WatchTarget> {
-		let steam = self.installation(scanner.into(), host_libraries);
+	pub(super) fn watch_targets(&self, scanner: Scanner, host_libraries: &[PathBuf]) -> Vec<WatchTarget> {
+		let steam = self.installation(scanner, host_libraries);
 		let mut targets = steam::library_targets(&steam.root, &steam.libraries);
 		let lists = steam.others.iter().map(|other| other.join("steamapps"));
 		targets.extend(lists.map(|folder| WatchTarget::directory(folder, Filter::Names(&["libraryfolders.vdf"]))));
@@ -404,8 +383,7 @@ impl ProfileFolders {
 	}
 
 	/// Scan the profile's Steam in the way of `scanner`.
-	pub(crate) fn scan<'a>(&self, scanner: impl Into<Scanner<'a>>, host_libraries: &[PathBuf]) -> SourceScan {
-		let scanner = scanner.into();
+	pub(crate) fn scan(&self, scanner: Scanner, host_libraries: &[PathBuf]) -> SourceScan {
 		let steam = self.installation(scanner, host_libraries);
 		if steam.is_absent {
 			return SourceScan::default();
@@ -423,8 +401,8 @@ impl ProfileFolders {
 	}
 
 	/// The root of the profile's Steam in the place of the one that `scanner` reads.
-	pub(super) fn steam<'a>(&self, scanner: impl Into<Scanner<'a>>) -> PathBuf {
-		self.installation(scanner.into(), &[]).root
+	pub(super) fn steam(&self, scanner: Scanner) -> PathBuf {
+		self.installation(scanner, &[]).root
 	}
 }
 

@@ -32,8 +32,9 @@ checkout. Preserve upstream license notices.
 
 Never edit generated source directly. The two `scripts/vendor-*.sh` entry points
 share `scripts/vendor-dependency.sh`: clone, check out the pin, apply each patch,
-and copy the dependency's selected files. Regeneration replaces the generated
-files only after every patch applies, preserving the root `LOCAL_CHANGES.md`.
+and copy the dependency's selected files. Regeneration replaces the tree only
+after every patch applies, preserving the root `LOCAL_CHANGES.md` and the
+[generated files](#generated-files).
 `--check` rebuilds in a temporary directory and detects content, symlink,
 executable-mode and file-inventory drift without rewriting source or pins.
 
@@ -47,11 +48,53 @@ that `SOURCE_REVISION` in `pyrowave.rs` and Nix's `upstreamRevision` equal the
 base commit. Its Granite changes are patch files inside the series
 (`vendor/pyrowave/patches/`), applied by the vendored `checkout_granite.sh` or
 by Nix to the pinned Granite; changing a Granite shader also means regenerating
-`shaders/slangmosh_scaler.hpp` in the same patch. Nightjar pins its own
+`shaders/slangmosh_scaler.hpp` in the same change. Nightjar pins its own
 decoder build of the same upstream, so bitstream changes must stay decodable
 by it.
 
 Nix includes the Pixelforge source tree through `nix/package.nix`'s vendor fileset.
+
+## Generated files
+
+PyroWave's `shaders/slangmosh.hpp` and `shaders/slangmosh_scaler.hpp` hold
+compiled shaders and are written by the tool `slangmosh`. A small shader change
+rewrites megabytes of them, so they are committed only in `pyrowave/` and never
+in the patch series. The list is in `scripts/vendor-dependency.sh`, which keeps
+the committed files and refuses a patch that contains one.
+
+`pyrowave-patches/GENERATED` holds the SHA-256 of each of these files and of
+every file it is made from: the command in `slangmosh.sh`, the JSON file, the
+shaders it names and their includes, and for the scaler the pinned Granite
+commit and the Granite patches. `--check` fails when an input changed, because
+the header is then stale, and when a header changed on its own.
+
+After a change to a shader or another input:
+
+1. Write the patch without the generated files. In the temporary upstream
+   checkout, with the patches as commits on top of the base:
+
+   ```sh
+   git format-patch --zero-commit --no-numbered <base> -- . \
+     ':!shaders/slangmosh.hpp' ':!shaders/slangmosh_scaler.hpp'
+   ```
+
+2. Run `scripts/vendor-pyrowave.sh`. It warns that the header may be stale.
+3. Build `slangmosh` from the Granite commit that `checkout_granite.sh` pins,
+   with Granite's `GRANITE_TOOLS`, `GRANITE_VULKAN_SPIRV_CROSS` and
+   `GRANITE_VULKAN_SHADER_MANAGER_RUNTIME_COMPILER` options on, and put it in
+   `PATH`. Neither CI nor a normal build needs the tool.
+4. Regenerate the headers in a copy, so that Granite stays out of the tree:
+
+   ```sh
+   copy="$(mktemp -d)"
+   cp -a vendor/pyrowave/. "$copy/"
+   (cd "$copy" && ./checkout_granite.sh && ./slangmosh.sh)
+   cp "$copy"/shaders/slangmosh.hpp "$copy"/shaders/slangmosh_scaler.hpp vendor/pyrowave/shaders/
+   ```
+
+5. Record the result with `scripts/vendor-pyrowave.sh --update-generated`, then
+   run `--check`. Never record a header that was not regenerated: the manifest
+   is the only evidence that it belongs to the shaders.
 
 ## Updating
 
@@ -63,8 +106,8 @@ The daily [Vendor upstream workflow](../.github/workflows/vendor-upstream.yaml)
 proposes updates: when PyroWave's default branch or a newer
 Pixelforge release tag moves past the pin, it regenerates the tree with the existing patches,
 moves the Cargo pins, runs `--check` and opens a `vendor-update/<dependency>`
-pull request against `dev`. If regeneration fails, usually because a patch no longer
-applies, it opens an issue instead. Merging that pull request is the approval;
+pull request against `dev`. If that fails, usually because a patch no longer
+applies or upstream changed a shader, it opens an issue instead. Merging that pull request is the approval;
 the checklist in its description covers the steps below that it cannot run.
 CI runs on these pull requests only when the `VENDOR_UPDATE_TOKEN` secret is set.
 

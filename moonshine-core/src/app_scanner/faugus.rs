@@ -63,7 +63,6 @@ pub struct FaugusApplicationScannerConfig {
 	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
 	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
-	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }

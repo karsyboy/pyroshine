@@ -129,10 +129,6 @@ impl FrameLimitOverride {
 			None => Ok(()),
 		}
 	}
-
-	pub fn is_empty(&self) -> bool {
-		*self == Self::default()
-	}
 }
 
 /// The limit for one launch.
@@ -468,7 +464,6 @@ mod tests {
 			..Default::default()
 		};
 		assert!(application.validate("Game").unwrap_err().contains("Game"));
-		assert!(FrameLimitOverride::default().is_empty());
 		assert!(toml::from_str::<FrameLimitConfig>("mode = \"fast\"").is_err());
 	}
 

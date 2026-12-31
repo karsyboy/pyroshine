@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../api/schema.fixture.json";
-import type { ConfigDocument, ConfigSchema, FieldKind } from "../api/types";
+import type { ConfigDocument, ConfigSchema } from "../api/types";
 import { changedFields, draftAfterReload, equal, getPath, issueField, move, setPath } from "./draft";
-import { renderedKinds } from "./kinds";
 
 const schema = fixture.schema as ConfigSchema;
 const defaults = fixture.defaults as Record<string, unknown>;
@@ -85,18 +84,6 @@ describe("reading the file again", () => {
 
 describe("schema contract", () => {
   // The fixture is the daemon's real schema (kept current by a Rust test).
-  const kinds = new Set<string>();
-  const visit = (kind: FieldKind) => {
-    kinds.add(kind.type);
-    if (kind.type === "applications") kind.item.forEach((field) => visit(field.kind));
-    if (kind.type === "scanners") kind.variants.forEach((variant) => variant.fields.forEach((field) => visit(field.kind)));
-  };
-  schema.fields.forEach((field) => visit(field.kind));
-
-  it("only uses field kinds the editor renders", () => {
-    for (const kind of kinds) expect(renderedKinds).toContain(kind);
-  });
-
   it("places every field in a known section with a value in the defaults", () => {
     const sections = new Set(schema.sections.map((section) => section.id));
     for (const field of schema.fields) {

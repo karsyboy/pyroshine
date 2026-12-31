@@ -38,7 +38,9 @@ use bindgen::{Builder, EnumVariation};
 
 fn common(builder: Builder) -> Builder {
 	builder
-		.layout_tests(true)
+		// Off: a layout test compares sizes and offsets that this generator wrote into the same
+		// file, and they were half of both files. Turn it on to check a target other than x86_64.
+		.layout_tests(false)
 		.derive_default(true)
 		.derive_debug(false)
 		.generate_comments(false)

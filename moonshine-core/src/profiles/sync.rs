@@ -478,7 +478,7 @@ impl ProfileFolders {
 
 	/// Steam's own folder, relative to the home.
 	fn steam(&self) -> &'static Path {
-		libraries::steam_folder(&self.home, Some(&self.host_home))
+		libraries::steam_folder(&self.home, &self.host_home)
 	}
 
 	/// Steam's folder in the profile, or what is at `path` below it.

@@ -107,6 +107,36 @@ It needs the `PACKAGES_DISPATCH_TOKEN` secret: a fine-grained token for
 `pyrowave-packages` only, with **Actions: Read and write**. When you change the
 `archlinux` dependencies in `nfpm.yaml`, change both PKGBUILDs there too.
 
+## How long upgrade code is kept
+
+Code that reads an older form (a setting's former name, a file of an older
+version, a command line option that does nothing any more) is kept by these
+rules:
+
+1. **Never in a stable release.** Code for names or files that only nightlies
+   wrote is removed before the next stable release. At least one nightly
+   converts them before the reader goes, and its pull request says so.
+2. **Written by a stable release.** The reader stays for two stable minor
+   releases after the one with the new form, and for at least 90 days, whichever
+   is longer. A setting, option or command that will go is named under
+   **Deprecated** in the changelog of the release before.
+3. **Access is never widened by a deadline.** Pairings, permissions, a client's
+   profiles, profile folders, the server's certificate and application IDs are
+   converted at the start. A reader of them goes only when what the server no
+   longer understands is refused, never when it would give a client more.
+4. **Going back** is supported to the stable minor release before. Code for
+   older ones is removed.
+5. **Clients.** A protocol path stays while a released Nightjar or Moonlight
+   uses it. For any other client, the document that promises support names it.
+6. **Marked.** Every such piece of code has the comment
+   `UPGRADE: from <version>, remove in <version>`, so that
+   `git grep -n 'UPGRADE:'` lists what is due. Before a stable release, run it
+   and remove what names that release.
+
+Releases alone are not a measure here, because two can be days apart, and days
+alone are not, because a quiet quarter would end support without a release in
+between. So both have to pass.
+
 ## Release by hand
 
 If the tag job fails, push the tag yourself. A stable tag must be on `main`:

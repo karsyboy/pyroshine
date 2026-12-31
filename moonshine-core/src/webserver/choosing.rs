@@ -156,7 +156,7 @@ impl Webserver {
 		// As every launch: no profile is reset or deleted, and no client loses its trust, before the
 		// session has its profile.
 		let _authorization = self.client_manager.authorization_gate.read().await;
-		let list = self.client_list(Some(client), Read::Now).await;
+		let list = self.client_list(client, Read::Now).await;
 		let mut places = list.places(id).into_iter();
 		let place = places.find(|place| place.profile == chosen.profile);
 		let place = place.filter(|_| self.client_manager.permissions(client).launch);
