@@ -770,8 +770,8 @@ operator uploaded. `profiles/icons.rs` has all of it. Whoever shows one, a page 
 - A backup has the `icon` of each profile and of the Main profile, but no pictures.
 
 `GET profiles/icons` lists the built-in ones, `POST profiles/icons` takes a file and returns the `icon` for it, `GET
-profiles/icon?icon=&color=` is the PNG, and `POST profiles/main-icon` sets that of the Main profile. These are on
-the web only. `icon` is also in `ProfileSettings`, so `ChangeProfile` sets it. The document has it, so an event
+profiles/icon?icon=&color=` is the PNG, and `POST profiles/main-icon` sets that of the Main profile.
+`icon` is also in `ProfileSettings`, so `POST profiles/change` sets it. The document has it, so an event
 follows each change.
 
 `profiles/icons/tests.rs` checks every limit, disguised, damaged and animated files, links, what a program in a
@@ -863,24 +863,24 @@ through a link: a profile's layers would be in a home that its programs can writ
 ## Management contract
 
 The documents are in `moonshine-management/src/dto.rs`, the operations in
-`management/profiles.rs`. See [management architecture](MANAGEMENT_ARCHITECTURE.md) for what both
-transports have in common.
+`management/profiles.rs`. They are on the web interface only, not on D-Bus. See
+[management architecture](MANAGEMENT_ARCHITECTURE.md) for the rules of the web interface.
 
-| D-Bus | HTTP (`/api/v1/`) | Document |
-| --- | --- | --- |
-| `GetProfiles` | `GET profiles` | `ProfilesSnapshot` |
-| `CreateProfile(profile)` | `POST profiles` with `NewProfile` | returns `Profile` |
-| `ChangeProfile(id, settings)` | `POST profiles/change` `{id, settings}` with `ProfileSettings` | returns `Profile` |
-| `SetProfileClients(id, clients)` | `POST profiles/clients` `{id, clients}` | —; the fingerprints of all clients that are to have it. `@host` is the Main profile |
-| `AllowDesktopMode(fingerprint, allowed)` | `POST clients/desktop-mode` `{fingerprint, allowed}` | — |
-| `ResetProfile(id, remove_games)` | `POST profiles/reset` `{id, remove_games}` | — |
-| `DeleteProfile(id, clear_clients)` | `POST profiles/delete` `{id, clear_clients}` | — |
-| `CopyProfile(id, name, reset)` | `POST profiles/copy` `{id, name, reset}` | —; `ProfilesSnapshot::copy` tells how it goes |
-| `CancelProfileCopy` | `POST profiles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
-| `GetSharedGames` | `GET profiles/games` | `SharedGamesSnapshot` |
-| — | `GET profiles/played` | `PlayTimesSnapshot` |
-| — | `POST profiles/pin` `{id, pin}` | —; four digits, or `null` for none, and never left out. `@host` is the Main profile. See [the PIN of a profile](#the-pin-of-a-profile) |
-| `ProfilesChanged` | event `profiles`; also `profiles` in the overview | `ProfilesSnapshot` |
+| HTTP (`/api/v1/`) | Document |
+| --- | --- |
+| `GET profiles` | `ProfilesSnapshot` |
+| `POST profiles` with `NewProfile` | returns `Profile` |
+| `POST profiles/change` `{id, settings}` with `ProfileSettings` | returns `Profile` |
+| `POST profiles/clients` `{id, clients}` | —; the fingerprints of all clients that are to have it. `@host` is the Main profile |
+| `POST clients/desktop-mode` `{fingerprint, allowed}` | — |
+| `POST profiles/reset` `{id, remove_games}` | — |
+| `POST profiles/delete` `{id, clear_clients}` | — |
+| `POST profiles/copy` `{id, name, reset}` | —; `ProfilesSnapshot::copy` tells how it goes |
+| `POST profiles/copy/cancel` | —; without a copy that runs, forgets how the last one ended |
+| `GET profiles/games` | `SharedGamesSnapshot` |
+| `GET profiles/played` | `PlayTimesSnapshot` |
+| `POST profiles/pin` `{id, pin}` | —; four digits, or `null` for none, and never left out. `@host` is the Main profile. See [the PIN of a profile](#the-pin-of-a-profile) |
+| event `profiles`; also `profiles` in the overview | `ProfilesSnapshot` |
 
 | Error | When |
 | --- | --- |
@@ -889,19 +889,19 @@ transports have in common.
 | `conflict` | The name is taken; a session, a client, the configuration or a copy uses the profile; a profile to copy is still to be emptied; its home folder is a link; another copy runs |
 
 `Profile::has_pin` and `MainProfile::has_pin` say that a PIN is set, and no document has the PIN or what is stored
-of it. Like the icons, the PIN is set on the web only.
+of it.
 
 `Profile::clients` lists the clients that are assigned to a profile; `current` marks those that used it last.
 `ProfilesSnapshot::main_profile` has the same for the Main profile and is absent while there is no other. Its list
 includes the clients that are assigned to nothing, marked `by_default`. They are not part of what
-`SetProfileClients("@host", …)` sets: leaving one out keeps it as it is, and naming it assigns it for good, so
+`POST profiles/clients` with `@host` sets: leaving one out keeps it as it is, and naming it assigns it for good, so
 that its next profile does not take the place of the Main profile. The two operations change nothing else of a client, unlike
-`SetClientSettings`, which writes all its settings. Both are followed by `ClientsChanged`, where
-`PairedClient::settings` has `profile_choices` and `desktop_mode`, and by `ProfilesChanged` if that is another document
+`POST clients/settings`, which writes all its settings. Both are followed by the event `clients`, where
+`PairedClient::settings` has `profile_choices` and `desktop_mode`, and by the event `profiles` if that is another document
 then. They apply from the client's next request; a session that runs goes on.
 
 Sizes are measured off the request path: asking for the profiles starts it when they are missing
-or older than ten minutes, and `ProfilesChanged` brings them. Reading the attributes of every file
+or older than ten minutes, and the event `profiles` brings them. Reading the attributes of every file
 would disturb a game, so nothing is measured while a session runs. Whether this PC can layer
 folders is tried then too, only if a profile has shared games: once if it works, and at most
 every 30 seconds while it does not. `shared_games_unavailable` then has the reason for the
@@ -915,7 +915,7 @@ have files, or may have some (`emptied_profiles`), and the clients that get othe
 shows both as warnings.
 
 `GET profiles/played` adds up the [play times](MANAGEMENT_ARCHITECTURE.md#play-times) of the
-profiles that exist, up to now. Like the rest of the history it is not on D-Bus. A profile that is made
+profiles that exist, up to now. A profile that is made
 again under the id of a deleted one starts at nothing: deleting a profile takes its play times out
 of the history, and sessions from before the profile was created do not count. A reset keeps them.
 
@@ -953,7 +953,7 @@ A support bundle shows ids and names as
 - By hand or in the end-to-end harness: the selection with a real client and a controller, with and without a PIN.
 - `app_scanner/profile_tests.rs`, `app_scanner/service_tests.rs`: which games a profile has, links and
   paths in its home, IDs across profiles and restarts.
-- `management/web/tests.rs` and `management/dbus_tests.rs`: every operation over both transports,
+- `management/web/tests.rs`: every operation and its events,
   a running session's profile, backups with and without profiles.
 - `management/history/play.rs` and `management/history.rs`: what counts as play and in which period, the
   bounds, a running session, a deleted profile, and that a history without profiles is stored as before.

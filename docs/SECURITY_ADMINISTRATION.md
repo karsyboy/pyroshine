@@ -126,8 +126,9 @@ writes; they cannot include other files.
 ## Local management interface
 
 The tray and the `pyroshine pair`/`web`/`diag` commands use the service's
-management interface on the daemon's private D-Bus bus. The same operations
-are exposed by an optional desktop bridge. The private socket is restricted to
+management interface on the daemon's private D-Bus bus. The same interface
+is exposed by an optional desktop bridge. It has only what these need, and
+[listing and revoking clients](#revoke-a-client). The private socket is restricted to
 the service user, and every method on either transport rejects other Unix users.
 The application sandbox does not bind the private management socket into its
 application runtime, but it is not a security boundary: do not treat same-user

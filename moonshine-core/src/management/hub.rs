@@ -2,8 +2,8 @@
 //!
 //! The management tasks (`follow_sessions`, `follow_pairing`, statistics,
 //! library, history, updates) publish each change once to the [`Hub`]. Every transport
-//! is a subscriber: the D-Bus service turns events into signals for the tray
-//! and `pyroshine pair`, the web server turns them into Server-Sent Events for
+//! is a subscriber: the D-Bus service turns those that the tray and
+//! `pyroshine pair` follow into signals, the web server turns them into Server-Sent Events for
 //! browsers. A transport that falls behind loses events (the channel is
 //! bounded) and resynchronizes from complete snapshots; a slow or absent
 //! consumer never blocks a publisher.

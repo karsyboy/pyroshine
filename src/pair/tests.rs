@@ -78,7 +78,8 @@ struct State {
 	disabled: bool,
 	replace_on_approval: bool,
 	outcome: Option<PairingOutcome>,
-	incompatible: bool,
+	/// Of the server, when it is not the command's.
+	api_version: Option<u32>,
 }
 
 struct FakeManagement(Arc<Mutex<State>>);
@@ -87,7 +88,7 @@ struct FakeManagement(Arc<Mutex<State>>);
 impl FakeManagement {
 	fn get_server(&self) -> String {
 		serde_json::json!({
-			"api_version": if self.0.lock().unwrap().incompatible { API_VERSION + 1 } else { API_VERSION },
+			"api_version": self.0.lock().unwrap().api_version.unwrap_or(API_VERSION),
 			"version": "test", "name": "Test host", "pid": 1, "started_at_ms": 0,
 			"config_path": "/unused/config.toml", "health": null, "pairing_enabled": true,
 			"capabilities": { "codecs": [], "hdr_advertised": false, "dma_buf": true, "gpu": "Test GPU" },
@@ -322,10 +323,35 @@ async fn missing_disabled_and_already_approved_requests_do_not_submit() {
 	harness.state.lock().unwrap().disabled = true;
 	let (result, _) = harness.pair("").await;
 	assert!(result.unwrap_err().contains("disabled"));
-	harness.state.lock().unwrap().disabled = false;
-	harness.state.lock().unwrap().incompatible = true;
-	let (result, _) = harness.pair("").await;
-	assert!(result.unwrap_err().contains("Incompatible management API"));
+	assert!(harness.state.lock().unwrap().approvals.is_empty());
+}
+
+/// After an update, the command is new and the server still the old one until its restart.
+#[tokio::test]
+async fn another_version_of_the_server_is_refused_with_what_to_do() {
+	let harness = Harness::start(State {
+		requests: vec![request("client", "token")],
+		..Default::default()
+	})
+	.await;
+	for (version, what, remedy) in [
+		(
+			API_VERSION - 1,
+			"server is older than this command",
+			"systemctl restart \"pyroshine@$USER\"",
+		),
+		(
+			API_VERSION + 1,
+			"command is older than the running server",
+			"installed with the server",
+		),
+	] {
+		harness.state.lock().unwrap().api_version = Some(version);
+		let (result, output) = harness.pair("yes\n1234\n").await;
+		let error = result.unwrap_err();
+		assert!(error.contains(what) && error.contains(remedy), "{error}");
+		assert_eq!(output, "", "nothing is asked first");
+	}
 	assert!(harness.state.lock().unwrap().approvals.is_empty());
 }
 

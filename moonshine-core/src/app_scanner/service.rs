@@ -20,7 +20,7 @@
 //! - a unit that failed to parse (a launcher rewriting a file) is retried
 //!   with backoff ([`RETRY_BACKOFF`]);
 //! - a source with retained entries (below) is scanned when they expire;
-//! - `RescanLibrary` scans every source immediately.
+//! - a rescan from the web interface scans every source immediately.
 //!
 //! A unit that cannot be read keeps the entries of its last successful scan
 //! (also across restarts, from the retained cache) for up to
