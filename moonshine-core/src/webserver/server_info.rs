@@ -44,7 +44,7 @@ impl Webserver {
 		info.add("mac", caller.mac_address.as_deref().unwrap_or_default());
 		info.add("MaxLumaPixelsHEVC", MAX_LUMA_PIXELS_HEVC);
 		info.add("LocalIP", escape_xml(local_ip.unwrap_or_default()));
-		// PyroWave's bits as Nightjar reads them; see `legacy_pyrowave_modes`.
+		// PyroWave's bits as Nightjar reads them; see `server_codec_mode_support`.
 		info.add(
 			"ServerCodecModeSupport",
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
