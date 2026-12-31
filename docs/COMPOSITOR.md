@@ -247,8 +247,7 @@ only when those implicit fences signal (a Smithay pre-commit blocker), so the
 compositor latches the newest completed frame and delivers that commit's frame
 callbacks afterwards. Latching earlier would hand captures buffers still
 queued behind a GPU-bound game, making every consumer (GLES composition or
-encoder import) wait on them. `MOONSHINE_DISABLE_READY_LATCH=1` restores
-immediate latching for diagnosis.
+encoder import) wait on them.
 
 ### Steam classification and input
 

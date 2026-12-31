@@ -17,8 +17,6 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::xwayland_shell::{XWAYLAND_SHELL_ROLE, XWaylandShellCachedState};
 use smithay::xwayland::XWaylandClientData;
 
-use std::sync::OnceLock;
-
 use super::geometry::{centered_location, output_size_nudge_due};
 use super::limits;
 
@@ -98,16 +96,11 @@ fn surface_tree_buffer_changed(surface: &WlSurface) -> bool {
 /// fraction of the refresh rate. The blocker defers this surface's commit
 /// (and its frame callbacks) until the buffer is readable, so captures always
 /// latch the newest *completed* frame — the behavior of Smithay's Anvil,
-/// Mutter and KWin. `MOONSHINE_DISABLE_READY_LATCH=1` restores immediate
-/// latching for diagnosis.
+/// Mutter and KWin.
 fn latch_when_ready(surface: &WlSurface) {
 	use smithay::wayland::compositor::{
 		BufferAssignment, SurfaceAttributes, add_blocker, add_pre_commit_hook, with_states,
 	};
-	static DISABLED: OnceLock<bool> = OnceLock::new();
-	if *DISABLED.get_or_init(|| std::env::var_os("MOONSHINE_DISABLE_READY_LATCH").is_some_and(|v| v == "1")) {
-		return;
-	}
 	add_pre_commit_hook::<MoonshineCompositor, _>(surface, |state, _display, surface| {
 		let dmabuf = with_states(surface, |data| {
 			data.cached_state

@@ -417,7 +417,7 @@ impl MoonshineCompositor {
 			damage_tracker: OutputDamageTracker::from_output(&output),
 			color_shaders: graphics.color_shaders,
 			composition_color_space: FrameColorSpace::Srgb,
-			upscale_scaler: UpscaleScaler::from_env(),
+			upscale_scaler: UpscaleScaler::default(),
 			upscale_filter: TextureFilter::Linear,
 			applied_upscale_filter: None,
 			global_scale: 1.0,
