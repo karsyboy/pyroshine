@@ -92,9 +92,9 @@ the client's [statistics overlay](CLIENT_INTEGRATION.md#statistics-overlay). Tim
 wrap at 32 bits, and restart near zero when a reconnecting client starts a new
 epoch; replays of the last frame (static-scene IDR, PyroWave resend) are stamped
 when they are sent. Moonlight clients use RTP only as frame PTS; loss detection
-uses sequence and frame numbers. Earlier releases synthesized RTP from the
-frame count and negotiated FPS, which made RTP time run faster than real time
-whenever captures were skipped.
+uses sequence and frame numbers. Do not derive RTP from a frame counter and the
+negotiated FPS: that claims one period per sent frame, so RTP time would run
+faster than real time whenever captures are skipped.
 
 With `log_stats`, the five-second `Video capture cadence` summary reports
 capture spacing (min/p50/p95/p99/max), lateness against the sampled deadline,
