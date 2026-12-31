@@ -6,16 +6,13 @@ use super::format::{ChromaFormat, NegotiatedVideoFormat, VideoCodec};
 use super::transport::fec::FecChoice;
 use super::transport::gso_socket::FramePacing;
 
-use super::pyrowave_protocol;
 use super::transport::link_budget::PyroWavePacing;
 use super::transport::{gso_socket, link_budget, packetizer};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoStreamContext {
-	/// Explicit setup-time PyroWave dialect; conventional codecs use None.
-	pub pyrowave_dialect: Option<pyrowave_protocol::PyroWaveDialect>,
 	/// A record-framed client that presents by the control stream's HDR mode
-	/// (see [`pyrowave_protocol::record_client_follows_hdr_mode`]): SDR frames
+	/// (see [`super::pyrowave_protocol::record_client_follows_hdr_mode`]): SDR frames
 	/// of an HDR10 PyroWave stream are encoded as SDR with HDR mode off.
 	pub pyrowave_sdr_as_sdr: bool,
 	/// Width of the video stream in pixels.
@@ -242,7 +239,6 @@ impl VideoStreamContext {
 	pub(crate) fn changed_fields(&self, requested: &Self) -> Vec<&'static str> {
 		// Every field, so that a new one does not compile until it is compared.
 		let Self {
-			pyrowave_dialect,
 			pyrowave_sdr_as_sdr,
 			width,
 			height,
@@ -271,7 +267,6 @@ impl VideoStreamContext {
 				}
 			};
 		}
-		changed!(pyrowave_dialect, "PyroWave dialect");
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
 		changed!(width, "width");
 		changed!(height, "height");

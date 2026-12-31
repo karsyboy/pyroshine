@@ -17,8 +17,8 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, PyroWaveDialect,
-	RECEIVE_BUFFER_ATTRIBUTE, record_client_follows_hdr_mode,
+	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, RECEIVE_BUFFER_ATTRIBUTE,
+	check_record_client, record_client_follows_hdr_mode,
 };
 use crate::session::stream::video::transport::link_budget::{self, PyroWavePacing};
 use crate::session::stream::video::transport::packet_size;
@@ -66,7 +66,7 @@ impl Refusal {
 		self
 	}
 
-	/// The client's PyroWave dialect, link speed or FEC layout is unusable.
+	/// The client's PyroWave framing, link speed or FEC layout is unusable.
 	fn pyrowave(reason: &str) -> Self {
 		tracing::warn!(reason, "PyroWave ANNOUNCE rejected");
 		Self::malformed()
@@ -125,18 +125,16 @@ struct Encryption {
 
 /// What PyroWave clients negotiate beyond the GameStream attributes.
 struct PyroWaveOptions {
-	dialect: Option<PyroWaveDialect>,
 	sdr_as_sdr: bool,
 	measured_pace_mbps: u64,
 }
 
 impl PyroWaveOptions {
 	fn parse(codec: VideoCodec, sdp: &Session) -> Result<Self, Refusal> {
-		let dialect = negotiated_pyrowave_dialect(codec, sdp).map_err(Refusal::pyrowave)?;
+		check_pyrowave_client(codec, sdp).map_err(Refusal::pyrowave)?;
 		Ok(Self {
-			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(dialect, sdp),
-			measured_pace_mbps: negotiated_pace_mbps(dialect.is_some(), sdp),
-			dialect,
+			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(codec, sdp),
+			measured_pace_mbps: negotiated_pace_mbps(codec == VideoCodec::PyroWave, sdp),
 		})
 	}
 }
@@ -339,7 +337,6 @@ impl RtspServer {
 			width = output.width,
 			height = output.height,
 			fps = output.fps,
-			pyrowave_dialect = ?pyrowave.dialect,
 			pyrowave_sdr_as_sdr = pyrowave.sdr_as_sdr,
 			pyrowave_bitstream = BITSTREAM_ID,
 			bit_stream_format,
@@ -348,7 +345,6 @@ impl RtspServer {
 		);
 		let route = (self.route_to)(grant.client_ip());
 		let mut video = VideoStreamContext {
-			pyrowave_dialect: pyrowave.dialect,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
 			width: output.width,
 			height: output.height,
@@ -629,18 +625,15 @@ fn requested_profile(format: crate::session::stream::video::NegotiatedVideoForma
 	)
 }
 
-pub(super) fn negotiated_pyrowave_dialect(
-	codec: VideoCodec,
-	session: &sdp_types::Session,
-) -> Result<Option<PyroWaveDialect>, &'static str> {
+/// Refuses a PyroWave client that does not take records. Other codecs pass.
+pub(super) fn check_pyrowave_client(codec: VideoCodec, session: &sdp_types::Session) -> Result<(), &'static str> {
 	if codec != VideoCodec::PyroWave {
-		return Ok(None);
+		return Ok(());
 	}
-	PyroWaveDialect::negotiate(
+	check_record_client(
 		unique_sdp_attribute(session, "x-ss-pyrowave.bitstream")?,
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveFeatures")?,
 	)
-	.map(Some)
 }
 
 /// The wired link speed a client reported for its end
@@ -703,9 +696,9 @@ pub(super) fn negotiated_pace_mbps(pyrowave: bool, session: &sdp_types::Session)
 /// Whether a record-framed PyroWave client presents by the control stream's
 /// HDR mode (see [`record_client_follows_hdr_mode`]). A repeated attribute
 /// counts as present, which keeps the conservative HDR10 behavior.
-pub(super) fn negotiated_pyrowave_sdr_as_sdr(dialect: Option<PyroWaveDialect>, session: &sdp_types::Session) -> bool {
+pub(super) fn negotiated_pyrowave_sdr_as_sdr(codec: VideoCodec, session: &sdp_types::Session) -> bool {
 	let attribute = |name| unique_sdp_attribute(session, name).unwrap_or(Some(""));
-	dialect == Some(PyroWaveDialect::RecordFramed)
+	codec == VideoCodec::PyroWave
 		&& record_client_follows_hdr_mode(
 			attribute("x-ss-video[0].pyrowaveAdaptiveFec"),
 			attribute("x-ss-video[0].pyrowaveAdaptiveBitrate"),

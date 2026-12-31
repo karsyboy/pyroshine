@@ -35,7 +35,6 @@ use moonshine_core::session::error::SessionError;
 use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamConfig, AudioStreamContext};
 use moonshine_core::session::stream::control::ControlStreamConfig;
-use moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use moonshine_core::session::stream::video::{
 	BitDepth, ChromaFormat, ColorRange, EncoderBackend, EncoderTable, FrameStats, NegotiatedVideoFormat, VideoCodec,
 	VideoStreamConfig, VideoStreamContext,
@@ -135,7 +134,6 @@ impl Settings {
 		let bitrate = if self.high_bitrate { 50_000_000 } else { 20_000_000 };
 		let (width, height) = self.resolution();
 		VideoStreamContext {
-			pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::RecordFramed),
 			pyrowave_sdr_as_sdr: pyrowave,
 			width,
 			height,

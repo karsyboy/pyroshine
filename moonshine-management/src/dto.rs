@@ -220,8 +220,6 @@ pub struct VideoDetails {
 	/// Client-requested minimum parity shards per frame.
 	pub minimum_fec_packets: u32,
 	pub max_reference_frames: u32,
-	/// PyroWave transport dialect, for PyroWave streams.
-	pub pyrowave_dialect: Option<String>,
 	/// Encoder backend and GPU. Absent in Desktop Mode when its encoder check has no result for the format.
 	pub encoder: Option<EncoderDetails>,
 	/// Parity policy and transport pacing.
@@ -325,7 +323,7 @@ pub struct HealthReport {
 	pub checks: Vec<HealthCheck>,
 	/// When the checks ran.
 	pub checked_at_ms: Option<u64>,
-	/// The report comes from `RunHealthCheck` rather than startup.
+	/// The report comes from a health check that was asked for, not from startup.
 	pub rechecked: bool,
 }
 
@@ -422,7 +420,7 @@ pub struct PairingResolution {
 	pub outcome: PairingOutcome,
 }
 
-/// Paired clients, sent by `GetClients` and `ClientsChanged`.
+/// Paired clients, sent by `GetClients` and by the web interface when they change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientsSnapshot {
 	pub clients: Vec<PairedClient>,
@@ -609,7 +607,7 @@ pub struct ProfileSettings {
 	pub icon: Option<String>,
 	pub view: ProfileView,
 	pub shared_games: SharedGames,
-	/// After each session in it that ended, it is reset as `ResetProfile` does without the games.
+	/// After each session in it that ended, it is reset as a reset of the profile does without the games.
 	/// Absent when it is not.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub empties_itself: bool,
@@ -666,7 +664,7 @@ pub struct NewProfileCopy {
 	pub reset: bool,
 }
 
-/// The profiles of this PC, sent by `GetProfiles` and `ProfilesChanged`.
+/// The profiles of this PC, sent when asked for and when they change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfilesSnapshot {
 	/// By name, without the Main profile.
@@ -730,7 +728,7 @@ pub struct Profile {
 	/// Its home folder on this PC, which its first launch makes.
 	pub home: String,
 	/// Absent until measured, which starts when somebody asks for the profiles and no session
-	/// runs; `ProfilesChanged` follows.
+	/// runs; the changed profiles follow.
 	pub sizes: Option<ProfileSizes>,
 	/// The paired clients that are assigned to it.
 	pub clients: Vec<ProfileClient>,
@@ -793,7 +791,7 @@ pub struct BuiltinIcon {
 	pub label: String,
 }
 
-/// The games of the shared Steam libraries, sent by `GetSharedGames`.
+/// The games of the shared Steam libraries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedGamesSnapshot {
 	/// By title.
@@ -946,11 +944,11 @@ pub struct PairedClient {
 	pub settings: ClientSettings,
 }
 
-/// The configuration file as the daemon reads it, sent by `GetConfig`.
+/// The configuration file as the daemon reads it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfigDocument {
 	pub path: String,
-	/// Opaque content revision; pass it back to `SaveConfig`.
+	/// Opaque content revision; pass it back with a save.
 	pub revision: String,
 	pub writable: bool,
 	pub read_only_reason: Option<String>,
@@ -970,7 +968,7 @@ pub struct ConfigIssue {
 	pub message: String,
 }
 
-/// Result of `ValidateConfig`.
+/// Result of validating a configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationReport {
 	pub valid: bool,
@@ -981,7 +979,7 @@ pub struct ValidationReport {
 	pub restart_required: bool,
 }
 
-/// Result of `SaveConfig`.
+/// Result of saving a configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveOutcome {
 	pub revision: String,
@@ -989,7 +987,7 @@ pub struct SaveOutcome {
 	pub restart_required: bool,
 }
 
-/// Sent by `ConfigSaved`.
+/// Sent after a configuration was saved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSaved {
 	pub revision: String,
@@ -997,7 +995,7 @@ pub struct ConfigSaved {
 }
 
 /// Aggregated statistics of the live video stream, sent about once per
-/// second by `StatsUpdated` while a client is streaming.
+/// second while a client is streaming.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StreamStats {
 	pub epoch: u64,
@@ -1228,7 +1226,7 @@ pub struct StageStats {
 	pub max_us: f64,
 }
 
-/// Notable backend event, sent by `ServerEvent` and listed by `GetEvents`.
+/// Notable backend event, sent by `ServerEvent` and listed in the event log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerEvent {
 	/// `info`, `warning` or `error`.
@@ -1240,8 +1238,8 @@ pub struct ServerEvent {
 	pub hint: Option<String>,
 }
 
-/// Everything needed to diagnose the host in one document, sent by
-/// `GetDiagnosticReport` (and the web interface's "Copy diagnostics").
+/// Everything needed to diagnose the host in one document, as copied by
+/// the web interface's "Copy diagnostics".
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticReport {
 	pub generated_at_ms: u64,
@@ -1289,7 +1287,7 @@ pub struct GpuDevice {
 	pub capture: bool,
 }
 
-/// The application catalog, sent by `GetLibrary` and `LibraryChanged`.
+/// The application catalog, sent when asked for and when it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
 	/// Increments whenever the applications offered to clients change.
@@ -1342,7 +1340,7 @@ pub struct LibraryApplication {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub mode: Option<String>,
 	/// Stable identity: `manual:<index>` or `<launcher>:<native id>`
-	/// (`steam:620`). Pass it to `SetApplicationHidden`.
+	/// (`steam:620`). Hiding an application names it by this.
 	pub key: String,
 	/// Moonlight application ID; 0 for entries never offered.
 	pub id: i32,
@@ -1362,7 +1360,7 @@ pub struct LibraryApplication {
 	pub offered: bool,
 	/// Why it is not offered, or why it is stale.
 	pub state_detail: Option<String>,
-	/// `SetApplicationHidden` applies to it.
+	/// Whether it can be hidden from clients.
 	pub can_hide: bool,
 	/// Where its box art comes from (`steam`, `steam_custom`, `launcher`,
 	/// `desktop_icon`, `manual`, `icon_theme`); `None` without box art.
@@ -1370,7 +1368,7 @@ pub struct LibraryApplication {
 	pub command: Vec<String>,
 }
 
-/// Editable configuration settings, sent by `GetConfigSchema`. The daemon
+/// Editable configuration settings. The daemon
 /// builds it next to the typed configuration it describes, and a test
 /// requires it to cover every setting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

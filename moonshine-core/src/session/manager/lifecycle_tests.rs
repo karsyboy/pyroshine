@@ -963,7 +963,6 @@ fn video() -> VideoStreamContext {
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
-		pyrowave_dialect: None,
 		pyrowave_sdr_as_sdr: false,
 		width: 1920,
 		height: 1080,
@@ -2156,8 +2155,6 @@ impl Matrix {
 		};
 		let (width, height) = self.resolution();
 		VideoStreamContext {
-			pyrowave_dialect: (codec == VideoCodec::PyroWave)
-				.then_some(crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed),
 			pyrowave_sdr_as_sdr: false,
 			width,
 			height,

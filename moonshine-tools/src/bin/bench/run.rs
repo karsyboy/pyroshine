@@ -13,7 +13,6 @@ use moonshine_core::session::compositor::{CaptureMode, CompositorConfig};
 use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamConfig, AudioStreamContext};
 use moonshine_core::session::stream::control::ControlStreamConfig;
-use moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use moonshine_core::session::stream::video::{
 	ConversionQueueMode, FecMode, FrameStats, NegotiatedVideoFormat, PyroWaveQueueMode, VideoCodec, VideoStreamConfig,
 	VideoStreamContext,
@@ -274,7 +273,6 @@ fn video_context(
 	let mut context = VideoStreamContext {
 		// PyroWave is framed as Nightjar negotiates it: records, with SDR frames of
 		// an HDR stream sent as SDR.
-		pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::RecordFramed),
 		pyrowave_sdr_as_sdr: pyrowave,
 		width,
 		height,

@@ -470,7 +470,6 @@ describe("diagnosis and capture path", () => {
           encrypted: true,
           minimum_fec_packets: 2,
           max_reference_frames: 1,
-          pyrowave_dialect: null,
           encoder: { backend: "vulkan_video", backend_label: "Vulkan Video", gpu: "Intel Arc B390" },
           transport: null,
         },

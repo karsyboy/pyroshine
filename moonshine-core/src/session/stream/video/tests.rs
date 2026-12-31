@@ -1474,16 +1474,9 @@ fn pyrowave_link_bitrate_uses_the_least_fec() {
 }
 
 #[test]
-fn dialect_changes_require_a_new_stream_epoch() {
-	use pyrowave_protocol::PyroWaveDialect;
-	let records = VideoStreamContext {
-		pyrowave_dialect: Some(PyroWaveDialect::RecordFramed),
-		..Default::default()
-	};
+fn the_sdr_presentation_of_a_client_requires_a_new_stream_epoch() {
+	let records = VideoStreamContext::default();
 	assert!(records.changed_fields(&records).is_empty());
-	let conventional = VideoStreamContext::default();
-	assert_eq!(conventional.changed_fields(&records), vec!["PyroWave dialect"]);
-	assert_eq!(records.changed_fields(&conventional), vec!["PyroWave dialect"]);
 	// A Nightjar reconnect onto another record client's epoch rebuilds the
 	// encoder, whose SDR handling differs.
 	let nightjar = VideoStreamContext {
@@ -1529,11 +1522,9 @@ fn a_changed_sdr_matrix_requires_a_new_stream_epoch() {
 
 #[test]
 fn only_display_properties_change_the_compositor_output_mode() {
-	use pyrowave_protocol::PyroWaveDialect;
 	let active = valid_context();
 	let media_only = [
 		VideoStreamContext {
-			pyrowave_dialect: Some(PyroWaveDialect::RecordFramed),
 			format: NegotiatedVideoFormat::sdr(
 				VideoCodec::PyroWave,
 				ChromaFormat::Yuv444,

@@ -85,7 +85,6 @@ export interface VideoDetails {
   encrypted: boolean;
   minimum_fec_packets: number;
   max_reference_frames: number;
-  pyrowave_dialect: string | null;
   /** Encoder backend and GPU; null in Desktop Mode when its encoder check has no result for the format. */
   encoder: EncoderDetails | null;
   /** Parity policy and transport pacing. */
