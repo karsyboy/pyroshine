@@ -352,6 +352,8 @@ jobs:
 
     # Portable tarball with an FHS-ish layout (bin/, lib/, share/).
     - name: Package portable tarball
+      env:
+        TAG: ${{ needs.prepare.outputs.tag }}
       run: |
         STAGE="$RUNNER_TEMP/pyroshine"
         mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/pyroshine"
@@ -365,11 +367,17 @@ jobs:
            ./dist/pyroshine@.service ./dist/pyroshine-desktop-guard.service ./dist/pyroshine.desktop \
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"
         cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
-        cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
+        # The tarball has no docs/: the relative links of these two pages go to the release's files online.
+        for page in README.md CONTRIBUTING.md; do
+          sed -E \
+            -e "s#\]\(([A-Za-z][^):]*)\)#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/\1)#g" \
+            -e "s#src=\"(assets/[^\"]*)\"#src=\"https://github.com/${GITHUB_REPOSITORY}/raw/${TAG}/\1\"#g" \
+            "$page" > "$STAGE/$page"
+        done
+        cp LICENSE "$STAGE/"
         cp ./moonshine-core/assets/fonts/OFL.txt "$STAGE/NotoSans-OFL.txt"
-        cp -R docs "$STAGE/docs"
         # Level 19 instead of tar's level 3: a fifth smaller, and unpacked the same way.
-        tar -I 'zstd -19 -T0' -cf "./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst" \
+        tar -I 'zstd -19 -T0' -cf "./pyroshine-${TAG}-linux-amd64.tar.zst" \
           -C "$RUNNER_TEMP" pyroshine
 
     - name: Install nfpm
