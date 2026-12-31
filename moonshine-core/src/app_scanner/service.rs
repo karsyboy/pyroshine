@@ -490,7 +490,7 @@ impl Library {
 	pub(crate) async fn render_artwork(&self, candidates: Vec<Picture>) -> Result<Vec<u8>, String> {
 		let _permit = self.renders.acquire().await.map_err(|error| error.to_string())?;
 		let artwork = self.artwork.clone();
-		tokio::task::spawn_blocking(move || artwork.render(&candidates).map(|rendered| rendered.into_bytes()))
+		tokio::task::spawn_blocking(move || artwork.render(&candidates))
 			.await
 			.map_err(|error| error.to_string())?
 	}
