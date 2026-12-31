@@ -207,10 +207,22 @@ publishing trust in memory or reporting success. An interrupted update leaves a
 complete old or complete new file. The production service holds an exclusive
 `state.lock` writer lock; do not run multiple servers against one state directory.
 
-If persistence fails, authorization is disabled until restart. Repair disk space,
-ownership, permissions or filesystem errors first. If a directory sync failed
-after rename, the replacement may already be present; inspect the complete state
-before retrying. Keep a protected backup of state and the matching TLS identity.
+If the new file cannot be written, synced or renamed, for example on a full disk,
+the change fails and nothing else happens: the old state stays in force, in memory
+and on disk. Paired clients stay paired, and the operator can still revoke one once
+there is space. Repair disk space, ownership, permissions or filesystem errors and
+make the change again.
+
+If only the directory sync after the rename fails, it is unknown which state is on
+the disk after a power cut. Authorization is then disabled until restart, and no
+client can be revoked before that. Repair the filesystem, and inspect the state file
+before you restart: it may already have the change. A failed change that decides
+about nobody's access, such as a client's name or the profile that it used last,
+never disables authorization.
+
+The server starts with a disk that is full if the state file needs no change.
+
+Keep a protected backup of state and the matching TLS identity.
 Stop the service before restoring a known-good backup. Do not delete state to
 repair a parse error: that discards the server UUID and unrelated trust. A damaged
 legacy file needs restoration from backup; migration cannot reconstruct missing

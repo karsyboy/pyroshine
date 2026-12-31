@@ -321,7 +321,11 @@ to this version must not show a profile more of the PC, or free a limited client
 - A client that was revoked meanwhile gets nothing back. The copy goes by the certificate's
   fingerprint, and drops the clients that are not paired.
 - The copy is written before the state file, and deleted before the mark goes, so that a deleted
-  profile does not come back after an interruption.
+  profile does not come back after an interruption. If the state file cannot be written, the copy
+  stays as it was, so that a change that failed does not come back from it.
+- At the start after an older version ran it is the other way round: the copy may be the only file
+  with the records, PINs and limits. So it is neither changed nor deleted until the state file has them. If
+  that cannot be written, the server does not start, and the next start tries again.
 - A profile that empties itself still does, and one that was to be emptied still is. What an older
   version runs in it is not noted, so that goes only after the next use here.
 - Without a record or a client with several profiles there is neither copy nor mark. A single profile in a
@@ -613,6 +617,9 @@ client switches, without overwriting another change.
   between.
 - A folder is first renamed to `.pyroshine-removed-…` beside itself, which is instant, and then
   deleted in the background. What a restart interrupts is deleted at the next start.
+- The folders in which something was renamed are synced before the state changes (`Removed::sync`), as in a
+  [copy](#copy). Otherwise a power cut could bring the files back in a profile that counts as emptied, or in one
+  without a record. If a sync fails, so does the reset or delete, and the state stays as it was.
 - Deleting is refused while the configuration names the profile, because the next launch would
   make it again, and while a client is assigned to it, unless the caller asks to take it from them. One that
   had no other [has the Main profile](#the-profiles-of-a-client) then.
@@ -662,14 +669,14 @@ stays, and it would run for the next one. The shared games cost nothing to bring
   the PC. A record that says otherwise is read as the short view. What a visitor writes to `[profiles]
   extra_folders` with write access stays, too.
 - A launch in it writes `to_empty` to its record right before the application starts, and the reset takes
-  that away. The mark is in the state file, which no program in a profile sees. It outlasts a server that is
+  that away. If it cannot be written, the launch is refused. The mark is in the state file, which no program in a profile sees. It outlasts a server that is
   stopped, crashes or loses its power: the next one empties the profile when it starts.
 - The profile is emptied while the session manager is idle, which it is only once the application's sandbox
   is gone. A pause, a client that disconnects, resumes or is given another profile, and a session that
   continues are no end. The client's session has ended by then, so it waits for nothing.
 - If another session starts too soon, the profile is emptied once that has ended, but at the latest before
   the next launch in it: `prepare` empties it first. A launch that comes while it is being emptied waits for
-  the turn, as it does for a sync. Only the renames take that time; the old files are deleted in the background.
+  the turn, as it does for a sync. Only the renames and their sync take that time; the old files are deleted in the background.
 - If it cannot be emptied, the launch is refused (`profile_not_emptied`). Nobody gets the files of the one before.
 - What is in the profile when the setting is turned on stays for its next session. A session that
   runs then is not counted. Turning it off takes `to_empty` away, so the files stay, those of a running
@@ -854,9 +861,11 @@ A support bundle shows ids and names as
   its bytes; both names of the profile are read.
 - `profiles/tests.rs`, `profiles/upkeep.rs`: a profile that empties itself is emptied after an ended
   session, a restart and before a launch, not during a session; a launch waits; what a program leaves to
-  prevent it. The ignored test does it on real layers.
+  prevent it. The ignored test does it on real layers. Neither emptying nor deleting changes the state before
+  the renames are synced; that a file system keeps them after a real power cut is not tested.
 - `state/profile_copy.rs`: a state file as older versions leave it gives back everything; the
-  deleted and the revoked stay gone; without profiles there is no copy and no mark.
+  deleted and the revoked stay gone; without profiles there is no copy and no mark. A full disk or another
+  failed write loses no records and brings no failed change back.
 - `dto.rs` and `clients/settings.rs`: every form in which a client's profiles were ever stored, damaged ones too, and
   that none gives a client more than it had.
 - `webserver/client_list_tests.rs`: the lists of a client without settings byte for byte, and those of one and of several

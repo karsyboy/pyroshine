@@ -793,3 +793,20 @@ async fn a_selection_is_only_for_the_client_that_makes_it() {
 	);
 	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 }
+
+/// The device plays in its other profile, and only the note of that is lost.
+#[tokio::test]
+async fn a_profile_that_cannot_be_remembered_on_a_full_disk_locks_nobody_out() {
+	let (host, _folder) = host_with_profiles().await;
+	let state = host.client_manager.persistent_state();
+	state.add_paired_cert("other".into()).unwrap();
+	host.set(assigned(&["alex", "sam"]));
+	crate::durable::set_disk_full(true);
+	host.server.remember_profile("tv", Some("sam".into()));
+	crate::durable::set_disk_full(false);
+	assert_eq!(host.client_manager.settings("tv").profile.as_deref(), Some("alex"));
+	assert_eq!(host.read("/applist").await.0, 200);
+	assert!(host.client_manager.is_cert_paired("other").unwrap());
+	host.server.remember_profile("tv", Some("sam".into()));
+	assert_eq!(host.client_manager.settings("tv").profile.as_deref(), Some("sam"));
+}

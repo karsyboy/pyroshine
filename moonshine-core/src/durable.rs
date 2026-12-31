@@ -7,7 +7,7 @@ use std::path::Path;
 /// stream, another thread takes over the worker's other tasks first: a client's input must not
 /// wait for a disk that is busy with a game's download. The caller still waits, so the order of
 /// writes stays. Elsewhere it only runs.
-fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
 	use tokio::runtime::{Handle, RuntimeFlavor};
 	match Handle::try_current().map(|handle| handle.runtime_flavor()) {
 		Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
@@ -76,10 +76,34 @@ pub(crate) fn replace_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) ->
 				.as_file()
 				.set_permissions(std::fs::Permissions::from_mode(mode))?;
 		}
-		checkpoint("rename")?;
-		temporary.persist(path).map_err(|e| e.error)?;
-		sync_parent(path)
+		Ok(publish(temporary, path)?)
 	})
+}
+
+/// Why [`publish`] failed, which says what is on the disk now.
+#[derive(Debug)]
+pub(crate) enum PublishError {
+	/// The old file, as it was.
+	NotReplaced(io::Error),
+	/// The new file, but after a power cut it may be the old one.
+	NotSynced(io::Error),
+}
+
+impl From<PublishError> for io::Error {
+	fn from(error: PublishError) -> Self {
+		match error {
+			PublishError::NotReplaced(error) | PublishError::NotSynced(error) => error,
+		}
+	}
+}
+
+/// Put `staged`, from [`stage`], in the place of `path`.
+pub(crate) fn publish(staged: tempfile::NamedTempFile, path: &Path) -> Result<(), PublishError> {
+	checkpoint("rename").map_err(PublishError::NotReplaced)?;
+	staged
+		.persist(path)
+		.map_err(|error| PublishError::NotReplaced(error.error))?;
+	sync_parent(path).map_err(PublishError::NotSynced)
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
@@ -113,6 +137,15 @@ pub(crate) fn fail_after(operation: &'static str, successful_calls: usize, errno
 	FAILURE.with(|failure| *failure.borrow_mut() = Some((operation, successful_calls, errno)));
 }
 #[cfg(test)]
+thread_local! {
+	static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether each write of this thread fails from now on, as on a full disk.
+#[cfg(test)]
+pub(crate) fn set_disk_full(full: bool) {
+	FULL.set(full);
+}
+#[cfg(test)]
 type BeforeNext = Option<(&'static str, Box<dyn FnOnce()>)>;
 #[cfg(test)]
 thread_local! {
@@ -127,6 +160,9 @@ fn before_next(operation: &'static str, then: impl FnOnce() + 'static) {
 fn checkpoint(operation: &str) -> io::Result<()> {
 	if let Some((_, then)) = BEFORE.with(|before| before.borrow_mut().take_if(|(expected, _)| *expected == operation)) {
 		then();
+	}
+	if operation == "write" && FULL.get() {
+		return Err(io::Error::from_raw_os_error(libc::ENOSPC));
 	}
 	FAILURE.with(|failure| {
 		let mut failure = failure.borrow_mut();

@@ -16,7 +16,6 @@ use hyper::{
 	body::Bytes,
 	header::{self, HeaderValue},
 };
-use moonshine_management::dto::HOST_PROFILE;
 use std::{
 	borrow::Cow,
 	collections::HashMap,
@@ -406,13 +405,7 @@ impl Webserver {
 		if settings.profile == profile || settings.profile_choices.len() < 2 {
 			return;
 		}
-		let changed = self.client_manager.change_settings(client, |settings| {
-			// The operator may have taken it away meanwhile.
-			if settings.is_assigned_to(profile.as_deref().unwrap_or(HOST_PROFILE)) {
-				settings.profile = profile;
-			}
-		});
-		if let Err(error) = changed {
+		if let Err(error) = self.client_manager.remember_profile(client, profile) {
 			// It plays all the same.
 			tracing::error!(%error, "Cannot save which profile a client used last");
 		}

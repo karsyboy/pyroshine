@@ -1017,3 +1017,61 @@ fn a_damaged_pin_matches_nothing_and_a_new_id_with_a_pin_is_a_new_profile() {
 	fixture.profiles.set_pin(Some("sam"), Some(stored)).unwrap();
 	assert!(fixture.profiles.record_for_launch("sam").unwrap().is_kept_apart());
 }
+
+/// Its launch is refused, but nobody loses the trust of the PC.
+#[test]
+fn a_use_that_cannot_be_noted_on_a_full_disk_locks_nobody_out() {
+	let fixture = fixture("[profiles.alex]\nname = 'Alex'\nempties_itself = true\n", "");
+	crate::durable::set_disk_full(true);
+	let noted = fixture.profiles.note_use("alex");
+	crate::durable::set_disk_full(false);
+	assert!(noted.is_err());
+	assert!(fixture.state.has_paired_cert("a".into()).unwrap());
+	assert!(fixture.profiles.to_empty().unwrap().is_empty());
+	assert_eq!(fixture.state.revoke(None, Some("b")).unwrap(), ["b"]);
+}
+
+/// After a power cut, files that are back in their place must not belong to a profile that counts as
+/// emptied, or to one that has no record any more.
+#[test]
+fn the_state_changes_only_after_the_renames_are_on_the_disk() {
+	let folder = tempfile::tempdir().unwrap();
+	// As on another disk: the home and the layers are in folders of their own.
+	let config = format!("[profiles]\nlayers_dir = {:?}\n", folder.path());
+	let fixture = fixture("[profiles.alex]\nname = 'Alex'\nempties_itself = true\n", &config);
+	let write = || {
+		let folders = [fixture.profiles.home("alex"), fixture.profiles.layers("alex")];
+		folders.map(|folder| {
+			std::fs::create_dir_all(&folder).unwrap();
+			std::fs::write(folder.join("save"), "x").unwrap();
+			folder.join("save")
+		})
+	};
+	fixture.profiles.note_use("alex").unwrap();
+	let before = fixture.text();
+	for synced in [0, 1] {
+		write();
+		crate::durable::fail_after("dir_sync", synced, libc::EIO);
+		let emptied = fixture.profiles.empty_after_use("alex");
+		assert!(
+			matches!(emptied, Err(ProfileError::Files { .. })),
+			"{synced}: {emptied:?}"
+		);
+		assert_eq!(fixture.text(), before, "it is still to be emptied");
+		write();
+		crate::durable::fail_after("dir_sync", synced, libc::EIO);
+		let removed = fixture.profiles.remove("alex", false);
+		assert!(
+			matches!(removed, Err(ProfileError::Files { .. })),
+			"{synced}: {removed:?}"
+		);
+		assert_eq!(fixture.text(), before, "it is still there");
+	}
+	assert!(fixture.state.has_paired_cert("a".into()).unwrap());
+	let files = write();
+	fixture.profiles.empty_after_use("alex").unwrap().unwrap().delete();
+	assert!(fixture.profiles.to_empty().unwrap().is_empty());
+	assert_eq!(files.map(|file| file.exists()), [false, false]);
+	fixture.profiles.remove("alex", false).unwrap().delete();
+	assert!(fixture.ids().is_empty());
+}

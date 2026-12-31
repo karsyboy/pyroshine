@@ -505,6 +505,7 @@ impl Profiles {
 			emptied?;
 		}
 		self.take_leftovers(id, remove_games, &mut removed);
+		removed.sync()?;
 		Ok(removed)
 	}
 
@@ -546,9 +547,8 @@ impl Profiles {
 	/// Note that something is about to run in the profile `id`, which empties itself. It lasts until
 	/// [`Self::empty_after_use`], also if the server or the PC stops before.
 	fn note_use(&self, id: &str) -> Result<(), StateError> {
-		self.state.change_profile(id, |record| {
+		self.state.note_in_profile(id, |record| {
 			record.insert(TO_EMPTY.into(), true.into());
-			Ok(())
 		})?;
 		Ok(())
 	}
@@ -569,9 +569,8 @@ impl Profiles {
 		}
 		let removed = self.reset(id, true)?;
 		// Not before: after an interruption, a profile that is empty is emptied again.
-		self.state.change_profile(id, |record| {
+		self.state.note_in_profile(id, |record| {
 			record.remove(TO_EMPTY);
-			Ok(())
 		})?;
 		Ok(Some(removed))
 	}
@@ -607,6 +606,7 @@ impl Profiles {
 		self.remove_linked_layers(id)?;
 		self.set_layers_aside(id, &mut removed)?;
 		self.take_leftovers(id, true, &mut removed);
+		removed.sync()?;
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		self.state.remove_profile(id)?;
 		self.drop_pictures(profile.settings.icon.as_deref());

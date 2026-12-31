@@ -1754,7 +1754,7 @@ async fn failed_pairing_persistence_never_authorizes_and_cleans_pending() {
 	crate::durable::fail_next("rename", libc::ENOSPC);
 	assert!(!client.complete(&server).await);
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
-	assert!(client_manager.is_cert_paired(&client.fingerprint()).is_err());
+	assert!(!client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	let restarted = client_manager.restarted(_directory.path().join("state.toml"));
 	assert!(!restarted.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(!restarted.is_paired(client.unique_id).unwrap());
