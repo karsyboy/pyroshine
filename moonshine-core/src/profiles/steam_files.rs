@@ -32,15 +32,15 @@ pub(crate) fn app_of(name: &str) -> Option<u32> {
 
 /// A name in a block, by its place in the text.
 #[derive(Clone, Debug)]
-struct Entry {
-	name: Range<usize>,
-	value: Value,
+pub(super) struct Entry {
+	pub name: Range<usize>,
+	pub value: Value,
 	/// From the name to the end of the value.
-	all: Range<usize>,
+	pub all: Range<usize>,
 }
 
 #[derive(Clone, Debug)]
-enum Value {
+pub(super) enum Value {
 	/// Between the quotes.
 	Text(Range<usize>),
 	/// Between the braces.
@@ -89,7 +89,7 @@ const MOST_ENTRIES: usize = 100_000;
 
 /// The entries from `at` to the end of their block, and where that is. `None` when the text is
 /// not complete.
-fn entries(text: &str, at: usize) -> Option<(Vec<Entry>, usize)> {
+pub(super) fn entries(text: &str, at: usize) -> Option<(Vec<Entry>, usize)> {
 	block(text, at, DEEPEST)
 }
 
@@ -122,7 +122,7 @@ fn block(text: &str, mut at: usize, deeper: usize) -> Option<(Vec<Entry>, usize)
 }
 
 /// The entries of the one block that such a file holds, and where the block ends.
-fn file(text: &str) -> Option<(Vec<Entry>, usize)> {
+pub(super) fn file(text: &str) -> Option<(Vec<Entry>, usize)> {
 	let (Token::Text(_), name) = token(text, 0)? else {
 		return None;
 	};
@@ -132,7 +132,7 @@ fn file(text: &str) -> Option<(Vec<Entry>, usize)> {
 	entries(text, open.end)
 }
 
-fn unescaped(text: &str) -> Cow<'_, str> {
+pub(super) fn unescaped(text: &str) -> Cow<'_, str> {
 	if !text.contains('\\') {
 		return text.into();
 	}
@@ -147,7 +147,7 @@ fn unescaped(text: &str) -> Cow<'_, str> {
 	result.into()
 }
 
-fn escaped(text: &str) -> String {
+pub(super) fn escaped(text: &str) -> String {
 	text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 

@@ -26,6 +26,7 @@ use crate::sandbox::layers::{Obstacle, Unsupported};
 use crate::state::{PersistentState, StateError};
 use crate::untrusted::Folder;
 
+mod compat_tools;
 pub(crate) mod config;
 mod copy;
 mod files;
