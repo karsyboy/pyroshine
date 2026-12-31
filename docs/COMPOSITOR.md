@@ -77,7 +77,9 @@ Both settings are optional and default to automatic behavior (see the [configura
 capture_mode = "auto" # auto | composited
 
 [stream.control.gamepad]
-emulation = "auto" # auto | xbox | playstation | nintendo
+# auto | xbox | xbox_elite | dualshock4 | dualsense | dualsense_edge | switch_pro
+# | steam_controller_classic | steam_controller | steam_deck
+emulation = "auto"
 ```
 
 `auto` capture directly exports a fullscreen DMA-BUF only when it represents the
@@ -85,10 +87,12 @@ whole visible output. `composited` uses the existing GLES output DMA-BUF pool fo
 compatibility diagnosis. There is no forced direct mode.
 
 Automatic gamepad emulation preserves Xbox/Elite, PlayStation/PS5, Nintendo/Switch,
-and explicitly identified classic Steam Controller/Steam Deck models. Missing Valve
-model metadata, unknown and future kinds use the Xbox compatibility target.
-Forced policies choose the requested virtual family; explicit Xbox selects a
-generic Xbox. See [native controllers](NATIVE_CONTROLLERS.md).
+and explicitly identified classic Steam Controller/Steam Deck models. A Valve
+controller without model metadata becomes the 2026 Steam Controller. Unknown and
+future kinds use the `motion_profile` pad (DualSense by default) when they report
+motion sensors, else an Xbox Wireless Controller. A forced setting chooses the
+virtual model itself; `xbox` is the Xbox Wireless Controller.
+See [native controllers](NATIVE_CONTROLLERS.md).
 The existing motion, touch, battery, feedback, hotplug, and active-mask paths
 remain in place; advanced features depend on the virtual family selected.
 

@@ -573,9 +573,9 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	for refused in [
 		"{\"max_bitrate_kbps\":1}",
 		"{\"frame_limit\":\"sometimes\"}",
-		"{\"steam_profile\":\"\"}",
-		"{\"steam_profile\":\"a\\u0000\"}",
-		"{\"steam_profile\":\"../../etc\"}",
+		"{\"profile\":\"\"}",
+		"{\"profile\":\"a\\u0000\"}",
+		"{\"profile\":\"../../etc\"}",
 		"{\"profile\":\"nobody\"}",
 		"{\"profile_choices\":[\"nobody\"]}",
 	] {

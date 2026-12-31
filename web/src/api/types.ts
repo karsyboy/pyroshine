@@ -20,8 +20,8 @@ export type SteamGameState = "launching" | "updating" | "running" | "exited";
 export interface SessionDetails {
   epoch: number;
   application: { id: number; title: string };
-  foreground_application?: { title: string } | null;
-  /** What Steam reports about the launched Steam game; absent for other apps and older daemons. */
+  foreground_application: { title: string } | null;
+  /** What Steam reports about the launched Steam game; absent for other apps. */
   steam_game?: { app_id: number; state: SteamGameState; since_ms: number } | null;
   client_address: string;
   started_at_ms: number;
@@ -35,7 +35,7 @@ export interface SessionDetails {
   };
   video: VideoDetails | null;
   audio: AudioDetails | null;
-  /** What the session streams; absent from older daemons and before capture runs. */
+  /** What the session streams; absent before capture runs. */
   capture?: CaptureDetails | null;
   /** The profile it runs in; absent when it runs in this PC's own account. */
   profile?: SessionProfile | null;
@@ -57,14 +57,14 @@ export interface CaptureDetails {
   render_node: string;
   /** `SDR` or `HDR`: what the captured content delivers. */
   dynamic_range: string;
-  output?: { width: number; height: number; refresh_millihertz?: number | null } | null;
+  output: { width: number; height: number; refresh_millihertz: number | null } | null;
   /** `kde`, `gnome` or `other`. */
-  desktop?: string | null;
-  current_desktop?: string | null;
+  desktop: string | null;
+  current_desktop: string | null;
   /** `libei` or `none` (view-only). */
-  input?: string | null;
+  input: string | null;
   /** `restored` or `requested`. */
-  consent?: string | null;
+  consent: string | null;
 }
 
 export interface VideoDetails {
@@ -86,10 +86,10 @@ export interface VideoDetails {
   minimum_fec_packets: number;
   max_reference_frames: number;
   pyrowave_dialect: string | null;
-  /** Encoder backend and GPU; absent from older daemons. */
-  encoder?: EncoderDetails | null;
-  /** Parity policy and transport pacing; absent from older daemons. */
-  transport?: TransportDetails | null;
+  /** Encoder backend and GPU; null in Desktop Mode when its encoder check has no result for the format. */
+  encoder: EncoderDetails | null;
+  /** Parity policy and transport pacing. */
+  transport: TransportDetails | null;
 }
 
 export interface TransportDetails {
@@ -99,9 +99,9 @@ export interface TransportDetails {
   fec_min_percentage: number;
   fec_max_percentage: number;
   /** PyroWave only: `link` (sent at the wired link's burst share) or `bitrate` (spread over the frame's bitrate window). */
-  pacing?: "measured" | "link" | "bitrate" | string | null;
-  host_link_mbps?: number | null;
-  client_link_mbps?: number | null;
+  pacing: "measured" | "link" | "bitrate" | string | null;
+  host_link_mbps: number | null;
+  client_link_mbps: number | null;
 }
 
 export interface EncoderDetails {
@@ -120,12 +120,11 @@ export interface AudioDetails {
   opus_bitrate_bps: number;
   packet_duration_ms: number;
   encrypted: boolean;
-  /** The remaining fields are absent from older daemons. */
-  quality?: "standard" | "high" | "maximum" | null;
-  opus_streams?: number;
-  opus_coupled_streams?: number;
-  sample_rate_hz?: number;
-  codec?: "opus" | "pcm" | null;
+  quality: "standard" | "high" | "maximum";
+  opus_streams: number;
+  opus_coupled_streams: number;
+  sample_rate_hz: number;
+  codec: "opus" | "pcm";
 }
 
 export interface LastStop {
@@ -135,10 +134,10 @@ export interface LastStop {
   unexpected: boolean;
   completed: boolean;
   at_ms: number;
-  /** What ended the session, when known; absent from older daemons. */
-  detail?: string | null;
+  /** What ended the session, when known. */
+  detail: string | null;
   /** What to do about it. */
-  hint?: string | null;
+  hint: string | null;
 }
 
 export interface ServerInfo {
@@ -173,20 +172,19 @@ export interface HealthCheck {
   /** What the check found. */
   message: string;
   duration_ms: number;
-  /** The remaining fields are absent from older daemons. */
-  id?: string | null;
+  id: string | null;
   /** What to change when the check did not pass. */
-  hint?: string | null;
+  hint: string | null;
   /** A failure keeps Pyroshine from starting. */
-  fatal?: boolean;
+  fatal: boolean;
 }
 
 export interface HealthReport {
   all_fatal_passed: boolean;
   checks: HealthCheck[];
-  checked_at_ms?: number | null;
+  checked_at_ms: number | null;
   /** From "Run checks" rather than startup. */
-  rechecked?: boolean;
+  rechecked: boolean;
 }
 
 /// Lets one client pair without a PIN, until it is used or expires.
@@ -487,16 +485,16 @@ export interface StreamStats {
   stale_frames_dropped: number;
   samples_dropped: number;
   stages: StageStats[];
-  /** Frame pacing of the captured content; absent from older daemons. */
-  capture?: CaptureStats | null;
-  /** The daemon's reading of the window, warnings first; absent from older daemons. */
-  findings?: Finding[];
-  /** Capture GPU activity; absent when the driver exposes no sensors (and from older daemons). */
-  gpu?: GpuStats | null;
-  /** Parity the frames carried and the client's loss reports; absent from older daemons. */
-  fec?: FecStats | null;
-  /** Round trip, socket waits, host queue drops, client requests, audio underruns; absent from older daemons. */
-  network?: NetworkStats | null;
+  /** Frame pacing of the captured content; null when no frame was captured in the window. */
+  capture: CaptureStats | null;
+  /** The daemon's reading of the window, warnings first. */
+  findings: Finding[];
+  /** Capture GPU activity; null when the driver exposes no sensors. */
+  gpu: GpuStats | null;
+  /** Parity the frames carried and the client's loss reports; null when no frame was sampled in the window. */
+  fec: FecStats | null;
+  /** Round trip, socket waits, host queue drops, client requests, audio underruns. */
+  network: NetworkStats | null;
 }
 
 /** Forward error correction over one window (or a span of windows in a session timeline). */
@@ -513,17 +511,17 @@ export interface FecStats {
   client_missing_packets: number;
   client_recovered_blocks: number;
   client_unrecoverable_blocks: number;
-  /** Largest share of one reported block the client lost, in percent; absent from older daemons. */
-  client_worst_block_loss_percent?: number;
+  /** Largest share of one reported block the client lost, in percent. */
+  client_worst_block_loss_percent: number;
   /** Data packets of the reported blocks; divided by `client_reports`, their average size. */
-  client_block_data_packets?: number;
+  client_block_data_packets: number;
 }
 
 /** The network around the video stream over a window (or a span, or a whole session). */
 export interface NetworkStats {
   /** Round-trip time to the client (ENet's smoothed estimate at the client's pings). */
-  rtt_avg_ms?: number | null;
-  rtt_max_ms?: number | null;
+  rtt_avg_ms: number | null;
+  rtt_max_ms: number | null;
   /** Times the video socket's send buffer was full and the time spent waiting; waits lose nothing. */
   socket_waits: number;
   socket_wait_ms: number;
@@ -590,8 +588,8 @@ export interface CaptureStats {
   uneven_percent: number;
   content_age_p50_us: number;
   content_age_p95_us: number;
-  /** How frames reached the encoder; absent from older daemons. */
-  path?: CapturePathStats | null;
+  /** How frames reached the encoder; null in the graphs of a stored session. */
+  path: CapturePathStats | null;
 }
 
 export interface CapturePathStats {
@@ -607,8 +605,8 @@ export interface ServerEvent {
   code: string;
   message: string;
   at_ms: number;
-  /** What to do about it; absent from older daemons. */
-  hint?: string | null;
+  /** What to do about it, when something is known. */
+  hint: string | null;
 }
 
 export interface Overview {
@@ -621,8 +619,8 @@ export interface Overview {
   stats: StreamStats | null;
   /** The result of the last update check, and its settings. */
   update: UpdateStatus | null;
-  /** The web interface itself: its address and the version its files were built for. */
-  web?: { url: string | null; assets_version?: string | null } | null;
+  /** The web interface itself: its address and the version its files were built for, which the event stream leaves out. */
+  web: { url: string | null; assets_version?: string } | null;
 }
 
 // Configuration editor.
@@ -788,15 +786,15 @@ export interface HistoryEntry {
   id: number;
   epoch: number;
   application: string;
-  foreground_application?: string | null;
-  client_address?: string | null;
-  client_label?: string | null;
+  foreground_application: string | null;
+  client_address: string | null;
+  client_label: string | null;
   /** The profile it ran in, by the name it had then; absent when it ran in this PC's own account. */
   profile?: SessionProfile | null;
   started_at_ms: number;
-  ended_at_ms?: number | null;
-  requested?: { width: number; height: number; refresh_rate: number; hdr: boolean } | null;
-  video?: {
+  ended_at_ms: number | null;
+  requested: { width: number; height: number; refresh_rate: number; hdr: boolean } | null;
+  video: {
     codec: string;
     codec_label: string;
     chroma: string;
@@ -806,20 +804,20 @@ export interface HistoryEntry {
     height: number;
     fps: number;
     bitrate_bps: number;
-    encoder?: string | null;
-    gpu?: string | null;
-    packet_size?: number | null;
-    encrypted?: boolean | null;
-    transport?: TransportDetails | null;
+    encoder: string | null;
+    gpu: string | null;
+    packet_size: number | null;
+    encrypted: boolean | null;
+    transport: TransportDetails | null;
   } | null;
-  audio_channels?: number | null;
+  audio_channels: number | null;
   disconnects: number;
   reconnects: number;
-  events: { at_ms: number; kind: "disconnected" | "reconnected" | "video_changed" | "stopped" | string; detail?: string | null }[];
-  stop?: { reason: string; message: string; detail?: string | null; hint?: string | null; unexpected: boolean } | null;
-  performance?: PerformanceSummary | null;
-  /** Pyroshine version that recorded the session; absent from older records. */
-  server_version?: string | null;
+  events: { at_ms: number; kind: "disconnected" | "reconnected" | "video_changed" | "stopped" | string; detail: string | null }[];
+  stop: { reason: string; message: string; detail: string | null; hint: string | null; unexpected: boolean } | null;
+  performance: PerformanceSummary | null;
+  /** Pyroshine version that recorded the session; null in records from before 0.21. */
+  server_version: string | null;
   /** Statistics over time; only when one session is requested, and absent from older records. */
   timeline?: TimelinePoint[] | null;
 }
@@ -832,7 +830,7 @@ export interface TimelinePoint {
   frames: number;
   fps: number;
   fps_min: number;
-  source_fps?: number | null;
+  source_fps: number | null;
   key_frames: number;
   encoded_bitrate_bps: number;
   wire_bitrate_bps: number;
@@ -843,12 +841,12 @@ export interface TimelinePoint {
   stale_frames_dropped: number;
   failed_packets: number;
   discarded_packets: number;
-  composited_frames?: number;
-  fec?: FecStats | null;
-  network?: NetworkStats | null;
-  gpu_busy_percent?: number | null;
-  encoder_busy_percent?: number | null;
-  gpu_temperature_c?: number | null;
+  composited_frames: number;
+  fec: FecStats | null;
+  network: NetworkStats | null;
+  gpu_busy_percent: number | null;
+  encoder_busy_percent: number | null;
+  gpu_temperature_c: number | null;
 }
 
 export interface PerformanceSummary {
@@ -863,16 +861,16 @@ export interface PerformanceSummary {
   failed_packets: number;
   discarded_packets: number;
   stages: { id: string; label: string; avg_us: number; p95_max_us: number }[];
-  gpu_busy_avg_percent?: number | null;
-  encoder_busy_avg_percent?: number | null;
-  gpu_temperature_max_c?: number | null;
+  gpu_busy_avg_percent: number | null;
+  encoder_busy_avg_percent: number | null;
+  gpu_temperature_max_c: number | null;
   findings: { id: string; severity: string; title: string; windows: number }[];
-  key_frames?: number | null;
-  source_fps_avg?: number | null;
-  composited_percent?: number | null;
-  samples_dropped?: number | null;
-  fec?: FecSummary | null;
-  network?: NetworkStats | null;
+  key_frames: number | null;
+  source_fps_avg: number | null;
+  composited_percent: number | null;
+  samples_dropped: number | null;
+  fec: FecSummary | null;
+  network: NetworkStats | null;
 }
 
 export interface FecSummary {
@@ -886,15 +884,15 @@ export interface FecSummary {
   client_unrecoverable_blocks: number;
   windows_with_loss: number;
   windows_with_unrecoverable_loss: number;
-  worst_block_loss_percent?: number;
-  block_data_packets_avg?: number | null;
+  worst_block_loss_percent: number;
+  block_data_packets_avg: number | null;
   /** Streaming time with parity at the configured maximum. */
-  at_max_ms?: number;
+  at_max_ms: number;
 }
 
 export interface HistoryPage {
   available: boolean;
-  error?: string | null;
+  error: string | null;
   retention_days: number;
   max_sessions: number;
   total: number;
@@ -908,15 +906,14 @@ export interface UpdateStatus {
   automatic: boolean;
   channel: "stable" | "prerelease";
   checking: boolean;
-  last_checked_ms?: number | null;
-  last_error?: string | null;
-  latest?: { version: string; prerelease: boolean; published_at?: string | null; url: string } | null;
+  last_checked_ms: number | null;
+  last_error: string | null;
+  latest: { version: string; prerelease: boolean; published_at: string | null; url: string } | null;
   update_available: boolean;
   dismissed: boolean;
   install: { kind: string; label: string; steps: string[] };
 }
 
-/// `GetLibrary` / `daemon://library`: the application catalog.
 /** A single-use token for a browser stream (`POST /api/v1/stream/token`). */
 export interface StreamToken {
   token: string;
@@ -926,6 +923,7 @@ export interface StreamToken {
   certificate_hash: number[];
 }
 
+/// The application catalog, from `GET /api/v1/library` and the event `library`.
 export interface LibrarySnapshot {
   generation: number;
   scanning: boolean;
@@ -957,8 +955,8 @@ export interface LibrarySource {
 export type ApplicationState = "available" | "stale" | "hidden" | "shadowed" | "duplicate";
 
 export interface LibraryApplication {
-  /** Capture mode, not the launcher origin; absent from older daemons. */
-  mode?: "game" | "desktop" | null;
+  /** Capture mode, not the launcher origin. */
+  mode: "game" | "desktop" | null;
   key: string;
   id: number;
   title: string;

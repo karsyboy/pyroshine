@@ -400,7 +400,7 @@ mod tests {
 		let state_path = directory.path().join("state.toml");
 		std::fs::write(
 			&state_path,
-			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nsteam_profile = \"alice\"\n\n[profiles.quentin]\nname = \"Quentin's profile\"\n",
+			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nprofile = \"alice\"\n\n[profiles.quentin]\nname = \"Quentin's profile\"\n",
 		)
 		.unwrap();
 		std::fs::create_dir_all(directory.path().join("profiles/robin")).unwrap();
@@ -409,7 +409,7 @@ mod tests {
 				"epoch": 1, "at_ms": 0, "window_ms": 1000, "frames": 60, "fps": 60.0, "key_frames": 0,
 				"encoded_bitrate_bps": 1.0, "wire_bitrate_bps": 1.0, "transport_overhead_percent": null,
 				"packets": 1, "failed_packets": 0, "discarded_packets": 0, "stale_frames_dropped": 0,
-				"samples_dropped": 0, "stages": []
+				"samples_dropped": 0, "stages": [], "findings": []
 			}))
 			.unwrap(),
 		];

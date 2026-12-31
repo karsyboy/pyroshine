@@ -332,7 +332,6 @@ authorize HTTPS. An unknown or already revoked fingerprint reports failure.
 A paired client can also send **GET /unpair over HTTPS** for self-revocation.
 The TLS certificate selects the credential: caller-supplied IDs/fingerprints
 cannot revoke another client. Plain HTTP `/unpair` returns 404 for every caller.
-Older clients that issue an unauthenticated GET during pairing cleanup must retry pairing normally.
 
 Revocation clears pending approvals, drains in-flight launch/resume/cancel
 operations, and stops the session before returning success if the revoked

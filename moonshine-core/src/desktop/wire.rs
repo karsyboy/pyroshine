@@ -18,7 +18,6 @@ pub(super) enum Request {
 		lease: Option<String>,
 		mode: Mode,
 		audio: bool,
-		#[serde(default)]
 		client: Option<String>,
 	},
 	SelectClient {

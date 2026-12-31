@@ -621,18 +621,14 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
       <>
         <PageHeader title="Applications" />
         <Alert
-          severity={error.kind === "incompatible" ? "info" : "error"}
+          severity="error"
           action={
-            error.kind === "incompatible" ? undefined : (
-              <Button color="inherit" size="small" onClick={() => void reload()}>
-                Retry
-              </Button>
-            )
+            <Button color="inherit" size="small" onClick={() => void reload()}>
+              Retry
+            </Button>
           }
         >
-          {error.kind === "incompatible"
-            ? "This version of Pyroshine doesn't support the game library. Update Pyroshine to manage games here."
-            : error.message}
+          {error}
         </Alert>
       </>
     );

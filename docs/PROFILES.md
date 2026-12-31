@@ -283,26 +283,26 @@ empty home for it.
 
 ### In the state file
 
-The names are those that earlier versions know, so that they still run Steam where it belongs:
+`[client_settings.<fingerprint>]` has the same two names as the management interface:
 
-| Assigned to | Stored in `[client_settings.<fingerprint>]` |
+| Assigned to | Stored |
 | --- | --- |
 | Nothing | Nothing |
-| One profile | `steam_profile = "alex"`, and nothing else |
-| Several, or the Main profile | `profile_choices` with all of them, and the one used last as `steam_profile` unless it is the Main profile |
-| `@none` | `profile_only = true` |
+| One profile | `profile = "alex"` and `profile_choices = ["alex"]` |
+| Several, or the Main profile | `profile_choices` with all of them, and the one used last as `profile` unless it is the Main profile |
+| `@none` | `profile_choices = ["@none"]` |
 
-`steam_profile` is the former name of `profile`. It and `profile_only` are still read from backups
-and API requests, and never written there. What the versions wrote that had one profile with
-choices and a limit is read so that no client gets more than it had there:
+A list without `profile`, which only a file edited by hand has, names every profile of the client:
+the first one is the one used last.
 
-| Stored | Assigned to | Compared with before |
-| --- | --- | --- |
-| `steam_profile` alone | That profile | The client loses the host's other applications and Desktop Mode, which it had beside the profile. To add the Main profile instead would have given it the host's Steam |
-| `steam_profile` and `profile_choices` | All of them | The host's applications only stay if `@host` is a choice |
-| `profile_choices` without `steam_profile` | All of them and the Main profile | It was in the host, or an older version put it back there |
-| Any of these with `profile_only = true` | The same without the Main profile | `@host` was only the entry for the host's Steam, without its other applications |
-| `profile_only = true` without a profile | `@none` | It was offered nothing, or only that entry |
+The nightly builds of 0.27 before the first release stored a client's profiles under other names,
+`steam_profile` and `profile_only`. No stable release wrote them. The last nightlies replaced them
+at their start; this version no longer reads them. A client whose settings still have one of these
+names, in the state file or in a backup, is assigned to `@none`: what the names said cannot be told
+without their rules, and without them the client would read as one of the Main profile, which it
+may have been kept from. The server names the number of such clients in the log at its start. Give
+each a profile on the Clients page; that also removes the names. The state file keeps them until
+then.
 
 ## Running an older version
 
@@ -315,10 +315,9 @@ to this version must not show a profile more of the PC, or free a limited client
 - `state.toml` then has `profiles_saved = true`. Older versions drop this mark. While it is there
   the state file is right, whatever the copy says. Without it, what is missing comes back from the
   copy at the next start, with a line in the log.
-- What the older version changed counts: the profile that it set for a client, or cleared. To
-  tell cleared from dropped, a client with a profile has `profile_only` in the state file even if it
-  is false; a version that knows `steam_profile` keeps that name. One that clears it for a client with several profiles
-  means the Main profile, which that client then has as well.
+- 0.26 knows no settings of clients, so it drops all of them, and those about profiles come back:
+  the profiles of a client and whether it is offered Desktop Mode. A setting that an older version
+  kept stays as it is.
 - A client that was revoked meanwhile gets nothing back. The copy goes by the certificate's
   fingerprint, and drops the clients that are not paired.
 - The copy is written before the state file, and deleted before the mark goes, so that a deleted

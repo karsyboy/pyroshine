@@ -7,7 +7,7 @@ import { LibraryContent, LibraryPage, PAGE_SIZE, filterApplications, rowKeys } f
 const library = vi.hoisted(() => ({
   state: {
     snapshot: null as LibrarySnapshot | null,
-    error: null as { kind: string; message: string } | null,
+    error: null as string | null,
     reload: async () => {},
   },
 }));
@@ -15,6 +15,7 @@ vi.mock("../state/daemon", () => ({ useDaemon: () => ({ connected: true, notify:
 vi.mock("../state/library", () => ({ useLibrary: () => library.state }));
 
 const app = (overrides: Partial<LibraryApplication>): LibraryApplication => ({
+  mode: "game",
   key: "steam:620",
   id: 620,
   title: "Portal 2",
@@ -202,9 +203,11 @@ describe("library page", () => {
     expect(html).toContain(`Showing ${PAGE_SIZE} of ${PAGE_SIZE * 3}`);
   });
 
-  it("explains a daemon without a library", () => {
-    library.state = { ...library.state, snapshot: null, error: { kind: "incompatible", message: "Unknown method" } };
-    expect(renderToStaticMarkup(<LibraryPage navigate={() => {}} />)).toContain("support the game library");
+  it("says why the library cannot be shown", () => {
+    library.state = { ...library.state, snapshot: null, error: "Can't reach Pyroshine." };
+    const html = renderToStaticMarkup(<LibraryPage navigate={() => {}} />);
+    expect(html).toContain("Can&#x27;t reach Pyroshine.");
+    expect(html).toContain("Retry");
     library.state = { ...library.state, snapshot: snapshot(), error: null };
     expect(renderToStaticMarkup(<LibraryPage navigate={() => {}} />)).toContain("offered to clients");
   });

@@ -55,7 +55,8 @@ In Auto, choose one of the following fallbacks:
   or DUALSHOCK 4 that Nightjar names keeps its own model.
 - **Unknown controller with motion** applies only to unknown controllers with
   a gyroscope or accelerometer. It defaults to DualSense and also offers
-  DUALSHOCK 4 and DualSense Edge. **Off** uses an Xbox Wireless Controller without motion.
+  DualSense Edge, DUALSHOCK 4, Switch Pro Controller and the 2026 Steam
+  Controller. **Off** uses an Xbox Wireless Controller without motion.
 
 Apply changes by restarting Pyroshine.
 

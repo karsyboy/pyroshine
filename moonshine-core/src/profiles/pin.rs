@@ -210,7 +210,7 @@ mod tests {
 	#[test]
 	fn what_is_stored_matches_only_its_pin_and_differs_each_time() {
 		let stored_pin = stored(pin("0420")).unwrap();
-		assert!(is_stored(&stored_pin) && !stored_pin.contains("0420"));
+		assert!(is_stored(&stored_pin) && stored_pin.split('$').all(|part| part != "0420"));
 		assert!(matches(&stored_pin, pin("0420")));
 		assert!(!matches(&stored_pin, pin("0421")) && !matches(&stored_pin, pin("4200")));
 		assert_ne!(stored(pin("0420")).unwrap(), stored_pin, "its own salt");

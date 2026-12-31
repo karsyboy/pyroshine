@@ -65,13 +65,11 @@ struct ProfileBackup {
 	#[serde(flatten)]
 	settings: ProfileSettings,
 	/// In seconds since 1970.
-	#[serde(default)]
 	created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ClientBackup {
-	#[serde(default)]
 	name: Option<String>,
 	/// By name, so that a permission added later has its default.
 	#[serde(default)]
@@ -461,7 +459,7 @@ mod tests {
 		);
 		assert!(with(json!({ "permissions": { "launch": "yes" } })).is_err());
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
-		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
+		let profile = |name: &str| with(json!({ "settings": { "profile": name } }));
 		assert_eq!(
 			profile("alice").unwrap().clients["ab"].settings.profile.as_deref(),
 			Some("alice")

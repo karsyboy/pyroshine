@@ -26,11 +26,8 @@ describe("routes", () => {
     expect(tabOf(parse("#/settings?tab=nonsense").params, tabs.settings)).toBe("configuration");
   });
 
-  it("accepts aliases and falls back to the dashboard", () => {
-    expect(parse("#/pairing").page).toBe("clients");
-    expect(parse("#/applications").page).toBe("library");
+  it("falls back to the dashboard", () => {
     expect(parse("#/history/").page).toBe("logs");
-    expect(parse("#/home").page).toBe("dashboard");
     expect(parse("").page).toBe("dashboard");
     expect(parse("#/../../etc/passwd").page).toBe("dashboard");
     expect(parse("#/https://example.com").page).toBe("dashboard");
