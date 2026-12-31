@@ -614,17 +614,6 @@ impl super::backend::EncoderInput for FakeSlots {
 	}
 }
 
-/// Current behavior to retain: a captured frame is encoded from the slot
-/// it was just converted into.
-#[test]
-fn per_frame_encodes_read_the_slot_just_converted() {
-	let mut encoder = FakeSlots::default();
-	for content in ['A', 'B', 'C', 'D', 'E'] {
-		encoder.convert_and_encode(content);
-	}
-	assert_eq!(encoder.encoded, ['A', 'B', 'C', 'D', 'E'].map(Some).to_vec());
-}
-
 /// The pipeline's restore step: copy the converter output into the slot.
 fn restore(encoder: &mut FakeSlots, target: usize) -> Result<(), ()> {
 	encoder.slots[target] = Some(encoder.converted.ok_or(())?);

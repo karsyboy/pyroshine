@@ -1,5 +1,5 @@
 //! Night mode and headphone surround in the native API: what the client's stream does with the
-//! sound for its listener ([`crate::session::stream::audio::Listening`]).
+//! sound for its listener ([`ListeningChoice`]).
 //!
 //! A change applies to the client's own stream from the next packet and is never saved. The
 //! client's next stream of the same application starts with it, unless the launch named the

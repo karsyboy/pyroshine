@@ -43,7 +43,7 @@ impl Webserver {
 		params: &Params,
 		caller: &Caller,
 	) -> Result<Response<ResponseBody>, (StatusCode, &'static str)> {
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+		if let Err(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
 			return Ok(refusal.map(BodyExt::boxed_unsync));
 		}
 		let test = PathTest::parse(params).ok_or((StatusCode::BAD_REQUEST, "Invalid network test"))?;

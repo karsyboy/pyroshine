@@ -70,13 +70,11 @@ pub(super) fn other_owner() -> Rejection {
 
 impl Webserver {
 	/// The sessions the client's permissions let it end, replace or resume.
-	/// Local callers have no certificate and no restrictions.
-	pub(super) fn session_scope(&self, client: Option<&str>) -> SessionScope {
-		match client {
-			Some(client) if !self.client_manager.permissions(client).other_sessions => {
-				SessionScope::OwnedBy(client.to_string())
-			},
-			_ => SessionScope::Any,
+	pub(super) fn session_scope(&self, client: &str) -> SessionScope {
+		if self.client_manager.permissions(client).other_sessions {
+			SessionScope::Any
+		} else {
+			SessionScope::OwnedBy(client.to_owned())
 		}
 	}
 
@@ -85,17 +83,15 @@ impl Webserver {
 	pub(super) fn grant_options(
 		&self,
 		mut options: ClientOptions,
-		client: Option<&str>,
+		client: &str,
 		application: Option<i32>,
 	) -> ClientOptions {
-		if let (Some(client), Some(application)) = (client, application) {
+		if let Some(application) = application {
 			options.remembered_listening = self.listening_choices.of(client, application);
 		}
-		if let Some(client) = client {
-			options.settings = self.client_manager.settings(client);
-		}
+		options.settings = self.client_manager.settings(client);
 		options.launch_curtain &= self.offers.launch_curtain;
-		if client.is_some_and(|client| !self.client_manager.permissions(client).controllers) {
+		if !self.client_manager.permissions(client).controllers {
 			options.controllers.clear();
 		}
 		options
@@ -106,7 +102,7 @@ impl Webserver {
 	/// this PC under the session's profile.
 	pub(super) async fn resume_warning(&self, client: &str) -> Option<ClientWarning> {
 		let session = self.session_manager.get_session_context().await?;
-		let list = self.client_list(Some(client), Read::Last).await;
+		let list = self.client_list(client, Read::Last).await;
 		let differs = self.starts_elsewhere(&list, &session);
 		if differs && runs_steam(&session.application.command) {
 			return Some(STEAM_ACCOUNT_KEPT);
@@ -182,12 +178,9 @@ impl Webserver {
 	}
 
 	/// Use only the operator's label attached to the authenticated certificate.
-	/// Unlabelled clients and local callers have no name; never export their
-	/// fingerprint, caller-supplied uniqueid or a guessed hostname.
-	pub(super) fn launch_client_name(&self, fingerprint: Option<&str>) -> String {
-		let Some(fingerprint) = fingerprint else {
-			return String::new();
-		};
+	/// Unlabelled clients have no name; never export their fingerprint,
+	/// caller-supplied uniqueid or a guessed hostname.
+	pub(super) fn launch_client_name(&self, fingerprint: &str) -> String {
 		self.client_manager
 			.persistent_state()
 			.paired_client_label(fingerprint)
@@ -230,7 +223,7 @@ impl Webserver {
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		peer_address: SocketAddr,
-		client_identity: Option<String>,
+		client: &str,
 	) -> Response<Full<Bytes>> {
 		// Validate every negotiated value before the session is touched.
 		let request = match self.launch_request(&mut params, peer_address) {
@@ -238,7 +231,7 @@ impl Webserver {
 			Err(rejection) => return rejection.response(),
 		};
 		let encrypted_rtsp = request.encrypted_rtsp;
-		match self.start_application(request, peer_address, client_identity).await {
+		match self.start_application(request, peer_address, client).await {
 			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp, None),
 			Err(LaunchError::Rejected(rejection)) => rejection.response(),
 			Err(LaunchError::Failed { title, failure }) => self.launch_failed(&title, &failure),
@@ -262,12 +255,12 @@ impl Webserver {
 		&self,
 		request: LaunchRequest,
 		peer_address: SocketAddr,
-		client_identity: Option<String>,
+		client: &str,
 	) -> Result<(), LaunchError> {
 		let application_id = request.application_id;
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
-		let list = self.client_list(client_identity.as_deref(), Read::Now).await;
+		let list = self.client_list(client, Read::Now).await;
 		let places = list.places(application_id);
 		let Some(first) = places.first() else {
 			return Err(unknown_application(application_id).into());
@@ -287,8 +280,7 @@ impl Webserver {
 		}
 		let mut launch_metadata = request.metadata;
 		launch_metadata.set_application(entry);
-		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
-		let client = client_identity.clone().unwrap_or_default();
+		launch_metadata.client_name = self.launch_client_name(client);
 		let selection = asks
 			.then(|| self.profile_selection(application.title.clone(), places))
 			.transpose()
@@ -298,8 +290,8 @@ impl Webserver {
 			})?;
 		launch_metadata.selection.clone_from(&selection);
 
-		let options = self.grant_options(request.options, client_identity.as_deref(), Some(application_id));
-		let scope = self.session_scope(client_identity.as_deref());
+		let options = self.grant_options(request.options, client, Some(application_id));
+		let scope = self.session_scope(client);
 		if !self.session_manager.admits_scope(&scope).await {
 			return Err(other_owner().into());
 		}
@@ -308,14 +300,12 @@ impl Webserver {
 		if let Some(selection) = self.session_manager.selection().await
 			&& self
 				.session_manager
-				.admits_scope(&SessionScope::OwnedBy(client.clone()))
+				.admits_scope(&SessionScope::OwnedBy(client.to_owned()))
 				.await
 		{
 			self.session_manager.end_selection(&selection, None).await;
 		}
-		let replaced = self
-			.confirm_replacement(application_id, client_identity.as_deref())
-			.await?;
+		let replaced = self.confirm_replacement(application_id, client).await?;
 		// Do not consume a key on the initial replacement prompt. Once the
 		// request is complete, reject stale keys before stopping the old app.
 		self.reserve_rtsp_key(&request.keys).await?;
@@ -359,7 +349,7 @@ impl Webserver {
 				hdr,
 				hdr_mode: request.hdr_mode,
 				client_ip: peer_address.ip(),
-				client_identity,
+				client_identity: Some(client.to_owned()),
 				options,
 				browser: None,
 			})
@@ -370,7 +360,10 @@ impl Webserver {
 		// hear the player. If the launch fails, there is no selection any more.
 		let chooses = selection.is_some();
 		if let Some(selection) = selection {
-			tokio::spawn(self.clone().follow_selection(selection, client.clone(), application_id));
+			tokio::spawn(
+				self.clone()
+					.follow_selection(selection, client.to_owned(), application_id),
+			);
 		}
 
 		let launched = tokio::time::timeout(
@@ -394,7 +387,7 @@ impl Webserver {
 			return Err(failed(failure));
 		}
 		if let Some(profile) = used.filter(|_| !chooses) {
-			self.remember_profile(&client, profile);
+			self.remember_profile(client, profile);
 		}
 		Ok(())
 	}
@@ -417,13 +410,13 @@ impl Webserver {
 	/// repeating the request (Vibepollo's protocol, which Nightjar follows
 	/// instead of cancelling first). Other clients cancel first and never reach
 	/// this; without confirmation the launch reports the session.
-	async fn confirm_replacement(&self, application_id: i32, client: Option<&str>) -> Result<Option<i32>, Rejection> {
+	async fn confirm_replacement(&self, application_id: i32, client: &str) -> Result<Option<i32>, Rejection> {
 		let Some(running) = self.session_manager.session_view().await else {
 			return Ok(None);
 		};
-		let Some(client) = client.filter(|_| running.application_id != application_id) else {
+		if running.application_id == application_id {
 			return Ok(None);
-		};
+		}
 		let confirmed = self
 			.replacements
 			.lock()
@@ -445,15 +438,11 @@ impl Webserver {
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		peer_address: SocketAddr,
-		client_identity: Option<String>,
+		client: &str,
 	) -> Response<Full<Bytes>> {
-		let client = client_identity.clone();
-		match self.resume_session(&mut params, peer_address, client_identity).await {
+		match self.resume_session(&mut params, peer_address, client).await {
 			Ok(encrypted_rtsp) => {
-				let warning = match &client {
-					Some(client) => self.resume_warning(client).await,
-					None => None,
-				};
+				let warning = self.resume_warning(client).await;
 				self.session_started("resume", local_address, encrypted_rtsp, warning)
 			},
 			Err(rejection) => rejection.response(),
@@ -466,7 +455,7 @@ impl Webserver {
 		&self,
 		params: &mut HashMap<String, String>,
 		peer_address: SocketAddr,
-		client_identity: Option<String>,
+		client: &str,
 	) -> Result<bool, Rejection> {
 		// The whole request is validated before the session manager publishes
 		// keys or rotates authorization, so a malformed resume changes nothing.
@@ -474,14 +463,10 @@ impl Webserver {
 		let keys = request_keys(params, "resume")
 			.map_err(Rejection::invalid)?
 			.with_rtsp_encryption(encrypted_rtsp);
-		let scope = self.session_scope(client_identity.as_deref());
-		let mut request = resume_parameters(params, client_identity, scope)?;
-		let application = match request.client_identity.as_deref() {
-			Some(client) => self.session_manager.client_session(client).await.1,
-			None => None,
-		}
-		.map(|session| session.application_id);
-		request.options = self.grant_options(request.options, request.client_identity.as_deref(), application);
+		let mut request = resume_parameters(params, client, self.session_scope(client))?;
+		let (_, session) = self.session_manager.client_session(client).await;
+		let application = session.map(|session| session.application_id);
+		request.options = self.grant_options(request.options, client, application);
 		// Do not consume the key when nothing runs: the client answers this by
 		// launching instead, and Nightjar sends the same key again for that.
 		if self.session_manager.nothing_to_resume().await {
@@ -490,13 +475,11 @@ impl Webserver {
 		if !self.session_manager.admits_scope(&request.scope).await {
 			return Err(other_owner());
 		}
-		if let Some(client) = request.client_identity.as_deref() {
-			request.scope = self.sessions_of(client).await?;
-		}
+		request.scope = self.sessions_of(client).await?;
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
 		// A session that ended meanwhile is reported below.
-		let _ = self.session_manager.make_way(request.client_identity.as_deref()).await;
+		let _ = self.session_manager.make_way(client).await;
 		self.session_manager
 			.resume_session(keys, request, peer_address.ip())
 			.await
@@ -519,7 +502,7 @@ impl Webserver {
 		// Nothing runs while the player still chooses a profile, so whoever may end the sessions of others
 		// may end that: some clients do so before they start something themselves.
 		let sessions = match self.session_manager.selection().await {
-			Some(_) => Ok(self.session_scope(Some(client))),
+			Some(_) => Ok(self.session_scope(client)),
 			None => self.sessions_to_end(client).await,
 		};
 		let (scope, refusal) = match sessions {

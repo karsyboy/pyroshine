@@ -93,8 +93,14 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Steadier streams beside a game that uses the whole processor** (Linux 6.12 or later). The parts of Pyroshine that capture, encode and send the picture now wait less for a busy game, and so does your input. The game keeps its share of the processor, and there is nothing to set.
 - **The deb and rpm packages suggest MangoHud**, which the optional [`mangohud` frame limiter](CONFIGURATION.md#frame_limit) needs. Nothing is installed by itself.
 - **Smaller downloads.** The packages are compressed harder: about 15.5 MiB instead of 19.5 MiB for the tarball and the Arch package, and about 17.4 MiB instead of 20.5 to 21 MiB for the deb and rpm packages. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
+- **The web interface loads faster.** Its files are now sent compressed, about a third of the size, and the browser no longer loads again what it already has. They also take about 0.9 MiB less room on disk. A directory of your own for `web_root` works as before.
 - **The tarball no longer contains the documents** (0.3 MiB less to download). The install script never used them. The links in the tarball's `README.md` and `CONTRIBUTING.md` open the documents of that release on GitHub.
 - **The Nix package contains only the server**, like the other packages. `moonshine-bench` and four more developer tools are no longer in it; see [how to run them from a checkout](NIXOS.md#package-only-builds-and-development).
+
+
+### Deprecated
+
+- **These go in 0.28.** The installer's `--linger` and `--no-linger` options, which Pyroshine does not need; the NixOS option `services.moonshine.uid`, which nothing reads any more; and `start-pyroshine.sh`, the start wrapper that the service has not used since 0.25.0. Remove them from your own scripts and configuration. Nothing changes in this release.
 
 ### Fixed
 

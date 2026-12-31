@@ -326,7 +326,7 @@ impl<B: SessionBackend> SessionCore<B> {
 						.expect("active sessions record their streams");
 					log_renegotiation(streams, (video, audio), resume_request.as_ref());
 					// Every reconnect needs a barrier, including identical-mode resume.
-					Some(self.backend.pause(active, true, true))
+					Some(self.backend.pause(active))
 				},
 				Some(SessionState::Initialized(_)) => {
 					tracing::warn!("SetStreamContext rejected: session not yet launched (Initialized state)");

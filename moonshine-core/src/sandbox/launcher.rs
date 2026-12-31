@@ -829,6 +829,7 @@ fn bwrap_command(
 		"DBUS_SESSION_BUS_PID",
 		"DBUS_SESSION_BUS_WINDOWID",
 		"MOONSHINE_MANAGEMENT_BUS",
+		// Its other name before 0.27, which a browser opened by an earlier tray still has.
 		"PYROSHINE_MANAGEMENT_BUS",
 	] {
 		command.env_remove(variable);
