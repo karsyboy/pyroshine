@@ -62,6 +62,20 @@ impl Removed {
 		Ok(found)
 	}
 
+	/// Make sure that the new names are on the disk, also after a power cut. Before the state says that
+	/// the files are gone: otherwise they could be back in their place, and nothing would take them away.
+	pub(super) fn sync(&self) -> Result<(), ProfileError> {
+		let folders: BTreeMap<_, _> = self.paths.iter().map(|path| (path.parent(), path)).collect();
+		for path in folders.into_values() {
+			crate::durable::sync_parent(path).map_err(|source| ProfileError::Files {
+				action: "save the new name of",
+				path: path.clone(),
+				source,
+			})?;
+		}
+		Ok(())
+	}
+
 	pub(super) fn also_if_empty(&mut self, holder: PathBuf) {
 		self.holders.push(holder);
 	}

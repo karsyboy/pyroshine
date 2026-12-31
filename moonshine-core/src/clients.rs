@@ -459,6 +459,14 @@ impl ClientManager {
 		Ok(())
 	}
 
+	/// Note which of its profiles a client used last. A failure takes away nobody's access.
+	pub(crate) fn remember_profile(&self, fingerprint: &str, profile: Option<String>) -> Result<(), StateError> {
+		if self.state.remember_profile(fingerprint, profile)? {
+			self.emit(PairingEvent::TrustChanged);
+		}
+		Ok(())
+	}
+
 	/// Tell followers that something else changed the clients' settings in the state.
 	pub(crate) fn announce_settings(&self) {
 		self.emit(PairingEvent::TrustChanged);

@@ -81,6 +81,11 @@ pub(super) fn in_copy(copy: &mut toml::Table) {
 	rename_in_clients(copy.get_mut("clients"));
 }
 
+/// Whether `text`, the content of a state file, has only names of today.
+pub(super) fn has_none(text: &str) -> bool {
+	text.parse().is_ok_and(|mut state| !in_state(&mut state))
+}
+
 /// Give what a prerelease left in `folder`, where the state file is, today's names. Something that
 /// has today's name already stays, and so does the former one beside it.
 pub(super) fn move_files(folder: &Path) {

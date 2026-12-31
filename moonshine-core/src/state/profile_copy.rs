@@ -6,8 +6,10 @@
 //! ([`StateData::profiles_saved`]). The state file always counts: the copy is used only when the
 //! mark is missing, because then another version wrote the state file. The mark is there for as long
 //! as the copy is. The copy is written before the state file and deleted before the mark goes, so
-//! no interruption brings back what was deleted. A copy that cannot be brought up to date is
-//! deleted, or if that fails too, marked as out of date by a file beside it.
+//! no interruption brings back what was deleted. The other way round only at the start after another
+//! version wrote the state file: until that has everything again, the copy may be the only one that
+//! does. A copy that cannot be brought up to date is deleted, or if that fails too, marked as out of
+//! date by a file beside it. If the state file cannot be replaced, the copy stays as it was too.
 //!
 //! There is no copy, and no mark, without a profile, a PIN of the Main profile, or a client that is
 //! limited to a profile or may switch between them.
@@ -110,6 +112,33 @@ pub(crate) fn profiles_in(state: &Path) -> BTreeMap<String, toml::Table> {
 	profiles
 }
 
+/// Write `text` to the copy that belongs to the state file at `state`, or delete it without a text.
+/// Returns whether the state file is to have the mark. A copy that cannot be written keeps nobody from
+/// changing the state: it only matters after an older version ran, and the next write tries again. Until
+/// then there is none.
+pub(super) fn save(state: &Path, text: Option<&str>) -> bool {
+	let path = path(state);
+	let Some(text) = text else {
+		return !discard(&path);
+	};
+	let current = read_text(&path, LONGEST).is_ok_and(|current| current == text);
+	let written = if current {
+		Ok(())
+	} else {
+		crate::durable::replace(&path, text.as_bytes())
+	};
+	match written {
+		Ok(()) => {
+			let _ = std::fs::remove_file(stale_mark(&path));
+		},
+		Err(error) => {
+			tracing::warn!(path = %path.display(), %error, "Cannot keep a copy of the profiles' settings");
+			discard(&path);
+		},
+	}
+	true
+}
+
 /// How much came back from the copy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Recovered {
@@ -128,7 +157,7 @@ impl StateData {
 	}
 
 	/// Get ready to be written, and return the text of the copy if there is to be one.
-	fn prepare_copy(&mut self) -> Result<Option<String>, toml::ser::Error> {
+	pub(super) fn prepare_copy(&mut self) -> Result<Option<String>, toml::ser::Error> {
 		let needed = self.needs_copy();
 		let mut clients = BTreeMap::new();
 		for (client, stored) in &mut self.client_settings {
@@ -150,35 +179,6 @@ impl StateData {
 			main_profile_pin: self.main_profile_pin.clone(),
 		};
 		Ok(Some(format!("{HEADER}{}", toml::to_string_pretty(&copy)?)))
-	}
-
-	/// Write or delete the copy, before this is written to the state file at `state`. A copy
-	/// that cannot be written keeps nobody from changing the state: it only matters after an
-	/// older version ran, and the next write tries again. Until then there is none.
-	pub(super) fn save_profiles(&mut self, state: &Path) -> Result<(), toml::ser::Error> {
-		let path = path(state);
-		let text = self.prepare_copy()?;
-		self.profiles_saved = true;
-		let Some(text) = text else {
-			self.profiles_saved = !discard(&path);
-			return Ok(());
-		};
-		let current = read_text(&path, LONGEST).is_ok_and(|current| current == text);
-		let written = if current {
-			Ok(())
-		} else {
-			crate::durable::replace(&path, text.as_bytes())
-		};
-		match written {
-			Ok(()) => {
-				let _ = std::fs::remove_file(stale_mark(&path));
-			},
-			Err(error) => {
-				tracing::warn!(path = %path.display(), %error, "Cannot keep a copy of the profiles' settings");
-				discard(&path);
-			},
-		}
-		Ok(())
 	}
 
 	/// Take back what an older version dropped when it wrote the state file at `state`, which
@@ -591,6 +591,97 @@ mod tests {
 				.unwrap()
 				.contains("[profiles.sam]")
 		);
+	}
+
+	/// Until the state file has what came back from the copy, the copy is the only one that has it.
+	#[test]
+	fn a_full_disk_after_an_older_version_ran_loses_no_profiles() {
+		let fixture = Fixture::new();
+		let profiles = fixture.load().profiles().unwrap();
+		let copy = std::fs::read(fixture.copy()).unwrap();
+		fixture.before_client_settings();
+		// The copy is to be another one then.
+		fixture.edit(|state| state["paired_certs"] = toml::Value::Array(vec!["tv".into()]));
+		crate::durable::set_disk_full(true);
+		let start = PersistentState::load(fixture.path());
+		crate::durable::set_disk_full(false);
+		assert!(start.is_err());
+		assert!(!stale_mark(&fixture.copy()).exists());
+		assert_eq!(std::fs::read(fixture.copy()).unwrap(), copy);
+		for operation in ["file_sync", "rename"] {
+			crate::durable::fail_next(operation, libc::ENOSPC);
+			assert!(PersistentState::load(fixture.path()).is_err(), "{operation}");
+			assert_eq!(std::fs::read(fixture.copy()).unwrap(), copy, "{operation}");
+		}
+
+		// Space for the state file, but not for the copy.
+		crate::durable::fail_after("write", 1, libc::ENOSPC);
+		let state = fixture.load();
+		assert!(!fixture.copy().exists(), "it is out of date");
+		for state in [state, fixture.load()] {
+			assert_eq!(state.profiles().unwrap(), profiles);
+			let tv = state.client_settings("tv").unwrap();
+			assert_eq!(
+				(tv.profile_choices, tv.desktop_mode),
+				(limited().profile_choices, false)
+			);
+		}
+		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
+		assert!(copy.contains("[clients.tv]") && !copy.contains("phone"), "{copy}");
+	}
+
+	/// Neither here nor after an older version.
+	#[test]
+	fn a_change_that_failed_does_not_come_back_from_the_copy() {
+		let fails: [fn(); 3] = [
+			|| crate::durable::set_disk_full(true),
+			|| crate::durable::fail_next("file_sync", libc::EIO),
+			// The second one is that of the state file.
+			|| crate::durable::fail_after("rename", 1, libc::EIO),
+		];
+		for (index, fail) in fails.into_iter().enumerate() {
+			// The first thing that needs a copy.
+			let folder = tempfile::tempdir().unwrap();
+			let path = folder.path().join("state.toml");
+			std::fs::write(&path, "unique_id = 'u'\npaired_certs = ['tv']\n").unwrap();
+			let state = PersistentState::load(path.clone()).unwrap();
+			fail();
+			let changed = state.set_client_settings("tv", &limited());
+			crate::durable::set_disk_full(false);
+			assert!(changed.is_err(), "{index}");
+			assert!(!super::path(&path).exists(), "{index}");
+			let restarted = PersistentState::load(path).unwrap();
+			assert_eq!(
+				restarted.client_settings("tv").unwrap(),
+				ClientSettings::default(),
+				"{index}"
+			);
+
+			// One that changes the copy.
+			let fixture = Fixture::new();
+			let state = fixture.load();
+			let before = std::fs::read(fixture.copy()).unwrap();
+			fail();
+			let removed = state.remove_profile("alex");
+			crate::durable::set_disk_full(false);
+			assert!(removed.is_err(), "{index}");
+			assert_eq!(std::fs::read(fixture.copy()).unwrap(), before, "{index}");
+			assert!(state.profile("alex").unwrap().is_some(), "{index}");
+		}
+
+		// One that ends the need for a copy.
+		let folder = tempfile::tempdir().unwrap();
+		let path = folder.path().join("state.toml");
+		std::fs::write(&path, "unique_id = 'u'\n[profiles.alex]\nname = 'Alex'\n").unwrap();
+		let state = PersistentState::load(path.clone()).unwrap();
+		let before = std::fs::read(super::path(&path)).unwrap();
+		for operation in ["write", "file_sync", "rename"] {
+			crate::durable::fail_next(operation, libc::EIO);
+			assert!(state.remove_profile("alex").is_err(), "{operation}");
+			assert_eq!(std::fs::read(super::path(&path)).unwrap(), before, "{operation}");
+		}
+		assert!(state.remove_profile("alex").unwrap());
+		assert!(!super::path(&path).exists());
 	}
 
 	#[test]
