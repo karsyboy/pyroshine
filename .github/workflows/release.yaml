@@ -46,6 +46,7 @@ jobs:
   prepare:
     name: Resolve release commit
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
       tag: ${{ steps.tag.outputs.tag }}
@@ -105,6 +106,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
@@ -137,6 +139,7 @@ jobs:
     name: Tests
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
     - uses: actions/checkout@v7
       with:
@@ -218,6 +221,7 @@ jobs:
     name: Web interface
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: web
@@ -252,6 +256,7 @@ jobs:
     # Pin to ubuntu-24.04 (glibc 2.39) so the release binary runs on
     # Ubuntu 24.04+, Fedora 40+, Arch, ...
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@v7
       with:
@@ -302,6 +307,7 @@ jobs:
     # section 9) was run for exactly this commit.
     environment: release
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -443,6 +449,7 @@ jobs:
     needs: [prepare, publish]
     if: ${{ !inputs.dry_run && (needs.prepare.outputs.prerelease == 'true' || !contains(needs.prepare.outputs.tag, '-')) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     concurrency:
@@ -469,6 +476,7 @@ jobs:
     needs: [prepare, publish]
     if: ${{ !inputs.dry_run && (needs.prepare.outputs.prerelease == 'true' || !contains(needs.prepare.outputs.tag, '-')) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
     - name: Start the pyrowave-packages Publish workflow
       env:

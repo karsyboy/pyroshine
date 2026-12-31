@@ -28,6 +28,7 @@ jobs:
     name: Tag the nightly
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
