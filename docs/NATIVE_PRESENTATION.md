@@ -184,7 +184,7 @@ placeholder toplevel. The compositor exports that subsurface directly when it
 fills the stream resolution, so a fullscreen Wine/Proton Wayland game with HDR
 reaches the encoder without composition. A window smaller or larger than the
 stream is still scaled by composition. The composition reason appears in the
-web interface and `GetStats` (`capture.path`), and each new scaling mismatch is
+web interface and its `stats` events (`capture.path`), and each new scaling mismatch is
 logged once as `Scaling the focus window to the output`.
 
 Check Steam Input with the Wayland driver. Some Proton builds (for example

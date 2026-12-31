@@ -23,7 +23,7 @@ launcher metadata ──inotify / periodic fingerprint──► library thread
    library JSON, .desktop)                             reconcile + identities + visibility
                                                        ──watch──► CatalogSnapshot (Arc)
                                                                    ├─ webserver: applist, appasset, launch
-                                                                   └─ management: GetLibrary, LibraryChanged
+                                                                   └─ management: library page and its events
 ```
 
 A client with a [profile](PROFILES.md) is offered a list of its own, which the same thread makes
@@ -55,8 +55,8 @@ changed. Every `[library].poll_interval_secs`, a stat-only fingerprint of each
 source's metadata is compared, covering what inotify cannot report. Units that
 failed to parse are retried after 2, 5, 15, 30 and 60 s. A source with stale
 entries is scanned when their seven days are over, since a missing drive reports
-no change. Without `[library].auto_refresh`, only a start and `RescanLibrary`
-drop them. `RescanLibrary` scans everything at once.
+no change. Without `[library].auto_refresh`, only a start and a rescan
+(`POST library/rescan`) drop them. A rescan scans everything at once.
 
 ## Identity
 

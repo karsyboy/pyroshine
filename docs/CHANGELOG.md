@@ -102,6 +102,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 - **These go in 0.28.** The installer's `--linger` and `--no-linger` options, which Pyroshine does not need; the NixOS option `services.moonshine.uid`, which nothing reads any more; and `start-pyroshine.sh`, the start wrapper that the service has not used since 0.25.0. Remove them from your own scripts and configuration. Nothing changes in this release.
 
+### Removed
+
+- **Most D-Bus methods of the management interface.** Nothing in Pyroshine used them. This matters only if you call them from a script of your own, for example with `busctl`. What the methods did is on the web interface: use its page, or its API under `/api/v1/`, which needs the administrator's sign-in. Listing and revoking paired devices still works over D-Bus, with `GetClients` and `RevokeClient`: see [revoke a client](SECURITY_ADMINISTRATION.md#revoke-a-client). These methods of 0.26.0 are gone: `GetDesktop`, `AuthorizeDesktop`, `RestoreDesktop`, `Restart`, `RejectPairing`, `RenameClient`, `GetConfig`, `GetConfigSchema`, `ValidateConfig`, `SaveConfig`, `GetStats`, `GetEvents`, `RunHealthCheck`, `GetDiagnosticReport`, `GetLibrary`, `RescanLibrary` and `SetApplicationHidden`; and these signals: `PairingRequested`, `ClientsChanged`, `ConfigSaved`, `StatsUpdated`, `HealthChanged` and `LibraryChanged`. The `pyroshine` commands and the tray work as before, but restart Pyroshine after the update before you use `pyroshine pair`.
+
 ### Fixed
 
 - **The bitrate can be changed again after a short disconnect with PyroWave.** When a client came back to a running PyroWave stream with the same settings within a minute, every later change of the bitrate from the client's stream menu was refused, and so was each step of the automatic bitrate. Pyroshine also went on showing the bitrate of before the disconnect.
