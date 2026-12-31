@@ -1852,9 +1852,9 @@ async fn clients_are_renamed_and_get_permissions_and_settings() {
 	for (refused, status) in [
 		(json!({ "max_bitrate_kbps": 1 }), 422),
 		(json!({ "frame_limit": "sometimes" }), 400),
-		(json!({ "steam_profile": "" }), 422),
-		(json!({ "steam_profile": "a\u{0}" }), 422),
-		(json!({ "steam_profile": "../../etc" }), 422),
+		(json!({ "profile": "" }), 422),
+		(json!({ "profile": "a\u{0}" }), 422),
+		(json!({ "profile": "../../etc" }), 422),
 		(json!({ "profile": "nobody" }), 422),
 		(json!({ "profile_choices": ["nobody"] }), 422),
 	] {
