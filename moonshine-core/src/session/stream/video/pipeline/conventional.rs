@@ -47,7 +47,6 @@ use crate::session::stream::video::transport::shard_batch::FrameCredits;
 use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
 
 mod consumer;
-mod latency;
 
 pub(super) use self::consumer::{ConsumerMessage, EncoderLink, FrameContext, run_packet_consumer};
 

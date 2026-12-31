@@ -17,6 +17,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 ### Removed
 
 - **PyroWave clients must announce the feature bit.** Until now Pyroshine also accepted a client that sent only the adaptive error correction attribute of Nonary's Moonlight fork (`pyrowaveAdaptiveFec`). Nightjar sends the bit (`pyrowaveFeatures`), and nothing changes for it, Moonlight or the browser. HDR streams to builds of Nonary's fork that send both keep their colors.
+- **One log summary less for H.264, HEVC and AV1.** The debug log no longer has the line "Frame enqueue latency summary" every five seconds. "Video pipeline summary" already gives the average and the maximum of the same steps, and the Dashboard shows the median and the 95th percentile of each step while a stream runs. 99th percentiles are now only in the benchmark tool's reports, for the whole pipeline, the encoder and handing it a picture.
 
 ### Added
 
