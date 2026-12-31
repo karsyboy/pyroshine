@@ -137,7 +137,7 @@ pub struct SourceStatus {
 }
 
 /// Everything the management interface reports about the library.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LibraryView {
 	pub catalog: Arc<CatalogSnapshot>,
 	pub sources: Vec<SourceStatus>,

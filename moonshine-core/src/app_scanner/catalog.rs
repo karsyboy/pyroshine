@@ -125,12 +125,6 @@ pub struct CatalogSnapshot {
 	offered: HashMap<i32, usize>,
 }
 
-impl PartialEq for CatalogSnapshot {
-	fn eq(&self, other: &Self) -> bool {
-		self.entries == other.entries
-	}
-}
-
 impl CatalogSnapshot {
 	pub fn new(generation: u64, entries: Vec<CatalogEntry>) -> Self {
 		let mut offered = HashMap::new();
