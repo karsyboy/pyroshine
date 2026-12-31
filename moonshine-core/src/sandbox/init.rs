@@ -41,7 +41,6 @@ pub(super) struct InitSpec {
 	/// Time for the processes to exit after SIGTERM, before SIGKILL.
 	pub stop_timeout: Duration,
 	/// The sandbox's own systemd user manager, if it gets one.
-	#[serde(default)]
 	pub user_manager: Option<UserManagerSpec>,
 	/// Whether it gets a system bus of its own with nothing on it: a profile, which does not get
 	/// the PC's.

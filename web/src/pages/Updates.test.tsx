@@ -12,7 +12,9 @@ const status: UpdateStatus = {
   automatic: false,
   channel: "stable",
   checking: false,
-  latest: { version: "0.27.1", prerelease: false, url: "https://example.com/v0.27.1" },
+  last_checked_ms: null,
+  last_error: null,
+  latest: { version: "0.27.1", prerelease: false, published_at: null, url: "https://example.com/v0.27.1" },
   update_available: true,
   dismissed: false,
   install: {
