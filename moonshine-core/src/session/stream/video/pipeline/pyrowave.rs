@@ -563,8 +563,12 @@ impl<'a> PyroWaveEpoch<'a> {
 		self.fec.restart(now);
 		// The consumer orders BeginEpoch behind every batch of the old epoch so
 		// those complete or discard before activating this one.
+		let generation = activation.generation;
 		send_blocking(&self.consumer_tx, PyroWaveConsumerMessage::ResetCounters(activation))
 			.map_err(|_| "video consumer stopped during resume")?;
+		// The client that came back has its own generation: without this its bitrate requests are
+		// refused as stale, and the rate of the client before it is still reported.
+		self.commands.rate.activate(generation);
 		self.rate.clear();
 		self.encoder.set_bitrate(self.ctx.bitrate, self.ctx.fps)?;
 		self.parity.restart(self.ctx.bitrate as u64);
@@ -820,86 +824,96 @@ mod tests {
 	use crate::session::stream::video::rate;
 	use tokio::sync::broadcast;
 
+	/// An epoch around the stand-in encoder, with the ends of its channels that a test asks for.
+	macro_rules! epoch {
+		($generation:ident, $epoch:ident, $frames:ident, $sender:ident, $control:ident, $consumer:ident) => {
+			let ctx = VideoStreamContext {
+				packet_size: 1024,
+				fps: 60,
+				bitrate: 10_000_000,
+				..Default::default()
+			};
+			let config = VideoStreamConfig::default();
+			let (_keys, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
+			let peer = std::net::Ipv4Addr::LOCALHOST.into();
+			let (_authorization, authorization) =
+				watch::channel(crate::session::authorization::StreamAuthorization::new($generation, peer).unwrap());
+			let (idr_tx, idr) = broadcast::channel(1);
+			let ($control, rate) = rate::channel($generation);
+			let (consumer_tx, $consumer) = mpsc::channel(1);
+			let mut commands = EncoderCommands {
+				idr,
+				idr_tx,
+				references: broadcast::channel(1).1,
+				reset: std::sync::mpsc::channel::<EpochActivation>().1,
+				reconfigure: std::sync::mpsc::channel().1,
+				rate,
+				fec_feedback: watch::channel(Default::default()).1,
+				loss_reports: watch::channel(Default::default()).1,
+			};
+			let demand = MediaDemand::new();
+			demand.set(true);
+			let demand = DemandTracker::new(demand);
+			let ($sender, $frames) = capture_channel();
+			let hdr_metadata = watch::channel(HdrModeState::new(false)).0;
+			let stop = ShutdownManager::new();
+			let telemetry = ClientTelemetry::default();
+			let policy = config.fec(&ctx);
+			let now = Instant::now();
+			let mut $epoch = PyroWaveEpoch {
+				_overlays: OverlaySupport::declare(&$frames, OverlayCaps::NONE),
+				consumer: ConsumerThread::spawn(&tokio::runtime::Handle::current(), "test", async { Ok(()) }).unwrap(),
+				consumer_tx,
+				completions: std::sync::mpsc::sync_channel(1).1,
+				ctx: &ctx,
+				config: &config,
+				demand: &demand,
+				frames: &$frames,
+				commands: &mut commands,
+				hdr_metadata: &hdr_metadata,
+				stop: &stop,
+				telemetry: &telemetry,
+				preparer: FramePreparer {
+					ctx: &ctx,
+					authorization,
+					shard_pool: Packetizer::new(false, keys_rx).shard_pool(),
+					frame_number: 0,
+					sequence_number: 0,
+					rtp_clock: RtpClock::new(Default::default()),
+					fec_warnings: FecWarnings::default(),
+					jumbo: Default::default(),
+				},
+				credits: Arc::new(FrameCredits::new(2)),
+				waits: CreditWaits::default(),
+				fec: policy.controller(true),
+				fec_paused: false,
+				parity: EncoderBudget::new(policy.mode, 0, 10_000_000, Default::default()),
+				link_bitrate: None,
+				rate: StagedRate::default(),
+				epoch: 0,
+				failures: FailurePolicy::default(),
+				frame_interval: Duration::ZERO,
+				resend_last: true,
+				last_frame_time: now,
+				slow_sends: 0,
+				last_slow_send_warning: None,
+				gpu_window: GpuWindow {
+					started: now,
+					frames: 0,
+					encodes: 0,
+				},
+				encoder: stand_in_encoder(),
+			};
+		};
+	}
+
 	/// A replay stands in for a capture only while none is under way: the
 	/// capture's own frame would wait behind the replay's paced send, or be
 	/// released unencoded when the replay took the last credit.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_replay_waits_for_a_capture_under_way() {
 		let generation = AuthorizationGeneration::new(1);
-		let ctx = VideoStreamContext {
-			packet_size: 1024,
-			fps: 60,
-			..Default::default()
-		};
-		let config = VideoStreamConfig::default();
-		let (_keys, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
-		let peer = std::net::Ipv4Addr::LOCALHOST.into();
-		let (_authorization, authorization) =
-			watch::channel(crate::session::authorization::StreamAuthorization::new(generation, peer).unwrap());
-		let (idr_tx, idr) = broadcast::channel(1);
-		let mut commands = EncoderCommands {
-			idr,
-			idr_tx,
-			references: broadcast::channel(1).1,
-			reset: std::sync::mpsc::channel::<EpochActivation>().1,
-			reconfigure: std::sync::mpsc::channel().1,
-			rate: rate::channel(generation).1,
-			fec_feedback: watch::channel(Default::default()).1,
-			loss_reports: watch::channel(Default::default()).1,
-		};
-		let demand = MediaDemand::new();
-		demand.set(true);
-		let demand = DemandTracker::new(demand);
-		let (sender, frames) = capture_channel();
-		let hdr_metadata = watch::channel(HdrModeState::new(false)).0;
-		let stop = ShutdownManager::new();
-		let telemetry = ClientTelemetry::default();
-		let policy = config.fec(&ctx);
-		let now = Instant::now();
-		let mut epoch = PyroWaveEpoch {
-			_overlays: OverlaySupport::declare(&frames, OverlayCaps::NONE),
-			consumer: ConsumerThread::spawn(&tokio::runtime::Handle::current(), "test", async { Ok(()) }).unwrap(),
-			consumer_tx: mpsc::channel(1).0,
-			completions: std::sync::mpsc::sync_channel(1).1,
-			ctx: &ctx,
-			config: &config,
-			demand: &demand,
-			frames: &frames,
-			commands: &mut commands,
-			hdr_metadata: &hdr_metadata,
-			stop: &stop,
-			telemetry: &telemetry,
-			preparer: FramePreparer {
-				ctx: &ctx,
-				authorization,
-				shard_pool: Packetizer::new(false, keys_rx).shard_pool(),
-				frame_number: 0,
-				sequence_number: 0,
-				rtp_clock: RtpClock::new(Default::default()),
-				fec_warnings: FecWarnings::default(),
-				jumbo: Default::default(),
-			},
-			credits: Arc::new(FrameCredits::new(2)),
-			waits: CreditWaits::default(),
-			fec: policy.controller(true),
-			fec_paused: false,
-			parity: EncoderBudget::new(policy.mode, 0, 10_000_000, Default::default()),
-			link_bitrate: None,
-			rate: StagedRate::default(),
-			epoch: 0,
-			failures: FailurePolicy::default(),
-			frame_interval: Duration::ZERO,
-			resend_last: true,
-			last_frame_time: now,
-			slow_sends: 0,
-			last_slow_send_warning: None,
-			gpu_window: GpuWindow {
-				started: now,
-				frames: 0,
-				encodes: 0,
-			},
-			encoder: stand_in_encoder(),
-		};
+		epoch!(generation, epoch, frames, sender, _control, _consumer);
 		epoch
 			.encoder
 			.encode_mapped(&mut finished_frame(), Duration::ZERO)
@@ -918,6 +932,41 @@ mod tests {
 			Some(PyroWaveConsumerMessage::Frame(_, source)) if !source.new_content
 		));
 		assert!(!epoch.resend_last);
+	}
+
+	/// A client that comes back to the same encoder is a new generation for the rate mailbox too:
+	/// its bitrate requests are taken, and those of the client before it are not.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_client_that_comes_back_can_change_the_bitrate() {
+		let generation = AuthorizationGeneration::new(1);
+		epoch!(generation, epoch, _frames, _sender, control, consumer);
+		let mut consumer = consumer;
+		let next = AuthorizationGeneration::new(2);
+		assert!(
+			control.request(next, 20_000_000).is_err(),
+			"nobody has the next generation yet"
+		);
+
+		let (applied, _applied) = tokio::sync::oneshot::channel();
+		let activation = EpochActivation {
+			generation: next,
+			applied,
+		};
+		assert!(tokio::task::block_in_place(|| epoch.restart_for_client(activation)).is_ok());
+
+		assert!(matches!(
+			consumer.try_recv(),
+			Ok(PyroWaveConsumerMessage::ResetCounters(activation)) if activation.generation == next
+		));
+		assert!(
+			control.request(next, 20_000_000).is_ok(),
+			"the client that came back is heard"
+		);
+		assert!(
+			control.request(generation, 20_000_000).is_err(),
+			"the one before it is not"
+		);
+		assert_eq!(control.applied(), None);
 	}
 
 	/// A rate is applied by the completion of the first frame encoded with it,
