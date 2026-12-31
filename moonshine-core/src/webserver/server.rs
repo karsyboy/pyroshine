@@ -4,14 +4,14 @@ use crate::webserver::Caller;
 use crate::webserver::WebserverError;
 use crate::{
 	ShutdownReason,
-	ingress::{ActivityIo, ConnectionActivity, Ingress},
+	ingress::{ActivityIo, ConnectionActivity, Ingress, Listener},
 	tls::TlsAcceptor,
 };
 use hyper::service::service_fn;
 use hyper_util::rt::tokio::{TokioIo, TokioTimer};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use tokio::net::TcpListener;
 
 use super::Webserver;
@@ -31,7 +31,8 @@ pub(crate) struct WebLimits {
 	/// Time for a client to complete the TLS handshake.
 	pub tls_handshake_timeout: std::time::Duration,
 	/// Time to receive request headers. Hyper also applies it while a keep-alive
-	/// connection waits for the next request, bounding idle connections.
+	/// connection waits for the next request, bounding idle connections. The
+	/// native API gives the body of a request the same time.
 	pub header_read_timeout: std::time::Duration,
 	/// Time an operator has to approve a pairing request.
 	pub pairing_approval_timeout: std::time::Duration,
@@ -81,12 +82,12 @@ impl Webserver {
 	/// bounded and cancellable task so a stalled client cannot block the others.
 	pub(super) async fn serve_listener(
 		&self,
-		listener: TcpListener,
+		listener: impl Listener,
 		tls: Option<std::sync::Arc<TlsAcceptor>>,
 		ingress: Ingress,
 	) -> std::io::Result<()> {
 		loop {
-			let (connection, address) = listener.accept().await?;
+			let (connection, address) = ingress.accept(&listener).await?;
 			tracing::trace!("Accepted connection from {address}.");
 
 			let Some(permit) = ingress.admit(address) else {
@@ -182,16 +183,6 @@ pub(super) fn resolve_listen_address(address: &str, port: u16) -> Result<SocketA
 		.ok()
 		.and_then(|mut addresses| addresses.next())
 		.ok_or_else(|| WebserverError::Address(format!("{address}:{port}")))
-}
-
-/// Address of the loopback listener for operator revocation, needed only when
-/// the configured HTTP listener cannot accept loopback connections.
-pub(super) fn operator_listen_address(http_address: SocketAddr) -> Option<SocketAddr> {
-	let ip = http_address.ip();
-	if ip.is_unspecified() || ip.to_canonical().is_loopback() {
-		return None;
-	}
-	Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), http_address.port()))
 }
 
 /// Bind a TCP listener for the webserver. When the address is IPv6 we disable

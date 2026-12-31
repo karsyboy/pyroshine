@@ -48,6 +48,10 @@ async fn authorize(connection: &zbus::Connection, header: &Header<'_>) -> Result
 	Ok(())
 }
 
+fn parse_profile<T: serde::de::DeserializeOwned>(document: &str) -> Result<T, ManagementError> {
+	serde_json::from_str(document).map_err(|error| ManagementError::Invalid(format!("Invalid profile: {error}.")))
+}
+
 /// Run `work` on the server's Tokio runtime and wait for it from zbus's executor.
 async fn on_runtime<T: Send + 'static>(
 	management: &Arc<Management>,
@@ -245,6 +249,135 @@ impl ManagementInterface {
 		self.management.op_set_client_settings(fingerprint, settings, ACTOR)
 	}
 
+	async fn allow_desktop_mode(
+		&self,
+		fingerprint: &str,
+		allowed: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_allow_desktop_mode(fingerprint, allowed, ACTOR)
+	}
+
+	async fn get_profiles(
+		&self,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_profiles().map(|profiles| json(&profiles))
+	}
+
+	async fn create_profile(
+		&self,
+		profile: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		let profile = parse_profile(profile)?;
+		self.management
+			.op_create_profile(profile, ACTOR)
+			.map(|profile| json(&profile))
+	}
+
+	async fn change_profile(
+		&self,
+		id: &str,
+		settings: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		let settings = parse_profile(settings)?;
+		self.management
+			.op_change_profile(id, settings, ACTOR)
+			.map(|profile| json(&profile))
+	}
+
+	async fn set_profile_clients(
+		&self,
+		id: &str,
+		clients: Vec<String>,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_set_profile_clients(id, &clients, ACTOR)
+	}
+
+	async fn reset_profile(
+		&self,
+		id: &str,
+		remove_games: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		let id = id.to_string();
+		on_runtime(&self.management, async move {
+			management.op_reset_profile(&id, remove_games, ACTOR).await
+		})
+		.await
+	}
+
+	async fn delete_profile(
+		&self,
+		id: &str,
+		clear_clients: bool,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		let id = id.to_string();
+		on_runtime(&self.management, async move {
+			management.op_delete_profile(&id, clear_clients, ACTOR).await
+		})
+		.await
+	}
+
+	async fn copy_profile(
+		&self,
+		id: &str,
+		copy: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		let (id, copy) = (id.to_string(), parse_profile(copy)?);
+		on_runtime(&self.management, async move {
+			management.op_copy_profile(&id, copy, ACTOR).await
+		})
+		.await
+	}
+
+	async fn cancel_profile_copy(
+		&self,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		self.management.op_cancel_profile_copy(ACTOR);
+		Ok(())
+	}
+
+	async fn get_shared_games(
+		&self,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<String, ManagementError> {
+		authorize(connection, &header).await?;
+		let management = self.management.clone();
+		on_runtime(&self.management, async move {
+			Ok(json(&management.op_shared_games().await))
+		})
+		.await
+	}
+
 	async fn get_config(
 		&self,
 		#[zbus(connection)] connection: &zbus::Connection,
@@ -419,6 +552,8 @@ impl ManagementInterface {
 	#[zbus(signal)]
 	pub(super) async fn clients_changed(emitter: &SignalEmitter<'_>, snapshot: &str) -> zbus::Result<()>;
 	#[zbus(signal)]
+	pub(super) async fn profiles_changed(emitter: &SignalEmitter<'_>, snapshot: &str) -> zbus::Result<()>;
+	#[zbus(signal)]
 	pub(super) async fn config_saved(emitter: &SignalEmitter<'_>, saved: &str) -> zbus::Result<()>;
 	#[zbus(signal)]
 	pub(super) async fn stats_updated(emitter: &SignalEmitter<'_>, stats: &str) -> zbus::Result<()>;
@@ -532,6 +667,7 @@ async fn forward(mut events: broadcast::Receiver<super::hub::Event>, emitter: &S
 			EventKind::PairingRequested => ManagementInterface::pairing_requested(emitter, json).await,
 			EventKind::PairingResolved => ManagementInterface::pairing_resolved(emitter, json).await,
 			EventKind::Clients => ManagementInterface::clients_changed(emitter, json).await,
+			EventKind::Profiles => ManagementInterface::profiles_changed(emitter, json).await,
 			EventKind::ConfigSaved => ManagementInterface::config_saved(emitter, json).await,
 			EventKind::Stats => ManagementInterface::stats_updated(emitter, json).await,
 			EventKind::ServerEvent => ManagementInterface::server_event(emitter, json).await,

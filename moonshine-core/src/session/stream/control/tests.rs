@@ -23,6 +23,36 @@ use tokio::sync::watch;
 
 const KEY: [u8; 16] = [3; 16];
 
+/// The control port belongs to the session alone, and to the next one as soon as it stopped.
+#[tokio::test]
+async fn sessions_in_turn_have_the_control_port_to_themselves() {
+	use crate::session::stream::test_support::{
+		construct_on_fixed_port, fixed_udp_port, udp_port_can_be_taken, udp_port_open_here,
+	};
+	let port = fixed_udp_port();
+	for cycle in 0..100 {
+		let control = construct_on_fixed_port(port, async || {
+			ControlStream::new(
+				ControlStreamConfig {
+					port,
+					..Default::default()
+				},
+				"127.0.0.1".into(),
+				calloop::channel::channel().0,
+				ClientControls::default(),
+				None,
+				Vec::new(),
+				ShutdownManager::new(),
+			)
+		})
+		.await
+		.unwrap_or_else(|e| panic!("cycle {cycle}: {e}"));
+		assert!(!udp_port_can_be_taken(port), "cycle {cycle}");
+		drop(control);
+		assert!(!udp_port_open_here(port), "cycle {cycle}");
+	}
+}
+
 /// Deterministic xorshift generator for bounded fuzz corpora.
 struct Rng(u64);
 
@@ -386,7 +416,7 @@ mod enet {
 	use crate::session::capture::cursor::{CursorEndpoint, CursorShape, CursorView};
 	use crate::session::display_luminance::DisplayLuminance;
 	use crate::session::ids::AuthorizationGeneration;
-	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+	use std::net::{Ipv4Addr, SocketAddr};
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::time::{Duration, Instant};
@@ -421,13 +451,12 @@ mod enet {
 
 	impl Client {
 		async fn connect(ip: Ipv4Addr, server: SocketAddr, data: u32) -> Self {
-			let mut host = Host::new(HostConfig {
-				address: Some(SocketAddr::new(IpAddr::V4(ip), 0)),
+			let config = HostConfig {
 				peer_count: 1,
 				channel_limit: 0x20,
 				..Default::default()
-			})
-			.unwrap();
+			};
+			let mut host = Host::bind((ip, 0).into(), config).unwrap();
 			let peer = host.connect(server, 0x20, data).unwrap();
 			let mut client = Self {
 				host,
@@ -450,10 +479,10 @@ mod enet {
 		async fn pump(&mut self, duration: Duration) {
 			let deadline = Instant::now() + duration;
 			while Instant::now() < deadline {
-				match self.host.service(Duration::from_millis(5)).await {
-					Ok(Some(Event::Connect { .. })) => self.connected = true,
-					Ok(Some(Event::Disconnect { .. })) => self.disconnected = true,
-					Ok(Some(Event::Receive { packet, .. })) => self.received.push(packet.data().to_vec()),
+				match tokio::time::timeout(Duration::from_millis(5), self.host.recv()).await {
+					Ok(Ok(Event::Connect { .. })) => self.connected = true,
+					Ok(Ok(Event::Disconnect { .. })) => self.disconnected = true,
+					Ok(Ok(Event::Receive { packet, .. })) => self.received.push(packet.data().to_vec()),
 					_ => {},
 				}
 			}
@@ -494,9 +523,7 @@ mod enet {
 
 		/// A clean ENet disconnect, as when Moonlight ends the stream.
 		async fn disconnect(&mut self) {
-			if let Some(peer) = self.host.peer_mut(self.peer) {
-				peer.disconnect(0);
-			}
+			self.host.disconnect(self.peer, 0);
 			self.pump(Duration::from_millis(150)).await;
 		}
 
@@ -598,15 +625,16 @@ mod enet {
 				RemoteInputKeyId::new(1),
 			)));
 
-			let host = Host::new(HostConfig {
-				address: Some(SocketAddr::new(CLIENT_IP.into(), 0)),
+			// All addresses, as in a session.
+			let socket = ControlSocket::bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+			let config = HostConfig {
 				intercept: Some(crate::session::stream::control::roaming::is_roaming),
 				peer_count: 16,
 				channel_limit: 0x30,
 				..Default::default()
-			})
-			.unwrap();
-			let addr = host.local_addr().unwrap();
+			};
+			let host = Host::from_socket(Arc::new(socket.clone()), config).unwrap();
+			let addr = SocketAddr::new(CLIENT_IP.into(), host.local_addr().unwrap().port());
 			let stop = ShutdownManager::new();
 			let (input_tx, input_events) = calloop::channel::channel();
 			let presses = Arc::new(AtomicUsize::new(0));
@@ -685,11 +713,13 @@ mod enet {
 				stop: stop.clone(),
 				input_handler,
 				host,
+				socket,
 				controls: ClientControls {
 					phase_lock: Some(phase_lock_tx),
 					cursor: Some(CursorEndpoint { separate, view }),
 					pause_after_disconnect,
 					clipboard: None,
+					selection: None,
 				},
 			}
 			.start(
@@ -701,6 +731,7 @@ mod enet {
 					encryption_policy: Default::default(),
 					presence: presence_tx,
 					launch: LaunchProgress {
+						selection: None,
 						started: std::time::Instant::now(),
 						foreground,
 						steam_game: None,
@@ -801,12 +832,54 @@ mod enet {
 				.await
 				.expect("control worker completes after an explicit stop");
 			assert_eq!(self.stop.shutdown_reason(), Some(SessionShutdownReason::UserStopped));
-			Host::new(HostConfig {
-				address: Some(self.addr),
-				..Default::default()
-			})
-			.expect("control port released");
+			Host::bind(self.addr, HostConfig::default()).expect("control port released");
 		}
+	}
+
+	/// ENet takes nothing from another address than the one it connected to, as C ENet does.
+	#[tokio::test]
+	async fn a_client_of_the_second_address_connects_and_hears_from_it() {
+		let mut server = Server::start(60);
+		server.addr.set_ip(Ipv4Addr::new(127, 0, 0, 2).into());
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert!(!client.received.is_empty(), "it hears of the picture's range");
+		assert!(!client.disconnected);
+		server.assert_alive("connected");
+	}
+
+	/// ENet's own patience is five seconds. A device that changes its network needs more.
+	#[tokio::test]
+	async fn a_client_without_network_for_some_seconds_plays_on() {
+		let server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		// It neither hears nor says anything, not even that it received ENet's pings.
+		tokio::time::sleep(Duration::from_secs(7)).await;
+		assert!(server.presence().attached);
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert!(!client.disconnected);
+		server.assert_alive("after the outage");
+	}
+
+	/// ENet answers before anybody proved anything, and an answer that cannot be sent must not end the session.
+	#[tokio::test]
+	async fn a_connection_request_to_everybody_does_not_end_the_session() {
+		let server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		let mut stranger = Host::bind((CLIENT_IP, 0).into(), HostConfig::default()).unwrap();
+		let everybody = SocketAddr::new(Ipv4Addr::new(127, 255, 255, 255).into(), server.addr.port());
+		stranger.connect(everybody, 0x20, 5).unwrap();
+		let answer = tokio::time::timeout(Duration::from_millis(100), stranger.recv()).await;
+		assert!(answer.is_err(), "{answer:?}");
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert!(!client.disconnected);
+		server.assert_alive("after the request of another");
 	}
 
 	/// The client pauses the game: it hears so, nothing it does reaches the
@@ -889,6 +962,7 @@ mod enet {
 		server.foreground_tx.send_replace(Some(ForegroundApplication {
 			title: "Game".into(),
 			steam: false,
+			app_id: 0,
 		}));
 		client.pump(Duration::from_millis(700)).await;
 		assert_eq!(phases(&client, &KEY).last(), Some(&5), "ready");
@@ -1148,8 +1222,11 @@ mod enet {
 		// Another host, or the client's address with wrong connect data.
 		let mut other_host = Client::connect(Ipv4Addr::new(127, 0, 0, 2), server.addr, connect_data).await;
 		let mut wrong_data = Client::connect(CLIENT_IP, server.addr, connect_data ^ 1).await;
-		// Rejected peers are reset server-side: their slot is freed and later
-		// packets are ignored (tokio-enet does not notify the remote).
+		// Rejected peers are told so, their slot is freed and later packets are ignored.
+		for refused in [&mut other_host, &mut wrong_data] {
+			refused.pump_until_disconnected(Duration::from_secs(5)).await;
+			assert!(refused.disconnected, "it need not wait for its own timeout");
+		}
 		other_host.send(&KEY, &request_idr).await;
 		wrong_data.send(&KEY, &request_idr).await;
 		assert_eq!(server.idrs(), 0);
@@ -1422,6 +1499,56 @@ mod enet {
 			.trigger_shutdown(SessionShutdownReason::UserStopped)
 			.unwrap();
 		server.stop.wait_shutdown_complete().await;
+	}
+
+	impl Server {
+		/// A browser that owns generation 2.
+		async fn browser(&self) -> crate::session::browser::BrowserLink {
+			let (endpoint, link) = crate::session::browser::BrowserEndpoint::new();
+			let generation = AuthorizationGeneration::new(2);
+			let authorization = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
+			self.authorization_tx
+				.send_replace(authorization.with_browser(Some(endpoint)));
+			let mut presence = self.presence.clone();
+			presence
+				.wait_for(|presence| presence.generation == generation && presence.attached)
+				.await
+				.unwrap();
+			link
+		}
+	}
+
+	/// Commands that come one after another do not wait for ENet's socket in between. The clock
+	/// stands still while anything can run, so it shows only what the control loop waits for.
+	#[tokio::test(start_paused = true)]
+	async fn a_browsers_commands_are_served_as_they_come() {
+		use crate::session::browser::BrowserCommand;
+		let mut server = Server::start(60);
+		let link = server.browser().await;
+		for command in 0..20 {
+			let sent = tokio::time::Instant::now();
+			link.commands.send(BrowserCommand::RequestKeyFrame).await.unwrap();
+			server.idr.recv().await.unwrap();
+			assert_eq!(sent.elapsed(), Duration::ZERO, "command {command}");
+		}
+	}
+
+	/// A browser that streams a paused application resumes it, and its input counts from then on.
+	#[tokio::test]
+	async fn a_browser_plays_an_application_that_was_paused() {
+		use crate::session::browser::BrowserCommand;
+		let server = Server::start(60);
+		server.pause.pause().await.unwrap();
+		let link = server.browser().await;
+		link.commands.send(BrowserCommand::Start).await.unwrap();
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while server.presses() == 0 {
+			assert!(std::time::Instant::now() < deadline, "no key press arrived");
+			let press = vec![0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0];
+			link.commands.send(BrowserCommand::Input(press)).await.unwrap();
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert_eq!(server.pause.state(), None);
 	}
 
 	#[tokio::test]

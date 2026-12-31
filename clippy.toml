@@ -1,0 +1,11 @@
+# See moonshine-core/src/egl.rs: these read a pointer that must have been set before.
+disallowed-methods = [
+    { path = "smithay::backend::egl::EGLContext::new", replacement = "crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_with_priority", replacement = "crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_with_config", reason = "use crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_with_config_and_priority", reason = "use crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_shared", reason = "use crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_shared_with_priority", reason = "use crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_shared_with_config", reason = "use crate::egl::context", allow-invalid = true },
+    { path = "smithay::backend::egl::EGLContext::new_shared_with_config_and_priority", reason = "use crate::egl::context", allow-invalid = true },
+]

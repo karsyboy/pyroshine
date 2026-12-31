@@ -13,10 +13,18 @@ import type {
   ConfigDocument,
   ConfigSchema,
   ConfigValues,
+  BuiltinIcon,
+  Profile,
+  ProfileSettings,
+  ProfilesSnapshot,
   HealthReport,
   HistoryEntry,
   HistoryPage,
   LibrarySnapshot,
+  NewProfile,
+  NewProfileCopy,
+  PlayTimesSnapshot,
+  SharedGamesSnapshot,
   StreamToken,
   Overview,
   PairingLink,
@@ -40,6 +48,7 @@ export interface StreamEvents {
   "pairing-requested": unknown;
   "pairing-resolved": PairingResolution;
   clients: ClientsSnapshot;
+  profiles: ProfilesSnapshot;
   "config-saved": { revision: string; restart_required: boolean };
   stats: StreamStats;
   "server-event": ServerEvent;
@@ -83,12 +92,45 @@ export interface Backend {
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
   setClientSettings(fingerprint: string, settings: ClientSettings): Promise<void>;
+  /** Whether a device that has the Main profile is offered Desktop Mode. */
+  allowDesktopMode(fingerprint: string, allowed: boolean): Promise<void>;
 
   backup(): Promise<SettingsBackup>;
   /** What restoring `backup` would change. Fails for a file that is no backup. */
   checkBackup(backup: unknown): Promise<RestorePlan>;
   restoreBackup(backup: unknown, revision: string): Promise<Restored>;
   revokeClient(fingerprint: string): Promise<void>;
+
+  /** The profiles. Sizes that are missing or old follow with a `profiles` event. */
+  profiles(): Promise<ProfilesSnapshot>;
+  createProfile(profile: NewProfile): Promise<Profile>;
+  /** Applies from the profile's next session. */
+  changeProfile(id: string, settings: ProfileSettings): Promise<Profile>;
+  /** Delete its settings, sign-ins and saves, and with `removeGames` its games too. */
+  resetProfile(id: string, removeGames: boolean): Promise<void>;
+  /** Delete it with its files. Fails while devices name it, unless `clearClients`. */
+  deleteProfile(id: string, clearClients: boolean): Promise<void>;
+  /**
+   * Assign the devices with these fingerprints to the profile, or with `HOST_PROFILE` to the Main profile, and
+   * take it from all others. One that is left without any has the Main profile.
+   */
+  setProfileClients(id: string, clients: string[]): Promise<void>;
+  /** The icons to choose from. */
+  profileIcons(): Promise<BuiltinIcon[]>;
+  /** Make an icon of a picture. Returns it for `ProfileSettings.icon`; until a profile gets it, the server keeps it for an hour. */
+  addProfileIcon(picture: Blob): Promise<string>;
+  /** `null` is the letter. */
+  setMainProfileIcon(icon: string | null): Promise<void>;
+  /** Give the profile, or with `HOST_PROFILE` the Main profile, a PIN of four digits, or with `null` none. */
+  setProfilePin(id: string, pin: string | null): Promise<void>;
+  /** Begin to copy it. `profiles.copy` tells how it goes. */
+  copyProfile(id: string, copy: NewProfileCopy): Promise<void>;
+  /** Stop the copy that runs. Without one, forget how the last one ended. */
+  cancelProfileCopy(): Promise<void>;
+  /** The games that profiles can share. */
+  sharedGames(): Promise<SharedGamesSnapshot>;
+  /** How long each profile was played, up to now, and its most played games. */
+  playTimes(): Promise<PlayTimesSnapshot>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;
   validateConfig(values: ConfigValues): Promise<ValidationReport>;

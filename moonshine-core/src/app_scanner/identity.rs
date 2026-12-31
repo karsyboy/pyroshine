@@ -394,6 +394,45 @@ impl IdentityStore {
 		assigned
 	}
 
+	/// The IDs of the applications `present` in a profile. One that this PC has or had too keeps
+	/// that ID. Another one is recorded like an application that was removed long ago, so that it has
+	/// its ID in every profile, and also here once it is installed here, and is the first one to go
+	/// when there are too many. It does not get the ID of its title,
+	/// which an application of this PC with the same title would inherit.
+	pub(crate) fn assign_in_profile(
+		&mut self,
+		present: &[(String, String)],
+		reserved: &HashSet<i32>,
+		_now_ms: u64,
+	) -> HashMap<String, i32> {
+		let mut assigned = HashMap::with_capacity(present.len());
+		let mut recorded: Option<HashSet<i32>> = None;
+		for (key, title) in present {
+			if let Some(record) = self.records.get(key).filter(|record| !reserved.contains(&record.id)) {
+				assigned.insert(key.clone(), record.id);
+				continue;
+			}
+			let recorded =
+				recorded.get_or_insert_with(|| self.records.values().map(|record| record.id).collect::<HashSet<_>>());
+			let id = (0..)
+				.map(|attempt| derived_id(key, attempt))
+				.find(|id| !reserved.contains(id) && !recorded.contains(id))
+				.expect("there is always another ID");
+			recorded.insert(id);
+			assigned.insert(key.clone(), id);
+			let record = self.records.entry(key.clone()).or_insert_with(|| Record {
+				id,
+				title: title.clone(),
+				hidden: false,
+				removed_ms: Some(0),
+			});
+			record.id = id;
+			self.dirty = true;
+		}
+		self.prune();
+		assigned
+	}
+
 	/// Bound the store: drop the oldest records of removed applications.
 	fn prune(&mut self) {
 		if self.records.len() <= MAX_RECORDS {
@@ -577,6 +616,45 @@ mod tests {
 		let again = store.assign(&present(&[("steam:1", "Game")]), &HashSet::new(), 4)["steam:1"];
 		assert_eq!(again, id);
 		assert_eq!(store.record("steam:1").unwrap().removed_ms, None);
+	}
+
+	#[test]
+	fn a_game_has_one_id_here_and_in_every_profile() {
+		let none = HashSet::new();
+		let mut store = IdentityStore::in_memory();
+		let here = store.assign(&present(&[("steam:1", "Shared")]), &none, 1);
+		let in_profile = present(&[("steam:1", "Shared"), ("steam:2", "Own")]);
+		let first = store.assign_in_profile(&in_profile, &none, 2);
+		assert_eq!(first["steam:1"], here["steam:1"]);
+		assert_eq!(store.record("steam:1").unwrap().removed_ms, None, "it is still here");
+		assert_ne!(first["steam:2"], first["steam:1"]);
+
+		// Another launcher's game of the same title does not take the ID over.
+		let host = present(&[("steam:1", "Shared"), ("heroic:gog/2", "Own")]);
+		assert_ne!(store.assign(&host, &none, 3)["heroic:gog/2"], first["steam:2"]);
+		assert_eq!(store.assign_in_profile(&in_profile, &none, 4), first);
+
+		// Installed here too, it keeps the ID.
+		assert_eq!(store.assign(&in_profile, &none, 5), first);
+		assert_eq!(store.record("steam:2").unwrap().removed_ms, None);
+
+		// Any number of games in a profile costs no removed game of this PC its ID.
+		let removed = store.assign(&present(&[("steam:3", "Removed")]), &none, 6)["steam:3"];
+		store.assign(&host, &none, 7);
+		let many: Vec<_> = (0..MAX_RECORDS + 5)
+			.map(|index| (format!("steam:9{index}"), format!("Made Up {index}")))
+			.collect();
+		assert_eq!(store.assign_in_profile(&many, &none, 8).len(), many.len());
+		assert_eq!(store.len(), MAX_RECORDS);
+		assert_eq!(store.record("steam:3").unwrap().id, removed);
+
+		// A configured application has the ID that it always had.
+		let reserved = HashSet::from([first["steam:2"]]);
+		let mut store = IdentityStore::in_memory();
+		assert_ne!(
+			store.assign_in_profile(&in_profile, &reserved, 1)["steam:2"],
+			first["steam:2"]
+		);
 	}
 
 	/// A removed application's ID is not handed to a different application,

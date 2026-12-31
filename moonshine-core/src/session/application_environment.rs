@@ -197,6 +197,7 @@ mod tests {
 			},
 			application: context.application.clone(),
 			artwork: Vec::new(),
+			icons_in_place: Vec::new(),
 			artwork_origin: None,
 			state: EntryState::Available,
 		};

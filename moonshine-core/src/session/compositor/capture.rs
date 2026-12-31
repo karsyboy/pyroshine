@@ -1114,6 +1114,8 @@ pub(super) struct CaptureCadence {
 	pub pending_flips: u64,
 	/// Capture time minus the latch time of the newest captured content.
 	content_age_us: Vec<u32>,
+	/// How long the application's frames lay latched before their capture.
+	latch_to_capture_us: Vec<u32>,
 	/// Same coverage for commits of the focused application surface only,
 	/// excluding cursor, overlay and other client surfaces.
 	last_source_generation: u64,
@@ -1142,6 +1144,7 @@ pub(super) struct CadenceSummary {
 	pub limited_flips: u64,
 	pub pending_flips: u64,
 	pub content_age_us: [u32; 3],
+	pub latch_to_capture_us: [u32; 3],
 	pub source_commits: [u64; 4],
 	pub source_commit_count: usize,
 	pub source_commit_phase_us: [u32; 3],
@@ -1184,6 +1187,7 @@ impl CaptureCadence {
 			limited_flips: 0,
 			pending_flips: 0,
 			content_age_us: Vec::with_capacity(capacity),
+			latch_to_capture_us: Vec::with_capacity(capacity),
 			last_source_generation: 0,
 			source_commits: [0; 4],
 			source_commit_phase_us: Vec::with_capacity(capacity),
@@ -1195,6 +1199,16 @@ impl CaptureCadence {
 		if self.enabled && self.source_commit_phase_us.len() < CADENCE_SAMPLES {
 			self.source_commit_phase_us
 				.push(phase.as_micros().min(u128::from(u32::MAX)) as u32);
+		}
+	}
+
+	/// The capture took an application frame latched `age` ago. Under fixed
+	/// pacing `content_age` starts at the deadline and under VRR a held flip
+	/// restarts it, so neither shows this wait.
+	pub fn record_latch_to_capture(&mut self, age: Duration) {
+		if self.enabled && self.latch_to_capture_us.len() < CADENCE_SAMPLES {
+			self.latch_to_capture_us
+				.push(age.as_micros().min(u128::from(u32::MAX)) as u32);
 		}
 	}
 
@@ -1257,6 +1271,7 @@ impl CaptureCadence {
 		self.lateness_us.sort_unstable();
 		self.source_commit_phase_us.sort_unstable();
 		self.content_age_us.sort_unstable();
+		self.latch_to_capture_us.sort_unstable();
 		let i = &self.intervals_us;
 		let l = &self.lateness_us;
 		let p = &self.source_commit_phase_us;
@@ -1287,6 +1302,11 @@ impl CaptureCadence {
 				percentile(&self.content_age_us, 0.99),
 				self.content_age_us.last().copied().unwrap_or(0),
 			],
+			latch_to_capture_us: [
+				percentile(&self.latch_to_capture_us, 0.50),
+				percentile(&self.latch_to_capture_us, 0.99),
+				self.latch_to_capture_us.last().copied().unwrap_or(0),
+			],
 			source_commits: self.source_commits,
 			source_commit_count: p.len(),
 			source_commit_phase_us: [percentile(p, 0.05), percentile(p, 0.50), percentile(p, 0.95)],
@@ -1296,6 +1316,7 @@ impl CaptureCadence {
 		self.intervals_us.clear();
 		self.lateness_us.clear();
 		self.content_age_us.clear();
+		self.latch_to_capture_us.clear();
 		self.refresh = 0;
 		self.deferred = 0;
 		self.presentation = 0;
@@ -1617,9 +1638,20 @@ mod cadence_tests {
 	}
 
 	#[test]
+	fn latch_to_capture_is_summarized_per_window() {
+		let mut cadence = CaptureCadence::new(true);
+		for age in [12_000, 11_000, 16_000] {
+			cadence.record_latch_to_capture(Duration::from_micros(age));
+		}
+		assert_eq!(cadence.take_summary().latch_to_capture_us, [12_000, 16_000, 16_000]);
+		assert_eq!(cadence.take_summary().latch_to_capture_us, [0; 3]);
+	}
+
+	#[test]
 	fn disabled_cadence_does_not_allocate_or_record() {
 		let mut cadence = CaptureCadence::new(false);
 		let now = Instant::now();
+		cadence.record_latch_to_capture(Duration::from_millis(1));
 		for generation in 0..10_000 {
 			cadence.record(PublishedCapture {
 				now,

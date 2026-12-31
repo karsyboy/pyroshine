@@ -1,6 +1,7 @@
 import { TabbedPage } from "../components/common";
 import { useDaemon } from "../state/daemon";
 import { tabOf, tabs, type SettingsTab } from "../state/route";
+import { waitingUpdate } from "../state/updates";
 import { MaintenancePage } from "./Maintenance";
 import { SettingsPage } from "./Settings";
 import { UpdatesPage } from "./Updates";
@@ -11,7 +12,7 @@ const labels: Record<SettingsTab, string> = { configuration: "Configuration", up
 export function SettingsHub({ params, navigate }: { params: URLSearchParams; navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const current = tabOf(params, tabs.settings);
-  const update = daemon.update?.update_available && !daemon.update.dismissed ? 1 : 0;
+  const update = waitingUpdate(daemon) ? 1 : 0;
   return (
     <TabbedPage
       title="Settings"

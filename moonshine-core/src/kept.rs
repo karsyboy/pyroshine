@@ -12,8 +12,14 @@ pub(crate) fn keep<T>(value: T) {
 	KEPT.store(true, Ordering::Release);
 }
 
+/// A thread of a session did not end, and may never. The process must then end through [`exit_process`].
+pub(crate) fn left_behind() {
+	KEPT.store(true, Ordering::Release);
+}
+
 /// End the process. A driver's exit handlers wait for sessions that are still
-/// open (NVENC's without end), so they do not run once something was kept.
+/// open (NVENC's without end) and for threads that are still busy (Mesa's), so they do not
+/// run once something was kept or left behind.
 pub fn exit_process(code: i32) -> ! {
 	if KEPT.load(Ordering::Acquire) {
 		let _ = std::io::stdout().flush();
@@ -37,18 +43,26 @@ mod tests {
 
 	#[test]
 	fn an_exit_handler_that_waits_does_not_hold_up_the_process() {
-		if std::env::var_os(CHILD).is_some() {
+		if let Ok(child) = std::env::var(CHILD) {
 			// SAFETY: a handler without arguments that only sleeps.
 			assert_eq!(unsafe { libc::atexit(a_driver_that_waits) }, 0);
-			keep(());
+			if child == "kept" {
+				keep(())
+			} else {
+				left_behind()
+			}
 			exit_process(7);
 		}
+		["kept", "left behind"].into_iter().for_each(ends);
+	}
+
+	fn ends(because: &str) {
 		let mut child = std::process::Command::new(std::env::current_exe().unwrap())
 			.args([
 				"--exact",
 				"kept::tests::an_exit_handler_that_waits_does_not_hold_up_the_process",
 			])
-			.env(CHILD, "1")
+			.env(CHILD, because)
 			.stdout(std::process::Stdio::null())
 			.spawn()
 			.unwrap();

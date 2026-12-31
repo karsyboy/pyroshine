@@ -37,6 +37,8 @@ struct ImageSource {
 pub(super) struct ClientCursor {
 	view: watch::Sender<Option<CursorView>>,
 	separate: bool,
+	/// Stream extent when this client began drawing the pointer.
+	reference_extent: (u32, u32),
 	/// `None` as a shape is an image without a visible pixel.
 	shape: Option<(ImageSource, Option<CursorShape>)>,
 	/// See [`CursorView::warps`].
@@ -48,6 +50,7 @@ impl ClientCursor {
 		Self {
 			view,
 			separate: false,
+			reference_extent: (1, 1),
 			shape: None,
 			warps: 0,
 		}
@@ -72,7 +75,9 @@ impl MoonshineCompositor {
 		tracing::info!(separate, "The client draws the pointer itself");
 		self.client_cursor.separate = separate;
 		self.screen_dirty = true;
-		if !separate {
+		if separate {
+			self.client_cursor.reference_extent = (self.width, self.height);
+		} else {
 			self.client_cursor.shape = None;
 			self.client_cursor.view.send_replace(None);
 		}
@@ -166,7 +171,14 @@ impl MoonshineCompositor {
 		let (x, y) = self
 			.input_output_scale()
 			.map_or((1.0, 1.0), |(transform, _)| (transform.scale_x, transform.scale_y));
-		let pixels = |length: i32, factor: f64| (f64::from(length) * scale * factor).round().max(1.0) as u32;
+		// The desktop client scales these pixels with the picture. When the game
+		// itself has resized, the scene transform may be 1:1 even though that
+		// picture will be enlarged on the client's display.
+		let limit = cursor_scale_limit(self.client_cursor.reference_extent, (self.width, self.height));
+		let pixels = |length: i32, factor: f64| {
+			let factor = if limit < 1.0 { factor.min(limit) } else { factor };
+			(f64::from(length) * scale * factor).round().max(1.0) as u32
+		};
 		Some(ImageSource {
 			surface: surface.id(),
 			commit,
@@ -206,11 +218,30 @@ impl MoonshineCompositor {
 			return Some([x, y, x, y]);
 		};
 		let first = area.loc.to_f64() + origin;
-		let last = first + Point::from((f64::from(area.size.w - 1), f64::from(area.size.h - 1)));
-		let (left, top) = normalize(self.scene_to_output(first), output);
-		let (right, bottom) = normalize(self.scene_to_output(last), output);
-		(!covers_picture([left, top, right, bottom])).then_some([left, top, right, bottom])
+		let end = first + Point::from((f64::from(area.size.w), f64::from(area.size.h)));
+		normalized_clip(self.scene_to_output(first), self.scene_to_output(end), output)
 	}
+}
+
+fn cursor_scale_limit(reference: (u32, u32), current: (u32, u32)) -> f64 {
+	(f64::from(current.0) / f64::from(reference.0))
+		.min(f64::from(current.1) / f64::from(reference.1))
+		.min(1.0)
+}
+
+/// The surface region has exclusive ends. Project its edges before converting
+/// the right and bottom to inclusive positions in the output. Subtracting a
+/// scene pixel first falsely confines a full picture when it is scaled up.
+fn normalized_clip(
+	first: Point<f64, Logical>,
+	end: Point<f64, Logical>,
+	output: Size<i32, Logical>,
+) -> Option<[u16; 4]> {
+	let last = Point::from(((end.x - 1.0).max(first.x), (end.y - 1.0).max(first.y)));
+	let (left, top) = normalize(first, output);
+	let (right, bottom) = normalize(last, output);
+	let clip = [left, top, right, bottom];
+	(!covers_picture(clip)).then_some(clip)
 }
 
 /// Whether an area is the whole picture, but for rounding.
@@ -227,9 +258,18 @@ fn normalize(point: Point<f64, Logical>, output: Size<i32, Logical>) -> (u16, u1
 	(axis(point.x, output.w), axis(point.y, output.h))
 }
 
+/// The longest side of a pointer image, before and after scaling. An application chooses both, and a limit for the
+/// number of pixels is not enough: scaling a column of millions to a row makes every pixel from the whole column.
+const MAX_SIDE: u32 = 2048;
+
 /// Convert the surface's `wl_shm` buffer. `None` for anything that needs a
-/// renderer: DMA-BUFs, transforms, crops and unusual formats.
+/// renderer: DMA-BUFs, transforms, crops and unusual formats, and for a side
+/// above [`MAX_SIDE`].
 fn read_image(surface: &WlSurface, source: &ImageSource) -> Option<CursorImage> {
+	// A viewport can ask for any size, whatever the buffer's.
+	if source.size.0.max(source.size.1) > MAX_SIDE {
+		return None;
+	}
 	let (width, height, pixels, logical) = compositor::with_states(surface, |states| {
 		let state = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
 		let (view, whole) = (state.view()?, state.buffer_size()?);
@@ -237,7 +277,10 @@ fn read_image(surface: &WlSurface, source: &ImageSource) -> Option<CursorImage> 
 			return None;
 		}
 		let (width, height, pixels) = smithay::wayland::shm::with_buffer_contents(state.buffer()?, |ptr, len, data| {
-			shm_overlay_pixels(ptr, len, &data)
+			let sides = data.width.max(data.height).unsigned_abs();
+			(sides <= MAX_SIDE)
+				.then(|| shm_overlay_pixels(ptr, len, &data))
+				.flatten()
 		})
 		.ok()
 		.flatten()?;
@@ -262,6 +305,22 @@ fn read_image(surface: &WlSurface, source: &ImageSource) -> Option<CursorImage> 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_full_surface_scaled_up_does_not_confine_the_cursor() {
+		let output = Size::from((1152, 720));
+		assert_eq!(normalized_clip((0.0, 0.0).into(), (1152.0, 720.0).into(), output), None);
+		assert!(normalized_clip((0.0, 0.0).into(), (1130.0, 700.0).into(), output).is_some());
+	}
+
+	#[test]
+	fn cursor_size_limit_follows_downward_resizes_and_clears_on_recovery() {
+		let reference = (1920, 1200);
+		assert_eq!(cursor_scale_limit(reference, (1152, 720)), 0.6);
+		assert_eq!(cursor_scale_limit(reference, (1230, 768)), 0.64);
+		assert_eq!(cursor_scale_limit(reference, reference), 1.0);
+		assert_eq!(cursor_scale_limit(reference, (2560, 1600)), 1.0);
+	}
 
 	#[test]
 	fn positions_span_the_picture_and_stay_inside_it() {

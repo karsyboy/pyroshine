@@ -5,7 +5,6 @@ use crate::session::stream::video::KcmpProbe;
 use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::os::linux::fs::MetadataExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -224,6 +223,22 @@ pub(super) fn check_sandbox(report: &mut HealthReport) {
 	}
 }
 
+/// The layers over the shared games, if a profile has any.
+pub(super) fn check_shared_games(report: &mut HealthReport, config: &Config) {
+	let start = Instant::now();
+	let checked = crate::state::state_path().and_then(|state| crate::profiles::check_layers(&state, &config.profiles));
+	let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+	match checked {
+		None => {},
+		Some(Ok(())) => report.add_passed("Shared games", "Profiles can use this PC's games".into(), elapsed),
+		Some(Err(reason)) => report.add_warn(
+			"Shared games",
+			format!("  {reason}\n  Until that is solved, a profile starts only with its shared games set to none."),
+			elapsed,
+		),
+	}
+}
+
 pub(super) fn check_inhibit(report: &mut HealthReport) {
 	let start = Instant::now();
 
@@ -262,8 +277,17 @@ pub(super) fn check_inhibit(report: &mut HealthReport) {
 		},
 	};
 
-	let raw = match msg.data().fds().first().map(|fd| fd.as_raw_fd()) {
-		Some(fd) => fd,
+	match crate::session::inhibit::lock_in(&msg) {
+		// Released at once.
+		Some(Ok(_)) => {},
+		Some(Err(e)) => {
+			report.add_warn(
+				"Sleep inhibit",
+				format!("  Failed to duplicate inhibit file descriptor: {e}"),
+				start.elapsed().as_millis() as u64,
+			);
+			return;
+		},
 		None => {
 			report.add_warn(
 				"Sleep inhibit",
@@ -272,18 +296,7 @@ pub(super) fn check_inhibit(report: &mut HealthReport) {
 			);
 			return;
 		},
-	};
-
-	let duped = unsafe { libc::dup(raw) };
-	if duped < 0 {
-		report.add_warn(
-			"Sleep inhibit",
-			"  Failed to duplicate inhibit file descriptor.".into(),
-			start.elapsed().as_millis() as u64,
-		);
-		return;
 	}
-	let _fd = unsafe { OwnedFd::from_raw_fd(duped) };
 
 	report.add_passed(
 		"Sleep inhibit",

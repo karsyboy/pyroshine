@@ -1,5 +1,5 @@
 //! The settings in one file: the configuration, the applications hidden from clients, and what
-//! the operator set for each paired client.
+//! the operator set for each paired client and each profile. A profile's files are not in it.
 //!
 //! A backup holds no trust and no secrets: no certificates or keys, no administrator password.
 //! Restoring one therefore pairs nobody; what it says about a client applies only if that client
@@ -11,13 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, SaveOutcome};
+use moonshine_management::dto::{
+	ClientPermissions, ClientSettings, HOST_PROFILE, NO_PROFILE, ProfileSettings, SaveOutcome,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::Management;
 use crate::app_scanner::HiddenApplication;
 use crate::clients::{normalize_client_label, settings};
+use crate::profiles::{self, ProfileRecord};
 use crate::state::PairedCredential;
 
 const FORMAT: &str = "pyroshine-settings";
@@ -50,6 +53,21 @@ pub(crate) struct Backup {
 	/// By certificate fingerprint.
 	#[serde(default)]
 	clients: BTreeMap<String, ClientBackup>,
+	/// By id. The aliases here are the names in a backup of a prerelease of 0.27.
+	#[serde(default, alias = "consoles")]
+	profiles: BTreeMap<String, ProfileBackup>,
+	/// Absent also in a backup of a version without icons, so that a restore leaves the icon then.
+	#[serde(default, skip_serializing_if = "Option::is_none", alias = "main_console_icon")]
+	main_profile_icon: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ProfileBackup {
+	#[serde(flatten)]
+	settings: ProfileSettings,
+	/// In seconds since 1970.
+	#[serde(default)]
+	created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -73,6 +91,13 @@ pub(crate) struct RestorePlan {
 	changed_paths: Vec<String>,
 	/// The clients paired here that change, by name or fingerprint.
 	clients: Vec<String>,
+	/// The profiles that are added or change, by name.
+	profiles: Vec<String>,
+	/// Of these, by the names that they have now, the ones that begin to empty themselves although they have
+	/// files, or may have some. The next use deletes these.
+	emptied_profiles: Vec<String>,
+	/// Of the clients, the ones that get other profiles, or get or lose Desktop Mode.
+	reassigned_clients: Vec<String>,
 	/// Clients in the backup that are not paired here.
 	unknown_clients: usize,
 	/// Applications that become hidden or visible.
@@ -127,6 +152,22 @@ impl ClientBackup {
 	}
 }
 
+/// What decides which applications and files of this PC a client gets to: its profiles, and whether it is
+/// offered Desktop Mode. Not the profile that it used last.
+fn access(settings: &ClientSettings) -> (BTreeSet<&str>, bool) {
+	let mut profiles: BTreeSet<_> = settings.profile_choices.iter().map(String::as_str).collect();
+	profiles.remove(NO_PROFILE);
+	let has_main_profile = settings.has_main_profile();
+	if has_main_profile {
+		profiles.insert(HOST_PROFILE);
+	}
+	(profiles, has_main_profile && settings.desktop_mode)
+}
+
+fn client_name(client: &PairedCredential) -> String {
+	client.label.clone().unwrap_or_else(|| client.fingerprint.clone())
+}
+
 fn invalid(reason: impl std::fmt::Display) -> ManagementError {
 	ManagementError::Invalid(format!("This backup cannot be restored: {reason}."))
 }
@@ -150,6 +191,19 @@ impl Backup {
 		let mut backup: Self = serde_json::from_value(document).map_err(invalid)?;
 		for client in backup.clients.values_mut() {
 			*client = client.checked()?;
+		}
+		for (id, profile) in &mut backup.profiles {
+			// These end their sentences themselves.
+			let refused = |reason: String| invalid(reason.trim_end_matches('.'));
+			profiles::validate_id(id).map_err(refused)?;
+			profile.settings = profiles::checked(profile.settings.clone()).map_err(refused)?;
+		}
+		if backup
+			.main_profile_icon
+			.as_deref()
+			.is_some_and(|icon| !profiles::is_icon(icon))
+		{
+			return Err(invalid("the icon of the Main profile has no valid name"));
 		}
 		Ok(backup)
 	}
@@ -208,6 +262,24 @@ impl Management {
 		Ok(clients)
 	}
 
+	fn recorded_profiles(&self) -> Result<BTreeMap<String, ProfileBackup>, ManagementError> {
+		let profiles = profiles::recorded(self.clients.persistent_state())
+			.map_err(|error| failed("The profiles could not be read", error))?;
+		let backup = |profile: ProfileRecord| ProfileBackup {
+			settings: profile.settings,
+			created_at: profile.created_at,
+		};
+		Ok(profiles
+			.into_iter()
+			.map(|(id, profile)| (id, backup(profile)))
+			.collect())
+	}
+
+	fn main_profile_icon(&self) -> Result<Option<String>, ManagementError> {
+		let icon = self.clients.persistent_state().main_profile_icon();
+		icon.map_err(|error| failed("The profiles could not be read", error))
+	}
+
 	pub(crate) async fn op_backup(&self) -> Result<Backup, ManagementError> {
 		Ok(Backup {
 			format: FORMAT.into(),
@@ -221,6 +293,8 @@ impl Management {
 				.iter()
 				.map(|client| (client.fingerprint.clone(), ClientBackup::of(client)))
 				.collect(),
+			profiles: self.recorded_profiles()?,
+			main_profile_icon: self.main_profile_icon()?,
 		})
 	}
 
@@ -244,6 +318,9 @@ impl Management {
 			applications.iter().map(|application| application.key.clone()).collect()
 		};
 		let hidden = keys(&self.library.hidden().await?);
+		let profiles = self.recorded_profiles()?;
+		let main_profile_changes =
+			backup.main_profile_icon.is_some() && backup.main_profile_icon != self.main_profile_icon()?;
 		Ok(RestorePlan {
 			created_at_ms: backup.created_at_ms,
 			server: backup.server.clone(),
@@ -255,7 +332,23 @@ impl Management {
 					let saved = backup.clients.get(&client.fingerprint);
 					saved.is_some_and(|saved| *saved != ClientBackup::of(client))
 				})
-				.map(|client| client.label.clone().unwrap_or_else(|| client.fingerprint.clone()))
+				.map(client_name)
+				.collect(),
+			profiles: backup
+				.profiles
+				.iter()
+				.filter(|(id, saved)| profiles.get(*id) != Some(saved))
+				.map(|(_, saved)| saved.settings.name.clone())
+				.chain(main_profile_changes.then(|| profiles::MAIN_PROFILE.into()))
+				.collect(),
+			emptied_profiles: self.emptied_by(backup)?,
+			reassigned_clients: paired
+				.iter()
+				.filter(|client| {
+					let saved = backup.clients.get(&client.fingerprint);
+					saved.is_some_and(|saved| access(&saved.settings) != access(&client.settings))
+				})
+				.map(client_name)
 				.collect(),
 			unknown_clients: backup
 				.clients
@@ -264,6 +357,26 @@ impl Management {
 				.count(),
 			applications: hidden.symmetric_difference(&keys(&backup.hidden_applications)).count(),
 		})
+	}
+
+	/// The profiles for [`RestorePlan::emptied_profiles`].
+	fn emptied_by(&self, backup: &Backup) -> Result<Vec<String>, ManagementError> {
+		let mut names = Vec::new();
+		for (id, saved) in &backup.profiles {
+			if !saved.settings.empties_itself {
+				continue;
+			}
+			// Also one that has only a home folder, and no record.
+			let current = self.profiles.registry.get(id);
+			let current = current.map_err(|error| failed("The profiles could not be read", error))?;
+			if let Some(current) = current
+				&& !current.settings.empties_itself
+				&& self.profiles.may_have_files(id)
+			{
+				names.push(current.settings.name);
+			}
+		}
+		Ok(names)
 	}
 
 	/// Restore `backup`, as planned for the configuration `revision`. The
@@ -283,6 +396,14 @@ impl Management {
 		let config = backup.config_for(&self.op_config()?.values).to_string();
 		let SaveOutcome { restart_required, .. } = self.op_save_config(&config, revision, actor).await?;
 
+		for (id, profile) in &backup.profiles {
+			self.profiles
+				.registry
+				.restore(id, &profile.settings, profile.created_at)?;
+		}
+		if let Some(icon) = &backup.main_profile_icon {
+			self.profiles.registry.restore_main_icon(icon)?;
+		}
 		for client in self.paired_clients()? {
 			let Some(saved) = backup.clients.get(&client.fingerprint) else {
 				continue;
@@ -291,8 +412,9 @@ impl Management {
 			self.op_rename_client(&client.fingerprint, label)?;
 			self.op_set_client_permissions(&client.fingerprint, saved.permissions()?, actor)
 				.await?;
-			self.op_set_client_settings(&client.fingerprint, saved.settings.clone(), actor)?;
+			self.store_client_settings(&client.fingerprint, &saved.settings, actor)?;
 		}
+		self.publish_profiles();
 		self.library.restore_hidden(backup.hidden_applications.clone()).await?;
 		tracing::info!(actor, copy = %copy.display(), "Settings restored from a backup");
 		Ok(Restored {
@@ -342,10 +464,7 @@ mod tests {
 		assert!(with(json!({ "settings": { "max_bitrate_kbps": 1 } })).is_err());
 		let profile = |name: &str| with(json!({ "settings": { "steam_profile": name } }));
 		assert_eq!(
-			profile("alice").unwrap().clients["ab"]
-				.settings
-				.steam_profile
-				.as_deref(),
+			profile("alice").unwrap().clients["ab"].settings.profile.as_deref(),
 			Some("alice")
 		);
 		for name in ["", "..", "/etc", "a/../b", "a b", "é", &"a".repeat(65)] {

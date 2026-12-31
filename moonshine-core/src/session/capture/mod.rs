@@ -49,7 +49,7 @@ use smithay::backend::allocator::Fourcc;
 
 use crate::session::SessionContext;
 use crate::session::capture::input::CaptureInputEvent;
-use crate::session::compositor::{Compositor, CompositorConfig, LaunchedCompositor};
+use crate::session::compositor::{Compositor, CompositorConfig, LaunchedCompositor, StartError};
 use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::lifecycle::WorkerGuard;
@@ -238,18 +238,30 @@ impl CaptureSource {
 	/// why it could not start, for the operator and the client.
 	pub(crate) fn launch(self) -> Result<LiveCapture, SessionFailure> {
 		match self {
-			Self::Isolated(compositor) => compositor.launch().map(LiveCapture::Isolated).map_err(|error| {
-				SessionFailure::new(
-					"compositor_start_failed",
-					format!("The streaming compositor could not start: {error}."),
-				)
-				.with_hint(
-					"Check the GPU selection (gpu in the configuration) and the startup checks on the \
-					 Diagnostics page or with pyroshine healthcheck.",
-				)
-			}),
+			Self::Isolated(compositor) => compositor
+				.launch()
+				.map(LiveCapture::Isolated)
+				.map_err(|error| compositor_failure(&error)),
 			Self::Desktop(capture) => capture.launch().map(LiveCapture::Desktop),
 		}
+	}
+}
+
+fn compositor_failure(error: &StartError) -> SessionFailure {
+	let failure = SessionFailure::new(
+		"compositor_start_failed",
+		format!("The streaming compositor could not start: {error}."),
+	);
+	match error {
+		StartError::NoDisplay => failure.with_hint(
+			"Every number from 0 to 32 is in use. Usually lock files are left: delete those of /tmp/.X0-lock \
+			 to /tmp/.X32-lock that no running X server uses. If that does not help, a running program holds \
+			 the numbers (`ss -xap` lists them as @/tmp/.X11-unix/X<number>): end it, or restart the PC.",
+		),
+		StartError::Other(_) => failure.with_hint(
+			"Check the GPU selection (gpu in the configuration) and the startup checks on the \
+			 Diagnostics page or with pyroshine healthcheck.",
+		),
 	}
 }
 
@@ -341,6 +353,10 @@ impl LiveCapture {
 	}
 }
 
+/// Stack of a capture thread. Applications decide how deep the compositor's calls go, within limits
+/// (`compositor/handlers/limits.rs`), and a stack that overflows ends the server. Only what is used takes memory.
+const CAPTURE_STACK: usize = 16 * 1024 * 1024;
+
 /// Run a capture backend's producer on a thread of its own and wait for it to
 /// report readiness through the sender it is given.
 ///
@@ -377,7 +393,9 @@ pub(crate) fn start_capture_thread<R: Send + 'static>(
 	let stopped = stop.trigger_shutdown_token(reason);
 	let producer = std::thread::Builder::new()
 		.name(name.to_string())
+		.stack_size(CAPTURE_STACK)
 		.spawn(move || {
+			crate::session::scheduling::wake_early_to_work();
 			let _stopped = stopped;
 			if let Err(error) = body(ready_tx) {
 				let _ = failure_tx.try_send(error);

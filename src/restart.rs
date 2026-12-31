@@ -28,10 +28,12 @@ impl Invocation {
 	/// Replace this process with a new start. Returns only on failure.
 	pub fn exec(&self) -> std::io::Error {
 		close_on_exec();
-		std::process::Command::new(&self.executable)
-			.arg0(&self.arguments[0])
-			.args(&self.arguments[1..])
-			.exec()
+		let mut command = std::process::Command::new(&self.executable);
+		command.arg0(&self.arguments[0]).args(&self.arguments[1..]);
+		moonshine_core::restore_driver_options(&mut command);
+		// This thread becomes the new start.
+		moonshine_core::service_capabilities::give_to_restart();
+		command.exec()
 	}
 }
 
@@ -64,6 +66,48 @@ fn close_on_exec() {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The server changes a driver option for itself. A restarted server must
+	/// find the user's own value again, or it would hand its change to games.
+	#[test]
+	fn a_restart_starts_with_the_users_driver_options() {
+		const START: &str = "PYROSHINE_TEST_RESTART";
+		const OPTIONS: &str = "AMD_DEBUG";
+		match std::env::var(START).as_deref() {
+			Ok("first") => {
+				// SAFETY: this process runs only this test, whose other thread waits.
+				unsafe {
+					moonshine_core::request_low_latency_encoding();
+					std::env::set_var(START, "second");
+				}
+				assert!(std::env::var(OPTIONS).unwrap().contains("lowlatencyenc"));
+				panic!("{}", Invocation::current().unwrap().exec());
+			},
+			Ok(_) => {
+				println!("restarted with {:?}", std::env::var(OPTIONS).ok());
+				return;
+			},
+			Err(_) => {},
+		}
+		for users in [None, Some("nodcc")] {
+			let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+			command
+				.args([
+					"--exact",
+					"restart::tests::a_restart_starts_with_the_users_driver_options",
+					"--nocapture",
+				])
+				.env(START, "first")
+				.env_remove(OPTIONS);
+			if let Some(users) = users {
+				command.env(OPTIONS, users);
+			}
+			let output = command.output().unwrap();
+			let text = String::from_utf8_lossy(&output.stdout);
+			assert!(output.status.success(), "{text}");
+			assert!(text.contains(&format!("restarted with {users:?}")), "{text}");
+		}
+	}
 
 	#[test]
 	fn descriptors_are_marked_close_on_exec() {

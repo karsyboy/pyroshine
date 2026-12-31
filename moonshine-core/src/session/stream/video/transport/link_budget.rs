@@ -80,7 +80,7 @@ pub(crate) fn pacing_link_mbps(mode: PyroWavePacing, host_mbps: u64, client_mbps
 	}
 }
 
-/// Bits per second a link-paced frame is sent at; 0 for bitrate pacing.
+/// Bits per second a link-paced frame is sent at; 0 when it is paced by the bitrate.
 pub(crate) fn burst_bps(pacing_link_mbps: u64) -> u64 {
 	pacing_link_mbps
 		.saturating_mul(1_000_000)
@@ -89,7 +89,8 @@ pub(crate) fn burst_bps(pacing_link_mbps: u64) -> u64 {
 }
 
 /// Burst transmit rate in bits per second for conventional inter-frame codecs
-/// (H.264, HEVC, AV1).
+/// (H.264, HEVC, AV1) on a way to the client that is not known to be wired and as fast
+/// at both ends.
 ///
 /// Scales with the negotiated stream bitrate (`CONVENTIONAL_BURST_MULTIPLIER`x,
 /// at least `CONVENTIONAL_BURST_FLOOR_BPS`) and, when a physical Ethernet speed is known, never exceeds its safe burst
@@ -122,15 +123,28 @@ const NV_HEADER_BYTES: u64 = 16;
 /// real headers.
 const IP_UDP_HEADER_BYTES: u64 = 28;
 
-/// Physical speed of the host interface that routes to `client`, in Mb/s,
-/// or 0 when it is not a known physical Ethernet link.
-pub(crate) fn host_link_mbps(client: IpAddr) -> u64 {
-	let local = if client.is_ipv4() {
-		IpAddr::from([0, 0, 0, 0])
-	} else {
-		IpAddr::from([0u16; 8])
-	};
-	crate::webserver::routed_link_mbps(local, client)
+/// This host's route to a client.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostRoute {
+	/// Physical speed of the interface it leaves through, in Mb/s, or 0 when that is not a known
+	/// physical Ethernet link.
+	pub link_mbps: u64,
+	/// It has no gateway: the client is on a network of this host.
+	pub on_link: bool,
+}
+
+impl HostRoute {
+	pub(crate) fn to(client: IpAddr) -> Self {
+		let local = if client.is_ipv4() {
+			IpAddr::from([0, 0, 0, 0])
+		} else {
+			IpAddr::from([0u16; 8])
+		};
+		Self {
+			link_mbps: crate::webserver::routed_link_mbps(local, client),
+			on_link: super::route::is_on_link(client),
+		}
+	}
 }
 
 /// Bits per second the stream may put on a `link_mbps` link, counting

@@ -8,6 +8,21 @@ use std::time::Duration;
 use super::SessionManager;
 
 impl SessionManager {
+	/// A browser starts what the Main profile has, and like a client with only that profile it does not
+	/// go on with what a client started in a profile with a PIN.
+	fn refuse_behind_pin(&self, session: &SessionContext) -> Result<(), String> {
+		let profile = session.application.profile.as_deref();
+		let has_pin = |id| self.profiles().is_some_and(|profiles| profiles.has_pin(id));
+		if session.client_identity.is_some() && profile.is_some_and(has_pin) {
+			return Err(
+				"The running session is in a profile with a PIN. Continue it on a device of that profile, \
+				 or end it first."
+					.to_string(),
+			);
+		}
+		Ok(())
+	}
+
 	/// Stream to a browser (see `session::browser`): launch `start.application` for it, or let
 	/// it join the running session when that session's client left. A session that another
 	/// client streams, or one that is starting or stopping, is refused with a reason for the
@@ -102,6 +117,10 @@ impl SessionManager {
 					{
 						return Err(replaced());
 					}
+					if current.record.context.launch_metadata.selection.is_some() {
+						return Err("Another device is choosing a profile. Try again in a moment.".to_string());
+					}
+					self.refuse_behind_pin(&current.record.context)?;
 					let presence = *self.presence_tx.borrow();
 					if presence.attached && presence.generation == previous.generation() {
 						return Err("Another device streams now. Stop that stream first.".to_string());

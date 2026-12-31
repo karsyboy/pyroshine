@@ -34,6 +34,8 @@ pub(crate) enum EventKind {
 	PairingResolved,
 	/// [`moonshine_management::dto::ClientsSnapshot`].
 	Clients,
+	/// [`moonshine_management::dto::ProfilesSnapshot`].
+	Profiles,
 	/// [`moonshine_management::dto::ConfigSaved`].
 	ConfigSaved,
 	/// [`moonshine_management::dto::StreamStats`] (only while observed).
@@ -46,7 +48,8 @@ pub(crate) enum EventKind {
 	Library,
 	/// [`moonshine_management::dto::HistoryEntry`] of a session that ended.
 	History,
-	/// [`moonshine_management::dto::UpdateStatus`] after an automatic check.
+	/// [`moonshine_management::dto::UpdateStatus`] after a check, a change of
+	/// its settings and a dismissal.
 	Update,
 }
 
@@ -59,6 +62,7 @@ impl EventKind {
 			Self::PairingRequested => "pairing-requested",
 			Self::PairingResolved => "pairing-resolved",
 			Self::Clients => "clients",
+			Self::Profiles => "profiles",
 			Self::ConfigSaved => "config-saved",
 			Self::Stats => "stats",
 			Self::ServerEvent => "server-event",

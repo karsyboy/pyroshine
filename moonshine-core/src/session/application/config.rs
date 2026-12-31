@@ -114,9 +114,10 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub env: BTreeMap<String, String>,
 
-	/// A profile: the application runs with a home folder of its own
+	/// A profile, by id: the application runs with a home folder of its own
 	/// (`~/.local/share/moonshine/profiles/<name>`) and a private `/tmp`, so for example Steam
 	/// in the stream can use another account than Steam on the desktop.
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 

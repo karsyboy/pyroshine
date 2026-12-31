@@ -191,6 +191,7 @@ pub(super) fn summary(summary: &StatsSummary) -> Value {
 			"encode_wait": distribution(&summary.encode_wait),
 			"slot_wait": distribution(&summary.slot_wait),
 			"source_interval": distribution(&summary.source_interval),
+			"latch_to_capture": distribution(&summary.latch_to_capture),
 		},
 		"breakdown_avg_us": {
 			"channel_wait": round(summary.avg_channel_wait_us),
@@ -230,6 +231,7 @@ pub(super) fn summary(summary: &StatsSummary) -> Value {
 			"direct_late": summary.capture_paths[1],
 			"composited": summary.capture_paths[2],
 			"composition_reasons": summary.composition_reasons,
+			"without_new_game_frame": summary.without_new_game_frame,
 		},
 	})
 }

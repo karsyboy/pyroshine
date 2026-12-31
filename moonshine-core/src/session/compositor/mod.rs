@@ -16,6 +16,7 @@ mod cursor;
 mod focus;
 mod focus_windows;
 mod foreground;
+mod gl_context;
 mod gpu_timing;
 mod graphics;
 mod handlers;
@@ -33,6 +34,12 @@ use crate::session::capture::{admission, frame};
 pub(crate) use self::capture::DirectReject;
 
 #[cfg(test)]
+mod capture_timing_tests;
+#[cfg(test)]
+mod clipboard_tests;
+#[cfg(test)]
+mod hostile_tests;
+#[cfg(test)]
 mod xwayland_tests;
 
 mod config;
@@ -41,5 +48,5 @@ mod handle;
 mod keyboard;
 
 pub use self::config::{BenchPointer, CaptureMode, CompositorConfig, VirtualConnectorStrategy, VrrCapture};
-pub(crate) use self::handle::{Compositor, CompositorContext, CompositorReady, LaunchedCompositor};
+pub(crate) use self::handle::{Compositor, CompositorContext, CompositorReady, LaunchedCompositor, StartError};
 pub use self::keyboard::KeyboardConfig;

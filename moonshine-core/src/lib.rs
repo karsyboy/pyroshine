@@ -5,6 +5,7 @@ pub(crate) mod crypto;
 pub mod desktop;
 pub mod discovery;
 pub(crate) mod durable;
+pub(crate) mod egl;
 pub(crate) mod extensions;
 pub(crate) mod gpu;
 pub(crate) mod gpu_sensors;
@@ -13,17 +14,23 @@ pub mod healthcheck;
 pub(crate) mod ingress;
 pub mod kept;
 pub mod management;
+pub(crate) mod parent_thread;
 pub(crate) mod power;
+pub mod profiles;
 pub mod rtsp;
 pub mod runtime;
 pub mod sandbox;
+pub mod service_capabilities;
 pub mod session;
 pub(crate) mod state;
 pub mod support;
 #[cfg(test)]
 pub(crate) mod test_fuzz;
 pub mod tls;
+pub(crate) mod untrusted;
 pub mod webserver;
+
+pub use gpu::{request_low_latency_encoding, restore_driver_options};
 
 /// Reasons for initiating a global shutdown.
 ///

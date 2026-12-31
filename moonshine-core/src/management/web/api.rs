@@ -12,12 +12,20 @@
 //! | `GET auth`, `POST auth/setup`, `POST auth/login` | Sign-in state, first-run setup, sign-in |
 //! | `POST auth/logout`, `POST auth/password` | Sign out; change the password (signs out other browsers) |
 //! | `GET auth/sessions`, `DELETE auth/sessions/{id}` | Signed-in browsers; sign one out |
-//! | `GET overview` | Server, session, pairing, clients and statistics at once |
+//! | `GET overview` | Server, session, pairing, clients, statistics and update status at once |
 //! | `GET server`, `POST server/restart`, `GET session`, `POST session/end` | |
 //! | `POST pairing/link`, `DELETE pairing/link` | A link that lets one client pair without a PIN |
 //! | `GET pairing`, `POST pairing/approve`, `POST pairing/reject` | Exact request token required |
 //! | `GET clients`, `POST clients/rename`, `POST clients/revoke` | |
 //! | `POST clients/permissions`, `POST clients/settings` | What a client may do; how its streams differ |
+//! | `GET profiles`, `POST profiles`, `POST profiles/change` | The profiles; add one; change its settings |
+//! | `POST profiles/reset`, `POST profiles/delete` | Empty or delete a profile no session runs in |
+//! | `POST profiles/copy`, `POST profiles/copy/cancel` | Copy a profile; stop that, or forget how it ended |
+//! | `GET profiles/icons`, `POST profiles/icons` | The built-in icons; make one of an uploaded picture |
+//! | `GET profiles/icon?icon=&color=` | What a profile with that icon and color shows, as a PNG |
+//! | `POST profiles/main-icon` | The icon of the Main profile |
+//! | `GET profiles/games` | The games that profiles can share |
+//! | `GET profiles/played` | How long each profile was played, and its most played games |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
 //! | `GET backup`, `POST backup/check`, `POST backup/restore` | The settings in one file; a restore needs the revision that the check named |
 //! | `GET library`, `GET library/artwork?key=`, `POST library/rescan`, `POST library/hidden` | |
@@ -32,18 +40,21 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings};
+use moonshine_management::dto::{
+	ClientPermissions, ClientSettings, NewProfile, NewProfileCopy, ProfileSettings, UpdateStatus,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Context;
 use super::http::{
 	Body, MAX_BODY, auth_error, authenticate, changes_state, clear_cookie, error, json, json_bytes, management_error,
-	no_content, read_json, same_origin, session_cookie,
+	no_content, read_file, read_json, same_origin, session_cookie,
 };
 use crate::management::Management;
 use crate::management::auth::{Auth, AuthError, AuthStatus, MAX_LIFETIME, NewSession, Session};
 use crate::management::backup::Backup;
+use crate::management::hub::EventKind;
 
 /// Body limit of everything but configuration saves.
 const SMALL_BODY: usize = 16 * 1024;
@@ -92,6 +103,66 @@ struct PermissionsRequest {
 struct SettingsRequest {
 	fingerprint: String,
 	settings: ClientSettings,
+}
+
+#[derive(Deserialize)]
+struct DesktopModeRequest {
+	fingerprint: String,
+	allowed: bool,
+}
+
+#[derive(Deserialize)]
+struct ProfileClientsRequest {
+	id: String,
+	/// By fingerprint.
+	clients: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ProfileRequest {
+	id: String,
+	settings: ProfileSettings,
+}
+
+#[derive(Deserialize)]
+struct ResetProfileRequest {
+	id: String,
+	#[serde(default)]
+	remove_games: bool,
+}
+
+#[derive(Deserialize)]
+struct DeleteProfileRequest {
+	id: String,
+	#[serde(default)]
+	clear_clients: bool,
+}
+
+#[derive(Deserialize)]
+struct MainIconRequest {
+	icon: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProfilePinRequest {
+	/// `@host` for the Main profile.
+	id: String,
+	/// Four digits, or `null` to take the PIN away. A request without it changes nothing: it is
+	/// refused, because it would open the profile.
+	#[serde(deserialize_with = "given")]
+	pin: Option<String>,
+}
+
+/// A field that has to be there, also when it is `null`.
+fn given<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+	Option::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+struct CopyProfileRequest {
+	id: String,
+	#[serde(flatten)]
+	copy: NewProfileCopy,
 }
 
 #[derive(Deserialize)]
@@ -354,7 +425,28 @@ impl SignedIn<'_> {
 			(&Method::POST, "clients/rename") => self.rename_client(request).await,
 			(&Method::POST, "clients/permissions") => self.set_client_permissions(request).await,
 			(&Method::POST, "clients/settings") => self.set_client_settings(request).await,
+			(&Method::POST, "clients/desktop-mode") => self.allow_desktop_mode(request).await,
 			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
+
+			(&Method::GET, "profiles") => Ok(json(&management.op_profiles()?)),
+			(&Method::GET, "profiles/games") => Ok(json(&management.op_shared_games().await)),
+			(&Method::GET, "profiles/played") => Ok(json(&management.op_play_times().await?)),
+			(&Method::GET, "profiles/icons") => Ok(json(&json!({ "icons": management.op_builtin_icons() }))),
+			(&Method::POST, "profiles/icons") => self.add_profile_icon(request).await,
+			(&Method::GET, "profiles/icon") => self.profile_icon(request.uri().query()).await,
+			(&Method::POST, "profiles/main-icon") => self.set_main_profile_icon(request).await,
+			(&Method::POST, "profiles/pin") => self.set_profile_pin(request).await,
+			(&Method::POST, "profiles") => self.create_profile(request).await,
+			(&Method::POST, "profiles/change") => self.change_profile(request).await,
+			(&Method::POST, "profiles/clients") => self.set_profile_clients(request).await,
+			(&Method::POST, "profiles/reset") => self.reset_profile(request).await,
+			(&Method::POST, "profiles/delete") => self.delete_profile(request).await,
+			(&Method::POST, "profiles/copy") => self.copy_profile(request).await,
+			(&Method::POST, "profiles/copy/cancel") => {
+				audit!(self, "cancel_profile_copy");
+				management.op_cancel_profile_copy(&self.actor);
+				Ok(no_content())
+			},
 
 			(&Method::GET, "config") => Ok(json(&json!({
 				"document": management.op_config()?,
@@ -423,16 +515,16 @@ impl SignedIn<'_> {
 			(&Method::GET, "updates") => Ok(json(&management.updates.status())),
 			(&Method::POST, "updates/check") => {
 				audit!(self, "check_updates");
-				Ok(json(&management.updates.check().await))
+				Ok(self.updated(&management.updates.check().await))
 			},
 			(&Method::PUT, "updates/settings") => {
 				let settings: UpdateSettings = read_json(request, SMALL_BODY).await?;
 				audit!(self, "update_settings", automatic = settings.automatic);
-				Ok(json(&management.updates.set(settings.automatic, &settings.channel)?))
+				Ok(self.updated(&management.updates.set(settings.automatic, &settings.channel)?))
 			},
 			(&Method::POST, "updates/dismiss") => {
 				let dismiss: DismissRequest = read_json(request, SMALL_BODY).await?;
-				Ok(json(&management.updates.dismiss(&dismiss.version)?))
+				Ok(self.updated(&management.updates.dismiss(&dismiss.version)?))
 			},
 
 			(&Method::GET, "stream") => Ok(super::events::stream(self.context, self.session).await),
@@ -473,12 +565,21 @@ impl SignedIn<'_> {
 			"session": management.op_session(),
 			"pairing": management.op_pairing(),
 			"clients": management.op_clients().ok(),
+			"profiles": management.profiles_snapshot().ok(),
 			"stats": management.op_stats(),
+			"update": management.updates.status(),
 			"web": {
 				"url": management.web_url(),
 				"assets_version": self.context.assets.version(),
 			},
 		}))
+	}
+
+	/// Answers with the update status, and tells every open page about it.
+	fn updated(&self, status: &UpdateStatus) -> Response<Body> {
+		let document = serde_json::to_string(status).expect("management documents serialize");
+		self.management.hub.publish(EventKind::Update, document);
+		json(status)
 	}
 
 	/// A single-use token for the WebTransport endpoint that streams to this browser.
@@ -542,12 +643,113 @@ impl SignedIn<'_> {
 		Ok(no_content())
 	}
 
+	async fn allow_desktop_mode(&self, request: Request<Incoming>) -> Answer {
+		let change: DesktopModeRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "allow_desktop_mode", allowed = change.allowed);
+		self.management
+			.op_allow_desktop_mode(&change.fingerprint, change.allowed, &self.actor)?;
+		Ok(no_content())
+	}
+
 	async fn revoke_client(&self, request: Request<Incoming>) -> Answer {
 		let revoke: ClientRequest = read_json(request, SMALL_BODY).await?;
 		audit!(self, "revoke_client");
 		self.management
 			.op_revoke_client(&revoke.fingerprint, &self.actor)
 			.await?;
+		Ok(no_content())
+	}
+
+	async fn create_profile(&self, request: Request<Incoming>) -> Answer {
+		let new: NewProfile = read_json(request, SMALL_BODY).await?;
+		audit!(self, "create_profile");
+		Ok(json(&self.management.op_create_profile(new, &self.actor)?))
+	}
+
+	async fn change_profile(&self, request: Request<Incoming>) -> Answer {
+		// Its list of games can be long.
+		let change: ProfileRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "change_profile", profile = change.id);
+		let changed = self
+			.management
+			.op_change_profile(&change.id, change.settings, &self.actor)?;
+		Ok(json(&changed))
+	}
+
+	async fn set_profile_clients(&self, request: Request<Incoming>) -> Answer {
+		// A fingerprint for each paired client.
+		let change: ProfileClientsRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "set_profile_clients", profile = change.id);
+		self.management
+			.op_set_profile_clients(&change.id, &change.clients, &self.actor)?;
+		Ok(no_content())
+	}
+
+	/// `POST profiles/icons`: the body is the picture's file.
+	async fn add_profile_icon(&self, request: Request<Incoming>) -> Answer {
+		const TOO_LARGE: &str = "This file is too large. A picture for an icon can have 8 MB.";
+		let upload = read_file(request, crate::profiles::MAX_UPLOAD, TOO_LARGE).await?;
+		audit!(self, "add_profile_icon", bytes = upload.len());
+		let icon = self.management.op_add_profile_icon(upload, &self.actor).await?;
+		Ok(json(&json!({ "icon": icon })))
+	}
+
+	/// `GET profiles/icon?icon=&color=`. An address never gets another picture, but for a version with other
+	/// built-in ones.
+	async fn profile_icon(&self, query: Option<&str>) -> Answer {
+		let find = |wanted: &str| {
+			url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+				.find(|(name, _)| name == wanted)
+				.map(|(_, value)| value.into_owned())
+		};
+		let icon = find("icon").unwrap_or_default();
+		Ok(png(self.management.op_profile_icon(icon, find("color")).await?))
+	}
+
+	async fn set_main_profile_icon(&self, request: Request<Incoming>) -> Answer {
+		let change: MainIconRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "set_main_profile_icon");
+		self.management.op_set_main_profile_icon(change.icon, &self.actor)?;
+		Ok(no_content())
+	}
+
+	async fn set_profile_pin(&self, request: Request<Incoming>) -> Answer {
+		let change: ProfilePinRequest = read_json(request, SMALL_BODY).await?;
+		// Never the PIN.
+		audit!(self, "set_profile_pin", profile = change.id, set = change.pin.is_some());
+		self.management
+			.op_set_profile_pin(&change.id, change.pin.as_deref(), &self.actor)
+			.await?;
+		Ok(no_content())
+	}
+
+	async fn reset_profile(&self, request: Request<Incoming>) -> Answer {
+		let reset: ResetProfileRequest = read_json(request, SMALL_BODY).await?;
+		audit!(
+			self,
+			"reset_profile",
+			profile = reset.id,
+			remove_games = reset.remove_games
+		);
+		self.management
+			.op_reset_profile(&reset.id, reset.remove_games, &self.actor)
+			.await?;
+		Ok(no_content())
+	}
+
+	async fn delete_profile(&self, request: Request<Incoming>) -> Answer {
+		let delete: DeleteProfileRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "delete_profile", profile = delete.id);
+		self.management
+			.op_delete_profile(&delete.id, delete.clear_clients, &self.actor)
+			.await?;
+		Ok(no_content())
+	}
+
+	async fn copy_profile(&self, request: Request<Incoming>) -> Answer {
+		let CopyProfileRequest { id, copy } = read_json(request, SMALL_BODY).await?;
+		audit!(self, "copy_profile", profile = id, reset = copy.reset);
+		self.management.op_copy_profile(&id, copy, &self.actor).await?;
 		Ok(no_content())
 	}
 
@@ -576,16 +778,8 @@ impl SignedIn<'_> {
 			.find(|(name, _)| name == "key")
 			.map(|(_, value)| value.into_owned())
 			.unwrap_or_default();
-		let png = self.management.op_library_artwork(&key).await?;
-		let mut response = Response::new(super::http::body(png));
-		let headers = response.headers_mut();
-		headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
 		// The page versions the address with the catalog generation.
-		headers.insert(
-			header::CACHE_CONTROL,
-			HeaderValue::from_static("private, max-age=86400"),
-		);
-		Ok(response)
+		Ok(png(self.management.op_library_artwork(&key).await?))
 	}
 
 	async fn support_bundle(&self) -> Answer {
@@ -604,6 +798,18 @@ impl SignedIn<'_> {
 		);
 		Ok(response)
 	}
+}
+
+/// A picture that the browser keeps for a day, for this user alone.
+fn png(png: Vec<u8>) -> Response<Body> {
+	let mut response = Response::new(super::http::body(png));
+	let headers = response.headers_mut();
+	headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+	headers.insert(
+		header::CACHE_CONTROL,
+		HeaderValue::from_static("private, max-age=86400"),
+	);
+	response
 }
 
 fn is_known(route: &str) -> bool {
@@ -627,6 +833,7 @@ fn is_known(route: &str) -> bool {
 		"pairing/link",
 		"pairing/reject",
 		"clients",
+		"clients/desktop-mode",
 		"clients/permissions",
 		"clients/rename",
 		"clients/revoke",
@@ -634,6 +841,19 @@ fn is_known(route: &str) -> bool {
 		"backup",
 		"backup/check",
 		"backup/restore",
+		"profiles",
+		"profiles/change",
+		"profiles/clients",
+		"profiles/copy",
+		"profiles/copy/cancel",
+		"profiles/delete",
+		"profiles/games",
+		"profiles/icon",
+		"profiles/icons",
+		"profiles/main-icon",
+		"profiles/pin",
+		"profiles/played",
+		"profiles/reset",
 		"config",
 		"config/validate",
 		"library",

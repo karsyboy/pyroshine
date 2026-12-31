@@ -134,5 +134,7 @@ describe("normalize", () => {
       { title: "Game", command: ["/usr/bin/game", "--flag"], pre_command: [["/usr/bin/true"]], launch_timeout_secs: 2 },
     ]);
     expect((getPath(clean, "application_scanner") as Record<string, unknown>[])[0].directories).toEqual(["/a"]);
+    expect(getPath(normalize(setPath(defaults, "profiles.shared_libraries", ["/a", ""]), schema.fields), "profiles.shared_libraries")).toEqual(["/a"]);
+    expect(getPath(normalize(defaults, schema.fields), "profiles.shared_libraries")).toBe("auto");
   });
 });

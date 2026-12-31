@@ -15,7 +15,7 @@ from this file.
 | Streaming ports | [`[webserver]`](#webserver), [`[stream]`](#stream) and its [video](#streamvideo), [audio](#streamaudio) and [control](#streamcontrol) tables |
 | Opening the web interface to other devices | [`[management]` `address` and `tls`](#management) |
 | Which encoder H.264/HEVC/AV1 use | [`stream.video.encoder`](#streamvideo) |
-| PyroWave pacing or queue | [`stream.video.pyrowave_pacing` and `pyrowave_queue`](#streamvideo) |
+| Pacing or PyroWave queue | [`stream.video.pyrowave_pacing` and `pyrowave_queue`](#streamvideo) |
 | Periodic statistics in the log | [`stream.video.log_stats`](#streamvideo) |
 | Audio bitrate or the client microphone | [`[stream.audio]`](#streamaudio) |
 | Controller type or the Home-button shortcut | [`[stream.control.gamepad]`](#streamcontrolgamepad) |
@@ -26,6 +26,7 @@ from this file.
 | Capping game frame rates | [`[frame_limit]`](#frame_limit) |
 | Session history | [`[history]`](#history) |
 | Extra devices, hidden paths and the stop timeout of the application sandbox | [`[sandbox]`](#sandbox) |
+| Which games profiles share, and where their changes go | [`[profiles]`](#profiles) |
 | Where the file lives | [File location and loading](#file-location-and-loading) |
 
 ## File location and loading
@@ -108,7 +109,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `name` | string, `"Pyroshine"` | Host name shown to clients and advertised through discovery. |
-| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. With a specific non-loopback address, an extra loopback listener on the HTTP port serves only host-local revocation (`POST /unpair`). |
+| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. |
 | `inhibit_sleep` | boolean, `true` | Ask logind to block suspend while streaming. Requires the shipped polkit rule and `pyroshine` group access; the packaged service grants that group. Failure logs a warning and does not prevent streaming. |
 | `application` | array of tables, Steam entry | Static applications exposed to clients; see below. |
 | `application_scanner` | array of tables, Steam scanner in generated config; `[]` if omitted from an existing file | Discover installed applications and keep them current while Pyroshine runs; see below. |
@@ -118,6 +119,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | `compositor` | table | GPU, capture, HDR, window focus, and keyboard settings. |
 | `frame_limit` | table, off | Optional frame limiting of launched games; see [`[frame_limit]`](#frame_limit). |
 | `sandbox` | table | The sandbox every Game Mode application runs in; see [`[sandbox]`](#sandbox). |
+| `profiles` | table | What profiles, each with a home folder of its own, share; see [`[profiles]`](#profiles). |
 
 ## `[webserver]`
 
@@ -135,7 +137,7 @@ private_key = "$HOME/.config/moonshine/key.pem"
 
 | Setting | Type / default when table is omitted | Effect |
 | --- | --- | --- |
-| `port` | integer, `47989` | HTTP GameStream API port (TCP), also used for host-local revocation (`POST /unpair`). Required in an explicit table. |
+| `port` | integer, `47989` | HTTP GameStream API port (TCP). Required in an explicit table. |
 | `port_https` | integer, `47984` | HTTPS GameStream API port (TCP). Required in an explicit table. |
 | `enable_pairing` | boolean, `true` | Allow new clients to pair. Set `false` after pairing to disable new pairings. |
 | `certificate` | path string, `$HOME/.config/moonshine/cert.pem` | TLS certificate file, created if needed. Required in an explicit table. Supports `~` and environment-variable expansion. |
@@ -267,8 +269,8 @@ encrypted or authenticated.
 | `fec_min_percentage` | integer (0–255), `0` | Lower bound for auto FEC. |
 | `fec_max_percentage` | integer (0–255), `25` | Upper bound for auto FEC. Use a value at least as large as the minimum; the controller raises a smaller maximum to the minimum. |
 | `adaptive_bitrate` | boolean, `false` | Lower the video bitrate while the network to the client cannot carry it, and raise it again afterwards. Needs a client that reports when packets arrive (Nightjar), which then stops doing so itself. A bitrate chosen during the stream ends it for that stream. See [adapting to the network](CLIENT_INTEGRATION.md#adapting-the-bitrate-to-the-network). |
-| `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` and `"graphics"` select graphics at normal (`MEDIUM`) priority. `"compute"` requests the async compute queue at `HIGH` global priority, which needs `CAP_SYS_NICE` on AMD; without it, compute runs at normal priority, and the library falls back to graphics when compute is unavailable. |
-| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Both send at the pace that Nightjar's **PyroWave pace calibration** measured, once you ran it. If a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames, they slow down to its speed by themselves; `"bitrate"` avoids the few damaged pictures until then. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
+| `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` selects graphics; on AMD it selects the async compute queue, except for a picture that Pyroshine composites itself and hands over before it is drawn, which stays on graphics. Both run at normal (`MEDIUM`) priority. `"graphics"` selects graphics at normal priority. `"compute"` requests the async compute queue at `HIGH` global priority, which needs `CAP_SYS_NICE` on AMD; without it, compute runs at normal priority, and the library falls back to graphics when compute is unavailable. |
+| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Both send at the pace that Nightjar's **PyroWave pace calibration** measured, once you ran it. If a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames, they slow down to its speed by themselves; `"bitrate"` avoids the few damaged pictures until then. H.264, HEVC and AV1 frames are sent at 80% of the slower link, too, when both ends report wired Ethernet on the same local network and the client reports a receive buffer of at least 1 MiB; `"bitrate"` turns that off, and they then always go at a multiple of the bitrate. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics) and [the other codecs](PIPELINE_OPTIMIZATION.md#pace-of-h264-hevc-and-av1-on-a-known-link). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. Desktop Mode has its own setting, [`desktop.encoder`](#desktop). See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
 | `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
@@ -447,6 +449,7 @@ suppress_home = true
 | `capture_mode` | string, `"auto"` | `auto` directly exports a fullscreen DMA-BUF only when it represents the complete visible scene; `composited` forces GLES scene composition for compatibility diagnosis. |
 | `vrr_capture` | string, `"auto"` | `auto` captures each new frame as the application presents it, at up to the stream's frame rate, when the client requests VRR presentation (Nightjar with its VRR setting on sends `clientVrrRequested`); other clients keep the fixed refresh clock. `off` always uses the fixed refresh clock. See [capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing). |
 | `detached_frame_rate` | integer, `0` | Frame callbacks per second while no client receives the stream (detached or reconnecting), which paces most games (FIFO presentation) to that rate to save power and GPU time while nobody watches. `0` keeps the stream's rate. A returning client gets the stream rate on the next refresh. Games that render without waiting for the compositor are unaffected, and games may treat the lower rate like a slow display. |
+| `late_frame_callbacks` | boolean, `false` | Experimental. Let a game that waits for the display (V-Sync) and finishes its frames early start each one later, so the picture shows newer input. A game whose frames suddenly take longer can miss a frame; Pyroshine then goes back to the normal timing for a while. See [late frame callbacks](PIPELINE_OPTIMIZATION.md#late-frame-callbacks). |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |
 | `virtual_connector_strategy` | string, `"single_application"` | Focus policy when Steam mode is disabled: `single_application` chooses one highest-priority window; `steam_controlled` uses Steam's focus list; `per_app_id` splits focus by app ID; `per_window` splits it by window. |
@@ -497,7 +500,7 @@ layouts stay. Desktop Mode always uses the desktop's own layout.
 | `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
 | `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
-| `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
+| `profile` | optional string, unset | The ID of the profile in which the application always runs: with a home folder of its own, `~/.local/share/moonshine/profiles/<ID>`, and a private `/tmp`, for example for [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. `console`, its name in the prereleases of 0.27, is still read; the web interface writes `profile` when you change the entry. Set only one of them. |
 | `gamepad_emulation` | optional string | Overrides `emulation` in [the controller settings](#streamcontrolgamepad). Omit to inherit. Explicit `"auto"` uses client metadata even if the global setting forces a model. |
 | `gamepad_sony_transport` | optional string | Overrides `sony_transport` for the application. Omit to inherit. |
 | `gamepad_xbox_fallback`, `gamepad_playstation_fallback`, `gamepad_motion_profile` | optional strings | Override the Auto fallbacks for this application. Omitted values inherit independently. |
@@ -567,7 +570,7 @@ launch. These are runtime environment variables, not TOML fields:
 | --- | --- |
 | `MOONSHINE_APP_ID`, `MOONSHINE_APP_NAME` | Application ID and title. |
 | `MOONSHINE_APP_KEY` | Catalog key, such as `lutris:game#123` or `manual:0`; empty for a local launch without a catalog. Manual keys are configuration indices, not persistent discovered identities. |
-| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual` or scanner type) and launcher-native ID (empty for manual entries). Both empty for local tools without a catalog. |
+| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual` or a scanner type) and launcher-native ID (empty for manual entries). Both empty for local tools without a catalog. |
 | `MOONSHINE_CLIENT_NAME` | Operator-assigned name of the authenticated paired client, or an empty string (including browser and local tool launches). Never a fingerprint or a caller-supplied ID. |
 | `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` | Requested width and height in pixels. |
 | `MOONSHINE_CLIENT_FRAMERATE`, `MOONSHINE_CLIENT_FPS` | Requested refresh rate in Hz (equivalent). |
@@ -763,11 +766,11 @@ include_terminal = false
 resolve_icons = true
 ```
 
-With `profile`, the scanner reads the launcher's data in the profile's home
+With `profile`, the scanner reads the launcher's data in that profile's home
 folder: a path in your home folder (with `~`, `$HOME` or written out) means the
-same path there, and the applications it finds start with that profile. Start
-the launcher once with the same profile (an `[[application]]` with that
-`profile`) and install games there; a new profile is empty. The default paths
+same path there, and the applications it finds start in that profile. Start
+the launcher once in the same profile (an `[[application]]` with that
+`profile`) and install games there; a new profile's home is empty. The default paths
 come from your own home folder, so set the path if the profile uses another
 installation of the launcher (for example the Flatpak).
 
@@ -776,7 +779,7 @@ installation of the launcher (for example the Flatpak).
 type = "steam"
 library = "~/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
-profile = "alice"
+profile = "alex"
 ```
 
 For Flatpak Steam, see the [D-Bus wrapper recipe](TIPS.md#run-flatpak-steam-inside-pyroshines-compositor);
@@ -934,6 +937,15 @@ sees your files (outside a profile) and other host resources. Its runtime and se
   your own controllers): its `/dev/input` starts empty, and the session's pads
   are added while it runs. The package's udev rule keeps the stream's pads from
   your desktop, so desktop games do not take them;
+- does not show the raw (`hidraw`) devices of the PC's keyboards and mice, through which a program
+  could read every key that is typed at the PC. The other raw devices stay, such as a keyboard's
+  lighting. If a program needs one of the hidden ones, name it under `devices`;
+- shows the application only its own stream's X, Wayland and sound sockets, not those of your desktop
+  or of another Pyroshine;
+- keeps a [profile](#profiles) from the services of the PC: in place of the PC's system bus it has an
+  empty one of its own, so applications that need NetworkManager, UPower, BlueZ or logind do not get
+  them there, and Steam shows its "no network" icon although it is online. Use the PC's own session
+  for those. A `profile` from before 0.27 keeps them;
 - runs the application in its own PID namespace, so stopping the session stops
   every process it started, also ones that went to the background;
 - gives it a systemd user manager and session bus of its own, so programs that
@@ -946,12 +958,18 @@ sees your files (outside a profile) and other host resources. Its runtime and se
   essential custom PATH, Wine, Proton, Vulkan and locale settings in the service
   or application so they are available before login too;
 - lets applications create input devices, such as Steam Input's controllers,
-  through a uinput proxy (the `cuse` module and the package's udev rule). On a
+  through a uinput proxy (the `cuse` module and the package's udev rule), which
+  a sandbox can have open up to 128 times at once. On a
   kernel without CUSE, such as Unraid's, applications get the real `/dev/uinput`
   instead. Steam Input's controllers then work too, but other sessions and your
   desktop can also see what applications create there. With the proxy, keyboards
   and mice created that way also reach the game in Game Mode, so
-  remappers such as AntiMicroX work without extra setup;
+  remappers such as AntiMicroX work without extra setup. A device made through the proxy never
+  has a power, sleep, suspend or restart key, a lid or dock switch, or the SysRq key, so an
+  application cannot suspend or restart the PC with one. Print Screen, which is the SysRq key,
+  still reaches the game in Game Mode. One way is left: on a PC whose screen shows a text
+  console (nobody signed in to a desktop there), Ctrl+Alt+Del from such a keyboard restarts the
+  PC, as from a real one. `sudo systemctl mask ctrl-alt-del.target` turns that off;
 - puts Pyroshine's `steamos-session-select` first in `PATH` for Steam, so
   **Switch to Desktop** in Steam's power menu ends the session. Steam runs it
   only with `-steamos3`, which the default Steam commands use.
@@ -959,7 +977,7 @@ sees your files (outside a profile) and other host resources. Its runtime and se
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `devices` | array of paths, `[]` | More device nodes or folders to show in the sandbox's `/dev`, for example `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there. |
-| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `profile`, paths in your home folder are already out of sight. |
+| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `profile`, paths in your home folder are already out of sight, except in the [`extra_folders`](#profiles) of profiles, where they are hidden too. An extra folder in a hidden one is not shown. |
 | `stop_timeout_secs` | integer seconds `0`–`30`, `5` | How long applications get to exit when a stream stops: every process in the sandbox gets SIGTERM, and SIGKILL after this time. Raise it for a game that saves when it exits. Clients wait for the application to exit before they start the next stream. |
 
 ```toml
@@ -977,6 +995,29 @@ one). The health check fails without it. On Ubuntu, unprivileged user
 namespaces need the package's AppArmor profile; see
 [the tip](TIPS.md#ubuntu-allow-the-application-sandbox).
 
+## `[profiles]`
+
+[Source](../moonshine-core/src/profiles/config.rs). A profile is a home folder of its own
+on this PC, for example for one person with their own Steam. Profiles themselves are not in
+this file: Pyroshine keeps them in its state (see [profiles](PROFILES.md)). These
+settings are what all of them share. They change nothing while there are no profiles.
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `shared_libraries` | `"auto"` or array of paths, `"auto"` | The Steam library folders whose games profiles can play without installing them again. `"auto"`: every library of the Steam of the account that runs Pyroshine, and its custom Proton versions. Pyroshine only reads them. `[]` shares no games. Each folder is one that Steam lists under **Settings → Storage**, with a `steamapps` folder in it. |
+| `extra_folders` | array of strings, `[]` | More folders that a profile with the short folder list sees. `"/path"` can only be read; `"/path:rw"` can be written too. The files of the profiles themselves, `layers_dir` and Pyroshine's data folder, stay hidden in them, and one that is such a folder or in it is not shown at all, with a line in the log. If the same disk is mounted a second time, or has snapshots, below one of these folders, the files are still seen there. |
+| `layers_dir` | path string, `""` | Where profiles keep what they change in shared libraries outside your home folder, in `<layers_dir>/<ID>/`. Give it a folder of its own: profiles that see only their own files see nothing else in it but the shared libraries. Empty: `~/.local/share/moonshine/profile-layers`. The folder must be on a Linux file system such as ext4, XFS or btrfs. It must not be in `~/.local/share/moonshine/profiles`, where the profiles' home folders are: Pyroshine refuses that setting. Pyroshine does not move what is in the former folder. |
+
+`~` and `$VARIABLES` are expanded in all of them. A path that is then not absolute, or that
+contains `..`, is refused.
+
+```toml
+[profiles]
+shared_libraries = ["~/.local/share/Steam", "/mnt/games/SteamLibrary"]
+extra_folders = ["/srv/music", "/srv/mods:rw"]
+layers_dir = "/mnt/games/profiles"
+```
+
 ## Diagnostics outside config.toml
 
 With the service stopped, use `pyroshine /absolute/path/config.toml healthcheck`
@@ -984,7 +1025,8 @@ to inspect the same configuration as the service. The config path is positional;
 there is no `--config` option. This check binds ports, so it reports conflicts
 if the server is running. See [healthcheck troubleshooting](TIPS.md#healthcheck-fails).
 
-Logging is controlled by `MOONSHINE_LOG`, and an explicit PyroWave library can be selected with
+Logging is controlled by `MOONSHINE_LOG` (the security audit log, `pyroshine::audit`, is written unless the
+value names `pyroshine`), and an explicit PyroWave library can be selected with
 `MOONSHINE_PYROWAVE_LIBRARY`. For service environment changes, use a systemd
 `[Service]` override with `Environment=...` and restart. Detailed library and
 GPU validation guidance lives in [PYROWAVE.md](PYROWAVE.md); build and installation

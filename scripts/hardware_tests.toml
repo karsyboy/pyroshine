@@ -25,12 +25,100 @@
 #   pipewire             the user's PipeWire socket ($XDG_RUNTIME_DIR/pipewire-0)
 #   systemd-user         a reachable user systemd manager
 #   sandbox              bubblewrap that can nest a sandbox (the application sandbox)
+#   btrfs                the btrfs program and MOONSHINE_TEST_BTRFS naming a folder on btrfs (default: the repository)
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
 #   desktop-takeover     explicit MOONSHINE_TEST_TAKEOVER=1 and a saved desktop input grant
 #   input-devices        writable /dev/uhid
+#   pad-access           a user in the pyroshine group, which may open the virtual pads' nodes
 #   nvidia-gpu           an NVIDIA GPU (sets MOONSHINE_TEST_NVML to its PCI address)
 #   pyrowave-library     the pinned PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
+
+[[test]]
+name = "service_capabilities::tests::what_the_server_starts_has_no_capability_and_a_restart_keeps_it"
+requires = ["sandbox"]
+timeout = 60
+
+[[test]]
+name = "sandbox::uinput_proxy::tests::the_real_device_has_no_power_key_and_no_lid"
+requires = ["input-devices"]
+timeout = 60
+
+[[test]]
+name = "profiles::copy::tests::a_copied_layer_shows_the_same_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
+name = "profiles::sync_tests::a_profile_that_updated_first_gets_every_file_of_the_newer_build"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::an_update_keeps_the_players_files_that_it_did_not_change"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::an_update_during_a_session_keeps_what_it_did_not_change"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::a_long_file_outlasts_a_new_installation_of_the_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::a_game_installed_again_in_a_profile_gives_its_space_back"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::a_layer_is_cleaned_by_the_rules"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::a_players_files_outlast_the_game"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::hostile::the_kernels_folder_is_the_profiles"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::files::tests::a_game_that_cannot_be_taken_out_is_not_deleted"
+requires = ["btrfs"]
+timeout = 60
+
+[[test]]
+name = "profiles::tests::read_only_subvolumes_go_and_stay_like_folders"
+requires = ["btrfs"]
+timeout = 60
+
+[[test]]
+name = "profiles::upkeep::tests::a_visitors_changes_to_shared_games_go_with_them"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "profiles::sync_tests::a_runtimes_copies_stay_until_it_changes"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
 name = "gpu::tests::capture_device_selection_on_gpu"
@@ -49,6 +137,120 @@ requires = ["nvidia-gpu"]
 [[test]]
 name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
+
+[[test]]
+name = "sandbox::launcher::view_tests::an_application_outlives_the_thread_that_started_its_sandbox"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_profile_cannot_freeze_or_kill_another_session"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_profile_does_not_reach_the_files_of_another_through_an_extra_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_profile_has_an_empty_system_bus_and_an_earlier_one_keeps_the_pc_s"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_profile_knows_the_name_of_its_user"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_layer_never_changes_the_shared_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_layer_that_the_kernel_refuses_fails_the_launch"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_library_beside_the_layers_is_seen_among_the_systems_folders"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_library_beside_the_layers_is_seen_in_an_extra_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_shared_library_outside_the_home_keeps_its_path"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::an_extra_folder_shows_nothing_that_is_hidden"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::a_profile_has_its_own_folder_for_locks"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::an_application_reaches_the_sockets_of_its_own_session_only"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::every_view_gets_the_pads_of_its_session"
+requires = ["sandbox", "input-devices", "pad-access"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
+name = "sandbox::launcher::view_tests::every_view_has_a_user_manager_and_can_be_paused_and_stopped"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
+name = "sandbox::launcher::view_tests::lock_files_of_x_servers_may_go_away_during_a_launch"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
+
+[[test]]
+name = "sandbox::launcher::view_tests::the_next_session_sees_nothing_of_the_last_ones_runtime_folder"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::launcher::view_tests::the_short_view_shows_the_system_and_its_own_home_only"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
+name = "sandbox::layers::tests::this_computer_can_layer_folders"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
 name = "session::application::tests::sandbox::a_paused_application_stands_still_and_exits_cleanly"
@@ -111,6 +313,61 @@ name = "session::compositor::xwayland_process::tests::child_process_helper"
 kind = "helper"
 
 [[test]]
+name = "session::compositor::clipboard_tests::copies_reach_the_other_kind_of_program_whole"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::clipboard_tests::pastes_that_nobody_answers_do_not_use_up_the_descriptors"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "egl::tests::each_context_is_what_its_thread_asked_for"
+requires = ["render-node"]
+timeout = 60
+
+[[test]]
+name = "session::compositor::gl_context::tests::a_driver_without_the_notification_gets_an_ordinary_context"
+requires = ["render-node"]
+timeout = 60
+
+[[test]]
+name = "session::compositor::gl_context::tests::the_context_is_told_about_a_reset_and_goes_with_its_renderer"
+requires = ["render-node"]
+timeout = 60
+
+[[test]]
+name = "session::compositor::hostile_tests::a_lost_x_connection_ends_the_session_alone"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::a_vast_pointer_is_not_copied"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::a_wayland_program_cannot_end_the_compositor"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::compositors_work_at_once_and_after_each_other"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::many_x11_windows_at_once_do_not_hold_up_the_session"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::hostile_tests::an_x_server_that_ends_takes_the_session_alone_with_it"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::foreground_follows_primary_focus_titles_and_window_lifetime"
 requires = ["render-node", "xwayland"]
 timeout = 120
@@ -150,6 +407,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::x_clients_find_the_server_at_its_file_only"
+requires = ["render-node", "xwayland"]
+timeout = 60
+
+[[test]]
 name = "session::compositor::xwayland_tests::a_client_that_draws_the_pointer_follows_the_application"
 requires = ["render-node", "xwayland"]
 timeout = 120
@@ -185,6 +447,16 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::the_selection_of_a_profile_is_seen_steered_and_gives_way"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::the_selection_of_a_profile_is_sdr_in_an_hdr_stream"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::big_picture_created_above_the_stream_size_fills_the_stream"
 requires = ["render-node", "xwayland"]
 timeout = 120
@@ -193,6 +465,16 @@ timeout = 120
 name = "session::compositor::xwayland_tests::maximized_window_frame_overhang_keeps_the_stream_size"
 requires = ["render-node", "xwayland"]
 timeout = 120
+
+[[test]]
+name = "session::compositor::capture_timing_tests::a_moving_cursor_adds_no_captures_between_the_frames_of_a_slower_game"
+requires = ["render-node", "xwayland"]
+timeout = 60
+
+[[test]]
+name = "session::compositor::capture_timing_tests::late_frame_callbacks_wait_for_the_next_capture_only_when_asked"
+requires = ["render-node", "xwayland"]
+timeout = 60
 
 [[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
@@ -216,6 +498,11 @@ timeout = 120
 
 [[test]]
 name = "session::compositor::xwayland_tests::toplevel_ignoring_the_configure_size_gets_bounded_configures"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::native_toplevel_resize_preserves_the_edges_of_a_retained_buffer"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
@@ -317,9 +604,34 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::bt601_stream_decodes_to_its_source_on_gpu"
+requires = ["render-node", "vulkan-video-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_bt601_stream_decodes_to_its_source_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::nvenc_bt601_stream_decodes_to_its_source_on_gpu"
+requires = ["render-node", "nvenc", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::dmabuf::tests::gpu_import_after_source_owner_teardown_and_fd_reuse"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pyrowave::queue_tests::an_encode_waits_for_its_fence_on_gpu"
+requires = ["render-node", "pyrowave-library"]
+env = { MOONSHINE_TEST_GPU = "1", MOONSHINE_TEST_PYROWAVE = "1" }
+
+[[test]]
+name = "session::stream::video::pyrowave::queue_tests::every_queue_encodes_the_same_picture_on_gpu"
+requires = ["render-node", "pyrowave-library"]
+env = { MOONSHINE_TEST_GPU = "1", MOONSHINE_TEST_PYROWAVE = "1" }
 
 [[test]]
 name = "session::stream::video::pyrowave::tests::ffi_loads_pinned_api"
@@ -353,10 +665,31 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_static_recovery_decodes_to_the_latest_frame_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::vaapi_copies_where_the_shader_cannot_write_on_gpu"
+requires = ["render-node", "vaapi-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::nvenc_static_recovery_decodes_to_the_latest_frame_on_gpu"
+requires = ["render-node", "nvenc", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu"
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
+
+[[test]]
+name = "session::stream::video::pipeline::stall_tests::an_unfinished_render_is_not_encoded_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::video::pipeline::stall_tests::a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu"
@@ -371,7 +704,25 @@ env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
 
 [[test]]
+name = "session::stream::video::pipeline::replacement_tests::an_encoder_that_was_given_up_gets_no_more_frames_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
+name = "session::stream::video::pipeline::recovery_tests::a_request_during_the_capture_wait_shapes_the_next_frame_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
 name = "session::stream::video::pipeline::nvenc::failure_tests::nvenc_keeps_buffers_the_driver_did_not_give_back"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 60
+
+[[test]]
+name = "untrusted::tests::nothing_that_is_mounted_is_removed"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60

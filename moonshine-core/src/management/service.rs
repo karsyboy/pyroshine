@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::observers::{follow, json};
-use super::{Management, ServerFacts, auth, dbus, local_bus, web};
+use super::{Management, ServerFacts, auth, dbus, local_bus, profiles, web};
 
 /// Running management service. Dropping it closes the web listener,
 /// releases the bus name and stops its tasks; it never affects sessions.
@@ -73,11 +73,15 @@ impl ManagementService {
 		let tray_requests = management.tray_requests.clone();
 		let mut tasks = vec![tokio::spawn({
 			let management = management.clone();
+			async move { profiles::delete_leftovers(&management).await }
+		})];
+		tasks.push(tokio::spawn({
+			let management = management.clone();
 			let shutdown = shutdown.clone();
 			async move {
 				let _ = shutdown.wrap_cancel(follow(&management)).await;
 			}
-		})];
+		}));
 		if std::env::var_os("MOONSHINE_MANAGEMENT_BUS").is_some() {
 			// An explicit test bus must not claim the live desktop's name.
 			tasks.push(tokio::spawn({

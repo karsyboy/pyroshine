@@ -143,6 +143,13 @@ describe("session detail", () => {
     expect(html).toContain("3 underruns");
   });
 
+  it("names the profile only for a session that ran in one", () => {
+    expect(renderToStaticMarkup(<SessionDetail entry={entry} />)).not.toContain("Profile");
+    const html = renderToStaticMarkup(<SessionDetail entry={{ ...entry, profile: { id: "alex", name: "Alex" } }} />);
+    expect(html).toContain("Profile</dt>");
+    expect(html).toContain("Alex</dd>");
+  });
+
   it("says when the client did not report its link", () => {
     const wifi = { ...entry, video: { ...entry.video!, transport: { ...entry.video!.transport!, pacing: "bitrate", client_link_mbps: null } } };
     const html = renderToStaticMarkup(<SessionDetail entry={wifi} />);

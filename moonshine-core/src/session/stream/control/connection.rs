@@ -23,6 +23,7 @@ use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::control::input::InputStopped;
 use crate::session::stream::encryption::EncryptionPolicy;
+use crate::session::stream::port_socket::ControlSocket;
 use crate::session::stream::video::VideoStreamHandle;
 use async_shutdown::ShutdownManager;
 use std::net::SocketAddr;
@@ -30,10 +31,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::sync::watch;
-use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
+use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState, Timeouts};
 
 use super::ControlStreamContext;
-use super::browser::BrowserControl;
+use super::browser::{BrowserControl, browser_commands};
 use super::cipher::ControlCipher;
 use super::clipboard::{ClipboardEvent, ClipboardSync};
 use super::cursor::{ClientPointer, CursorRequest, Delivery};
@@ -83,6 +84,8 @@ fn send_to_peer(
 /// client (disconnect or liveness timeout) detaches the session instead.
 struct ControlLoop {
 	host: Host,
+	/// The host's socket.
+	socket: ControlSocket,
 	/// Only the peer that authenticated the current generation is dispatched to
 	/// and receives feedback.
 	peers: ControlPeers,
@@ -135,6 +138,15 @@ struct ControlLoop {
 /// show no error.
 const TERMINATED_BY_HOST: u32 = 0x8003_0023;
 
+/// How long ENet waits for a client that no longer answers: long enough for a PC or a device
+/// that is without a network for a moment, or changes it. `[stream].timeout` may end the wait
+/// before.
+const PEER_TIMEOUTS: Timeouts = Timeouts {
+	limit: 32,
+	minimum: Duration::from_secs(30),
+	maximum: Duration::from_secs(30),
+};
+
 /// Why the control loop ends although the session did not stop.
 #[derive(Debug, thiserror::Error)]
 enum ControlEnded {
@@ -148,7 +160,7 @@ enum ControlEnded {
 
 /// What ended a wait for control traffic.
 enum Wake {
-	/// ENet's next event, if any.
+	/// ENet's next event, or none for a while.
 	Enet(Option<Event>),
 	/// Feedback, HDR state or an authorization was served already.
 	Served,
@@ -169,7 +181,7 @@ pub(super) struct ClientMedia {
 
 pub(super) async fn run_control_loop(
 	stream_timeout: Duration,
-	host: Host,
+	(host, socket): (Host, ControlSocket),
 	input: InputHandler,
 	media: ClientMedia,
 	context: ControlStreamContext,
@@ -204,6 +216,7 @@ pub(super) async fn run_control_loop(
 	let display = authorization_rx.borrow().options().display_luminance;
 	let mut control = ControlLoop {
 		host,
+		socket,
 		peers: ControlPeers::new(generation, stream_timeout),
 		browser: endpoint.and_then(BrowserControl::adopt),
 		authorization_rx,
@@ -370,17 +383,10 @@ impl ControlLoop {
 		self.send_queued_feedback().await;
 		self.send_due_reports().await;
 
-		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
-		// ENet only serves connections to refuse, so it is polled between commands.
-		let event = if self.browser.is_some() {
-			self.serve_browser().await?;
-			self.service_enet(Duration::from_millis(1)).await?
-		} else {
-			match self.wait_for_traffic().await? {
-				Wake::Enet(event) => event,
-				Wake::Served => return Ok(()),
-				Wake::Stop => return Ok(()),
-			}
+		let event = match self.wait_for_traffic().await? {
+			Wake::Enet(event) => event,
+			Wake::Served => return Ok(()),
+			Wake::Stop => return Ok(()),
 		};
 		// A launch/resume may have completed while servicing; never attribute an
 		// event from a replaced generation's peer to the new one.
@@ -403,28 +409,21 @@ impl ControlLoop {
 		Ok(())
 	}
 
-	async fn service_enet(&mut self, timeout: Duration) -> Result<Option<Event>, ControlEnded> {
-		Ok(self.host.service(timeout).await?)
-	}
-
-	/// Wait for an ENet event, feedback, an HDR change or a new authorization.
+	/// Wait for an ENet event, a browser's command, feedback, an HDR change or a new
+	/// authorization.
 	///
-	/// `Host::service` takes numbered reliable commands off the peer's queue
-	/// before it awaits the socket send; dropping it there (another `select!` arm winning
-	/// while the send is blocked) would lose a numbered command and stall the client's
-	/// reliable channel. A zero timeout runs ENet's timeouts, pings, retransmits and sends
-	/// to completion without reading the socket, so the raced call starts in the
-	/// cancel-safe `recv_from` and later sends only what a received datagram adds
-	/// (acknowledgements, and retransmits, which ENet spaces at least 5 s apart).
+	/// `Host::recv` may lose the `select!` at any time without losing an event or a packet.
+	/// While it is waited for, ENet sends its pings and lost packets when they are due.
 	async fn wait_for_traffic(&mut self) -> Result<Wake, ControlEnded> {
-		if let Some(event) = self.service_enet(Duration::ZERO).await? {
-			return Ok(Wake::Enet(Some(event)));
+		// A browser that never stops must not keep ENet waiting.
+		if self.browser.as_mut().is_some_and(BrowserControl::take_burst)
+			&& let Ok(event) = tokio::time::timeout(Duration::from_millis(1), self.host.recv()).await
+		{
+			return Ok(Wake::Enet(Some(event?)));
 		}
 		let attached = self.peers.active().is_some();
-		// Feedback, authorization, HDR metadata and shutdown all wake the `select!` below
-		// immediately, so ENet only needs periodic service for keepalive pings (500 ms) and
-		// reliable retransmits. Without an active peer there is nothing to send, and
-		// incoming UDP connections still wake `recv_from`.
+		// What the `select!` below does not wait for, such as a client that fell silent, is
+		// looked at this often.
 		let timeout = Duration::from_millis(if attached { 100 } else { 250 });
 		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
 			timeout.min(deadline.saturating_duration_since(Instant::now()))
@@ -447,13 +446,16 @@ impl ControlLoop {
 				self.adopt_generation().await?;
 				Ok(Wake::Served)
 			},
+			(commands, left) = browser_commands(&mut self.browser) => {
+				self.serve_browser(commands, left).await?;
+				Ok(Wake::Served)
+			},
 			Some(command) = self.feedback_rx.recv() => {
-				if attached {
-					self.send_feedback(command);
+				if self.send_feedback(command) {
 					while let Ok(more) = self.feedback_rx.try_recv() {
 						self.send_feedback(more);
 					}
-					let _ = self.host.flush().await;
+					self.host.flush().await;
 				}
 				Ok(Wake::Served)
 			},
@@ -474,7 +476,9 @@ impl ControlLoop {
 				self.follow_pause(answer).await?;
 				Ok(Wake::Served)
 			},
-			event = self.host.service(timeout) => Ok(Wake::Enet(event?)),
+			event = self.host.recv() => Ok(Wake::Enet(Some(event?))),
+			// Last, so that what already arrived comes first.
+			() = tokio::time::sleep(timeout) => Ok(Wake::Enet(None)),
 		}
 	}
 
@@ -524,17 +528,11 @@ impl ControlLoop {
 		let choice = self.authorization_rx.borrow().options().gamepad;
 		self.input.choose_gamepad(choice).await?;
 		self.input.set_permissions(permissions).await?;
-		let mut disconnected = false;
 		for peer_id in stale_peers {
 			tracing::info!(%peer_id, "Disconnecting control peer of a replaced launch/resume generation");
-			if let Some(peer) = self.host.peer_mut(peer_id) {
-				peer.disconnect(0);
-				disconnected = true;
-			}
+			self.host.disconnect(peer_id, 0);
 		}
-		if disconnected {
-			let _ = self.host.flush().await;
-		}
+		self.host.flush().await;
 		Ok(())
 	}
 
@@ -545,15 +543,13 @@ impl ControlLoop {
 		}
 		// Else the client takes it for a lost connection and comes back.
 		self.send_to_client(&build_termination_payload(TERMINATED_BY_HOST), "termination");
-		let _ = self.host.flush().await;
+		self.host.flush().await;
 		let Some(peer_id) = self.peers.dismiss() else {
 			return Ok(());
 		};
 		tracing::info!(%peer_id, "The client ended its stream from outside of it; the session goes on");
-		if let Some(peer) = self.host.peer_mut(peer_id) {
-			peer.disconnect(0);
-		}
-		let _ = self.host.flush().await;
+		self.host.disconnect(peer_id, 0);
+		self.host.flush().await;
 		self.detach_client().await
 	}
 
@@ -594,7 +590,7 @@ impl ControlLoop {
 			ClipboardEvent::Read(item) => {
 				if let Some(message) = clipboard.message(&item) {
 					self.send_to_client(&message.as_packet(), "clipboard");
-					let _ = self.host.flush().await;
+					self.host.flush().await;
 				}
 			},
 		}
@@ -677,7 +673,7 @@ impl ControlLoop {
 		let message = answer.or_else(|| (changed && pause.asked).then(|| state_message(0, paused)));
 		if let Some(message) = message {
 			self.send_to_client(&message.as_packet(), "pause state");
-			let _ = self.host.flush().await;
+			self.host.flush().await;
 		}
 		Ok(())
 	}
@@ -707,7 +703,7 @@ impl ControlLoop {
 			self.send_to_client_as(&message.as_packet(), mode, "pointer");
 		}
 		if !messages.is_empty() {
-			let _ = self.host.flush().await;
+			self.host.flush().await;
 		}
 	}
 
@@ -716,19 +712,19 @@ impl ControlLoop {
 	async fn send_queued_feedback(&mut self) {
 		let mut sent = false;
 		while let Ok(command) = self.feedback_rx.try_recv() {
-			if let Some(browser) = &self.browser {
-				browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
-			} else {
-				sent |= self.send_feedback(command);
-			}
+			sent |= self.send_feedback(command);
 		}
 		if sent {
-			let _ = self.host.flush().await;
+			self.host.flush().await;
 		}
 	}
 
-	/// Queue feedback for the active peer; false without one.
+	/// Send feedback to the browser or queue it for the active peer; false when nothing is queued.
 	fn send_feedback(&mut self, command: FeedbackCommand) -> bool {
+		if let Some(browser) = &self.browser {
+			browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
+			return false;
+		}
 		if self.peers.active().is_none() {
 			return false;
 		}
@@ -757,7 +753,7 @@ impl ControlLoop {
 			sent = true;
 		}
 		if sent {
-			let _ = self.host.flush().await;
+			self.host.flush().await;
 		}
 	}
 
@@ -775,7 +771,7 @@ impl ControlLoop {
 				.and_then(|network| network.notice(generation, now))
 		{
 			self.send_to_client(&message.as_packet(), "link notice");
-			let _ = self.host.flush().await;
+			self.host.flush().await;
 		}
 		// The first message waits for the client: it is the newest state then.
 		let lifted = self.authorization_rx.borrow().curtain_lifted();
@@ -783,7 +779,7 @@ impl ControlLoop {
 			&& let Some(message) = self.launch_curtain.poll(now, lifted)
 		{
 			self.send_to_client(&message.as_packet(), "launch curtain");
-			let _ = self.host.flush().await;
+			self.host.flush().await;
 		}
 	}
 
@@ -818,7 +814,7 @@ impl ControlLoop {
 		});
 		self.send_to_client(&build_hdr_mode_payload(state.enabled, metadata.as_ref()), label);
 		tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
-		let _ = self.host.flush().await;
+		self.host.flush().await;
 	}
 
 	fn start_streams(&mut self) {
@@ -841,11 +837,7 @@ impl ControlLoop {
 	}
 
 	/// Serve the browser's queued commands.
-	async fn serve_browser(&mut self) -> Result<(), ControlEnded> {
-		let Some(browser) = self.browser.as_mut() else {
-			return Ok(());
-		};
-		let (commands, left) = browser.next_commands().await;
+	async fn serve_browser(&mut self, commands: Vec<BrowserCommand>, left: bool) -> Result<(), ControlEnded> {
 		for command in commands {
 			match command {
 				BrowserCommand::Start => self.start_streams(),
@@ -870,7 +862,10 @@ impl ControlLoop {
 	async fn handle_event(&mut self, event: Event) -> Result<bool, ControlEnded> {
 		match event {
 			Event::Connect { peer_id, data } => {
-				let from = self.host.peer(peer_id).map(|peer| peer.address());
+				let from = self.host.peer_mut(peer_id).map(|peer| {
+					peer.set_timeouts(PEER_TIMEOUTS);
+					peer.address()
+				});
 				if !self.peers.connect(peer_id, from, data, &self.authorization_rx.borrow()) {
 					tracing::warn!(
 						?from,
@@ -898,6 +893,10 @@ impl ControlLoop {
 				// Anybody can send such datagrams. A steady stream of them must not
 				// keep the quiet moment away in which a silent client expires.
 				self.expire_silent_peer().await?;
+				Ok(false)
+			},
+			event => {
+				tracing::debug!(?event, "Ignoring an unknown ENet event");
 				Ok(false)
 			},
 		}
@@ -929,7 +928,10 @@ impl ControlLoop {
 				{
 					return;
 				}
-				self.host.set_peer_address(peer_id, source);
+				if let Some(peer) = self.host.peer_mut(peer_id) {
+					peer.set_address(source);
+				}
+				self.socket.settle(source);
 				tracing::info!(from = %current, to = %source, "The client's address changed; its stream goes on there");
 				// Media follow with the client's next pings, and start with this.
 				self.video.request_idr_frame();
@@ -953,8 +955,16 @@ impl ControlLoop {
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
 		let received = Instant::now();
 		self.cipher.sync(&self.keys_rx.borrow());
+		let known = self.peers.active();
 		let decrypted = match self.peers.authenticate_with(peer_id, data, &mut self.cipher) {
-			Ok(decrypted) => decrypted,
+			Ok(decrypted) => {
+				if known != Some(peer_id)
+					&& let Some(peer) = self.host.peer(peer_id)
+				{
+					self.socket.settle(peer.address());
+				}
+				decrypted
+			},
 			// The authenticated client keeps its session; a bad packet is dropped.
 			Err(rejection) if self.peers.active() == Some(peer_id) => {
 				tracing::debug!(?rejection, "Dropping control packet from the active peer");
@@ -1002,7 +1012,7 @@ impl ControlLoop {
 					.peer_mut(peer_id)
 					.and_then(|peer| peer.take_measured_round_trip())
 				{
-					self.video.counters().record_rtt(rtt);
+					self.video.counters().record_rtt(rtt.as_millis() as u32);
 				}
 			},
 			ControlMessage::InputData(event) => {
@@ -1118,9 +1128,7 @@ impl ControlLoop {
 		// Graceful, so a client that was merely suspended learns the stream
 		// detached; its eventual disconnect event is no longer attributed to
 		// anyone.
-		if let Some(peer) = self.host.peer_mut(peer_id) {
-			peer.disconnect(0);
-		}
+		self.host.disconnect(peer_id, 0);
 		self.detach_client().await
 	}
 
@@ -1138,7 +1146,7 @@ impl ControlLoop {
 				.send_event(BrowserEvent::Ended("The session ended.".to_string()));
 		}
 		self.send_to_client(&build_termination_payload(TERMINATED_BY_HOST), "termination");
-		let _ = self.host.flush().await;
+		self.host.flush().await;
 		// Explicitly drop the ENet host before the delay shutdown token
 		// to ensure the socket is released before wait_shutdown_complete
 		// returns. Without this, the next session's control stream may

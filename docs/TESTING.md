@@ -106,6 +106,15 @@ HEVC encoder) or `nvenc` (an NVIDIA render node, `libcuda.so.1` and
 `libnvidia-encode.so.1`), plus `ffmpeg`; `MOONSHINE_TEST_E2E_FILTER` and
 `MOONSHINE_TEST_E2E_FRAMES` narrow them as for the Vulkan Video round trip.
 
+`bt601_stream_decodes_to_its_source_on_gpu` and its `vaapi_` and `nvenc_`
+siblings encode what a client that asks for Rec.601 gets (see
+[color range and SDR matrix](CLIENT_INTEGRATION.md#color-range-and-sdr-matrix)),
+with H.264, HEVC and AV1 in both ranges. `ffmpeg` decodes each stream: the
+planes must match the BT.601 reference, `ffprobe` must read BT.709 primaries,
+the sRGB transfer and the SMPTE 170M matrix, and the picture converted to RGB
+with the matrix the stream names must be the source again, within one or two
+codes, while the BT.709 matrix must not give it back.
+
 Run the compositor and XWayland tests from a release build on NVIDIA. They are
 the regression tests for the compositor-thread teardown order (see
 [architecture](ARCHITECTURE.md)): with the capture device destroyed while the
@@ -116,10 +125,29 @@ The sandbox tests (requirement `sandbox`: bubblewrap that can nest) run
 sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;
 the XWayland tests start private
 compositors. The device test creates virtual controllers through
-`/dev/uhid`. To check one by hand in a game or `evtest`, `moonshine-pad-test`
+`/dev/uhid`, and the uinput proxy's test a keyboard that sends nothing through
+`/dev/uinput`. The test of the service's capabilities runs itself in a user
+namespace, as a service with `CAP_SYS_NICE` would run. To check one by hand in a game or `evtest`, `moonshine-pad-test`
 creates a pad and moves its sticks, buttons and touchpad. See
 [drive a virtual pad without a client](NATIVE_CONTROLLERS.md#drive-a-virtual-pad-without-a-client),
 also for the access it needs.
+
+The tests of the sandbox's views and layered folders
+(`sandbox::launcher::view_tests`) and of pausing need a delegated cgroup. From a
+terminal, run them in a scope of their own:
+
+```sh
+systemd-run --user --scope -p Delegate=yes env MOONSHINE_TEST_SANDBOX=1 \
+  cargo test -p moonshine-core --all-features view_tests -- --ignored --test-threads 1
+```
+
+CI runs every test that needs only the sandbox (`requires = ["sandbox"]` in the registry) on each
+pull request, in such a scope: they need bubblewrap and user namespaces and no GPU. The other
+hardware tests are listed as skipped there.
+
+`moonshine-sandbox-test` runs any command in a sandbox. `--home`, `--short`,
+`--extra`, `--folder` and `--layer` set what it sees, and `--check-layers` tells
+whether this computer can layer folders.
 
 ## Lifecycle cycles on real hardware
 

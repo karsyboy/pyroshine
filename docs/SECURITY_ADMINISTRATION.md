@@ -114,7 +114,7 @@ paired Moonlight certificate, and not the desktop tray, which only opens pages.
 | Remote access | Any non-loopback `address` requires `tls = true`; startup refuses otherwise. |
 | Page content | Only the installed files are served (read once at startup; request paths are never file paths), with a strict Content-Security-Policy, `frame-ancestors 'none'` and `nosniff`. |
 | Limits | 128 connections, 16 event streams, 1 MiB bodies (16 KiB except configuration saves), header and body deadlines. |
-| Audit | Sign-ins, failures, lockouts, password changes and every change (pairing, revocation, configuration, session end, restart, support bundle) are logged under the `pyroshine::audit` target with the session's public identifier and peer address. |
+| Audit | Sign-ins, failures, lockouts, password changes and every change (pairing, revocation, configuration, session end, restart, support bundle) are logged under the `pyroshine::audit` target with the session's public identifier and peer address. They are written whatever `MOONSHINE_LOG` says about other targets; `MOONSHINE_LOG=…,pyroshine=off` turns them off. Read them with `journalctl -u "pyroshine@$USER" -g pyroshine::audit`. |
 
 If `management.json` is damaged, sign-in is refused (the file is left as it
 is) until `pyroshine web setup --reset` replaces it. Deleting the file has the
@@ -207,10 +207,22 @@ publishing trust in memory or reporting success. An interrupted update leaves a
 complete old or complete new file. The production service holds an exclusive
 `state.lock` writer lock; do not run multiple servers against one state directory.
 
-If persistence fails, authorization is disabled until restart. Repair disk space,
-ownership, permissions or filesystem errors first. If a directory sync failed
-after rename, the replacement may already be present; inspect the complete state
-before retrying. Keep a protected backup of state and the matching TLS identity.
+If the new file cannot be written, synced or renamed, for example on a full disk,
+the change fails and nothing else happens: the old state stays in force, in memory
+and on disk. Paired clients stay paired, and the operator can still revoke one once
+there is space. Repair disk space, ownership, permissions or filesystem errors and
+make the change again.
+
+If only the directory sync after the rename fails, it is unknown which state is on
+the disk after a power cut. Authorization is then disabled until restart, and no
+client can be revoked before that. Repair the filesystem, and inspect the state file
+before you restart: it may already have the change. A failed change that decides
+about nobody's access, such as a client's name or the profile that it used last,
+never disables authorization.
+
+The server starts with a disk that is full if the state file needs no change.
+
+Keep a protected backup of state and the matching TLS identity.
 Stop the service before restoring a known-good backup. Do not delete state to
 repair a parse error: that discards the server UUID and unrelated trust. A damaged
 legacy file needs restoration from backup; migration cannot reconstruct missing
@@ -255,6 +267,15 @@ applies to a running stream: input the client still holds is released.
 | Run PC commands | `commands` (off by default) | It neither sees nor runs the [configured commands](TIPS.md#run-commands-on-the-pc-from-a-device). |
 | Clipboard | `clipboard` (off by default) | It neither reads nor sets the [clipboard of a Game Mode session](TIPS.md#copy-and-paste-between-a-device-and-a-game). |
 
+The [profiles of a client](MANAGEMENT.md#choose-the-devices-of-a-profile) limit it as well: without the
+**Main profile** it cannot see, start or continue the PC's own Steam, its other applications or Desktop Mode. A client
+that was given no profile has the Main profile, and so has one that was revoked and pairs again.
+
+A session in a profile with a [PIN](MANAGEMENT.md#protect-a-profile-with-a-pin) can be continued, taken over or
+paused only by the devices of that profile and by the device that started it. The Main profile is not enough for that,
+and neither is **Use other devices' sessions**. A device with both can still end the session, so that the PC stays usable
+when somebody left a game running. Turn the permission off for a device that must not do that either.
+
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no
 paired client, so a client without `other_sessions` cannot touch it. The host
@@ -274,40 +295,52 @@ ignored. It can set commands that Pyroshine runs, like any configuration change.
 ## Revoke a client
 
 In the web interface, select **Revoke** on the client in **Clients**; it revokes
-that certificate. Without it, the host operator can use **POST** to the
-loopback HTTP `/unpair` route, with peer, Host and browser-origin checks. It can
-only remove trust, never grant it:
+that certificate.
 
-```sh
-curl --fail -X POST 'http://localhost:47989/unpair?uniqueid=CLIENT_ID'
-# For legacy state, or to remove one specific certificate:
-curl --fail -X POST 'http://localhost:47989/unpair?fingerprint=SHA256_HEX'
-```
+To revoke from a terminal, run these commands as the streaming user, without
+`sudo`:
 
-URL-encode client IDs. Supply one target selector; a fingerprint takes precedence
-if both are supplied. ID revocation removes all explicitly associated
-certificates. Fingerprint revocation removes that certificate and its known ID
-relationships. IDs still associated with other certificates remain paired.
-Legacy unassociated IDs remain in the compatibility set when a fingerprint is
-revoked, but cannot authorize HTTPS. ID-only revocation of an unassociated legacy
-client fails with a request to use its fingerprint. Read `paired_certs` in the
-protected state file to find legacy fingerprints; do not infer ownership from
-set ordering. To revoke a known credential even when its legacy ID is ambiguous,
-use its fingerprint. An unknown/already revoked target reports failure.
+1. List the paired clients and find the `fingerprint` of the one to remove:
+
+   ```sh
+   busctl --user call io.github.karsyboy.Pyroshine /io/github/karsyboy/Pyroshine \
+     io.github.karsyboy.Pyroshine.Management1 GetClients
+   ```
+
+2. Revoke it. The command prints nothing when it worked:
+
+   ```sh
+   busctl --user call io.github.karsyboy.Pyroshine /io/github/karsyboy/Pyroshine \
+     io.github.karsyboy.Pyroshine.Management1 RevokeClient s FINGERPRINT
+   ```
+
+If `--user` finds no bus or no Pyroshine, as on a host where nobody is signed in,
+replace it with `--address=unix:path=/run/pyroshine-$USER/management-bus`, the
+packaged service's own bus.
+
+Both ways check who asks: the administrator's sign-in, or the streaming user on
+the [management bus](#local-management-interface). The streaming ports offer the
+operator nothing, because applications in a session and other local users reach
+them too. `POST /unpair` on the HTTP port, which v0.26.0 and older accepted from
+this host, answers 404.
+
+Revocation removes that certificate and its known client IDs. An ID that another
+certificate also uses stays, as all Moonlight clients use the same one. Legacy
+IDs without a known certificate stay in the compatibility set, but cannot
+authorize HTTPS. An unknown or already revoked fingerprint reports failure.
 
 A paired client can also send **GET /unpair over HTTPS** for self-revocation.
 The TLS certificate selects the credential: caller-supplied IDs/fingerprints
-cannot revoke another client. Unauthenticated remote HTTP deletion is rejected,
-and plain-HTTP GET `/unpair` returns 404. Older clients that issue an
-unauthenticated GET during pairing cleanup must retry pairing normally.
+cannot revoke another client. Plain HTTP `/unpair` returns 404 for every caller.
+Older clients that issue an unauthenticated GET during pairing cleanup must retry pairing normally.
 
 Revocation clears pending approvals, drains in-flight launch/resume/cancel
 operations, and stops the session before returning success if the revoked
 certificate [owns it](#client-permissions). Another client's session goes on:
 each resume replaces the keys and the authorization, so an earlier owner holds
-nothing that still works. Other paired certificates remain valid
-and may launch again. If teardown fails, trust remains revoked but the operation
-reports failure. Existing TLS connections recheck trust on each protected
+nothing that still works. A client cannot hold its revocation up with a request
+that it never finishes. Other paired certificates remain valid and may launch
+again. If teardown fails, trust remains revoked but the operation reports failure. Existing TLS connections recheck trust on each protected
 request. Revoked credentials cannot launch, resume or call other protected HTTPS
 routes after restart without another operator-approved pairing.
 

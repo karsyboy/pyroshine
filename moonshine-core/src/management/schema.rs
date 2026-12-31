@@ -135,7 +135,10 @@ fn fec_mode(mode: FecMode) -> (&'static str, &'static str) {
 
 fn queue_mode(mode: PyroWaveQueueMode) -> (&'static str, &'static str) {
 	match mode {
-		PyroWaveQueueMode::Auto => ("Automatic", "Graphics queue (recommended)."),
+		PyroWaveQueueMode::Auto => (
+			"Automatic",
+			"The compute queue on AMD, the graphics queue on other GPUs (recommended).",
+		),
 		PyroWaveQueueMode::Graphics => ("Graphics", "Graphics queue at medium priority."),
 		PyroWaveQueueMode::Compute => (
 			"Compute",
@@ -554,11 +557,9 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			section,
 			"Profile",
 			&if scanner {
-				"Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.".to_string()
+				"Find the applications of this profile, and always run them in it, for example the games of a second Steam account.".to_string()
 			} else {
-				format!(
-					"Run {of} with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only."
-				)
+				format!("Always run {of} in this profile, for example for a second Steam account.")
 			},
 			text(true, Some("none"), &[]),
 		)
@@ -699,8 +700,7 @@ fn override_fields() -> Vec<FieldSpec> {
 			field.help = "Override the displayed name without changing the catalog key or Moonlight ID.".into();
 		}
 		if field.path == "profile" {
-			field.help =
-				"Override the launch profile without changing discovery. Clear it to use the normal home.".into();
+			field.help = "Override the profile without changing discovery. Clear it to use the normal home.".into();
 		}
 		let mode = match field.path.as_str() {
 			"pre_command" => Some(("pre_command_mode", "Before launch policy")),
@@ -919,7 +919,10 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 					section,
 					"Directories",
 					"Directories scanned recursively for .desktop files.",
-					FieldKind::PathList { expands: true },
+					FieldKind::PathList {
+						expands: true,
+						automatic: false,
+					},
 				)
 				.required()
 				.0,
@@ -990,6 +993,8 @@ pub(crate) mod tests {
 		config["stream"]["wan_encryption_mode"] = json!(2);
 		config["sandbox"] =
 			json!({"devices": ["/dev/ttyACM0"], "hide": ["~/.config/moonshine"], "stop_timeout_secs": 30});
+		config["profiles"] =
+			json!({"shared_libraries": ["/games"], "extra_folders": ["/srv/mods:rw"], "layers_dir": "/srv/layers"});
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],
@@ -1001,7 +1006,7 @@ pub(crate) mod tests {
 			"frame_limit_mode": "custom",
 			"frame_limit_fps": 90,
 			"frame_limit_method": "mangohud",
-			"profile": "alice",
+			"profile": "alex",
 		});
 		let mut application = json!({
 			"title": "Game",

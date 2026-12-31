@@ -8,6 +8,7 @@ pub use crate::app_scanner::overrides::ApplicationOverride;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
 pub use crate::management::web::ManagementConfig;
+pub use crate::profiles::ProfilesConfig;
 pub use crate::sandbox::SandboxConfig;
 pub use crate::session::application::{ApplicationConfig, SessionMode};
 pub use crate::session::capture::portal::DesktopConfig;
@@ -81,6 +82,11 @@ pub struct Config {
 	/// profiles.
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
+
+	/// What the profiles, a home folder of its own per person, share. The prereleases of 0.27 called
+	/// the table `[consoles]`.
+	#[serde(alias = "consoles")]
+	pub profiles: ProfilesConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -111,7 +117,7 @@ impl Config {
 			path.display()
 		);
 		let config = Self::default();
-		let text = toml::to_string_pretty(&config)?;
+		let text = created_text(&config)?;
 		let write = || {
 			if let Some(directory) = path.parent() {
 				std::fs::create_dir_all(directory)?;
@@ -158,6 +164,7 @@ impl Config {
 		self.management.validate()?;
 		self.history.validate()?;
 		self.sandbox.validate()?;
+		self.profiles.validate()?;
 
 		for (path, mode) in [
 			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
@@ -218,7 +225,7 @@ impl Config {
 			crate::session::application::validate_environment(&application.env, &owner)?;
 			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
 			if let Some(profile) = &application.profile {
-				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+				crate::profiles::validate_id(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
 		}
 		for scanner in &self.application_scanners {
@@ -227,7 +234,7 @@ impl Config {
 			crate::session::application::validate_environment(scanner.env(), &owner)?;
 			crate::session::application::validate_prep_commands(scanner.prep_commands(), &owner)?;
 			if let Some(profile) = scanner.profile() {
-				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+				crate::profiles::validate_id(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
 		}
 		let mut override_keys = std::collections::HashSet::new();
@@ -405,8 +412,34 @@ impl Default for Config {
 			frame_limit: FrameLimitConfig::default(),
 			inhibit_sleep: true,
 			sandbox: SandboxConfig::default(),
+			profiles: ProfilesConfig::default(),
 		}
 	}
+}
+
+/// The text of a new configuration file: the default settings, without the lists of tables that are
+/// empty. `key = []` would make a `[[key]]` table, which the guides show for these lists, a second
+/// definition of the key, and the file could not be read any more.
+fn created_text(config: &Config) -> Result<String, toml::ser::Error> {
+	let text = toml::to_string_pretty(config)?;
+	let Ok(mut document) = text.parse::<toml_edit::DocumentMut>() else {
+		return Ok(text);
+	};
+	for path in [&["application_override"][..], &["stream", "control", "command"]] {
+		let (key, tables) = path.split_last().expect("a path has a key");
+		let table = tables
+			.iter()
+			.try_fold(document.as_item_mut(), |item, name| item.get_mut(name));
+		if let Some(table) = table.and_then(toml_edit::Item::as_table_like_mut)
+			&& table
+				.get(key)
+				.and_then(toml_edit::Item::as_array)
+				.is_some_and(toml_edit::Array::is_empty)
+		{
+			table.remove(key);
+		}
+	}
+	Ok(document.to_string())
 }
 
 #[cfg(test)]
@@ -555,6 +588,32 @@ touchpad_options_switch = "l3_r3"
 		assert!(config.validate().unwrap_err().contains("desktop.disconnect_grace_secs"));
 	}
 
+	/// The guides show these lists as `[[…]]` tables. The file that Pyroshine creates must take them.
+	#[test]
+	fn the_created_file_takes_lists_of_tables_added_by_hand() {
+		let created = created_text(&Config::default()).unwrap();
+		let added = r#"
+[[stream.control.command]]
+name = "Lock the screen"
+command = ["loginctl", "lock-sessions"]
+
+[[application_override]]
+key = "steam:1"
+"#;
+		let config: Config = toml::from_str(&format!("{created}{added}")).unwrap();
+		assert_eq!(config.stream.control.commands.len(), 1);
+		assert_eq!(config.application_overrides.len(), 1);
+		// Nothing else is left out, and nothing is in another place.
+		let whole = toml::to_string_pretty(&Config::default()).unwrap();
+		let left_out: Vec<_> = whole
+			.lines()
+			.filter(|line| !created.lines().any(|kept| kept == *line))
+			.collect();
+		assert_eq!(left_out, ["application_override = []", "command = []"]);
+		let read: Config = toml::from_str(&created).unwrap();
+		assert_eq!(toml::to_string_pretty(&read).unwrap(), whole);
+	}
+
 	#[test]
 	fn default_configuration_is_valid() {
 		assert_eq!(Config::default().validate(), Ok(()));
@@ -696,6 +755,57 @@ touchpad_options_switch = "l3_r3"
 				..Config::default()
 			};
 			assert_eq!(config.validate(), Ok(()), "{address}");
+		}
+	}
+
+	/// The prereleases of 0.27 called a profile a console: that of an application, a scanner and an
+	/// override, and the table of what profiles share.
+	#[test]
+	fn profiles_are_read_by_the_name_of_the_prereleases_too() {
+		let read = |name: &str| {
+			toml::from_str::<Config>(&format!(
+				r#"
+[[application]]
+title = "Steam"
+command = ["steam"]
+{name} = "alex"
+
+[[application_scanner]]
+type = "steam"
+library = "/games"
+command = ["steam"]
+{name} = "sam"
+
+[[application_override]]
+key = "steam:10"
+{name} = "alex"
+
+[[application_override]]
+key = "steam:20"
+clear = ["{name}"]
+"#
+			))
+			.unwrap()
+		};
+		let config = read("console");
+		assert_eq!(config.validate(), Ok(()));
+		assert_eq!(config.applications[0].profile.as_deref(), Some("alex"));
+		assert_eq!(config.application_scanners[0].profile(), Some("sam"));
+		assert_eq!(config.application_overrides[0].profile.as_deref(), Some("alex"));
+		let json = |config| serde_json::to_value::<Config>(config).unwrap();
+		assert_eq!(json(config), json(read("profile")));
+
+		let shared = |name: &str| {
+			let text = format!("[{name}]\nlayers_dir = '/srv/layers'\n");
+			toml::from_str::<Config>(&text).unwrap().profiles
+		};
+		assert_eq!(shared("consoles").layers_dir, "/srv/layers");
+		assert_eq!(shared("consoles"), shared("profiles"));
+
+		for name in ["../alex", ""] {
+			let text = format!("[[application]]\ntitle = 'Steam'\ncommand = ['steam']\nprofile = '{name}'");
+			let error = toml::from_str::<Config>(&text).unwrap().validate().unwrap_err();
+			assert!(error.contains("profile ID"), "{error}");
 		}
 	}
 }

@@ -10,7 +10,7 @@ const WIDTH: u16 = 1280;
 const HEIGHT: u16 = 720;
 
 /// The compositor in Steam mode, as the service runs it.
-fn launch() -> (
+pub(super) fn launch() -> (
 	async_shutdown::ShutdownManager<SessionShutdownReason>,
 	crate::session::capture::CaptureEndpoints,
 	super::LaunchedCompositor,
@@ -50,6 +50,10 @@ fn launch_with_foreground(width: u32, height: u32) -> Launched {
 }
 
 fn launch_configured(width: u32, height: u32, config: CompositorConfig) -> Launched {
+	launch_in(width, height, false, config)
+}
+
+fn launch_in(width: u32, height: u32, hdr: bool, config: CompositorConfig) -> Launched {
 	let stop = async_shutdown::ShutdownManager::new();
 	let (foreground_tx, foreground) = tokio::sync::watch::channel(None);
 	let (compositor, handles) = Compositor::new(
@@ -58,7 +62,7 @@ fn launch_configured(width: u32, height: u32, config: CompositorConfig) -> Launc
 			width,
 			height,
 			refresh_rate: 60,
-			hdr: false,
+			hdr,
 			display_luminance: None,
 			output_scale: 1.0,
 			log_stats: false,
@@ -123,7 +127,26 @@ fn foreground_follows_primary_focus_titles_and_window_lifetime() {
 	shut_down(stop);
 }
 
-fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
+/// The file is what a sandbox shows or hides; the abstract name is there for every program.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn x_clients_find_the_server_at_its_file_only() {
+	use crate::session::x11_display::HeldName;
+	use std::os::linux::net::SocketAddrExt;
+	use std::os::unix::net::{SocketAddr, UnixStream};
+	let (stop, _handles, launched) = launch();
+	let display = launched.ready().display.xdisplay;
+	let path = format!("/tmp/.X11-unix/X{display}");
+	let error = UnixStream::connect_addr(&SocketAddr::from_abstract_name(&path).unwrap()).unwrap_err();
+	assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+	assert!(HeldName::take(display).is_err(), "the session holds the name");
+	UnixStream::connect(&path).unwrap();
+	x11rb::connect(Some(&format!(":{display}"))).unwrap();
+	shut_down(stop);
+	assert!(HeldName::take(display).is_ok(), "the next session can have the display");
+}
+
+pub(super) fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
 	let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 	tokio::runtime::Builder::new_current_thread()
 		.enable_time()
@@ -136,7 +159,7 @@ fn shut_down(stop: async_shutdown::ShutdownManager<SessionShutdownReason>) {
 		});
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 	while std::time::Instant::now() < deadline {
 		if condition() {
@@ -158,7 +181,7 @@ struct FrameReader {
 
 impl FrameReader {
 	fn new() -> Self {
-		use smithay::backend::egl::{EGLContext, EGLDisplay};
+		use smithay::backend::egl::EGLDisplay;
 		let path = crate::healthcheck::find_render_node(&None).unwrap();
 		let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
 		let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
@@ -166,7 +189,7 @@ impl FrameReader {
 		// renderer, which owns a reference to it; the test uses it on one
 		// thread.
 		let display = unsafe { EGLDisplay::new(device) }.unwrap();
-		let context = EGLContext::new(&display).unwrap();
+		let context = crate::egl::context(&display, None).unwrap();
 		// SAFETY: as above.
 		let renderer = unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.unwrap();
 		Self { renderer }
@@ -178,11 +201,17 @@ impl FrameReader {
 		&mut self,
 		frames: &crate::session::capture::admission::CaptureReceiver,
 		points: &[(i32, i32)],
+		extent: Option<(u32, u32)>,
 	) -> Option<Vec<[u8; 3]>> {
 		use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
 		use smithay::backend::allocator::{Fourcc, Modifier};
 		use smithay::backend::renderer::{Bind, ExportMem};
-		let frame = frames.recv_timeout(std::time::Duration::from_secs(1)).ok()?;
+		let mut frame = frames.recv_timeout(std::time::Duration::from_secs(1)).ok()?;
+		if extent.is_some_and(|extent| extent != (frame.width, frame.height)) {
+			frame.consumed.store(true, std::sync::atomic::Ordering::Release);
+			return None;
+		}
+		frame.wait_ready(std::time::Duration::from_secs(1)).unwrap();
 		let mut builder = Dmabuf::builder(
 			(frame.width as i32, frame.height as i32),
 			Fourcc::try_from(frame.format).unwrap(),
@@ -193,6 +222,13 @@ impl FrameReader {
 			builder.add_plane(plane.fd.try_clone_to_owned().unwrap(), plane.offset, plane.stride);
 		}
 		let mut dmabuf = builder.build().unwrap();
+		let read_as = match Fourcc::try_from(frame.format).unwrap() {
+			Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f => Fourcc::Abgr16161616f,
+			Fourcc::Abgr2101010 | Fourcc::Xbgr2101010 | Fourcc::Argb2101010 | Fourcc::Xrgb2101010 => {
+				Fourcc::Abgr2101010
+			},
+			_ => Fourcc::Abgr8888,
+		};
 		let colors = {
 			let fb = self.renderer.bind(&mut dmabuf).unwrap();
 			points
@@ -202,12 +238,29 @@ impl FrameReader {
 						.renderer
 						.copy_framebuffer(
 							&fb,
-							smithay::utils::Rectangle::new((x, y).into(), (1, 1).into()),
-							Fourcc::Abgr8888,
+							// Smithay's mapping has four bytes for each pixel, whatever the format.
+							smithay::utils::Rectangle::new((x, y).into(), (2, 1).into()),
+							read_as,
 						)
 						.unwrap();
 					let bytes = self.renderer.map_texture(&mapping).unwrap();
-					[bytes[0], bytes[1], bytes[2]]
+					match read_as {
+						Fourcc::Abgr16161616f => std::array::from_fn(|channel| {
+							let half = u16::from_le_bytes([bytes[channel * 2], bytes[channel * 2 + 1]]);
+							let (exponent, fraction) = (i32::from(half >> 10 & 31), f32::from(half & 1023) / 1024.0);
+							let value = match exponent {
+								0 => fraction * 2_f32.powi(-14),
+								_ => (1.0 + fraction) * 2_f32.powi(exponent - 15),
+							};
+							(value * 255.0).round() as u8
+						}),
+						Fourcc::Abgr2101010 => {
+							let pixel = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+							// The upper eight bits of each.
+							[2, 12, 22].map(|shift| (pixel >> shift) as u8)
+						},
+						_ => [bytes[0], bytes[1], bytes[2]],
+					}
 				})
 				.collect()
 		};
@@ -221,11 +274,20 @@ impl FrameReader {
 		frames: &crate::session::capture::admission::CaptureReceiver,
 		expected: &[PointColor],
 	) -> Result<(), Vec<PointColor>> {
+		self.shows_at(frames, None, expected)
+	}
+
+	fn shows_at(
+		&mut self,
+		frames: &crate::session::capture::admission::CaptureReceiver,
+		extent: Option<(u32, u32)>,
+		expected: &[PointColor],
+	) -> Result<(), Vec<PointColor>> {
 		let points: Vec<_> = expected.iter().map(|(point, _)| *point).collect();
 		let mut last = Vec::new();
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 		while std::time::Instant::now() < deadline {
-			let Some(colors) = self.next(frames, &points) else {
+			let Some(colors) = self.next(frames, &points, extent) else {
 				continue;
 			};
 			let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8);
@@ -1729,26 +1791,27 @@ fn wine_wayland_swapchain_subsurface_is_exported_directly() {
 	shut_down(stop);
 }
 
-/// A native toplevel that keeps its own size (a windowed app under Wine's
-/// Wayland driver, which ignores a configure size without
-/// maximized/fullscreen/tiled/resizing state) must not be answered with a
-/// configure on every commit, while one that ignored only the initial size
-/// (wlroots' wayland backend) still adopts the output size.
-#[test]
-#[ignore = "needs a GPU render node and Xwayland"]
-fn toplevel_ignoring_the_configure_size_gets_bounded_configures() {
-	use std::os::fd::AsFd;
-	use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+mod native_toplevel_client {
+	use wayland_client::protocol::{
+		wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+		wl_subsurface, wl_surface,
+	};
+	use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 	use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 	#[derive(Default)]
-	struct Client {
-		compositor: Option<wl_compositor::WlCompositor>,
-		shm: Option<wl_shm::WlShm>,
-		wm_base: Option<xdg_wm_base::XdgWmBase>,
-		configures: usize,
-		proposed: (i32, i32),
-		unacked: Option<u32>,
+	pub(super) struct Client {
+		pub(super) compositor: Option<wl_compositor::WlCompositor>,
+		pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+		pub(super) viewporter: Option<wp_viewporter::WpViewporter>,
+		pub(super) seat: Option<wl_seat::WlSeat>,
+		pub(super) pointer_surface: Option<wl_surface::WlSurface>,
+		pub(super) pointer_position: (f64, f64),
+		pub(super) shm: Option<wl_shm::WlShm>,
+		pub(super) wm_base: Option<xdg_wm_base::XdgWmBase>,
+		pub(super) configures: usize,
+		pub(super) proposed: (i32, i32),
+		pub(super) unacked: Option<u32>,
 	}
 	impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Client {
 		fn event(
@@ -1762,6 +1825,9 @@ fn toplevel_ignoring_the_configure_size_gets_bounded_configures() {
 			if let wl_registry::Event::Global { name, interface, .. } = event {
 				match interface.as_str() {
 					"wl_compositor" => state.compositor = Some(registry.bind(name, 4, qh, ())),
+					"wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
+					"wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
+					"wl_seat" => state.seat = Some(registry.bind(name, 5, qh, ())),
 					"wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
 					"xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
 					_ => {},
@@ -1815,11 +1881,59 @@ fn toplevel_ignoring_the_configure_size_gets_bounded_configures() {
 			}
 		}
 	}
+	impl wayland_client::Dispatch<wl_pointer::WlPointer, ()> for Client {
+		fn event(
+			state: &mut Self,
+			_: &wl_pointer::WlPointer,
+			event: wl_pointer::Event,
+			_: &(),
+			_: &wayland_client::Connection,
+			_: &wayland_client::QueueHandle<Self>,
+		) {
+			match event {
+				wl_pointer::Event::Enter {
+					surface,
+					surface_x,
+					surface_y,
+					..
+				} => {
+					state.pointer_surface = Some(surface);
+					state.pointer_position = (surface_x, surface_y);
+				},
+				wl_pointer::Event::Motion {
+					surface_x, surface_y, ..
+				} => {
+					state.pointer_position = (surface_x, surface_y);
+				},
+				wl_pointer::Event::Leave { .. } => state.pointer_surface = None,
+				_ => {},
+			}
+		}
+	}
+	wayland_client::delegate_noop!(Client: ignore wl_seat::WlSeat);
 	wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 	wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
 	wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
 	wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 	wayland_client::delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+	wayland_client::delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
+	wayland_client::delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
+	wayland_client::delegate_noop!(Client: ignore wp_viewporter::WpViewporter);
+	wayland_client::delegate_noop!(Client: ignore wp_viewport::WpViewport);
+}
+
+/// A native toplevel that keeps its own size (a windowed app under Wine's
+/// Wayland driver, which ignores a configure size without
+/// maximized/fullscreen/tiled/resizing state) must not be answered with a
+/// configure on every commit, while one that ignored only the initial size
+/// (wlroots' wayland backend) still adopts the output size.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn toplevel_ignoring_the_configure_size_gets_bounded_configures() {
+	use std::os::fd::AsFd;
+	use wayland_client::protocol::{wl_buffer, wl_shm};
+
+	use native_toplevel_client::Client;
 
 	const OWN: (i32, i32) = (1000, 600);
 	const COMMITS: usize = 100;
@@ -1897,6 +2011,231 @@ fn toplevel_ignoring_the_configure_size_gets_bounded_configures() {
 		"a client that dropped the initial size adopts the output size"
 	);
 	assert!(configures <= MAX_CONFIGURES, "{configures} configures");
+	shut_down(stop);
+}
+
+/// A mode change can configure a smaller window while its committed buffer
+/// still has the old extent. The picture fills the output whether it still
+/// fills that buffer or a subsurface already fills the configured bounds.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn native_toplevel_resize_preserves_the_edges_of_a_retained_buffer() {
+	check_native_live_resize(&[(1920, 1080), (1536, 864), (1280, 720), (1920, 1080)]);
+	check_native_live_resize(&[(1920, 1200), (1536, 960), (1230, 768), (1152, 720), (1920, 1200)]);
+}
+
+fn check_native_live_resize(modes: &[(i32, i32)]) {
+	use std::io::Write;
+	use std::os::fd::AsFd;
+	use wayland_client::protocol::wl_shm;
+
+	use crate::session::capture::input::CaptureInputEvent;
+	use crate::session::capture::{CapturePacing, OutputMode};
+	use native_toplevel_client::Client;
+
+	let (source_width, source_height) = modes[0];
+	const COLORS: [[u8; 3]; 4] = [[224, 32, 32], [32, 224, 32], [32, 32, 224], [224, 224, 32]];
+	let (stop, handles, mut launched) = launch_at(source_width as u32, source_height as u32);
+	let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+		.join(&launched.ready().display.wayland_display);
+	let wayland =
+		wayland_client::Connection::from_socket(std::os::unix::net::UnixStream::connect(socket).unwrap()).unwrap();
+	let mut queue = wayland.new_event_queue();
+	let qh = queue.handle();
+	wayland.display().get_registry(&qh, ());
+	let mut client = Client::default();
+	queue.roundtrip(&mut client).unwrap();
+	let _pointer = client.seat.as_ref().unwrap().get_pointer(&qh, ());
+	let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+	let xdg = client.wm_base.as_ref().unwrap().get_xdg_surface(&surface, &qh, ());
+	let _toplevel = xdg.get_toplevel(&qh, ());
+	surface.commit();
+	queue.roundtrip(&mut client).unwrap();
+
+	let mut pattern = Vec::new();
+	for y in 0..source_height {
+		for x in 0..source_width {
+			let [r, g, b] = COLORS[2 * usize::from(y >= source_height / 2) + usize::from(x >= source_width / 2)];
+			pattern.extend_from_slice(&u32::from_be_bytes([255, r, g, b]).to_ne_bytes());
+		}
+	}
+	let mut file = tempfile::tempfile().unwrap();
+	file.write_all(&pattern).unwrap();
+	file.write_all(&vec![0xff; pattern.len()]).unwrap();
+	file.set_len((pattern.len() * 3) as u64).unwrap();
+	let pool = client
+		.shm
+		.as_ref()
+		.unwrap()
+		.create_pool(file.as_fd(), (pattern.len() * 3) as i32, &qh, ());
+	let buffer = pool.create_buffer(
+		0,
+		source_width,
+		source_height,
+		source_width * 4,
+		wl_shm::Format::Xrgb8888,
+		&qh,
+		(),
+	);
+
+	let placeholder = pool.create_buffer(
+		(pattern.len() * 2) as i32,
+		source_width,
+		source_height,
+		source_width * 4,
+		wl_shm::Format::Argb8888,
+		&qh,
+		(),
+	);
+	let backdrop = pool.create_buffer(
+		pattern.len() as i32,
+		source_width,
+		source_height,
+		source_width * 4,
+		wl_shm::Format::Xrgb8888,
+		&qh,
+		(),
+	);
+
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_time()
+		.build()
+		.unwrap();
+	let mut reader = FrameReader::new();
+	for shell in [None, Some(&placeholder), Some(&backdrop)] {
+		let layered = shell.is_some();
+		let subsurface = layered.then(|| {
+			let child = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+			let role = client
+				.subcompositor
+				.as_ref()
+				.unwrap()
+				.get_subsurface(&child, &surface, &qh, ());
+			let viewport = client.viewporter.as_ref().unwrap().get_viewport(&child, &qh, ());
+			(child, viewport, role)
+		});
+		for (step, (width, height)) in modes.iter().copied().enumerate() {
+			let points = [(8, 8), (width - 9, 8), (8, height - 9), (width - 9, height - 9)];
+			let expected = points.into_iter().zip(COLORS).collect::<Vec<_>>();
+			let extent = (width as u32, height as u32);
+			runtime
+				.block_on(launched.reconfigure(OutputMode {
+					width: width as u32,
+					height: height as u32,
+					refresh_rate: 60,
+					hdr: false,
+					capture_pacing: CapturePacing::Fixed,
+				}))
+				.unwrap();
+			if layered && step > 0 {
+				assert_eq!(
+					reader.shows_at(&handles.frames, Some(extent), &expected),
+					Ok(()),
+					"awaiting configure at {width}x{height}"
+				);
+			}
+			queue.roundtrip(&mut client).unwrap();
+			assert_eq!(client.proposed, (width, height));
+			if let Some(serial) = client.unacked.take() {
+				xdg.ack_configure(serial);
+			}
+			xdg.set_window_geometry(0, 0, width, height);
+			if let Some((child, viewport, _)) = &subsurface {
+				if step > 0 {
+					surface.commit();
+					queue.roundtrip(&mut client).unwrap();
+					assert_eq!(
+						reader.shows_at(&handles.frames, Some(extent), &expected),
+						Ok(()),
+						"awaiting subsurface at {width}x{height}"
+					);
+				}
+				viewport.set_destination(width, height);
+				child.attach(Some(&buffer), 0, 0);
+				child.damage_buffer(0, 0, source_width, source_height);
+				child.commit();
+				surface.attach(shell, 0, 0);
+			} else {
+				surface.attach(Some(&buffer), 0, 0);
+			}
+			surface.damage_buffer(0, 0, source_width, source_height);
+			surface.commit();
+			queue.roundtrip(&mut client).unwrap();
+			assert_eq!(
+				reader.shows_at(&handles.frames, Some(extent), &expected),
+				Ok(()),
+				"subsurface={layered} {width}x{height}"
+			);
+			if width * source_height == height * source_width {
+				let edges = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)];
+				let expected = edges.into_iter().zip(COLORS).collect::<Vec<_>>();
+				assert_eq!(
+					reader.shows_at(&handles.frames, Some(extent), &expected),
+					Ok(()),
+					"{width}x{height} edges"
+				);
+			}
+			let target = subsurface.as_ref().map_or(&surface, |(child, _, _)| child);
+			let expected_position = |x, y| {
+				if layered {
+					(f64::from(x), f64::from(y))
+				} else {
+					let scale =
+						(f64::from(width) / f64::from(source_width)).min(f64::from(height) / f64::from(source_height));
+					(
+						(f64::from(x) - (f64::from(width) - f64::from(source_width) * scale) / 2.0) / scale,
+						(f64::from(y) - (f64::from(height) - f64::from(source_height) * scale) / 2.0) / scale,
+					)
+				}
+			};
+			let mut check_pointer = |event: &dyn Fn() -> CaptureInputEvent, (expected_x, expected_y): (f64, f64)| {
+				assert!(
+					wait_until(|| {
+						handles.input.send(event()).unwrap();
+						queue.roundtrip(&mut client).unwrap();
+						client.pointer_surface.as_ref() == Some(target)
+							&& (client.pointer_position.0 - expected_x).abs() <= 1.0
+							&& (client.pointer_position.1 - expected_y).abs() <= 1.0
+					}),
+					"subsurface={layered} {width}x{height}: pointer={:?}, expected ({expected_x}, {expected_y})",
+					client.pointer_position
+				);
+			};
+			// Also where rounding leaves a bar beside a retained picture.
+			check_pointer(
+				&|| CaptureInputEvent::MouseMoveAbsolute {
+					x: 0,
+					y: 0,
+					screen_width: width as i16,
+					screen_height: height as i16,
+				},
+				(0.0, 0.0),
+			);
+			let (x, y) = (width * 9 / 10, height * 9 / 10);
+			check_pointer(
+				&|| CaptureInputEvent::MouseMoveAbsolute {
+					x: x as i16,
+					y: y as i16,
+					screen_width: width as i16,
+					screen_height: height as i16,
+				},
+				expected_position(x, y),
+			);
+			check_pointer(
+				&|| CaptureInputEvent::MouseMoveRelative { dx: 500, dy: 500 },
+				expected_position(width - 1, height - 1),
+			);
+		}
+		if let Some((child, viewport, role)) = subsurface {
+			viewport.destroy();
+			role.destroy();
+			child.destroy();
+			surface.commit();
+			queue.roundtrip(&mut client).unwrap();
+		}
+	}
+
+	drop(wayland);
 	shut_down(stop);
 }
 
@@ -2318,7 +2657,7 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 	use crate::session::capture::input::CaptureInputEvent;
 	use x11rb::protocol::xproto::{ChangeWindowAttributesAux, GrabMode};
 
-	let (stop, handles, launched) = launch();
+	let (stop, handles, mut launched) = launch();
 	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
 	let root = conn.setup().roots[screen_num].root;
 	// A windowed game, placed by itself after mapping, as Wine does.
@@ -2477,12 +2816,182 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 	show(red);
 	assert!(wait_until(|| view().is_some_and(|view| view.visible)), "{:?}", view());
 
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_time()
+		.build()
+		.unwrap();
+	let mut resize = |width, height| {
+		runtime
+			.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+				width,
+				height,
+				refresh_rate: 60,
+				hdr: false,
+				capture_pacing: crate::session::capture::CapturePacing::Fixed,
+			}))
+			.unwrap();
+	};
+	let cursor_size = || match view()?.shape {
+		CursorShape::Image(image) => Some((image.width, image.height)),
+		CursorShape::Default => None,
+	};
+	resize(960, 540);
+	assert!(wait_until(|| cursor_size() == Some((12, 12))), "{:?}", cursor_size());
+	resize(WIDTH.into(), HEIGHT.into());
+	assert!(wait_until(|| cursor_size() == Some((16, 16))), "{:?}", cursor_size());
+
 	endpoint.separate.send(false).unwrap();
 	assert!(wait_until(|| view().is_none()));
 	move_to(640, 360);
 	FrameReader::new()
 		.shows(&handles.frames, &[((642, 360), [255, 0, 0])])
 		.unwrap_or_else(|colors| panic!("the frames show the pointer again: {colors:?}"));
+	drop(conn);
+	shut_down(stop);
+}
+
+/// The window in which the player chooses a profile (`session::profile_choice`): what it shows, that the
+/// client's input reaches it, that it follows the stream's size, and that every other window is in
+/// front of it.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn the_selection_of_a_profile_is_seen_steered_and_gives_way() {
+	use crate::session::capture::input::CaptureInputEvent;
+	use crate::session::profile_choice::tests::selection;
+	use crate::session::profile_choice::{Answer, open};
+	const SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
+	const OTHER: [u8; 3] = [0x22, 0x29, 0x38];
+	let (stop, handles, mut launched, foreground) = launch_with_foreground(WIDTH.into(), HEIGHT.into());
+	let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+	let selection = selection(&["Alex", "Sam"]);
+	open(
+		selection.clone(),
+		runtime.join(&launched.ready().display.wayland_display),
+	)
+	.unwrap();
+	let mut reader = FrameReader::new();
+	let send = |event| handles.input.send(event).unwrap();
+	let answer = || {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		let wait = async { tokio::time::timeout(std::time::Duration::from_secs(5), selection.answer()).await };
+		runtime.block_on(wait).expect("an answer")
+	};
+	// In the lower corner of each card, beside its text.
+	let (alex, sam) = ((390, 505), (680, 505));
+	assert_eq!(reader.shows(&handles.frames, &[(alex, SELECTED), (sam, OTHER)]), Ok(()));
+	assert!(foreground.borrow().is_none(), "it is no application");
+
+	for keycode in [106, 28] {
+		send(CaptureInputEvent::KeyDown { keycode });
+		send(CaptureInputEvent::KeyUp { keycode });
+	}
+	assert_eq!(answer(), Answer::Profile(1, None));
+	selection.failed(&crate::session::failure::SessionFailure::new(
+		"test",
+		"It did not start.",
+	));
+	let color = |reader: &mut FrameReader| reader.next(&handles.frames, &[alex], None).map(|colors| colors[0]);
+	assert!(
+		wait_until(|| color(&mut reader).is_some_and(|color| color != OTHER && color != SELECTED)),
+		"the reason takes the place of the cards"
+	);
+	send(CaptureInputEvent::KeyDown { keycode: 28 });
+	send(CaptureInputEvent::KeyUp { keycode: 28 });
+	assert_eq!(reader.shows(&handles.frames, &[(alex, OTHER), (sam, SELECTED)]), Ok(()));
+
+	// The client's picture gets another size.
+	tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap()
+		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+			width: 1920,
+			height: 1080,
+			refresh_rate: 60,
+			hdr: false,
+			capture_pacing: crate::session::capture::CapturePacing::Fixed,
+		}))
+		.unwrap();
+	let larger = |(x, y): (i32, i32)| (x * 3 / 2, y * 3 / 2);
+	assert_eq!(
+		reader.shows(&handles.frames, &[(larger(alex), OTHER), (larger(sam), SELECTED)]),
+		Ok(())
+	);
+
+	// A window of something else is in front, whatever it is, and the selection waits behind it.
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	let window = map_fullscreen(&conn, root, &[]);
+	assert_eq!(reader.shows(&handles.frames, &[((660, 300), [0; 3])]), Ok(()));
+	conn.destroy_window(window).unwrap();
+	conn.flush().unwrap();
+	assert_eq!(reader.shows(&handles.frames, &[(larger(sam), SELECTED)]), Ok(()));
+
+	// The left half is Alex's side of the picture.
+	send(CaptureInputEvent::TouchDown {
+		slot: 0,
+		x: 0.4,
+		y: 0.6,
+	});
+	send(CaptureInputEvent::TouchUp { slot: 0 });
+	assert_eq!(answer(), Answer::Profile(0, None));
+	selection.starting();
+	let steam = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 769)]);
+	assert!(
+		wait_until(|| std::sync::Arc::strong_count(&selection) == 1),
+		"it closes once the application has a window"
+	);
+	conn.destroy_window(steam).unwrap();
+	drop(conn);
+	shut_down(stop);
+}
+
+/// In an HDR stream the selection looks as any other window without HDR does.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn the_selection_of_a_profile_is_sdr_in_an_hdr_stream() {
+	use crate::session::profile_choice::open;
+	use crate::session::profile_choice::tests::selection;
+	const SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
+	let config = CompositorConfig {
+		steam_mode: true,
+		hdr: true,
+		..Default::default()
+	};
+	let (stop, handles, launched, _) = launch_in(WIDTH.into(), HEIGHT.into(), true, config);
+	assert!(launched.ready().capabilities.hdr(), "this GPU has no HDR to test");
+	let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+	let socket = runtime.join(&launched.ready().display.wayland_display);
+	open(selection(&["Alex", "Sam"]), socket).unwrap();
+	let mut reader = FrameReader::new();
+	let card = (390, 505);
+	let mut color = || reader.next(&handles.frames, &[card], None).map(|colors| colors[0]);
+	let mut own = [0; 3];
+	assert!(wait_until(|| {
+		own = color().unwrap_or_default();
+		own != [0; 3]
+	}));
+
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	let window = map_fullscreen(&conn, root, &[]);
+	let [red, green, blue] = SELECTED.map(u32::from);
+	let pixel =
+		x11rb::protocol::xproto::ChangeWindowAttributesAux::new().background_pixel(red << 16 | green << 8 | blue);
+	conn.change_window_attributes(window, &pixel).unwrap();
+	let mut other = own;
+	// Black first, until it is drawn again in its color.
+	assert!(wait_until(|| color().is_some_and(|color| color == [0; 3])));
+	conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
+	conn.flush().unwrap();
+	let same = wait_until(|| {
+		other = color().unwrap_or(other);
+		other.iter().zip(own).all(|(other, own)| other.abs_diff(own) <= 3)
+	});
+	assert!(same, "{other:?} and {own:?}");
 	drop(conn);
 	shut_down(stop);
 }

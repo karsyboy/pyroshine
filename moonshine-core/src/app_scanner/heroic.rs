@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_PROFILE, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeroicApplicationScannerConfig {
@@ -52,6 +53,7 @@ pub struct HeroicApplicationScannerConfig {
 	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
 	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -235,7 +237,11 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 	// Manifests are read once per store, the first time one of its games is seen.
 	let mut installed_manifests: HashMap<String, Result<HashMap<String, bool>, UnitError>> = HashMap::new();
 
-	for library_path in find_libraries(&config_dir) {
+	let mut libraries = find_libraries(&config_dir);
+	if config.profile.is_some() {
+		libraries.truncate(MOST_FILES_IN_PROFILE);
+	}
+	for library_path in libraries {
 		let key = library_path
 			.strip_prefix(&config_dir)
 			.unwrap_or(&library_path)
@@ -255,6 +261,14 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 			// Sideloaded entries have no runner of their own.
 			let runner = game.runner.as_deref().unwrap_or("sideload");
 
+			let stores = installed_manifests.len();
+			if is_full(&config.profile, applications.len())
+				|| config.profile.is_some()
+					&& stores >= MOST_FILES_IN_PROFILE
+					&& !installed_manifests.contains_key(runner)
+			{
+				break;
+			}
 			let manifest = installed_manifests
 				.entry(runner.to_string())
 				.or_insert_with(|| read_installed(&installed_manifest(&config_dir, runner)));
@@ -363,7 +377,7 @@ pub(crate) fn watch_targets(config: &HeroicApplicationScannerConfig) -> Vec<Watc
 }
 
 fn read_library(path: &Path) -> Result<Vec<HeroicGame>, UnitError> {
-	let contents = std::fs::read_to_string(path).map_err(|e| {
+	let contents = read_text(path, LAUNCHER_FILE).map_err(|e| {
 		tracing::warn!("Failed to read Heroic library {:?}: {e}", path);
 		UnitError::io(path.display(), &e)
 	})?;
@@ -383,7 +397,7 @@ fn read_library(path: &Path) -> Result<Vec<HeroicGame>, UnitError> {
 /// but cannot be read or parsed is an error: treating it as empty would
 /// uninstall every game of that store from the catalog.
 fn read_installed(path: &Path) -> Result<HashMap<String, bool>, UnitError> {
-	let contents = match std::fs::read_to_string(path) {
+	let contents = match read_text(path, LAUNCHER_FILE) {
 		Ok(contents) => contents,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			tracing::debug!("Heroic installed games manifest {:?} not found, skipping.", path);

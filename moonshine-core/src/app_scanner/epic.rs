@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_PROFILE, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EpicApplicationScannerConfig {
@@ -68,6 +69,7 @@ pub struct EpicApplicationScannerConfig {
 	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
 	/// reads the launcher's data and cache in the profile's home folder: a path in the home
 	/// folder means the same path there.
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -222,7 +224,7 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 	let installations_path = data_dir.join(INSTALLATIONS_FILE);
 	let key = installations_path.display().to_string();
 
-	let contents = match std::fs::read_to_string(&installations_path) {
+	let contents = match read_text(&installations_path, LAUNCHER_FILE) {
 		Ok(contents) => contents,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			tracing::debug!(
@@ -242,7 +244,11 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 		},
 	};
 
-	let catalog = read_catalogs(&catalog_paths(&data_dir));
+	let mut catalogs = catalog_paths(&data_dir);
+	if config.profile.is_some() {
+		catalogs.truncate(MOST_FILES_IN_PROFILE);
+	}
+	let catalog = read_catalogs(&catalogs);
 	let images = cache_images_dir(config)
 		.map(|directory| index_images(&directory))
 		.unwrap_or_default();
@@ -263,6 +269,9 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 	let mut releases = HashSet::new();
 	let mut ids = HashSet::new();
 	for installation in &installations {
+		if is_full(&config.profile, applications.len()) {
+			break;
+		}
 		let Some(game) = Game::of(installation, &catalog) else {
 			continue;
 		};
@@ -502,7 +511,7 @@ fn read_catalogs(paths: &[PathBuf]) -> HashMap<String, CatalogItem> {
 	let mut items: HashMap<String, CatalogItem> = HashMap::new();
 
 	for path in paths {
-		let contents = match std::fs::read_to_string(path) {
+		let contents = match read_text(path, LAUNCHER_FILE) {
 			Ok(contents) => contents,
 			Err(e) => {
 				tracing::warn!("Failed to read Epic catalog cache {:?}: {e}", path);

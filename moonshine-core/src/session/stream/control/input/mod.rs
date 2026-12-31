@@ -22,6 +22,7 @@ use crate::session::capture::input::CaptureInputEvent;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::profile_choice::ProfileSelection;
 use crate::session::stream::control::FeedbackCommand;
 
 mod error;
@@ -57,6 +58,8 @@ pub(super) fn parse_input_event(buffer: &[u8]) -> Result<(), impl std::error::Er
 }
 
 pub(crate) struct InputHandler {
+	/// Controllers steer it as long as it is there.
+	pub(super) selection: Option<Arc<ProfileSelection>>,
 	keys: BTreeSet<u32>,
 	mouse: MouseButtons,
 	touchpad: Option<Box<TouchpadMouse>>,
@@ -114,6 +117,7 @@ impl InputHandler {
 		std::thread::Builder::new()
 			.name("gamepad-input".to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				let _worker = worker;
 				let rt = tokio::runtime::Builder::new_current_thread()
 					.enable_all()
@@ -152,6 +156,7 @@ impl InputHandler {
 			permissions: ClientPermissions::ALL,
 			paused: false,
 			trouble,
+			selection: None,
 		})
 	}
 
@@ -285,6 +290,9 @@ impl InputHandler {
 			mut gamepad_event => {
 				match &mut gamepad_event {
 					InputEvent::GamepadInfo(info) => {
+						if let Some(selection) = &self.selection {
+							selection.controller_arrived(info.kind);
+						}
 						if let Some(buttons) = &mut self.buttons {
 							buttons.arrival(info);
 						}
@@ -295,6 +303,9 @@ impl InputHandler {
 					InputEvent::GamepadUpdate(update) => {
 						let now = Instant::now();
 						let raw = update.button_flags();
+						if let Some(selection) = &self.selection {
+							selection.controller(update);
+						}
 						if let Some(buttons) = &mut self.buttons {
 							buttons.update(update, now);
 						}
@@ -330,6 +341,9 @@ impl InputHandler {
 	/// state, Home timer or feedback route of the old owner survives. Virtual
 	/// controllers themselves stay plugged in for the next owner.
 	pub async fn reset(&mut self) -> Result<(), InputStopped> {
+		if let Some(selection) = &self.selection {
+			selection.forget_controllers();
+		}
 		if let Some(buttons) = &mut self.buttons {
 			*buttons = GamepadButtons::default();
 		}

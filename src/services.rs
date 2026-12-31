@@ -7,8 +7,9 @@ use moonshine_core::clients::ClientManager;
 use moonshine_core::config::RuntimeConfig;
 use moonshine_core::discovery::MdnsDiscovery;
 use moonshine_core::management::{ManagementService, ServerFacts};
+use moonshine_core::profiles::{ProfileUpkeep, UpkeepTask};
 use moonshine_core::rtsp::RtspServer;
-use moonshine_core::session::manager::SessionManager;
+use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::webserver::{HostIdentity, Webserver};
 
 use crate::daemon::StartupError;
@@ -19,6 +20,7 @@ pub struct Services {
 	// before listeners close.
 	_tray: Option<tray::Launcher>,
 	_management: ManagementService,
+	_profiles: UpkeepTask,
 	_rtsp_server: RtspServer,
 	pub session_manager: SessionManager,
 	_client_manager: ClientManager,
@@ -36,8 +38,15 @@ impl Services {
 		let settings = &runtime.settings;
 		let (certificate, private_key) = moonshine_core::tls::load_or_create_certificate(settings)?;
 
-		let session_manager = SessionManager::new(runtime.into(), shutdown.clone())?;
 		let client_manager = ClientManager::new(certificate.clone(), private_key)?;
+		let profiles = ProfileUpkeep::open(client_manager.persistent_state(), settings);
+		let session_manager = SessionManager::new(
+			SessionManagerConfig {
+				profiles: Some(profiles.clone()),
+				..runtime.into()
+			},
+			shutdown.clone(),
+		)?;
 		// Optional: without a management bus name the server runs unchanged.
 		let management = ManagementService::spawn(
 			facts,
@@ -53,6 +62,7 @@ impl Services {
 			.tray
 			.then(|| tray::Launcher::spawn(management.tray_requests()));
 		let rtsp_server = RtspServer::new(runtime, session_manager.clone(), shutdown.clone());
+		let profiles = profiles.spawn(session_manager.clone(), shutdown.clone());
 		let unique_id = client_manager.persistent_state().get_uuid()?;
 		let webserver = Webserver::new(
 			runtime,
@@ -66,6 +76,7 @@ impl Services {
 		Ok(Self {
 			_tray: tray,
 			_management: management,
+			_profiles: profiles,
 			_rtsp_server: rtsp_server,
 			session_manager,
 			_client_manager: client_manager,

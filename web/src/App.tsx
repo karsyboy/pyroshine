@@ -21,12 +21,15 @@ import DevicesOther from "@mui/icons-material/DevicesOther";
 import HomeOutlined from "@mui/icons-material/HomeOutlined";
 import SettingsOutlined from "@mui/icons-material/SettingsOutlined";
 import SportsEsportsOutlined from "@mui/icons-material/SportsEsportsOutlined";
+import VideogameAssetOutlined from "@mui/icons-material/VideogameAssetOutlined";
 import NotificationsNone from "@mui/icons-material/NotificationsNone";
 import { useAuth } from "./state/auth";
 import { useDaemon, useNow } from "./state/daemon";
 import { useRoute, type Page } from "./state/route";
+import { waitingUpdate } from "./state/updates";
 import { DashboardPage } from "./pages/Dashboard";
 import { ClientsPage } from "./pages/Clients";
+import { ProfilesPage } from "./pages/Profiles";
 import { LibraryPage } from "./pages/Library";
 import { PlayPage } from "./pages/Play";
 import { SettingsHub } from "./pages/SettingsHub";
@@ -42,6 +45,7 @@ const destinations: { page: Page; label: string; short?: string; icon: typeof Ho
   { page: "dashboard", label: "Home", icon: HomeOutlined },
   { page: "play", label: "Play", icon: SportsEsportsOutlined },
   { page: "clients", label: "Clients", icon: DevicesOther },
+  { page: "profiles", label: "Profiles", icon: VideogameAssetOutlined },
   { page: "library", label: "Applications", short: "Apps", icon: AppsIcon },
   { page: "settings", label: "Settings", icon: SettingsOutlined },
   { page: "logs", label: "Logs", icon: ArticleOutlined },
@@ -259,7 +263,7 @@ function Notifications({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const pending = daemon.pairing?.requests.filter((request) => !request.approved) ?? [];
-  const update = daemon.update?.update_available && !daemon.update.dismissed ? daemon.update : null;
+  const update = waitingUpdate(daemon);
   const events = [...daemon.events].reverse().slice(0, 5);
   const count = pending.length + (update ? 1 : 0);
   const go = (to: string) => {
@@ -371,7 +375,9 @@ function Content({ page, params, navigate }: { page: Page; params: URLSearchPara
     case "play":
       return <PlayPage />;
     case "clients":
-      return <ClientsPage request={params.get("request")} />;
+      return <ClientsPage request={params.get("request")} opened={params.get("client")} />;
+    case "profiles":
+      return <ProfilesPage navigate={navigate} />;
     case "library":
       return <LibraryPage navigate={navigate} />;
     case "settings":
@@ -393,8 +399,7 @@ export function App() {
   if (!auth.state?.authenticated) return <SignInPage />;
 
   const pending = daemon.pairing?.requests.filter((request) => !request.approved).length ?? 0;
-  const updateWaiting = daemon.update?.update_available && !daemon.update.dismissed ? 1 : 0;
-  const badges: Partial<Record<Page, number>> = { clients: pending, settings: updateWaiting };
+  const badges: Partial<Record<Page, number>> = { clients: pending, settings: waitingUpdate(daemon) ? 1 : 0 };
   // A tab left open across an upgrade runs the old page against the new server.
   const stale = daemon.server && daemon.server.version !== "test" && __APP_VERSION__ !== daemon.server.version;
   const assets = daemon.web?.assets_version;

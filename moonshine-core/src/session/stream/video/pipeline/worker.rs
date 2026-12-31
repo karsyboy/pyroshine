@@ -34,6 +34,7 @@ impl ConsumerThread {
 		let handle = std::thread::Builder::new()
 			.name(name.to_string())
 			.spawn(move || {
+				crate::session::scheduling::wake_early();
 				runtime.block_on(async move {
 					tokio::select! {
 						biased;

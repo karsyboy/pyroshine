@@ -25,6 +25,7 @@ use super::scene::{SceneLayers, hidden_behind_focus};
 use crate::session::compositor::admission::{CaptureCredit, CaptureSendError};
 use crate::session::compositor::capture::{DirectReject, prepare_capture_recycling};
 use crate::session::compositor::frame::{CaptureOrigin, CapturePath, ExportedFrame, FrameColorSpace};
+use crate::session::compositor::gl_context;
 
 const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Completion flags kept for reuse.
@@ -36,15 +37,38 @@ struct NotRendered;
 impl MoonshineCompositor {
 	/// Capture for a refresh tick (`send_callbacks`) or a deferred slot.
 	pub(super) fn render_and_export(&mut self, send_callbacks: bool) {
+		self.capture(send_callbacks);
+		self.housekeeping();
+	}
+
+	/// Work no capture waits for, done after it (or after a tick without one).
+	fn housekeeping(&mut self) {
+		if self.stats.enabled && self.stats.gpu_timer.has_pending() {
+			self.stats.gpu_timer.poll(&mut self.renderer);
+		}
+		// Runs on the tick after the destroy request, once Smithay has dropped
+		// the buffer's `Dmabuf`; only entries whose `Dmabuf` is gone are freed.
+		if std::mem::take(&mut self.gles_cache_stale)
+			&& let Err(error) = self.renderer.cleanup_texture_cache()
+		{
+			tracing::warn!(%error, "Failed to release destroyed client buffers from the GLES import cache");
+		}
+		self.gles_cache_stale |= self.buffers.release_unused();
+		self.report_capture_stats();
+	}
+
+	fn capture(&mut self, send_callbacks: bool) {
 		// The previous composited frame's callbacks precede this capture's.
 		self.finish_deferred_presentation();
 		let send_callbacks = self.callbacks_due(send_callbacks);
 		if send_callbacks {
+			// Held callbacks the timer did not get to belong to the last slot.
+			self.send_held_callbacks();
+			self.pacing.judge_game_frame();
 			self.send_cursor_callbacks();
 		}
 		self.refresh_scene();
-		let wanted = self.recycle_scanout_buffers();
-		self.report_capture_stats();
+		let wanted = self.recycle_scanout_buffers() && !self.pacing.game_frame_imminent(Instant::now());
 
 		// Preserve the one-second keepalive for an actually static screen.
 		let credit = if wanted {
@@ -78,20 +102,8 @@ impl MoonshineCompositor {
 		}
 	}
 
-	/// Bring everything that can change without a surface commit up to date, and
-	/// release GPU resources nothing uses any more.
+	/// Bring everything that can change without a surface commit up to date.
 	fn refresh_scene(&mut self) {
-		if self.stats.enabled && self.stats.gpu_timer.has_pending() {
-			self.stats.gpu_timer.poll(&mut self.renderer);
-		}
-		// Runs on the tick after the destroy request, once Smithay has dropped
-		// the buffer's `Dmabuf`; only entries whose `Dmabuf` is gone are freed.
-		if std::mem::take(&mut self.gles_cache_stale)
-			&& let Err(error) = self.renderer.cleanup_texture_cache()
-		{
-			tracing::warn!(%error, "Failed to release destroyed client buffers from the GLES import cache");
-		}
-		self.gles_cache_stale |= self.buffers.release_unused();
 		if self
 			.color_management
 			.as_mut()
@@ -198,6 +210,10 @@ impl MoonshineCompositor {
 		};
 		self.convert_colors(&mut elements, color_space);
 		let drawn = self.draw(idx, elements, scale);
+		// A lost context can fail at any call, or at none.
+		if self.stop_if_gpu_was_reset() {
+			return;
+		}
 		self.stats.gpu_timer.end(&mut self.renderer);
 		let Ok((sync, states)) = drawn else {
 			return;
@@ -216,6 +232,7 @@ impl MoonshineCompositor {
 		frame.origin = CaptureOrigin {
 			path: CapturePath::Composited,
 			composition_reason: Some(reason),
+			latch_to_capture: self.pacing.latch_to_capture(frame.created_at),
 		};
 		let presentation_fence = ready.as_ref().and_then(|fence| fence.try_clone().ok());
 		frame.ready = ready;
@@ -469,6 +486,15 @@ impl MoonshineCompositor {
 		drop(framebuffer);
 		self.buffers.rendered(idx);
 		drawn
+	}
+
+	fn stop_if_gpu_was_reset(&mut self) -> bool {
+		let lost = gl_context::lost(&mut self.renderer);
+		if let Some(why) = lost {
+			tracing::error!("The GPU was reset: {why}; stopping the session");
+			self.capture_failed = true;
+		}
+		lost.is_some()
 	}
 
 	/// The fence after which the encoder may read the render's buffer, or `None`

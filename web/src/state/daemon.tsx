@@ -8,7 +8,6 @@ import type {
   PairingResolution,
   ServerEvent,
   StreamStats,
-  UpdateStatus,
 } from "../api/types";
 import { useAuth } from "./auth";
 import { HISTORY } from "./history";
@@ -41,8 +40,6 @@ interface DaemonState extends Overview {
   configSaved: StreamEvents["config-saved"] | null;
   /// The last session added to the history.
   lastHistoryEntry: HistoryEntry | null;
-  /// The last automatic update check.
-  update: UpdateStatus | null;
   /// The latest library snapshot the stream carried (while a page watches).
   librarySnapshot: LibrarySnapshot | null;
   notify: (severity: Notice["severity"], message: string) => void;
@@ -50,7 +47,7 @@ interface DaemonState extends Overview {
   refresh: () => Promise<void>;
 }
 
-const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, stats: null };
+const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update: null };
 
 const Context = createContext<DaemonState | null>(null);
 
@@ -80,7 +77,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const [resolution, setResolution] = useState<PairingResolution | null>(null);
   const [configSaved, setConfigSaved] = useState<StreamEvents["config-saved"] | null>(null);
   const [lastHistoryEntry, setLastHistoryEntry] = useState<HistoryEntry | null>(null);
-  const [update, setUpdate] = useState<UpdateStatus | null>(null);
   const [librarySnapshot, setLibrarySnapshot] = useState<LibrarySnapshot | null>(null);
   const nextNotice = useRef(1);
 
@@ -133,6 +129,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         setOverview((current) => ({ ...current, session, stats: session.phase === "streaming" ? current.stats : null })),
       pairing: (pairing) => setOverview((current) => ({ ...current, pairing })),
       clients: (clients) => setOverview((current) => ({ ...current, clients })),
+      profiles: (profiles) => setOverview((current) => ({ ...current, profiles })),
       stats: (stats) => {
         setOverview((current) => ({ ...current, stats }));
         setHistory((current) => [...current.filter((s) => s.epoch === stats.epoch).slice(-(HISTORY - 1)), stats]);
@@ -144,13 +141,13 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       },
       "config-saved": setConfigSaved,
       "server-event": (event) => {
-        notify(event.level === "error" ? "error" : "warning", event.message);
+        notify(event.level, event.message);
         setEvents((current) => [...current.slice(-(EVENTS - 1)), event]);
       },
       health: (health) =>
         setOverview((current) => (current.server ? { ...current, server: { ...current.server, health } } : current)),
       history: setLastHistoryEntry,
-      update: setUpdate,
+      update: (update) => setOverview((current) => ({ ...current, update })),
       library: setLibrarySnapshot,
     };
     return api.stream({
@@ -183,7 +180,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       resolution,
       configSaved,
       lastHistoryEntry,
-      update,
       librarySnapshot,
       notify,
       dismiss,
@@ -201,7 +197,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       resolution,
       configSaved,
       lastHistoryEntry,
-      update,
       librarySnapshot,
       notify,
       dismiss,

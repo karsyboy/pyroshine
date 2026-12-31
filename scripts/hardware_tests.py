@@ -20,6 +20,7 @@ copy it, and pass `--test-binary`.
 import argparse
 import datetime
 import glob
+import grp
 import json
 import os
 from pathlib import Path
@@ -42,9 +43,11 @@ REQUIREMENTS = (
     "pipewire",
     "systemd-user",
     "sandbox",
+    "btrfs",
     "kde-wayland",
     "desktop-takeover",
     "input-devices",
+    "pad-access",
     "nvidia-gpu",
     "vaapi-encode",
     "nvenc",
@@ -56,6 +59,13 @@ REQUIREMENTS = (
 # Probed environment worth recording beside each result.
 RECORDED_ENVIRONMENT = ("MOONSHINE_TEST_NVML", "MOONSHINE_PYROWAVE_LIBRARY", "MOONSHINE_TEST_RENDER_NODE",
                         "MOONSHINE_RENDER_NODE")
+
+
+def group_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return None
 
 
 def load_registry(path=REGISTRY):
@@ -202,6 +212,10 @@ def probe(args):
                             f"{bwrap} nests" if nested.returncode == 0 else f"bwrap cannot nest: {nested.stderr.strip()}")
     else:
         found["sandbox"] = (False, "bubblewrap (bwrap) not installed")
+    btrfs = os.environ.get("MOONSHINE_TEST_BTRFS") or str(REGISTRY.parent)
+    kind = subprocess.run(["stat", "-f", "-c", "%T", btrfs], capture_output=True, text=True).stdout.strip()
+    found["btrfs"] = (kind == "btrfs" and bool(shutil.which("btrfs")), f"{btrfs} is on {kind or 'nothing'}"
+                      + ("" if shutil.which("btrfs") else "; the btrfs program is not installed"))
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
     display = os.environ.get("WAYLAND_DISPLAY", "")
     socket = display if os.path.isabs(display) else os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), display)
@@ -212,6 +226,9 @@ def probe(args):
                                  "explicit takeover opt-in with saved input grant" if os.environ.get("MOONSHINE_TEST_TAKEOVER") == "1" else "set MOONSHINE_TEST_TAKEOVER=1 to allow physical display takeover")
     devices = writable("/dev/uhid")
     found["input-devices"] = (devices, "/dev/uhid writable" if devices else "/dev/uhid not writable")
+    # The udev rule gives the nodes of the session's pads to the service's group.
+    in_group = any(group_name(group) == "pyroshine" for group in os.getgroups())
+    found["pad-access"] = (in_group, "in the pyroshine group" if in_group else "not in the pyroshine group")
     nvidia = os.environ.get("MOONSHINE_TEST_NVML") or next(
         (pci_address(node) for node in nodes if drm_driver(node) == "nvidia"), None
     )
@@ -239,6 +256,8 @@ def probe(args):
         environment["MOONSHINE_RENDER_NODE"] = os.environ.get("MOONSHINE_RENDER_NODE", test_node)
     if nvidia:
         environment["MOONSHINE_TEST_NVML"] = nvidia
+    if found["btrfs"][0]:
+        environment["MOONSHINE_TEST_BTRFS"] = btrfs
     if library:
         environment["MOONSHINE_PYROWAVE_LIBRARY"] = library
     return found, environment

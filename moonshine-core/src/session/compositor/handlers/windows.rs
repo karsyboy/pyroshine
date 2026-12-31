@@ -297,6 +297,7 @@ impl MoonshineCompositor {
 		let hints = SizeHints::of(window);
 
 		let mut metadata = WindowMetadata {
+			gives_way: false,
 			// Overlay windows are not apps: parts of the focus code don't expect an
 			// app id on them.
 			app_id: if flags.contains(WindowFlags::EXTERNAL_OVERLAY) {

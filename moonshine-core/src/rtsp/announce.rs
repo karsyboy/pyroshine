@@ -12,13 +12,13 @@ use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::pcm;
 use crate::session::stream::cipher::{self, SessionCiphers};
-use crate::session::stream::encryption::EncryptionMode;
+use crate::session::stream::encryption::{EncryptionMode, on_local_network};
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::pyrowave_protocol::{
 	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, PyroWaveDialect,
-	record_client_follows_hdr_mode,
+	RECEIVE_BUFFER_ATTRIBUTE, record_client_follows_hdr_mode,
 };
 use crate::session::stream::video::transport::link_budget::{self, PyroWavePacing};
 use crate::session::stream::video::transport::packet_size;
@@ -127,7 +127,6 @@ struct Encryption {
 struct PyroWaveOptions {
 	dialect: Option<PyroWaveDialect>,
 	sdr_as_sdr: bool,
-	client_link_mbps: u64,
 	measured_pace_mbps: u64,
 }
 
@@ -136,7 +135,6 @@ impl PyroWaveOptions {
 		let dialect = negotiated_pyrowave_dialect(codec, sdp).map_err(Refusal::pyrowave)?;
 		Ok(Self {
 			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(dialect, sdp),
-			client_link_mbps: negotiated_client_link_mbps(dialect.is_some(), sdp),
 			measured_pace_mbps: negotiated_pace_mbps(dialect.is_some(), sdp),
 			dialect,
 		})
@@ -200,6 +198,18 @@ impl RtspServer {
 			.record_encryption_mode(grant, encryption.mode)
 			.await;
 		Ok(())
+	}
+
+	/// The video stream that [`Self::announce`] would negotiate.
+	#[cfg(test)]
+	pub(super) async fn video_for_test(&self, body: &str, grant: &StreamAuthorization) -> VideoStreamContext {
+		let sdp = parse_sdp(body.as_bytes()).unwrap();
+		let output = OutputRequest::parse(&sdp).ok().unwrap();
+		let encryption = self.negotiate_encryption(&sdp, grant).ok().unwrap();
+		self.negotiate_video(&sdp, &output, &encryption, grant)
+			.await
+			.ok()
+			.unwrap()
 	}
 
 	/// The current authorized generation's address selects the policy. Malformed
@@ -314,7 +324,7 @@ impl RtspServer {
 			.codec_mask_for(grant, self.supported_codecs)
 			.await
 			.ok_or_else(Refusal::malformed)?;
-		let format = Self::supported_format(supported_codecs, codec, axes, requested_range(sdp))?;
+		let format = Self::supported_format(supported_codecs, codec, axes, requested_color(sdp))?;
 
 		tracing::info!(
 			codec = %format.codec,
@@ -322,7 +332,8 @@ impl RtspServer {
 			bit_depth = format.bit_depth.bits(),
 			primaries = ?format.primaries,
 			transfer = ?format.transfer,
-			matrix = ?format.matrix,
+			matrix = format.matrix.label(),
+			sdr_matrix = format.sdr_matrix.label(),
 			range = ?format.range,
 			hdr = format.hdr,
 			width = output.width,
@@ -335,6 +346,7 @@ impl RtspServer {
 			packet_size,
 			"Selected video mode"
 		);
+		let route = (self.route_to)(grant.client_ip());
 		let mut video = VideoStreamContext {
 			pyrowave_dialect: pyrowave.dialect,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
@@ -352,13 +364,25 @@ impl RtspServer {
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.video_config.adaptive_bitrate),
 			encrypt_video: encryption.video,
 			capture_timing: negotiated_capture_timing(sdp),
-			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
-			client_link_mbps: pyrowave.client_link_mbps,
+			link_mbps: route.link_mbps,
+			client_link_mbps: negotiated_client_link_mbps(sdp),
 			pacing_link_mbps: 0,
 			measured_pace_mbps: 0,
 		};
 		if codec == VideoCodec::PyroWave {
 			self.fit_pyrowave_to_link(&mut video, pyrowave.measured_pace_mbps);
+		} else if route.on_link && on_local_network(grant.client_ip()) && has_large_receive_buffer(sdp) {
+			// The way across the internet has a slower hop than both ends, always, and a router
+			// with a VPN gives a client there an address like those at home.
+			video.pace_by_link(self.video_config.pyrowave_pacing);
+			if video.pacing_link_mbps > 0 {
+				tracing::info!(
+					host_link_mbps = video.link_mbps,
+					client_link_mbps = video.client_link_mbps,
+					burst_bps = link_budget::burst_bps(video.pacing_link_mbps),
+					"Video frames are sent at the wired link's burst share"
+				);
+			}
 		}
 		// Reject before the session manager pauses or reconfigures anything.
 		video.validate().map_err(|reason| {
@@ -378,16 +402,23 @@ impl RtspServer {
 		supported_codecs: u32,
 		codec: VideoCodec,
 		(dynamic_range, chroma, bit_depth): (VideoDynamicRange, VideoChromaSampling, BitDepth),
-		range: ColorRange,
+		color: RequestedColor,
 	) -> Result<NegotiatedVideoFormat, Refusal> {
 		let format = if dynamic_range == VideoDynamicRange::Hdr {
-			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, range);
+			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, color.range);
 			// Preserve an explicit client bit-depth choice so validation rejects a
 			// contradictory 8-bit HDR request rather than silently promoting it.
 			format.bit_depth = bit_depth;
 			format
 		} else {
-			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, range)
+			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, color.range)
+		};
+		// PyroWave's sequence header has no code for BT.601, and its clients
+		// convert with BT.709, so it keeps that matrix whatever the mode says.
+		let format = if color.rec601 && codec != VideoCodec::PyroWave {
+			format.with_bt601_sdr()
+		} else {
+			format
 		};
 		if let Err(reason) = format.validate() {
 			tracing::warn!(?format, reason, "Rejecting contradictory video format request");
@@ -433,11 +464,7 @@ impl RtspServer {
 		if self.video_config.pyrowave_pacing != PyroWavePacing::Bitrate {
 			video.measured_pace_mbps = measured_pace_mbps;
 		}
-		video.pacing_link_mbps = link_budget::pacing_link_mbps(
-			self.video_config.pyrowave_pacing,
-			video.link_mbps,
-			video.client_link_mbps,
-		);
+		video.pace_by_link(self.video_config.pyrowave_pacing);
 		tracing::info!(
 			mode = ?self.video_config.pyrowave_pacing,
 			host_link_mbps = video.link_mbps,
@@ -555,34 +582,40 @@ impl RtspServer {
 	}
 }
 
-/// The sample range of `encoderCscMode`: bit 0 selects full-range luma, the
-/// remaining bits an SDR colorspace (Sunshine's `colorspace_from_client_config()`).
-fn requested_range(sdp: &Session) -> ColorRange {
+/// What `x-nv-video[0].encoderCscMode` asks for: bit 0 selects full-range
+/// samples, the bits above it an SDR colorspace, as in Sunshine's
+/// `colorspace_from_client_config()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestedColor {
+	range: ColorRange,
+	/// Whether SDR is to be encoded with the Rec.601 matrix instead of Rec.709's.
+	rec601: bool,
+}
+
+/// A client that sends no mode gets Rec.709 in limited range. Colorspace 0 is
+/// Rec.601, which Moonlight on Apple TV asks for and then decodes with; an SDR
+/// colorspace other than 0 and 1 is encoded as Rec.709.
+fn requested_color(sdp: &Session) -> RequestedColor {
 	const CSC_COLORSPACE_REC601: u32 = 0;
 	const CSC_COLORSPACE_REC709: u32 = 1;
 	let mode: Option<u32> = get_optional_sdp_attribute(sdp, "x-nv-video[0].encoderCscMode");
-
-	// Only Rec.709 is encoded. Rec.601 doubles as the protocol default for
-	// clients that never chose a colorspace, so it stays quiet; higher
-	// values are explicit requests worth a warning.
-	match mode.map(|mode| mode >> 1) {
-		Some(CSC_COLORSPACE_REC601) => {
-			tracing::debug!("Client sent SDR colorspace Rec.601 (the protocol default), encoding Rec.709.");
-		},
-		Some(colorspace) if colorspace != CSC_COLORSPACE_REC709 => {
+	let rec601 = match mode.map(|mode| mode >> 1) {
+		Some(CSC_COLORSPACE_REC601) => true,
+		None | Some(CSC_COLORSPACE_REC709) => false,
+		Some(colorspace) => {
 			tracing::warn!(
 				"Client requested SDR colorspace {colorspace} via encoderCscMode, encoding Rec.709 instead."
 			);
+			false
 		},
-		_ => {},
-	}
+	};
 	let range = if mode.unwrap_or_default() & 0x1 != 0 {
 		ColorRange::Full
 	} else {
 		ColorRange::Limited
 	};
-	tracing::debug!(?range, "Client requested video range");
-	range
+	tracing::debug!(?range, rec601, "Client requested video range and SDR colorspace");
+	RequestedColor { range, rec601 }
 }
 
 /// A requested format for the operator, for example "HEVC 4:4:4 10-bit HDR".
@@ -611,16 +644,13 @@ pub(super) fn negotiated_pyrowave_dialect(
 	.map(Some)
 }
 
-/// The wired link speed a PyroWave client reported for its end
+/// The wired link speed a client reported for its end
 /// ([`LINK_MBPS_ATTRIBUTE`]); 0 when it reported none. The client sends it
 /// unasked, so a value outside 1 Mb/s to 1 Tb/s, or a repeated one, is ignored
 /// rather than refused. A client that says its route is wireless
 /// ([`CLIENT_WIRELESS_ATTRIBUTE`]) gets none: an access point cannot take a
 /// burst at a wired link's speed.
-pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> u64 {
-	if !pyrowave {
-		return 0;
-	}
+pub(super) fn negotiated_client_link_mbps(session: &sdp_types::Session) -> u64 {
 	let mbps = match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE) {
 		Ok(Some(value)) => value
 			.parse::<u64>()
@@ -642,6 +672,21 @@ pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::S
 		return 0;
 	}
 	mbps
+}
+
+/// A client whose receive buffer ([`RECEIVE_BUFFER_ATTRIBUTE`]) is below this loses packets of a
+/// large frame that arrives at its link's speed, unless it reads them at once. Rubylight draws the
+/// line at the same size.
+const LARGE_RECEIVE_BUFFER_KIB: u32 = 1024;
+
+/// Whether a client says that its receive buffer is large. Older versions of Nightjar send their
+/// link's speed but not this, also from TV boxes with 256 KiB.
+pub(super) fn has_large_receive_buffer(session: &sdp_types::Session) -> bool {
+	unique_sdp_attribute(session, RECEIVE_BUFFER_ATTRIBUTE)
+		.ok()
+		.flatten()
+		.and_then(|kib| kib.parse().ok())
+		.is_some_and(|kib: u32| kib >= LARGE_RECEIVE_BUFFER_KIB)
 }
 
 /// The pace at which a PyroWave client measured that frames reach it whole

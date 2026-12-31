@@ -25,6 +25,7 @@ use super::hub::EventKind;
 use super::observers::json;
 use crate::ShutdownReason;
 use crate::clients::{RevokeError, normalize_client_label};
+use crate::profiles::ProfileError;
 
 /// How long a restart waits after answering, so the caller gets the answer.
 const RESTART_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -38,6 +39,13 @@ pub(crate) fn fingerprint(value: &str) -> Result<String, ManagementError> {
 		Err(ManagementError::Invalid(
 			"A certificate fingerprint is 64 hexadecimal digits.".into(),
 		))
+	}
+}
+
+fn settings_not_saved(error: StateError) -> ManagementError {
+	match error {
+		StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
+		error => ManagementError::Failed(format!("The settings could not be saved: {error}.")),
 	}
 }
 
@@ -204,11 +212,7 @@ impl Management {
 	/// ends any active session.
 	pub(crate) async fn op_revoke_client(&self, fingerprint: &str, actor: &str) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
-		match self
-			.clients
-			.revoke_and_stop_session(&self.sessions, None, Some(&fingerprint))
-			.await
-		{
+		match self.clients.revoke_and_stop_session(&self.sessions, &fingerprint).await {
 			Ok(()) => {
 				tracing::info!(actor, %fingerprint, "Client revoked through the management interface");
 				Ok(())
@@ -263,12 +267,44 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
 		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
-		self.clients
-			.set_settings(&fingerprint, &settings)
+		let current = self.clients.settings(&fingerprint);
+		self.profiles
+			.registry
+			.check_client_settings(&settings, &current)
 			.map_err(|error| match error {
-				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
-				error => ManagementError::Failed(format!("The settings could not be saved: {error}.")),
+				ProfileError::Unknown(_) => ManagementError::Invalid(error.to_string()),
+				error => error.into(),
 			})?;
+		self.store_client_settings(&fingerprint, &settings, actor)
+	}
+
+	/// Whether a paired client is offered Desktop Mode, if it has the Main profile. Leaves its other
+	/// settings as they are.
+	pub(crate) fn op_allow_desktop_mode(
+		&self,
+		fingerprint: &str,
+		allowed: bool,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let fingerprint = self::fingerprint(fingerprint)?;
+		self.clients
+			.change_settings(&fingerprint, |settings| settings.desktop_mode = allowed)
+			.map_err(settings_not_saved)?;
+		tracing::info!(actor, %fingerprint, allowed, "Desktop Mode of a client changed");
+		Ok(())
+	}
+
+	/// Store checked settings, also ones that name a profile this PC does not have, as a backup
+	/// may. Its first launch makes that one.
+	pub(super) fn store_client_settings(
+		&self,
+		fingerprint: &str,
+		settings: &ClientSettings,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		self.clients
+			.set_settings(fingerprint, settings)
+			.map_err(settings_not_saved)?;
 		tracing::info!(actor, %fingerprint, ?settings, "Client settings changed");
 		Ok(())
 	}
@@ -349,7 +385,7 @@ impl Management {
 			let entry = catalog
 				.find_key(key)
 				.ok_or_else(|| ManagementError::NotFound("No such application.".into()))?;
-			entry.artwork.clone()
+			entry.pictures()
 		};
 		if candidates.is_empty() {
 			return Err(ManagementError::NotFound("This application has no artwork.".into()));

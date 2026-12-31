@@ -82,6 +82,7 @@ pub(super) fn sections() -> Vec<Section> {
 		input(),
 		connection(),
 		game_mode(),
+		profiles(),
 		desktop(),
 		security(),
 		network(),
@@ -148,6 +149,15 @@ fn video() -> Section {
 					choices(&[VrrCapture::Auto, VrrCapture::Off], vrr_capture),
 				)
 				.advanced(),
+				setting(
+					"compositor.late_frame_callbacks",
+					"Late frame start (experimental)",
+					"Let a game that finishes its frames early start each one later, so the stream shows newer input. \
+					 Helps games that wait for the display (V-Sync) and have time to spare.",
+					FieldKind::Bool,
+				)
+				.advanced()
+				.caution("A game whose frames suddenly take longer can miss a frame."),
 				setting(
 					"stream.video.conversion_queue",
 					"Color conversion queue",
@@ -440,7 +450,8 @@ fn connection() -> Section {
 				"stream.video.pyrowave_pacing",
 				"PyroWave pacing",
 				"How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired \
-				 link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+				 link sending it in a quick burst lowers latency. Bitrate also keeps H.264, HEVC and AV1 frames \
+				 from being sent at the speed of a wired link. Takes effect on the next stream.",
 				choices(
 					&[PyroWavePacing::Auto, PyroWavePacing::Bitrate, PyroWavePacing::Link],
 					pacing_mode,
@@ -589,7 +600,10 @@ fn game_mode() -> Section {
 				"Extra devices",
 				"More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, \
 				 /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
-				FieldKind::PathList { expands: false },
+				FieldKind::PathList {
+					expands: false,
+					automatic: false,
+				},
 			)
 			.advanced(),
 			setting(
@@ -598,7 +612,10 @@ fn game_mode() -> Section {
 				"Files and folders that applications must not see, for example ~/.config/moonshine with \
 				 Pyroshine's private key. In the sandbox a folder is empty and a file cannot be opened. Paths that \
 				 do not exist are skipped. Takes effect at the next launch.",
-				FieldKind::PathList { expands: true },
+				FieldKind::PathList {
+					expands: true,
+					automatic: false,
+				},
 			)
 			.advanced(),
 			setting(
@@ -612,6 +629,46 @@ fn game_mode() -> Section {
 			.advanced(),
 		],
 	)
+}
+
+fn profiles() -> Section {
+	Section::new(
+		"profiles",
+		"Games & desktop",
+		"Profiles",
+		"What profiles, each with a home folder and a Steam of its own, share with this PC.",
+	)
+	.add(vec![
+		setting(
+			"profiles.shared_libraries",
+			"Shared games",
+			"Steam library folders whose games every profile can play without installing them again. Automatic: the \
+			 Steam libraries of the Main profile. An empty list shares no games.",
+			FieldKind::PathList {
+				expands: true,
+				automatic: true,
+			},
+		),
+		setting(
+			"profiles.extra_folders",
+			"Extra folders",
+			"More folders that profiles with the short folder list see, for example /srv/mods. They can only read \
+			 them; end the path with :rw to let them write too.",
+			FieldKind::TextList {
+				placeholder: Some("/srv/mods:rw".into()),
+			},
+		)
+		.advanced(),
+		setting(
+			"profiles.layers_dir",
+			"Folder for changed games",
+			"Where profiles keep their updates and additions to shared games outside the home folder, for example on \
+			 the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
+			path(false, true, true),
+		)
+		.advanced()
+		.caution("What profiles keep in the former folder is not moved."),
+	])
 }
 
 fn desktop() -> Section {
@@ -777,12 +834,8 @@ fn network() -> Section {
 	.part(
 		"Ports",
 		vec![
-			port(
-				"webserver.port",
-				"HTTP port",
-				"GameStream HTTP API and host-local revocation (TCP).",
-			)
-			.caution("Clients and firewalls expect the default ports unless reconfigured."),
+			port("webserver.port", "HTTP port", "GameStream HTTP API (TCP).")
+				.caution("Clients and firewalls expect the default ports unless reconfigured."),
 			port("webserver.port_https", "HTTPS port", "GameStream HTTPS API (TCP).")
 				.caution("Clients and firewalls expect the default ports unless reconfigured."),
 			port("stream.port", "RTSP port", "Stream negotiation (TCP)."),

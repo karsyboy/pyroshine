@@ -90,6 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		identity: Some(state.join("library.toml")),
 		retained: Some(state.join("library-cache.json")),
 		artwork: Some(state.join("boxart")),
+		profiles: None,
 	};
 
 	let rss_before = rss_kib();

@@ -3,10 +3,10 @@ use super::reference_frames;
 use crate::healthcheck::CODEC_PYROWAVE;
 use crate::healthcheck::CODEC_PYROWAVE_444;
 use crate::healthcheck::CODEC_PYROWAVE_HDR;
-use crate::rtsp::announce::negotiated_client_link_mbps;
 use crate::rtsp::announce::negotiated_pyrowave_dialect;
 use crate::rtsp::announce::negotiated_pyrowave_sdr_as_sdr;
 use crate::rtsp::announce::negotiated_video_axes;
+use crate::rtsp::announce::{has_large_receive_buffer, negotiated_client_link_mbps};
 use crate::session::stream::video::BitDepth;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoCodec;
@@ -66,6 +66,136 @@ mod negotiation_domains {
 			response.status().into(),
 			String::from_utf8_lossy(response.body()).into_owned(),
 		)
+	}
+
+	/// Frames of H.264, HEVC and AV1 go at the link's speed only if every condition holds.
+	#[tokio::test]
+	async fn only_a_wired_client_on_this_network_with_room_gets_the_links_pace() {
+		use crate::session::stream::video::PyroWavePacing;
+		use crate::session::stream::video::transport::link_budget::HostRoute;
+		const LINK: &str = "x-ss-video[0].pyrowaveLinkMbps";
+		const BUFFER: &str = "x-rl-video[0].recvBufKiB";
+		const WIRELESS: &str = "x-rl-video[0].clientWireless";
+		let wired = [(LINK, "1000"), (BUFFER, "4096")];
+		let on_link: fn(IpAddr) -> HostRoute = |_| HostRoute {
+			link_mbps: 2_500,
+			on_link: true,
+		};
+		let (auto, home) = (PyroWavePacing::Auto, "192.168.1.20");
+		for (case, client, route, mode, hints, expected) in [
+			("wired at home", home, on_link, auto, &wired[..], 1_000),
+			("IPv6", "fd00::20", on_link, auto, &wired, 1_000),
+			(
+				"behind a router with a VPN",
+				home,
+				|_| HostRoute {
+					link_mbps: 2_500,
+					on_link: false,
+				},
+				auto,
+				&wired,
+				0,
+			),
+			(
+				"this PC's link is unknown",
+				home,
+				|_| HostRoute {
+					link_mbps: 0,
+					on_link: true,
+				},
+				auto,
+				&wired,
+				0,
+			),
+			("a public address", "8.8.8.8", on_link, auto, &wired, 0),
+			("no receive buffer", home, on_link, auto, &wired[..1], 0),
+			(
+				"a small one",
+				home,
+				on_link,
+				auto,
+				&[(LINK, "1000"), (BUFFER, "416")],
+				0,
+			),
+			("no link", home, on_link, auto, &wired[1..], 0),
+			(
+				"wireless",
+				home,
+				on_link,
+				auto,
+				&[(LINK, "1000"), (BUFFER, "4096"), (WIRELESS, "1")],
+				0,
+			),
+			("turned off", home, on_link, PyroWavePacing::Bitrate, &wired, 0),
+		] {
+			let shutdown = ShutdownManager::new();
+			let manager = SessionManager::for_test(shutdown.clone());
+			let grant = manager.authorize_client_for_test(client.parse().unwrap()).await;
+			let mut server = RtspServer::for_test(manager, RtspLimits::default());
+			server.supported_codecs = CODEC_HEVC;
+			server.video_config.pyrowave_pacing = mode;
+			server.route_to = route;
+			let video = server.video_for_test(&sdp(hints), &grant).await;
+			assert_eq!(video.pacing_link_mbps, expected, "{case}");
+			shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+		}
+	}
+
+	/// `encoderCscMode`: bit 0 is the range, the bits above it the SDR
+	/// colorspace (0 Rec.601, 1 Rec.709). An HDR stream keeps the request for
+	/// its SDR frames; PyroWave has no BT.601.
+	#[tokio::test]
+	async fn the_colour_mode_picks_the_range_and_the_sdr_matrix() {
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
+		use crate::session::stream::video::MatrixCoefficients::{Bt601, Bt709, Bt2020Ncl};
+		use crate::session::stream::video::{ColorRange, NegotiatedVideoFormat, VideoCodec};
+		const MODE: &str = "x-nv-video[0].encoderCscMode";
+		const HDR: (&str, &str) = ("x-nv-video[0].dynamicRangeMode", "1");
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs =
+			CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+		let nightjar: Vec<(&str, &str)> = include_str!("../../tests/protocol/nightjar-announce.sdp")
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=")?.split_once(':'))
+			.collect();
+
+		for (mode, range, rec601) in [
+			(None, ColorRange::Limited, false),
+			(Some("0"), ColorRange::Limited, true),
+			(Some("1"), ColorRange::Full, true),
+			(Some("2"), ColorRange::Limited, false),
+			(Some("3"), ColorRange::Full, false),
+			// Rec.2020 for SDR is not encoded.
+			(Some("4"), ColorRange::Limited, false),
+		] {
+			let mode: Vec<(&str, &str)> = mode.map(|mode| (MODE, mode)).into_iter().collect();
+			let sdr_matrix = if rec601 { Bt601 } else { Bt709 };
+			let colors = |format: NegotiatedVideoFormat| (format.range, format.matrix, format.sdr_matrix, format.hdr);
+
+			let sdr = server.video_for_test(&sdp(&mode), &grant).await.format;
+			assert_eq!(
+				colors(sdr),
+				(range, sdr_matrix, sdr_matrix, false),
+				"SDR, mode {mode:?}"
+			);
+
+			let hdr = [&mode[..], &[HDR]].concat();
+			let hdr = server.video_for_test(&sdp(&hdr), &grant).await.format;
+			assert_eq!(colors(hdr), (range, Bt2020Ncl, sdr_matrix, true), "HDR, mode {mode:?}");
+
+			let pyrowave = [&nightjar[..], &mode[..]].concat();
+			let pyrowave = server.video_for_test(&sdp(&pyrowave), &grant).await.format;
+			assert_eq!(pyrowave.codec, VideoCodec::PyroWave);
+			assert_eq!(
+				(pyrowave.range, pyrowave.sdr_matrix, pyrowave.matrix != Bt601),
+				(range, Bt709, true),
+				"PyroWave, mode {mode:?}"
+			);
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
 	#[tokio::test]
@@ -695,6 +825,22 @@ mod server {
 	}
 
 	#[tokio::test]
+	async fn a_failed_accept_does_not_end_the_server() {
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let listener = crate::ingress::FailsOnce::new(listener, libc::EMFILE);
+		let server = RtspServer::for_test(manager, LIMITS);
+		let ingress = Ingress::new("rtsp-test", MAX_RTSP_CONNECTIONS, shutdown);
+		tokio::spawn(async move { server.serve_listener(listener, ingress).await });
+		let options = b"OPTIONS rtsp://127.0.0.1:48010 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
+		let answer = exchange("127.0.0.1", address, options).await;
+		assert!(answer.starts_with("RTSP/1.0 200 "), "{answer:?}");
+	}
+
+	#[tokio::test]
 	async fn only_the_authorized_client_negotiates() {
 		let (server, grant, shutdown) = start().await;
 		let options = b"OPTIONS rtsp://127.0.0.1:48010 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
@@ -987,22 +1133,18 @@ fn explicit_sdr_launch_turns_ten_bit_dynamic_range_into_sdr() {
 	);
 }
 
-/// Nightjar reports its wired link speed unasked; Pyroshine paces PyroWave by
-/// it, ignores what the client could not have meant, and never uses it on a
-/// wireless route or for the conventional codecs.
+/// Nightjar reports its wired link speed unasked; Pyroshine paces frames by it,
+/// ignores what the client could not have meant, and never uses it on a wireless
+/// route.
 #[test]
 fn client_link_speed_is_read_from_nightjars_hint() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
-	let link = |pyrowave: bool, extra: &str| {
-		negotiated_client_link_mbps(
-			pyrowave,
-			&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap(),
-		)
+	let link = |extra: &str| {
+		negotiated_client_link_mbps(&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap())
 	};
-	assert_eq!(link(true, ""), 0);
-	assert_eq!(link(true, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), 2_500);
-	assert_eq!(link(true, "a=x-ss-video[0].pyrowaveLinkMbps:1000000\r\n"), 1_000_000);
-	assert_eq!(link(false, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), 0);
+	assert_eq!(link(""), 0);
+	assert_eq!(link("a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), 2_500);
+	assert_eq!(link("a=x-ss-video[0].pyrowaveLinkMbps:1000000\r\n"), 1_000_000);
 	for ignored in [
 		"a=x-ss-video[0].pyrowaveLinkMbps:0\r\n",
 		"a=x-ss-video[0].pyrowaveLinkMbps:-1\r\n",
@@ -1013,28 +1155,39 @@ fn client_link_speed_is_read_from_nightjars_hint() {
 		// The retired `x-ss-pyrowave.linkMbps` is no longer read.
 		"a=x-ss-pyrowave.linkMbps:2500\r\n",
 	] {
-		assert_eq!(link(true, ignored), 0, "{ignored}");
+		assert_eq!(link(ignored), 0, "{ignored}");
 	}
 	// A wireless route keeps bitrate pacing whatever speed is reported.
 	for wireless in [
 		"a=x-rl-video[0].clientWireless:1\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n",
 		"a=x-rl-video[0].clientWireless\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n",
 	] {
-		assert_eq!(link(true, wireless), 0, "{wireless}");
+		assert_eq!(link(wireless), 0, "{wireless}");
 	}
 	assert_eq!(
-		link(
-			true,
-			"a=x-rl-video[0].clientWireless:0\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"
-		),
+		link("a=x-rl-video[0].clientWireless:0\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"),
 		2_500
 	);
 	// The Nightjar fixture is on Wi-Fi.
 	let nightjar = include_str!("../../tests/protocol/nightjar-announce.sdp");
 	assert_eq!(
-		negotiated_client_link_mbps(true, &sdp_types::Session::parse(nightjar.as_bytes()).unwrap()),
+		negotiated_client_link_mbps(&sdp_types::Session::parse(nightjar.as_bytes()).unwrap()),
 		0
 	);
+}
+
+/// Nightjar also reports how large its receive buffer is.
+#[test]
+fn a_large_receive_buffer_is_read_from_nightjars_hint() {
+	let large = |extra: &str| {
+		let sdp = format!("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n{extra}");
+		has_large_receive_buffer(&sdp_types::Session::parse(sdp.as_bytes()).unwrap())
+	};
+	assert!(!large(""), "unknown");
+	assert!(large("a=x-rl-video[0].recvBufKiB:1024\r\n"));
+	assert!(!large("a=x-rl-video[0].recvBufKiB:1023\r\n"));
+	assert!(!large("a=x-rl-video[0].recvBufKiB:much\r\n"));
+	assert!(!large("a=x-rl-video[0].recvBufKiB\r\n"));
 }
 
 /// The pace that Nightjar measured replaces the one from the links, unless the

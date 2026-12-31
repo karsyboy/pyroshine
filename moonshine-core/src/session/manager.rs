@@ -31,6 +31,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::ShutdownReason;
 use crate::config::{Config, DesktopConfig, FrameLimitConfig, RuntimeConfig, SandboxConfig};
+use crate::profiles::ProfileUpkeep;
 use crate::session::FrameStats;
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
@@ -54,6 +55,7 @@ mod away;
 mod backend;
 mod bitrate;
 mod browser;
+mod choosing;
 mod client_view;
 mod desktop;
 mod launch;
@@ -161,6 +163,9 @@ pub struct SessionManagerConfig {
 	/// The encoder backend the startup probe chose for each profile. Empty
 	/// when nothing was probed: the pipeline then probes at stream start.
 	pub encoder_table: EncoderTable,
+	/// What applications in profiles see and the shared games they have. `None`: profiles are
+	/// home folders and nothing else.
+	pub profiles: Option<ProfileUpkeep>,
 }
 
 impl SessionManagerConfig {
@@ -182,6 +187,7 @@ impl SessionManagerConfig {
 			frame_limit: settings.frame_limit.clone(),
 			sandbox: settings.sandbox.clone(),
 			encoder_table,
+			profiles: None,
 		}
 	}
 }
@@ -215,6 +221,7 @@ pub struct SessionManager {
 	adaptive_bitrate: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
+	profiles: Option<ProfileUpkeep>,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
 }
 
@@ -231,6 +238,7 @@ impl SessionManager {
 		let close_after = config.close_after_disconnect;
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
+		let profiles = config.profiles.clone();
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -251,8 +259,14 @@ impl SessionManager {
 			client_keyboard,
 			adaptive_bitrate,
 			client_patience: attach,
+			profiles,
 			doctor: Default::default(),
 		})
+	}
+
+	/// What keeps the profiles' shared games in step, if this server does.
+	pub(crate) fn profiles(&self) -> Option<&ProfileUpkeep> {
+		self.profiles.as_ref()
 	}
 
 	pub(crate) async fn finish_desktop_recovery(&self) {
@@ -325,6 +339,11 @@ impl SessionManager {
 		&self,
 	) -> Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>> {
 		self.core.subscribe_steam_game().await
+	}
+
+	/// Whether the application of the live session is paused.
+	pub(crate) async fn subscribe_pause(&self) -> Option<watch::Receiver<Option<super::pause::Paused>>> {
+		self.core.subscribe_pause().await
 	}
 
 	/// Read-only view of the live session, if any.

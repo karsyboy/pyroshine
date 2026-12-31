@@ -14,6 +14,8 @@
 //!   udev rule keeps it from the desktop's user. The application's own `UI_SET_PHYS` is ignored.
 //! - In Game Mode, writes to keyboard and pointer devices are also relayed to the compositor's
 //!   seat, which reads no evdev devices (see [`super::uinput_seat`]).
+//! - The real device never gets the keys and switches that act on the whole PC (see
+//!   [`acts_on_host`]): an application must not be able to suspend or restart it.
 //!
 //! This speaks the kernel's CUSE protocol (the FUSE protocol on `/dev/cuse`) itself, so it needs
 //! no `libfuse`. One thread serves the device: an event loop over `/dev/cuse`, a stop pipe and an
@@ -59,6 +61,12 @@ const FUSE_POLL_SCHEDULE_NOTIFY: u32 = 1 << 0;
 const FUSE_NOTIFY_POLL: i32 = 1;
 const IN_HEADER: usize = 40;
 const OUT_HEADER: usize = 16;
+/// The most open files, each with a descriptor of the server and up to one device. Steam opens one for each virtual
+/// controller.
+const MAX_FILES: usize = 128;
+/// The most reads and polls that wait, each with a descriptor, too. The kernel sends one poll for each open file, but any
+/// number of threads can read one.
+const MAX_WAITERS: usize = 2 * MAX_FILES;
 const MAX_WRITE: u32 = 64 * 1024;
 
 // uinput's ioctls (include/uapi/linux/uinput.h).
@@ -69,6 +77,38 @@ const UI_ABS_SETUP_NR: u32 = 4;
 /// `UI_SET_EVBIT` to `UI_SET_PROPBIT`: `_IOW('U', nr, int)`, but the value is the argument itself.
 const UI_SET_BIT_NRS: std::ops::RangeInclusive<u32> = 100..=110;
 const UI_SET_PHYS_NR: u32 = 108;
+const UI_SET_KEYBIT_NR: u32 = 101;
+const UI_SET_SWBIT_NR: u32 = 109;
+
+// Key and switch codes (include/uapi/linux/input-event-codes.h).
+const KEY_SYSRQ: u64 = 99;
+const KEY_POWER: u64 = 116;
+const KEY_SLEEP: u64 = 142;
+const KEY_SUSPEND: u64 = 205;
+const KEY_POWER2: u64 = 0x164;
+const KEY_RESTART: u64 = 0x198;
+const SW_LID: u64 = 0;
+const SW_DOCK: u64 = 5;
+
+/// Whether a `UI_SET_KEYBIT` or `UI_SET_SWBIT` asks for a key or switch that acts on the whole PC,
+/// whoever sends it and whatever has the focus. logind reads the power, sleep, suspend and restart
+/// keys and the lid and dock switches of every input device, and suspends, powers off or restarts
+/// at them; the kernel itself reads SysRq (Print Screen) with Alt for its emergency commands, which
+/// some distributions leave on. The udev rule also takes these devices from logind, but a rule can
+/// be missing or old.
+///
+/// The proxy answers such a request with success and does not pass it on, so the device comes to be
+/// as the application expects, and the kernel drops the events of a key that the device lacks.
+fn acts_on_host(nr: u32, code: u64) -> bool {
+	match nr {
+		UI_SET_KEYBIT_NR => matches!(
+			code,
+			KEY_SYSRQ | KEY_POWER | KEY_SLEEP | KEY_SUSPEND | KEY_POWER2 | KEY_RESTART
+		),
+		UI_SET_SWBIT_NR => matches!(code, SW_LID | SW_DOCK),
+		_ => false,
+	}
+}
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 
@@ -126,7 +166,10 @@ impl UinputProxy {
 		};
 		let thread = std::thread::Builder::new()
 			.name("uinput-proxy".to_string())
-			.spawn(move || server.run(&stop_rx))
+			.spawn(move || {
+				crate::session::scheduling::wake_early();
+				server.run(&stop_rx)
+			})
 			.map_err(|e| format!("start the thread: {e}"))?;
 		Ok(Self {
 			node,
@@ -397,6 +440,10 @@ impl Server {
 	}
 
 	fn open(&mut self, unique: u64, pid: u32) -> io::Result<()> {
+		if self.files.len() >= MAX_FILES {
+			tracing::debug!(pid, "uinput proxy: too many files are open.");
+			return reply(&self.cuse, unique, -libc::EMFILE, &[]);
+		}
 		let file = match open("/dev/uinput", libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) {
 			Ok(file) => file,
 			Err(e) => {
@@ -425,6 +472,9 @@ impl Server {
 		match rustix::io::read(file, &mut data) {
 			Ok(n) => reply(&self.cuse, unique, 0, &data[..n]),
 			Err(rustix::io::Errno::AGAIN) if file_flags & libc::O_NONBLOCK as u32 == 0 => {
+				if self.waiters.len() >= MAX_WAITERS {
+					return reply(&self.cuse, unique, -libc::EMFILE, &[]);
+				}
 				// The caller blocks: answer when the real file has data.
 				let dup = file.try_clone()?;
 				self.wait(Waiter::Read { unique, fh, size, dup })
@@ -537,6 +587,21 @@ impl Server {
 		let is_value = (dir == 0 && (nr == UI_DEV_CREATE_NR || nr == UI_DEV_DESTROY_NR))
 			|| (dir == IOC_WRITE && size == 4 && UI_SET_BIT_NRS.contains(&nr));
 		if is_value {
+			if dir == IOC_WRITE && acts_on_host(nr, arg) {
+				// Print Screen still reaches the application through the compositor's seat.
+				if arg == KEY_SYSRQ
+					&& nr == UI_SET_KEYBIT_NR
+					&& let Some(device) = self.seat_devices.get_mut(&fh)
+				{
+					device.set_bit(nr, arg);
+				}
+				tracing::debug!(
+					nr,
+					code = arg,
+					"uinput proxy: left a key or switch of the whole PC out of a device."
+				);
+				return ioctl_reply(&self.cuse, unique, 0, &[]);
+			}
 			let mut tagged = false;
 			if nr == UI_DEV_CREATE_NR && dir == 0 {
 				let phys = CString::new(format!("{}{}", self.phys_prefix, self.created)).unwrap_or_default();
@@ -710,5 +775,228 @@ mod tests {
 		assert_eq!(UI_SET_PHYS, 0x4008_556c);
 		assert_eq!(UI_GET_SYSNAME_64, 0x8040_552c);
 		assert_eq!(ioc(IOC_WRITE, 100, 4), 0x4004_5564); // UI_SET_EVBIT
+	}
+
+	/// A server whose replies come out of the pipe.
+	fn server() -> (Server, OwnedFd) {
+		let (replies, cuse) = rustix::pipe::pipe().unwrap();
+		// SAFETY: plain syscall; a new fd.
+		let epoll = unsafe { OwnedFd::from_raw_fd(libc::epoll_create1(libc::EPOLL_CLOEXEC)) };
+		let server = Server {
+			cuse,
+			epoll,
+			phys_prefix: String::new(),
+			created: 0,
+			files: HashMap::new(),
+			seat_input: None,
+			seat_devices: HashMap::new(),
+			waiters: HashMap::new(),
+			next_token: 0,
+			polled: HashSet::new(),
+		};
+		(server, replies)
+	}
+
+	/// The error of the next reply, 0 without one.
+	fn answer(replies: &OwnedFd) -> i32 {
+		let mut header = [0; OUT_HEADER];
+		assert_eq!(rustix::io::read(replies, &mut header).unwrap(), OUT_HEADER);
+		let mut body = vec![0; u32_at(&header, 0) as usize - OUT_HEADER];
+		if !body.is_empty() {
+			assert_eq!(rustix::io::read(replies, &mut body).unwrap(), body.len());
+		}
+		-(u32_at(&header, 4) as i32)
+	}
+
+	/// What the real `/dev/uinput` says does not matter here; a PC may have none, or not allow it.
+	#[test]
+	fn a_program_cannot_open_the_device_without_end() {
+		let (mut server, replies) = server();
+		let any = |_| OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+		server.files = (0..MAX_FILES as u64).map(|fh| (1_000_000 + fh, any(fh))).collect();
+		server.open(1, 0).unwrap();
+		assert_eq!(answer(&replies), libc::EMFILE);
+		assert_eq!(server.files.len(), MAX_FILES);
+		server.release(2, 1_000_000).unwrap();
+		assert_eq!(answer(&replies), 0);
+		server.open(3, 0).unwrap();
+		assert_ne!(answer(&replies), libc::EMFILE, "a file that was closed makes room");
+	}
+
+	/// The body of a `FUSE_IOCTL` request.
+	fn ioctl_request(fh: u64, cmd: u32, arg: u64, data: &[u8]) -> Vec<u8> {
+		let mut body = Vec::new();
+		body.extend_from_slice(&fh.to_ne_bytes());
+		body.extend_from_slice(&0u32.to_ne_bytes());
+		body.extend_from_slice(&cmd.to_ne_bytes());
+		body.extend_from_slice(&arg.to_ne_bytes());
+		body.extend_from_slice(&(data.len() as u32).to_ne_bytes());
+		body.extend_from_slice(&0u32.to_ne_bytes());
+		body.extend_from_slice(data);
+		body
+	}
+
+	fn set_bit(nr: u32) -> u32 {
+		ioc(IOC_WRITE, nr, 4)
+	}
+
+	const KEY_A: u64 = 30;
+	const EV_KEY: u64 = 1;
+	const EV_SW: u64 = 5;
+	const UI_SET_EVBIT_NR: u32 = 100;
+
+	#[test]
+	fn the_keys_and_switches_of_the_whole_pc_are_known() {
+		for key in [99, 116, 142, 205, 0x164, 0x198] {
+			assert!(acts_on_host(UI_SET_KEYBIT_NR, key), "key {key}");
+		}
+		// A, Delete, F12, Wake Up, and a gamepad's first button.
+		for key in [30, 111, 88, 143, 0x130] {
+			assert!(!acts_on_host(UI_SET_KEYBIT_NR, key), "key {key}");
+		}
+		assert!(acts_on_host(UI_SET_SWBIT_NR, 0) && acts_on_host(UI_SET_SWBIT_NR, 5));
+		assert!(!acts_on_host(UI_SET_SWBIT_NR, 2), "a headphone switch");
+		// The same numbers mean something else for other kinds of bits.
+		assert!(!acts_on_host(UI_SET_EVBIT_NR, 0) && !acts_on_host(103, 5) && !acts_on_host(102, 0));
+	}
+
+	/// The file here is not a uinput device, so a request that the proxy passes on fails, and one
+	/// that it keeps to itself succeeds.
+	#[test]
+	fn a_power_key_is_not_passed_on_to_the_device() {
+		let (mut server, replies) = server();
+		server.files.insert(
+			7,
+			std::fs::File::options().write(true).open("/dev/null").unwrap().into(),
+		);
+		server
+			.ioctl(1, &ioctl_request(7, set_bit(UI_SET_KEYBIT_NR), KEY_A, &[]))
+			.unwrap();
+		assert_eq!(answer(&replies), libc::ENOTTY, "an ordinary key goes to the device");
+		for (unique, key) in [KEY_POWER, KEY_SLEEP, KEY_SUSPEND, KEY_POWER2, KEY_RESTART, KEY_SYSRQ]
+			.into_iter()
+			.enumerate()
+		{
+			server
+				.ioctl(unique as u64, &ioctl_request(7, set_bit(UI_SET_KEYBIT_NR), key, &[]))
+				.unwrap();
+			assert_eq!(answer(&replies), 0, "key {key}");
+		}
+		server
+			.ioctl(9, &ioctl_request(7, set_bit(UI_SET_SWBIT_NR), SW_LID, &[]))
+			.unwrap();
+		assert_eq!(answer(&replies), 0);
+	}
+
+	/// Print Screen is the SysRq key. In Game Mode an application's keyboard still sends it, through
+	/// the compositor; a power key goes nowhere.
+	#[test]
+	fn print_screen_still_goes_to_the_compositor() {
+		for (key, relayed) in [(KEY_SYSRQ, true), (KEY_POWER, false)] {
+			let (mut server, replies) = server();
+			server.files.insert(
+				7,
+				std::fs::File::options().write(true).open("/dev/null").unwrap().into(),
+			);
+			let mut device = SeatDevice::default();
+			device.set_bit(UI_SET_EVBIT_NR, EV_KEY);
+			server.seat_devices.insert(7, device);
+			server
+				.ioctl(1, &ioctl_request(7, set_bit(UI_SET_KEYBIT_NR), key, &[]))
+				.unwrap();
+			assert_eq!(answer(&replies), 0);
+			let device = server.seat_devices.get_mut(&7).unwrap();
+			assert_eq!(device.activate(), relayed, "key {key}");
+		}
+	}
+
+	/// With the real `/dev/uinput`: the device that the kernel makes has the ordinary key and none
+	/// of the others, whatever the application asked for.
+	#[test]
+	#[ignore = "creates a real input device through /dev/uinput"]
+	fn the_real_device_has_no_power_key_and_no_lid() {
+		const UI_DEV_SETUP: u32 = ioc(IOC_WRITE, 3, 92);
+		let phys_prefix = format!("moonshine/pyroshine-test-{}/", std::process::id());
+		let (mut server, replies) = server();
+		server.phys_prefix = phys_prefix.clone();
+		server.open(1, 0).unwrap();
+		let mut header = [0; OUT_HEADER];
+		assert_eq!(rustix::io::read(&replies, &mut header).unwrap(), OUT_HEADER);
+		assert_eq!(u32_at(&header, 4), 0, "/dev/uinput opens");
+		let mut body = [0; 16];
+		assert_eq!(rustix::io::read(&replies, &mut body).unwrap(), body.len());
+		let fh = u64_at(&body, 0);
+
+		let mut unique = 1;
+		let mut send = |server: &mut Server, cmd: u32, arg: u64, data: &[u8]| {
+			unique += 1;
+			server.ioctl(unique, &ioctl_request(fh, cmd, arg, data)).unwrap();
+			let mut header = [0; OUT_HEADER];
+			assert_eq!(rustix::io::read(&replies, &mut header).unwrap(), OUT_HEADER);
+			let mut rest = vec![0; u32_at(&header, 0) as usize - OUT_HEADER];
+			if !rest.is_empty() {
+				assert_eq!(rustix::io::read(&replies, &mut rest).unwrap(), rest.len());
+			}
+			assert_eq!(u32_at(&header, 4), 0, "ioctl {cmd:#x} with {arg}");
+		};
+		send(&mut server, set_bit(UI_SET_EVBIT_NR), EV_KEY, &[]);
+		send(&mut server, set_bit(UI_SET_EVBIT_NR), EV_SW, &[]);
+		for key in [
+			KEY_A,
+			KEY_SYSRQ,
+			KEY_POWER,
+			KEY_SLEEP,
+			KEY_SUSPEND,
+			KEY_POWER2,
+			KEY_RESTART,
+		] {
+			send(&mut server, set_bit(UI_SET_KEYBIT_NR), key, &[]);
+		}
+		for switch in [SW_LID, SW_DOCK, 2] {
+			send(&mut server, set_bit(UI_SET_SWBIT_NR), switch, &[]);
+		}
+		// struct uinput_setup: input_id (bus, vendor, product, version), name[80], ff_effects_max.
+		let mut setup = vec![0u8; 92];
+		setup[0..2].copy_from_slice(&6u16.to_ne_bytes()); // BUS_VIRTUAL
+		let name = b"Pyroshine test keyboard";
+		setup[8..8 + name.len()].copy_from_slice(name);
+		send(&mut server, UI_DEV_SETUP, 0, &setup);
+		send(&mut server, ioc(0, UI_DEV_CREATE_NR, 0), 0, &[]);
+
+		let device = std::fs::read_dir("/sys/devices/virtual/input")
+			.unwrap()
+			.flatten()
+			.map(|entry| entry.path())
+			.find(|path| std::fs::read_to_string(path.join("phys")).is_ok_and(|phys| phys.starts_with(&phys_prefix)))
+			.expect("the device exists");
+		let keys = std::fs::read_to_string(device.join("capabilities/key")).unwrap();
+		let switches = std::fs::read_to_string(device.join("capabilities/sw")).unwrap();
+		send(&mut server, ioc(0, UI_DEV_DESTROY_NR, 0), 0, &[]);
+
+		let has = super::super::hostdev::bitmap_has;
+		assert!(has(&keys, KEY_A as usize), "{keys}");
+		for key in [KEY_SYSRQ, KEY_POWER, KEY_SLEEP, KEY_SUSPEND, KEY_POWER2, KEY_RESTART] {
+			assert!(!has(&keys, key as usize), "key {key} in {keys}");
+		}
+		assert!(has(&switches, 2), "{switches}");
+		assert!(
+			!has(&switches, SW_LID as usize) && !has(&switches, SW_DOCK as usize),
+			"{switches}"
+		);
+	}
+
+	#[test]
+	fn a_program_cannot_wait_for_the_device_without_end() {
+		let (mut server, replies) = server();
+		let (silent, _writer) =
+			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+		server.files.insert(1, silent);
+		for unique in 0..MAX_WAITERS as u64 + 5 {
+			server.read(unique, 1, 24, 0).unwrap();
+		}
+		assert_eq!(server.waiters.len(), MAX_WAITERS);
+		for _ in 0..5 {
+			assert_eq!(answer(&replies), libc::EMFILE);
+		}
 	}
 }

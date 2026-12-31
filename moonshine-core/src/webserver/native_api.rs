@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -22,12 +22,14 @@ use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::dto::ClientPermissions;
 use serde_json::{Value, json};
 
+use super::client_list::Read;
 use super::responses::json_response;
 use super::{Caller, Webserver};
 use crate::app_scanner::play_data::{PlayRecords, record_key};
 use crate::app_scanner::updates::{GameUpdates, UpdateState, steam_runs};
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
+use crate::session::SessionScope;
 use crate::session::error::SessionError;
 use crate::session::manager::{ClientCurtain, ClientSession, SessionOwner};
 use crate::session::pause::GamePause;
@@ -106,24 +108,8 @@ impl Webserver {
 	}
 
 	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
-		// A session may not end or change while its client's trust is revoked.
-		let authorization = if request.method() == Method::GET {
-			None
-		} else {
-			Some(self.client_manager.authorization_gate.read().await)
-		};
-		if self
-			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
-		{
-			return Err(Refusal::new(
-				StatusCode::FORBIDDEN,
-				"not_paired",
-				"This device is not paired with this PC.",
-			));
-		}
-		let client = caller.fingerprint.as_deref().unwrap_or_default();
-		let permissions = self.client_manager.permissions(client);
+		// Nobody else's body is read.
+		self.require_paired(caller)?;
 		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
 		let known = request
 			.headers()
@@ -132,9 +118,22 @@ impl Webserver {
 			.map(str::to_owned);
 		let method = request.method().clone();
 		let body = match method {
-			Method::POST => read_body(request).await?,
+			Method::POST => read_body(request, self.limits.header_read_timeout).await?,
 			_ => Bytes::new(),
 		};
+		// A session may not end or change while its client's trust is revoked. The gate comes after
+		// the body: a client that never sends it would hold up its own revocation, and with it
+		// every other device's launch, resume and quit.
+		let authorization = if method == Method::GET {
+			None
+		} else {
+			let gate = self.client_manager.authorization_gate.read().await;
+			// The client may have been revoked since.
+			self.require_paired(caller)?;
+			Some(gate)
+		};
+		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		let permissions = self.client_manager.permissions(client);
 		if let (&Method::POST, Some(action)) = (&method, route.strip_prefix("power/")) {
 			return self.power_action(client, permissions, action, &body).await;
 		}
@@ -153,6 +152,16 @@ impl Webserver {
 			return self.change_listening(client, &body).await;
 		}
 		no_arguments(&body)?;
+		// What the client may do with the session, not in general.
+		let mut permissions = permissions;
+		let mut sessions = self.session_scope(Some(client));
+		if route.starts_with("session") && permissions.other_sessions {
+			sessions = self
+				.sessions_of(client)
+				.await
+				.unwrap_or_else(|_| SessionScope::OwnedBy(client.to_owned()));
+			permissions.other_sessions = !matches!(sessions, SessionScope::OwnedBy(_));
+		}
 		match (method, route.as_str()) {
 			(Method::GET, "audio") => self.listening(client).await,
 			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
@@ -177,12 +186,17 @@ impl Webserver {
 				let (_, session) = self.session_manager.client_session(client).await;
 				match session {
 					Some(session) if session.desktop && session.owner == SessionOwner::You => {
-						self.end_session(client, permissions).await
+						self.end_session(client, permissions, &sessions).await
 					},
 					_ => self.end_stream(client, permissions).await,
 				}
 			},
-			(Method::POST, "session/close-game") => self.end_session(client, permissions).await,
+			(Method::POST, "session/close-game") => {
+				// As for `/cancel`, that may be one that the client cannot go on with.
+				let sessions = self.sessions_to_end(client).await;
+				let sessions = sessions.unwrap_or_else(|_| SessionScope::OwnedBy(client.to_owned()));
+				self.end_session(client, permissions, &sessions).await
+			},
 			(Method::GET, "session/suspend") => {
 				let (_, session) = self.session_manager.client_session(client).await;
 				let session = session.filter(|session| may_act(session, permissions));
@@ -204,6 +218,17 @@ impl Webserver {
 				))
 			},
 			_ => Err(Refusal::not_offered()),
+		}
+	}
+
+	fn require_paired(&self, caller: &Caller) -> Result<(), Refusal> {
+		match self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			None => Ok(()),
+			Some(_) => Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"not_paired",
+				"This device is not paired with this PC.",
+			)),
 		}
 	}
 
@@ -243,9 +268,8 @@ impl Webserver {
 		self.native_session(client, permissions).await
 	}
 
-	async fn end_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
-		let scope = self.session_scope(Some(client));
-		match self.session_manager.stop_session_in_scope(&scope).await {
+	async fn end_session(&self, client: &str, permissions: ClientPermissions, sessions: &SessionScope) -> Answer {
+		match self.session_manager.stop_session_in_scope(sessions).await {
 			Ok(()) => self.native_session(client, permissions).await,
 			Err(SessionError::OtherOwner) => Err(Refusal::not_owner()),
 			Err(error) => {
@@ -307,12 +331,17 @@ impl Webserver {
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
-		let games = self.library.clone();
+		let list = self.client_list(Some(client), Read::Now).await;
+		let session = self.session_manager.get_session_context().await;
+		let played_in = session.and_then(|session| session.application.profile);
 		// Reads the time and size of every cover.
 		let library = tokio::task::spawn_blocking(move || {
-			let view = games.view();
-			let updates = updates_now(&view.updates, steam_runs);
-			library(&view.catalog, &games.play_data(), &updates, running)
+			// A profile's Steam only runs in a session of that profile.
+			let updates = list.updates(|profile| match profile {
+				Some(profile) => played_in.as_deref() == Some(profile),
+				None => steam_runs(),
+			});
+			library(&list.catalog, &list.play_records(), &updates, running)
 		})
 		.await
 		.map_err(|error| {
@@ -355,12 +384,13 @@ fn invalid(message: &str) -> Refusal {
 	Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", message)
 }
 
-async fn read_body(request: Request<hyper::body::Incoming>) -> Result<Bytes, Refusal> {
-	Limited::new(request.into_body(), MAX_BODY)
-		.collect()
-		.await
-		.map(|body| body.to_bytes())
-		.map_err(|_| invalid("The request is too large or incomplete."))
+/// The whole body, if it arrives `within` that time.
+async fn read_body(request: Request<hyper::body::Incoming>, within: Duration) -> Result<Bytes, Refusal> {
+	let body = Limited::new(request.into_body(), MAX_BODY).collect();
+	match tokio::time::timeout(within, body).await {
+		Ok(Ok(body)) => Ok(body.to_bytes()),
+		Ok(Err(_)) | Err(_) => Err(invalid("The request is too large or incomplete.")),
+	}
 }
 
 /// An empty body or `{}`.
@@ -386,7 +416,7 @@ fn unix_ms(time: SystemTime) -> u64 {
 }
 
 /// The updates of the last scan, of which only a running Steam downloads any.
-fn updates_now(updates: &GameUpdates, steam_runs: impl FnOnce() -> bool) -> GameUpdates {
+pub(super) fn updates_now(updates: &GameUpdates, steam_runs: impl FnOnce() -> bool) -> GameUpdates {
 	let updating = updates.values().any(|update| update.state == UpdateState::Updating);
 	let running = updating && steam_runs();
 	updates
@@ -442,7 +472,7 @@ fn game(entry: &CatalogEntry) -> Value {
 		"game_id": store.as_ref().map(|(source, id, _)| format!("{source}:{id}")),
 		"store": store.as_ref().map(|(source, id, name)| json!({ "source": source, "id": id, "name": name })),
 		// Scanners list only what is installed.
-		"installed": (!entry.is_manual()).then_some(true),
+		"installed": matches!(entry.origin, Origin::Discovered { .. }).then_some(true),
 		"running": false,
 		"artwork": artwork(entry),
 	})
@@ -477,6 +507,7 @@ fn identity(entry: &CatalogEntry) -> Option<String> {
 }
 
 fn artwork(entry: &CatalogEntry) -> Value {
+	let cover = format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id);
 	if entry.artwork.is_empty() {
 		return json!({ "version": "" });
 	}
@@ -494,7 +525,7 @@ fn artwork(entry: &CatalogEntry) -> Value {
 		})
 		.collect();
 	json!({
-		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
+		"cover": cover,
 		"version": format!("{:016x}", hash(&files)),
 	})
 }

@@ -144,6 +144,14 @@ and independently visible subsurfaces require composition. An opaque fullscreen
 source can cover mapped background windows without making them independently
 visible.
 
+When a native toplevel has a shell buffer larger than the output
+and a topmost opaque subsurface fills its configured window at the output
+origin, scene scaling and pointer mapping use the subsurface's logical size.
+The subsurface covers the output even if the shell declares an opaque region.
+During a mode change the compositor keeps fitting the previous fullscreen
+subsurface until the application updates its geometry and picture. A viewport
+on the swapchain can make its logical size differ from the buffer dimensions.
+
 The exported surface is the topmost buffered surface of the top window's tree,
 which need not be the shell surface. Wine's Wayland driver gives each toplevel a
 transparent ARGB placeholder buffer, without an opaque region, and presents the
@@ -160,6 +168,12 @@ diagnostics. Buffer dimensions, lifetime, crop, scale, rotation, position, and t
 existing DMA-BUF checks still apply. Eligibility performs no X11 queries and
 allocates no window list. Current color management passes through pixel data and
 metadata; no new color conversion or SDR intermediate is introduced.
+
+Pointer movement uses the inverse of the scene transform. Its bounds use
+the same inverse transform, so an application that continues presenting a
+larger buffer after a mode change can still receive input across the
+visible picture. They end at the picture, not at the output: the bars beside
+a letterboxed picture belong to no application.
 
 ### Cursor drawn by the client
 
@@ -444,7 +458,9 @@ application creates through the sandbox's uinput proxy (a remapper such as
 AntiMicroX, for example) would reach nothing: the package's udev rule keeps it
 from the desktop too. In Game Mode the proxy therefore also relays such devices
 to the seat (`sandbox/uinput_seat.rs`). The real device still receives every
-write; the relay opens no host devices.
+write; the relay opens no host devices. The real device has no SysRq key (see
+`uinput_proxy::acts_on_host`), so Print Screen reaches the application through
+the relay only.
 
 | Device | Relayed |
 | --- | --- |
@@ -521,6 +537,57 @@ refreshes the fallback name. Window retirement/destruction reuses normal focus
 selection. A client disconnect does not clear the channel; only compositor
 focus/lifetime events change its contents.
 
+The window in which the player [chooses a profile](PROFILES.md#the-selection-in-the-stream) is Pyroshine's own, known by its app ID
+and process. It has the lowest rank of all windows (`WindowMetadata::gives_way`) and is never reported.
+
+## Limits for applications
+
+The compositor serves every application of the session on one thread of the server's process. A
+stack that overflows there, an allocation that fails, or Xlib's reaction to a lost connection ends the
+whole service, with the web interface and the game, and a thread that never comes back does so at the
+end of the session's teardown. So what an application can ask for is bounded:
+
+| Limit | Beyond it | Where |
+| --- | --- | --- |
+| 64 subsurfaces in each other, 64 popups on each other, no popup that is its own ancestor | The application is disconnected | `handlers/limits.rs` |
+| 8,192 surfaces of all applications | The application that makes one more is disconnected | `handlers/limits.rs` |
+| 1,024 rectangles of an opaque region | The region is ignored; it is only a hint | `handlers/limits.rs` |
+| 4 million pixels of a pointer or notification that is copied for the encoder or the client | GLES draws it into the frame; the client shows its own arrow | `cursor.rs` |
+| 2,048 pixels on a side of a pointer that the client draws, before and after scaling | The client shows its own arrow | `client_cursor.rs` |
+| 16 clipboard transfers at once in each direction, and 16 requests to X11 applications for what they copied, until those answer | The next paste gets nothing | `clipboard.rs` |
+| 64 MiB, and five seconds, for what an X11 application pastes from a Wayland one | It gets nothing | `clipboard.rs` |
+| 2 GiB for all that X11 applications paste from Wayland ones and from the client during a session | They get nothing more | `clipboard.rs` |
+
+For subsurfaces it does not matter in which order a program builds the tree: the depth is counted upwards and downwards.
+For popups only the parents count. A program that makes the lowest surface a popup last can have a longer chain, which
+Smithay follows in a loop. Its tree of popups, which it walks by recursion, does not get deeper than the limit: closed
+popups are removed from it before a new one is added, and a program that makes a surface a popup twice at the same time is
+disconnected. Otherwise Smithay would place a new popup below the older popup of its parent's surface. A
+program that makes a surface a window twice at the same time is disconnected, too: each time would add a window that no limit
+counts. Closing the window and making the surface one again is allowed.
+The compositor's thread has a stack of 16 MiB as a second guard.
+
+Xlib and Smithay each have a connection to the session's X server, and any X11 application can close
+them with `XKillClient`. Xlib then ends the process, unless both its I/O error handler and the connection's
+exit handler do something else (`x11_focus/xlib.rs`). They only mark the connection as lost. Nothing uses it from then
+on, and the event loop ends the session, as it does when XWayland itself ends. The exit handler needs
+libX11 1.7 (2020); with an older one the server logs a warning and is not protected.
+
+Handling an X11 event asks the X server several things and waits for each answer. XWayland gives one only after
+5 ms while its Wayland socket is full, and nobody reads that meanwhile. So the compositor reads it whenever a window is
+mapped (`read_xwayland`, `state/processes.rs`). It must not do so in `XwmHandler::xwm_state`, which Smithay also calls
+while it has a window locked: a commit that is read there can wait for the same lock for good.
+
+A reset of the GPU loses the compositor's OpenGL context. Mesa's driver for AMD ends the process if a context did
+not ask to be told, so the compositor's asks for the notification (`gl_context.rs`), and the compositor looks for a
+loss after each frame that it composed. A loss ends the session; the server and its web interface go on. If the driver has no
+such notification, the context is an ordinary one, and the log has a warning.
+
+Smithay cannot ask for the notification, and it takes a context that it did not create for a shared one, which costs a fence for each
+texture. So Smithay creates the context, and `egl.rs` adds the notification to its call of `eglCreateContext`. The pointer that it
+replaces for that is Smithay's own, for the whole process and without a lock. Every context therefore comes from `egl.rs`, which
+replaces it once before the first one; `clippy.toml` refuses Smithay's own functions elsewhere.
+
 ## Validation and runtime checks
 
 ### Automated tests
@@ -555,6 +622,9 @@ cover the hide hold (reverted hides never presented, sustained hides presented
 after one frame, no exposure of an inactive or destroyed cursor). They do not
 prove Steam or game behavior on hardware.
 
+`hostile_tests` plays programs that exceed the [limits](#limits-for-applications), once against
+Smithay alone, without a GPU, and in ignored tests against the whole compositor with XWayland. Another program must be served all the time.
+
 The ignored `xwayland_tests` start the compositor and XWayland on a GPU host (no
 session or systemd units). The `game_restored_when_steam_*` tests replay the
 Steam overlay sequence observed with Grim Dawn (overlay takes keyboard focus,
@@ -577,6 +647,11 @@ own place,
 fullscreen game larger than the stream to keep its size, XWayland's screen to
 cover it, pointer input to reach its far corner, and a smaller request to restore
 the output size,
+`native_toplevel_resize_preserves_the_edges_of_a_retained_buffer` reads back
+the four corners during 16:9 and 16:10 live resizes, with a retained full
+buffer and with an opaque subsurface over transparent and opaque shells. It
+checks capture before and after the application applies the configure, where
+absolute pointer input lands, and how relative movement is bounded,
 `big_picture_created_above_the_stream_size_fills_the_stream` requires Steam's
 window, created at 1280x800, to fill half-screen and 720p streams from the start,
 after asking for that size again, and across a resume at another size,

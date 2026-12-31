@@ -9,12 +9,26 @@ use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Serial;
-use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState};
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::xdg::{
+	PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
+};
 use smithay::wayland::xdg_activation::{
 	XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
 
 use super::app_id::{get_appid_from_pid, pid_in_own_namespace};
+use super::limits;
+
+/// Whether the window has the name of the one in which the player chooses a profile.
+fn is_profile_choice(surface: &WlSurface) -> bool {
+	with_states(surface, |states| {
+		let attributes = states.data_map.get::<XdgToplevelSurfaceData>();
+		attributes.is_some_and(|attributes| {
+			attributes.lock().unwrap().app_id.as_deref() == Some(crate::session::profile_choice::APP_ID)
+		})
+	})
+}
 
 // -- XDG Shell Handler --
 
@@ -24,6 +38,11 @@ impl XdgShellHandler for MoonshineCompositor {
 	}
 
 	fn new_toplevel(&mut self, surface: ToplevelSurface) {
+		if self.find_window_by_surface(surface.wl_surface()).is_some() {
+			// Smithay does not look, and every further window costs time in every change of the scene.
+			limits::refuse_second_role(surface.xdg_toplevel(), "The surface is a window already");
+			return;
+		}
 		tracing::debug!("New XDG toplevel mapped in space.");
 
 		// Tell the client the desired surface size so Vulkan WSI can
@@ -154,11 +173,17 @@ impl XdgShellHandler for MoonshineCompositor {
 			&& let Ok(creds) = client.get_credentials(&self.display_handle)
 		{
 			meta.app_id = get_appid_from_pid(creds.pid as u32);
+			meta.gives_way = creds.pid as u32 == std::process::id() && is_profile_choice(target);
+			// It was reported when it came.
+			self.refresh_foreground_application();
 		}
 		self.reevaluate_focus();
 	}
 
 	fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+		if !limits::admit_popup(&mut self.popups, &surface) {
+			return;
+		}
 		surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
 		if let Err(error) = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface)) {
 			tracing::debug!(?error, "Unable to track popup");

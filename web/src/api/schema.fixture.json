@@ -38,6 +38,7 @@
         "options": null,
         "variant": ""
       },
+      "late_frame_callbacks": false,
       "steam_mode": true,
       "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
@@ -77,6 +78,11 @@
       "tray": true
     },
     "name": "Pyroshine",
+    "profiles": {
+      "extra_folders": [],
+      "layers_dir": "",
+      "shared_libraries": "auto"
+    },
     "sandbox": {
       "devices": [],
       "hide": [],
@@ -279,6 +285,20 @@
       {
         "advanced": true,
         "applies_when": [],
+        "caution": "A game whose frames suddenly take longer can miss a frame.",
+        "heading": "Capture and encoding",
+        "help": "Let a game that finishes its frames early start each one later, so the stream shows newer input. Helps games that wait for the display (V-Sync) and have time to spare.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Late frame start (experimental)",
+        "path": "compositor.late_frame_callbacks",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
         "caution": null,
         "heading": "Capture and encoding",
         "help": "GPU queue for H.264/HEVC/AV1 color conversion.",
@@ -317,7 +337,7 @@
         "kind": {
           "options": [
             {
-              "description": "Graphics queue (recommended).",
+              "description": "The compute queue on AMD, the graphics queue on other GPUs (recommended).",
               "label": "Automatic",
               "value": "auto"
             },
@@ -1398,7 +1418,7 @@
         "applies_when": [],
         "caution": null,
         "heading": "Sending",
-        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Bitrate also keeps H.264, HEVC and AV1 frames from being sent at the speed of a wired link. Takes effect on the next stream.",
         "kind": {
           "options": [
             {
@@ -1753,6 +1773,54 @@
         "applies_when": [],
         "caution": null,
         "heading": null,
+        "help": "Steam library folders whose games every profile can play without installing them again. Automatic: the Steam libraries of the Main profile. An empty list shares no games.",
+        "kind": {
+          "automatic": true,
+          "expands": true,
+          "type": "path_list"
+        },
+        "label": "Shared games",
+        "path": "profiles.shared_libraries",
+        "required": false,
+        "section": "profiles"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "More folders that profiles with the short folder list see, for example /srv/mods. They can only read them; end the path with :rw to let them write too.",
+        "kind": {
+          "placeholder": "/srv/mods:rw",
+          "type": "text_list"
+        },
+        "label": "Extra folders",
+        "path": "profiles.extra_folders",
+        "required": false,
+        "section": "profiles"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": "What profiles keep in the former folder is not moved.",
+        "heading": null,
+        "help": "Where profiles keep their updates and additions to shared games outside the home folder, for example on the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
+        "kind": {
+          "directory": true,
+          "expands": true,
+          "optional": false,
+          "type": "path"
+        },
+        "label": "Folder for changed games",
+        "path": "profiles.layers_dir",
+        "required": false,
+        "section": "profiles"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
         "help": "Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
         "kind": {
           "type": "bool"
@@ -2101,7 +2169,7 @@
         "applies_when": [],
         "caution": "Clients and firewalls expect the default ports unless reconfigured.",
         "heading": "Ports",
-        "help": "GameStream HTTP API and host-local revocation (TCP).",
+        "help": "GameStream HTTP API (TCP).",
         "kind": {
           "type": "port"
         },
@@ -2846,7 +2914,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Run the application with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only.",
+              "help": "Always run the application in this profile, for example for a second Steam account.",
               "kind": {
                 "optional": true,
                 "placeholder": "none",
@@ -3743,7 +3811,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Override the launch profile without changing discovery. Clear it to use the normal home.",
+              "help": "Override the profile without changing discovery. Clear it to use the normal home.",
               "kind": {
                 "optional": true,
                 "placeholder": "none",
@@ -4483,7 +4551,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -4738,7 +4806,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -4994,7 +5062,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -5272,7 +5340,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -5547,7 +5615,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -5816,7 +5884,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -6080,7 +6148,7 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
@@ -6166,6 +6234,12 @@
         "group": "Games & desktop",
         "id": "game_mode",
         "title": "Game Mode"
+      },
+      {
+        "description": "What profiles, each with a home folder and a Steam of its own, share with this PC.",
+        "group": "Games & desktop",
+        "id": "profiles",
+        "title": "Profiles"
       },
       {
         "description": "Stream your logged-in desktop as its own entry.",

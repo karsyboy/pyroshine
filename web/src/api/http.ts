@@ -5,7 +5,7 @@
 // never visible here.
 
 import type { Backend, StreamEventName, StreamHandlers } from "./backend";
-import type { AuthState, UiError } from "./types";
+import type { AuthState, BuiltinIcon, UiError } from "./types";
 
 const BASE = "/api/v1/";
 
@@ -13,6 +13,13 @@ const BASE = "/api/v1/";
 /// catalog generation) renews the browser's cached copy when art changes.
 export function artworkUrl(key: string, version: number): string {
   return `${BASE}library/artwork?key=${encodeURIComponent(key)}&v=${version}`;
+}
+
+/// The picture of an icon that a profile has. Only a built-in one shows the profile's color.
+export function iconUrl(icon: string, color: string | null): string {
+  const query = new URLSearchParams({ icon });
+  if (color && !icon.startsWith("picture:")) query.set("color", color);
+  return `${BASE}profiles/icon?${query}`;
 }
 
 /** The CSRF token of the current session, from the last sign-in state. */
@@ -36,7 +43,7 @@ const unreachable: UiError = {
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (body !== undefined) headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
   if (method !== "GET" && csrf) headers["X-CSRF-Token"] = csrf;
   let response: Response;
   try {
@@ -45,7 +52,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       headers,
       credentials: "same-origin",
       cache: "no-store",
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
     });
   } catch {
     throw unreachable;
@@ -76,6 +83,7 @@ const EVENTS: StreamEventName[] = [
   "pairing-requested",
   "pairing-resolved",
   "clients",
+  "profiles",
   "config-saved",
   "stats",
   "server-event",
@@ -183,10 +191,26 @@ export const http: Backend = {
   renameClient: (fingerprint, label) => request("POST", "clients/rename", { fingerprint, label }),
   setClientPermissions: (fingerprint, permissions) => request("POST", "clients/permissions", { fingerprint, permissions }),
   setClientSettings: (fingerprint, settings) => request("POST", "clients/settings", { fingerprint, settings }),
+  allowDesktopMode: (fingerprint, allowed) => request("POST", "clients/desktop-mode", { fingerprint, allowed }),
   backup: () => json("backup"),
   checkBackup: (backup) => request("POST", "backup/check", { backup }),
   restoreBackup: (backup, revision) => request("POST", "backup/restore", { backup, revision }),
   revokeClient: (fingerprint) => request("POST", "clients/revoke", { fingerprint }),
+
+  profiles: () => json("profiles"),
+  createProfile: (profile) => request("POST", "profiles", profile),
+  changeProfile: (id, settings) => request("POST", "profiles/change", { id, settings }),
+  resetProfile: (id, removeGames) => request("POST", "profiles/reset", { id, remove_games: removeGames }),
+  deleteProfile: (id, clearClients) => request("POST", "profiles/delete", { id, clear_clients: clearClients }),
+  setProfileClients: (id, clients) => request("POST", "profiles/clients", { id, clients }),
+  profileIcons: async () => (await json<{ icons: BuiltinIcon[] }>("profiles/icons")).icons,
+  addProfileIcon: async (picture) => (await request<{ icon: string }>("POST", "profiles/icons", picture)).icon,
+  setMainProfileIcon: (icon) => request("POST", "profiles/main-icon", { icon }),
+  setProfilePin: (id, pin) => request("POST", "profiles/pin", { id, pin }),
+  copyProfile: (id, copy) => request("POST", "profiles/copy", { id, ...copy }),
+  cancelProfileCopy: () => request("POST", "profiles/copy/cancel", {}),
+  sharedGames: () => json("profiles/games"),
+  playTimes: () => json("profiles/played"),
 
   loadConfig: () => json("config"),
   validateConfig: (values) => request("POST", "config/validate", { values }),

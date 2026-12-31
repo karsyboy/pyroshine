@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 
-/// The six pages, after upstream Moonshine's control panel: Settings holds Updates and Maintenance,
+/// The seven pages, after upstream Moonshine's control panel: Settings holds Updates and Maintenance,
 /// and Logs holds Diagnostics and the session history, as tabs.
-export type Page = "dashboard" | "play" | "clients" | "library" | "settings" | "logs";
-const pages: Page[] = ["dashboard", "play", "clients", "library", "settings", "logs"];
+export type Page = "dashboard" | "play" | "clients" | "profiles" | "library" | "settings" | "logs";
+const pages: Page[] = ["dashboard", "play", "clients", "profiles", "library", "settings", "logs"];
 
 /// The tabs of the pages that have them; the first is the default.
 export const tabs = {

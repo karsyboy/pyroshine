@@ -301,6 +301,10 @@ fn liveness_deadline(now: Instant, liveness: Duration) -> Instant {
 #[cfg(test)]
 mod tests {
 	use std::net::{IpAddr, Ipv4Addr};
+	use std::pin::Pin;
+	use std::sync::Arc;
+
+	use tokio_enet::{Host, HostConfig};
 
 	use super::super::cipher::{encode_client_control, plaintext_control};
 	use super::*;
@@ -308,8 +312,34 @@ mod tests {
 	const KEY: [u8; 16] = [7; 16];
 	const LIVENESS: Duration = Duration::from_secs(60);
 
+	/// Only a host makes IDs. Those of a new one are always the same.
 	fn peer(id: usize) -> PeerId {
-		PeerId(id)
+		struct Nowhere;
+		impl tokio_enet::UdpSocketImpl for Nowhere {
+			fn send_to<'a>(
+				&'a self,
+				_: &'a [u8],
+				_: SocketAddr,
+			) -> Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>> {
+				Box::pin(std::future::pending())
+			}
+			fn recv_from<'a>(
+				&'a self,
+				_: &'a mut [u8],
+			) -> Pin<Box<dyn Future<Output = std::io::Result<(usize, SocketAddr)>> + Send + 'a>> {
+				Box::pin(std::future::pending())
+			}
+			fn local_addr(&self) -> std::io::Result<SocketAddr> {
+				Ok(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1))
+			}
+		}
+		let config = HostConfig {
+			peer_count: id + 1,
+			..Default::default()
+		};
+		let mut host = Host::from_socket(Arc::new(Nowhere), config).unwrap();
+		let address = host.local_addr().unwrap();
+		(0..=id).map(|_| host.connect(address, 1, 0).unwrap()).last().unwrap()
 	}
 
 	fn authorization(generation: AuthorizationGeneration) -> StreamAuthorization {
@@ -466,7 +496,7 @@ mod tests {
 			.unwrap();
 
 		let mut stale = peers.begin_generation(AuthorizationGeneration::new(2));
-		stale.sort_by_key(|peer| peer.0);
+		stale.sort_by_key(PeerId::to_string);
 		assert_eq!(stale, vec![peer(0), peer(1)]);
 		assert_eq!(peers.active(), None);
 		assert!(peers.begin_generation(AuthorizationGeneration::new(2)).is_empty());

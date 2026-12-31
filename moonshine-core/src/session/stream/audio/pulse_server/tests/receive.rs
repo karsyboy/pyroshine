@@ -2,6 +2,7 @@
 //! stops writing must not trap the server's single thread. Each case is judged
 //! by whether the server still serves reconfiguration, capture ticks and stop.
 
+use crate::session::stream::audio::pulse_server::client::MAX_HELD;
 use crate::session::stream::audio::pulse_server::playback::write_request_message;
 use crate::session::stream::audio::pulse_server::server_state::sink_channel_map_names;
 use crate::session::stream::audio::pulse_server::*;
@@ -215,6 +216,199 @@ async fn a_flooding_non_reading_client_cannot_starve_the_server() {
 	assert!(server.stop().await);
 	// The server dropped the client (or stopped): the writer ends.
 	assert!(writer.join().unwrap() > 0);
+}
+
+/// The sequence number and kind of the next message. `None` once the server closed the connection.
+fn answer(client: &mut UnixStream) -> Option<(u32, pulse::CommandTag)> {
+	let mut message = vec![0u8; pulse::DESCRIPTOR_SIZE];
+	client.read_exact(&mut message).ok()?;
+	let desc = pulse::read_descriptor(&mut std::io::Cursor::new(&message)).unwrap();
+	message.resize(pulse::DESCRIPTOR_SIZE + desc.length as usize, 0);
+	client.read_exact(&mut message[pulse::DESCRIPTOR_SIZE..]).ok()?;
+	// Two tagged numbers.
+	let word = |at: usize| u32::from_be_bytes(message[at + 1..at + 5].try_into().unwrap());
+	let tag = word(pulse::DESCRIPTOR_SIZE);
+	let kind = if tag == pulse::CommandTag::Error as u32 {
+		pulse::CommandTag::Error
+	} else {
+		pulse::CommandTag::Reply
+	};
+	Some((word(pulse::DESCRIPTOR_SIZE + 5), kind))
+}
+
+/// Connections and streams have a price in descriptors and memory, which an application cannot raise without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_and_streams_are_limited() {
+	let mut server = Server::spawn();
+	let path = server.path.clone();
+	let connect = move || {
+		let client = UnixStream::connect(&path).unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		client
+	};
+	let ask = |client: &mut UnixStream, seq| {
+		let _ = client.write_all(&command(seq, &pulse::Command::GetServerInfo));
+		answer(client)
+	};
+	let mut clients: Vec<_> = (0..MAX_CLIENTS).map(|_| connect()).collect();
+	for client in &mut clients {
+		assert_eq!(ask(client, 7), Some((7, pulse::CommandTag::Reply)));
+	}
+	assert_eq!(ask(&mut connect(), 7), None, "one connection too many");
+	assert!(server.responsive().await);
+
+	let create = |seq| {
+		command(
+			seq,
+			&pulse::Command::CreatePlaybackStream(pulse::PlaybackStreamParams {
+				sample_spec: pulse::SampleSpec {
+					format: pulse::SampleFormat::Float32Le,
+					sample_rate: 48_000,
+					channels: 2,
+				},
+				channel_map: pulse::ChannelMap::stereo(),
+				buffer_attr: pulse::stream::BufferAttr {
+					max_length: u32::MAX,
+					target_length: u32::MAX,
+					pre_buffering: u32::MAX,
+					minimum_request_length: u32::MAX,
+					fragment_size: u32::MAX,
+				},
+				..Default::default()
+			}),
+		)
+	};
+	// They count together, whoever has them.
+	let mut accepted = 0;
+	for (seq, turn) in (0..300).zip([0, 1].into_iter().cycle()) {
+		clients[turn].write_all(&create(seq)).unwrap();
+		let (_, kind) = std::iter::from_fn(|| answer(&mut clients[turn]))
+			.find(|(answered, _)| *answered == seq)
+			.expect("an answer");
+		accepted += usize::from(kind == pulse::CommandTag::Reply);
+	}
+	assert_eq!(accepted, 256);
+	assert!(server.responsive().await);
+
+	// Who leaves makes room.
+	clients.remove(0);
+	assert!(server.responsive().await);
+	assert_eq!(ask(&mut connect(), 7), Some((7, pulse::CommandTag::Reply)));
+	assert!(server.stop().await);
+}
+
+/// A client that comes while the process has no descriptor left is served once there is one, without another client
+/// that wakes the listener. Runs in a process of its own: the limit is the whole process's.
+#[test]
+fn a_client_waits_for_a_free_descriptor() {
+	const NAME: &str = "a_client_waits_for_a_free_descriptor";
+	if std::env::var_os("MOONSHINE_TEST_ALONE").is_none() {
+		let path = module_path!().split_once("::").unwrap().1;
+		let alone = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", &format!("{path}::{NAME}")])
+			.env("MOONSHINE_TEST_ALONE", "1")
+			.output()
+			.unwrap();
+		let output = String::from_utf8_lossy(&alone.stdout);
+		assert!(alone.status.success() && output.contains("1 passed"), "{output}");
+		return;
+	}
+	let server = Server::spawn();
+	let connect = || {
+		let client = UnixStream::connect(&server.path).unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		client
+	};
+	let served = |client: &mut UnixStream| {
+		client.write_all(&command(7, &pulse::Command::GetServerInfo)).unwrap();
+		answer(client) == Some((7, pulse::CommandTag::Reply))
+	};
+	// Stays: a descriptor that the server gives back later would serve the next client.
+	let mut first = connect();
+	assert!(served(&mut first));
+
+	let limit = libc::rlimit {
+		rlim_cur: 100,
+		rlim_max: 100,
+	};
+	// SAFETY: only reads `limit`.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+	let mut taken: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+	// One for the client, none for the server.
+	taken.pop();
+	let mut client = connect();
+	std::thread::sleep(Duration::from_millis(200));
+	assert!(
+		std::fs::File::open("/dev/null").is_err(),
+		"the server has not accepted it"
+	);
+	drop(taken);
+	assert!(served(&mut client) && served(&mut first));
+}
+
+/// All clients share the room for replies that nobody reads and for all that is kept, but each has some for itself.
+#[test]
+fn what_is_kept_for_all_clients_counts_together() {
+	let (socket, _peer) = mio::net::UnixStream::pair().unwrap();
+	let mut client = Client::new(0, socket);
+	let others = |unread| Shares {
+		streams: 0,
+		unread,
+		held: unread,
+	};
+	let keep = |held| Shares {
+		held,
+		..Default::default()
+	};
+	client.outgoing.resize(512 * 1024, 0);
+	assert!(!client.is_stuck(others(usize::MAX / 2)), "a little is always allowed");
+	client.outgoing.resize(8 * 1024 * 1024, 0);
+	assert!(!client.is_stuck(others(0)));
+	assert!(client.is_stuck(others(MAX_OUTGOING_BUFFER - 8 * 1024 * 1024 + 1)));
+	client.outgoing.clear();
+	client.incoming.resize(2 * 1024 * 1024, 0);
+	assert!(!client.is_stuck(keep(MAX_HELD - 2 * 1024 * 1024)));
+	assert!(
+		client.is_stuck(keep(MAX_HELD)),
+		"requests that are not complete count, too"
+	);
+	client.incoming.truncate(1024 * 1024);
+	assert!(!client.is_stuck(keep(usize::MAX / 2)));
+}
+
+/// Many clients that each have a request under way are too much together, although none is by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_requests_of_all_clients_are_limited() {
+	const REQUEST: usize = 4 * 1024 * 1024;
+	let mut server = Server::spawn();
+	let mut request = Vec::new();
+	let descriptor = pulse::Descriptor {
+		length: REQUEST as u32,
+		channel: 0,
+		offset: 0,
+		flags: pulse::DescriptorFlags::empty(),
+	};
+	pulse::write_descriptor(&mut request, &descriptor).unwrap();
+	request.resize(REQUEST, 0);
+	let clients: Vec<_> = (0..MAX_HELD / REQUEST + 8)
+		.map(|_| {
+			let mut client = UnixStream::connect(&server.path).unwrap();
+			client.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+			let written = client.write_all(&request);
+			(client, written.is_ok())
+		})
+		.collect();
+	assert!(server.responsive().await);
+	let mut left = 0;
+	for (mut client, written) in clients {
+		client.set_nonblocking(true).unwrap();
+		let waits = client
+			.read(&mut [0])
+			.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+		left += usize::from(written && waits);
+	}
+	assert_eq!(left, MAX_HELD / REQUEST);
+	assert!(server.stop().await);
 }
 
 /// Section 9 B/E: clients send mutated command and playback streams in
@@ -1180,11 +1374,13 @@ async fn pipewire_preferring_clients_use_the_stream_server() {
 		seat_input: None,
 		unit_name: "test.service".into(),
 		pulse_socket_path: server.path.clone(),
+		runtime_folder: None,
 		xdisplay: 0,
 		wayland_display: "wayland-test".into(),
 		hdr: false,
 		extra_env: Default::default(),
 		frame_limit: None,
+		profiles: None,
 		sandbox: Default::default(),
 		session_name: "test".into(),
 		device_name: "test".into(),

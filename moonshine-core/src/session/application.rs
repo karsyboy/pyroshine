@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use tokio::task::JoinHandle;
 
+use crate::profiles::{LaunchFolders, ProfileUpkeep};
 use crate::sandbox::{LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
 
 use crate::session::failure::{SessionFailure, StopCauseSlot};
@@ -30,7 +31,7 @@ pub(crate) struct ApplicationContext {
 	/// The sandbox's registry name (see [`super::application_unit_name`]): one application
 	/// runs under it at a time, and the session's teardown stops it by this name.
 	pub unit_name: String,
-	/// Names the session's folder in `$XDG_RUNTIME_DIR`.
+	/// Names the sandbox's cgroup.
 	pub session_name: String,
 	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
 	pub device_name: String,
@@ -41,6 +42,8 @@ pub(crate) struct ApplicationContext {
 	pub seat_input: Option<calloop::channel::Sender<crate::session::capture::input::CaptureInputEvent>>,
 	/// Path to the PulseAudio socket created by the audio stream.
 	pub pulse_socket_path: PathBuf,
+	/// The session's own folder in the runtime folder, with that socket.
+	pub runtime_folder: Option<PathBuf>,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
 	pub xdisplay: u32,
 	/// Wayland socket name reported by the compositor.
@@ -51,6 +54,8 @@ pub(crate) struct ApplicationContext {
 	pub extra_env: HashMap<String, String>,
 	/// Frame limit for this launch (`None`: the application launches unchanged).
 	pub frame_limit: Option<crate::session::frame_limit::FrameLimit>,
+	/// What profiles see of this PC. `None`: what applications outside of profiles see.
+	pub profiles: Option<ProfileUpkeep>,
 }
 
 /// A launched application in its sandbox, and its exit monitor.
@@ -142,15 +147,27 @@ impl Application {
 		.await
 		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
 
+		let LaunchFolders {
+			kept_apart,
+			view,
+			folders,
+			layers,
+			own_roots,
+			emptied,
+			covered,
+		} = launch_folders(&config, context.profiles.as_ref()).await?;
+
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
 			sandbox: context.sandbox,
 			registry_name: context.unit_name.clone(),
 			name: config.title.clone(),
 			session_name: context.session_name,
+			runtime_folder: context.runtime_folder,
 			device_name: context.device_name,
 			command: config.command.clone(),
 			envs,
+			x11_display: Some(context.xdisplay),
 			working_directory,
 			pre_commands: config.pre_command.clone(),
 			post_commands: config.post_command.clone(),
@@ -161,6 +178,13 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
+			kept_apart,
+			view,
+			covered,
+			folders,
+			layers,
+			own_roots,
+			emptied,
 			seat_input: context.seat_input,
 		})
 		.await
@@ -195,6 +219,18 @@ impl Drop for Application {
 	}
 }
 
+/// What the application sees of this PC's files besides its home folder: for one outside of
+/// profiles, and in a sandbox profile from before 0.27, everything.
+async fn launch_folders(
+	config: &ApplicationConfig,
+	profiles: Option<&ProfileUpkeep>,
+) -> Result<LaunchFolders, SessionFailure> {
+	match (profiles, &config.profile) {
+		(Some(profiles), Some(profile)) => profiles.prepare(profile).await,
+		_ => Ok(LaunchFolders::default()),
+	}
+}
+
 /// The session failure for a launch that did not get its application running.
 fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: Instant) -> SessionFailure {
 	let output = output_hint(&config.title, &config.stdout, &config.stderr);
@@ -211,6 +247,19 @@ fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: I
 			.with_hint(
 				"Run `pyroshine --health-check` (the sandbox check) and see Pyroshine's log. bubblewrap must be \
 				 installed and unprivileged user namespaces allowed.",
+			)
+		},
+		LaunchError::Layers(error) => {
+			tracing::error!("{error}");
+			SessionFailure::new(
+				"application_layers_failed",
+				format!(
+					"Pyroshine could not prepare the shared games for \"{}\": {error}.",
+					config.title
+				),
+			)
+			.with_hint(
+				"Set the profile's shared games to none to start it without them. Pyroshine's log has the details.",
 			)
 		},
 		LaunchError::Cancelled => SessionFailure::cancelled(),
@@ -328,11 +377,13 @@ mod tests {
 			sandbox: Default::default(),
 			seat_input: None,
 			pulse_socket_path: "/tmp/audio/socket".into(),
+			runtime_folder: None,
 			xdisplay: 5,
 			wayland_display: "wayland-pyroshine-test".into(),
 			hdr: true,
 			extra_env: Default::default(),
 			frame_limit: None,
+			profiles: None,
 		}
 	}
 
@@ -466,11 +517,13 @@ mod tests {
 				sandbox: Default::default(),
 				seat_input: None,
 				pulse_socket_path: "/tmp/pyroshine-test-audio/native".into(),
+				runtime_folder: None,
 				xdisplay: 99,
 				wayland_display: "wayland-pyroshine-test".into(),
 				hdr: false,
 				extra_env: Default::default(),
 				frame_limit: None,
+				profiles: None,
 			}
 		}
 
@@ -837,6 +890,27 @@ mod tests {
 			ExitStatus::from(&ExitOutcome::Unknown("gone".into())).describe(),
 			"exited"
 		);
+	}
+
+	/// Outside of profiles nothing about the sandbox depends on them.
+	#[tokio::test]
+	async fn an_application_of_the_host_sees_everything() {
+		let folder = tempfile::tempdir().unwrap();
+		let state = crate::state::PersistentState::isolated(folder.path().join("state.toml"));
+		let profiles = crate::profiles::ProfileUpkeep::open(&state, &Default::default());
+		// A profile of an earlier version.
+		std::fs::create_dir_all(folder.path().join("profiles/bob")).unwrap();
+		let mut config = ApplicationConfig::default();
+		for profile in [None, Some("bob".to_string())] {
+			config.profile = profile;
+			for profiles in [None, Some(&profiles)] {
+				let folders = super::launch_folders(&config, profiles).await.unwrap();
+				assert_eq!(folders.view, crate::sandbox::view::View::Whole);
+				assert!(!folders.kept_apart);
+				assert_eq!((folders.folders, folders.layers), (Vec::new(), Vec::new()));
+			}
+		}
+		assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
 	}
 
 	#[test]

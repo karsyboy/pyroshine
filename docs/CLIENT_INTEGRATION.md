@@ -245,10 +245,30 @@ of the games it starts, choose how it starts to listen, and give it a Steam acco
 DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
 first, except above its highest bitrate, which also bounds `GET /bitrate`.
 
-The Steam profile applies when the client launches Steam or a Steam game. The reply to a
-`/resume` of one that runs in another profile than it would for this client carries
+That account is in a [profile](PROFILES.md), which applies when the client launches Steam or a
+Steam game. The reply to a `/resume` of one that runs in another profile than it would for this
+client carries
 `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which Nightjar
-shows once the stream runs. No other reply has these elements.
+shows once the stream runs. A `/resume` of a session in a profile whose
+[shared games](PROFILES.md#when-a-shared-game-changes-while-a-profile-is-on) changed on the PC in
+the meantime carries the code `shared_game_changed` with their names. No other reply has these
+elements.
+
+The operator assigns a client to one or more profiles. This uses only the application list,
+so it works with every client:
+
+- `/applist` and the native library differ from client to client. They have the games of all its
+  profiles, each once. A game has the same ID in every profile, so a client's saved settings stay valid.
+- `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
+  an application that is not in it, when another client started it. For a client that has neither the
+  profile of a session nor the Main profile, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
+  an unknown application. If the profile has a PIN, `/resume` answers a client with the Main profile like that too,
+  unless it started the session; `/cancel` ends it. The same goes for Desktop Mode, which the operator can take from single clients.
+- `/launch` of something that several of its profiles have answers as always, and the stream then begins with
+  [the selection of a profile](PROFILES.md#the-selection-in-the-stream). A client needs nothing for that but to send its
+  input. `currentgame` is the launched application meanwhile, and the stream ends like any other
+  if the player leaves. `/resume` by another client is refused with the status 403.
+- See [what a client is offered](PROFILES.md#what-a-client-is-offered).
 
 ## Sound on the PC too
 
@@ -358,6 +378,42 @@ authorized the stream: the latest `/resume` that sent `hdrMode`, else the
 launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
 HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
 unverified profile is.
+
+## Color range and SDR matrix
+
+RTSP ANNOUNCE takes `x-nv-video[0].encoderCscMode`, as Sunshine does: bit 0 is
+the sample range, the bits above it the colorspace of SDR pictures.
+
+| `encoderCscMode` | Range | SDR matrix |
+| --- | --- | --- |
+| absent | limited | BT.709 |
+| `0` | limited | BT.601 |
+| `1` | full | BT.601 |
+| `2` | limited | BT.709 |
+| `3` | full | BT.709 |
+| `4` and above | by bit 0 | BT.709, with a warning in the log (Rec.2020 for SDR is not encoded) |
+
+Moonlight on Apple TV asks for Rec.601 and shows the colors of a BT.709 stream
+wrong; Nightjar asks for Rec.709 on every current device. H.264, HEVC and AV1
+follow the request with Vulkan Video, VA-API and NVENC alike.
+
+Only the matrix follows the request (Kr 0.299, Kb 0.114 instead of Kr 0.2126,
+Kb 0.0722). The samples stay sRGB with BT.709 primaries, and the stream says
+exactly that: H.273 primaries 1, transfer 13 and matrix 6 (1 for BT.709), with
+the range flag. Sunshine and upstream Moonshine say primaries and transfer 6
+(SMPTE 170M) as well, though they do not convert them either.
+
+In an HDR stream the request applies to the SDR pictures (a desktop, or a game
+that is not in HDR): they are encoded with the requested matrix and the stream
+says so while they last. HDR pictures are always BT.2020 with PQ.
+
+PyroWave has no code for BT.601 in its sequence header, and its clients convert
+with BT.709: a PyroWave stream takes the range from bit 0 and ignores the
+colorspace. The browser stream is BT.709 too.
+
+The web interface's dashboard shows the matrix of a running stream in its
+**Color** line, and the log names it in `Selected video mode` (`matrix`, and
+`sdr_matrix` for the SDR pictures of an HDR stream).
 
 ## Audio quality
 
@@ -506,7 +562,8 @@ them as follows:
 | Element | Pyroshine |
 | --- | --- |
 | `<ControllerIdentityVersion>1` in `/serverinfo` | Nightjar then sends each controller's USB identity before its arrival, which selects the native virtual model (see [client identification](NATIVE_CONTROLLERS.md#client-identification)) |
-| `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed for PyroWave pacing, or its wireless route (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)) |
+| `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed, or its wireless route, for the pacing of [PyroWave](PYROWAVE.md#transport-pacing-and-diagnostics) and of [H.264, HEVC and AV1](PIPELINE_OPTIMIZATION.md#pace-of-h264-hevc-and-av1-on-a-known-link) |
+| `x-rl-video[0].recvBufKiB` in ANNOUNCE | The size of the client's receive buffer for video. H.264, HEVC and AV1 frames are sent at the link's speed only to a client that reports at least 1024 KiB |
 | `a=x-rl-control:0x5530` in DESCRIBE (Game Mode) | Nightjar sends display phase lock reports on the control stream, and the capture clock times frames to reach it just before its display latches (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)) |
 | `a=x-rl-control:0x5536,0x5537,0x553d` and `a=x-ss-video.captureTiming:1` in DESCRIBE, `<HardwareMetricsVersion>1` and `<PipelineRatesVersion>1` in `/serverinfo` | Host readings for the client's [statistics overlay](#statistics-overlay) |
 | `a=x-rl-control:0x5540,0x5542` in DESCRIBE (Game Mode), `<CursorShapeVersion>3` in `/serverinfo` | Nightjar draws the [pointer](#pointer-drawn-by-the-client) itself, and its automatic mouse mode works |
@@ -536,6 +593,11 @@ with `0x5540`. From then on frames carry no pointer, and the host sends:
 | --- | --- |
 | `0x5541`, reliable | Hide, the client's default arrow, or an image: RGBA at the size it has in the stream, shrunk to the edge the client takes (at most 127 pixels). An image goes once while it is among the last 32 |
 | `0x5542`, unreliable | The pointer's place, and for a client that asks for the state also whether it is visible and the area an application confines it to. A change of visibility or area also goes reliably, because the client switches between absolute and relative input on it |
+
+During downward live resizes, the Game Mode host limits separate cursor
+images relative to the output size at the start of the cursor request.
+This keeps a fixed-size game cursor from growing as the client enlarges
+the smaller picture.
 
 The state follows the application as a local mouse would:
 
@@ -568,7 +630,7 @@ still gets the pointer's state.
 | `POST session/continue-here` | [Moves the game to this client](#continuing-on-another-device), which resumes it next |
 | `POST session/disconnect` | Ends this client's stream. The session goes on; only a resume lets a client stream again. |
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
-| `POST session/close-game` | Ends the session and its game, like `/cancel` |
+| `POST session/close-game` | Ends the session and its game, like `/cancel`, also [one behind a PIN](PROFILES.md#who-may-go-on-with-a-session) that is shown as `other_device` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
 | `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it. Only with `[stream].launch_curtain`. |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
@@ -703,8 +765,8 @@ whether this client may (`SleepAllowed`).
 
 - One permission covers all of them; both `sleep` and `restart_shutdown` report it.
 - logind has the last word (`power.rs`). The polkit rule for it is not active by
-  default: sandboxed applications share the service's groups and the system bus, so
-  they get what the rule allows.
+  default: applications outside of profiles share the service's groups and the system
+  bus, so they get what the rule allows. Profiles do not get the PC's system bus.
 - Any session, an inhibitor of another program and, through logind, another user's
   login keep the PC on. All but the last are checked again right before it acts.
 - `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from
@@ -792,9 +854,9 @@ screen**.
 | Starting | Nothing else applies. Repeated every 2 s: a client lifts the curtain when it hears nothing for 10 s. |
 | Attention needed, "update" | Steam's logs say that it updates the game. |
 | Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
-| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front. |
+| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front, and while the player [chooses a profile](PROFILES.md#the-selection-in-the-stream). |
 | Dismissed | The player lifted the screen through the native API. |
-| Timed out | 45 s after the stream started. |
+| Timed out | 45 s after the stream started, or after the choice of a profile. |
 
 Steam's own window counts as the application when Steam itself was launched, or
 once the game has ended. Nothing more is sent after ready, dismissed or timed out.
@@ -892,6 +954,14 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   `control::tests::enet::a_dismissed_client_leaves_the_session_running`.
 - Controllers: `input::tests::ownership_tests::pads_made_at_the_launch_are_taken_by_their_controllers`
   and `the_clients_pad_comes_before_the_hosts`.
+- Color range and SDR matrix:
+  `rtsp::tests::negotiation_domains::the_colour_mode_picks_the_range_and_the_sdr_matrix`,
+  `format::tests::bt601_is_the_matrix_of_sdr_frames_only`, `pipeline::color::tests`
+  (what each frame is converted with and what the stream says, HDR frames included) and
+  `convert::tests::reference_matches_published_bt601_code_values`. On a GPU,
+  `bt601_stream_decodes_to_its_source_on_gpu` and its `vaapi_` and `nvenc_` siblings
+  encode such a stream with each codec, compare the decoded planes with the reference,
+  read back what the stream says, and let `ffmpeg` convert it to RGB again.
 - Session cipher: `stream::cipher::tests` (keys as Nightjar derives them),
   `rtsp::tests::negotiation_domains::only_offered_ciphers_are_negotiated`,
   `packetizer::tests::a_running_epoch_follows_the_clients_cipher`,

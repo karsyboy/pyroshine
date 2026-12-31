@@ -116,7 +116,8 @@ pub(super) struct SeatDevice {
 }
 
 impl SeatDevice {
-	/// Track only ioctls that the real uinput device accepted.
+	/// Track only ioctls that the real uinput device accepted, and Print Screen, which the proxy keeps
+	/// from the real device.
 	pub(super) fn set_bit(&mut self, nr: u32, arg: u64) {
 		if self.id.is_some() {
 			return;

@@ -1,6 +1,5 @@
 //! Pairing approval authority and network ingress regressions (SEC-001,
 //! STAB-005), driven through the normal HTTP handlers.
-use super::authorization::authorize_operator_request;
 use super::config::WebserverConfig;
 use super::parameters::launch_client_metadata;
 use super::replacement::REPLACEMENT_CONFIRMATION;
@@ -8,7 +7,6 @@ use super::replacement::REPLACEMENT_CONFIRMATION_WINDOW;
 use super::replacement::ReplacementConfirmations;
 use super::server::MAX_HTTP_CONNECTIONS;
 use super::server::WebLimits;
-use super::server::operator_listen_address;
 use super::*;
 use crate::ShutdownReason;
 use crate::clients::ClientManager;
@@ -78,6 +76,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 			..Default::default()
 		},
 		library: crate::app_scanner::Library::fixed(&[]),
+		profiles: super::client_list::ClientProfiles::new(client_manager.persistent_state(), &Default::default()),
 		unique_id: "test".into(),
 		client_manager: client_manager.clone(),
 		session_manager: SessionManager::for_test(shutdown.clone()),
@@ -278,104 +277,69 @@ pub(super) fn caller(address: SocketAddr, local_address: Option<SocketAddr>, htt
 	}
 }
 
-#[test]
-fn operator_requests_require_local_peer_host_and_origin() {
-	let headers = |pairs: &[(&str, &str)]| {
-		let mut map = header::HeaderMap::new();
-		for (name, value) in pairs {
-			map.insert(
-				header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-				value.parse().unwrap(),
-			);
+/// Every application in a session and every local process reaches this port, so
+/// nothing about a request can prove that the operator sent it. Moonlight
+/// clients all pair with the same ID, so one request could remove them all.
+#[tokio::test]
+async fn plain_http_revokes_no_client_whoever_asks() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let certificates = ["ab".repeat(32), "cd".repeat(32)];
+	for certificate in &certificates {
+		client_manager
+			.persistent_state()
+			.pair("0123456789ABCDEF".into(), certificate.clone())
+			.unwrap();
+	}
+	let mut context = session_context(IpAddr::V4(Ipv4Addr::LOCALHOST));
+	context.client_identity = Some(certificates[0].clone());
+	let _foreground = server.session_manager.reporting_session_for_test(context).await;
+	let session = server.session_manager.session_view().await.unwrap();
+
+	let targets = [
+		"/unpair?uniqueid=0123456789ABCDEF".to_string(),
+		format!("/unpair?fingerprint={}", certificates[0]),
+	];
+	let hosts = ["localhost:47989", "LocalHost:47989", "127.0.0.1:47989", "[::1]:47989"];
+	let browser_headers = [
+		"",
+		"Origin: http://localhost:47989\r\n",
+		"Origin: http://127.0.0.1:47989\r\n",
+		"Sec-Fetch-Site: same-origin\r\n",
+		"Sec-Fetch-Site: none\r\n",
+		"Origin: http://localhost:47989\r\nSec-Fetch-Site: same-origin\r\n",
+	];
+	for peer in [LOCAL, "127.0.0.53:1", "[::1]:1", "[::ffff:127.0.0.1]:1", REMOTE] {
+		for host in hosts {
+			let unknown = http(&server, peer, post("/no-such-route", host, "", "")).await;
+			assert_eq!(unknown.0, 404);
+			for target in &targets {
+				for headers in browser_headers {
+					let answer = http(&server, peer, post(target, host, headers, "")).await;
+					assert_eq!(answer, unknown, "{peer} {host} {target} {headers:?}");
+				}
+				assert_eq!(
+					http(&server, peer, get(target, host)).await,
+					unknown,
+					"{peer} {host} {target}"
+				);
+			}
 		}
-		map
-	};
-	let local_host = headers(&[("host", "localhost:47989")]);
-	for peer in ["127.0.0.1:1", "127.0.0.53:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
-		assert_eq!(
-			authorize_operator_request(peer.parse().unwrap(), &local_host, HTTP_PORT),
-			Ok(()),
-			"{peer}"
-		);
-	}
-	for peer in ["192.168.1.50:1", "[::ffff:192.168.1.50]:1", "[fd00::1]:1", "0.0.0.0:1"] {
-		assert!(
-			authorize_operator_request(peer.parse().unwrap(), &local_host, HTTP_PORT).is_err(),
-			"{peer}"
-		);
 	}
 
-	let local: SocketAddr = LOCAL.parse().unwrap();
-	for host in ["localhost:47989", "LocalHost:47989", "127.0.0.1:47989", "[::1]:47989"] {
-		assert_eq!(
-			authorize_operator_request(local, &headers(&[("host", host)]), HTTP_PORT),
-			Ok(()),
-			"{host}"
-		);
-	}
-	// DNS rebinding: an attacker domain resolving to 127.0.0.1.
-	for host in [
-		"rebind.example:47989",
-		"localhost.example:47989",
-		"localhost:8080",
-		"localhost",
-		"192.168.1.10:47989",
-		"[::1]",
-		"[::1:47989",
-	] {
-		assert!(
-			authorize_operator_request(local, &headers(&[("host", host)]), HTTP_PORT).is_err(),
-			"{host}"
-		);
-	}
-	assert!(authorize_operator_request(local, &header::HeaderMap::new(), HTTP_PORT).is_err());
-
-	// CSRF: browser metadata must describe a same-origin loopback request.
-	for (name, value) in [
-		("origin", "http://localhost:47989"),
-		("origin", "http://127.0.0.1:47989"),
-		("sec-fetch-site", "same-origin"),
-		("sec-fetch-site", "none"),
-	] {
-		assert_eq!(
-			authorize_operator_request(
-				local,
-				&headers(&[("host", "localhost:47989"), (name, value)]),
-				HTTP_PORT
-			),
-			Ok(()),
-			"{name}: {value}"
-		);
-	}
-	for (name, value) in [
-		("origin", "https://attacker.example"),
-		("origin", "http://attacker.example:47989"),
-		("origin", "http://localhost:3000"),
-		("origin", "null"),
-		("sec-fetch-site", "cross-site"),
-		("sec-fetch-site", "same-site"),
-	] {
-		assert!(
-			authorize_operator_request(
-				local,
-				&headers(&[("host", "localhost:47989"), (name, value)]),
-				HTTP_PORT
-			)
-			.is_err(),
-			"{name}: {value}"
-		);
-	}
-}
-
-#[test]
-fn loopback_operator_listener_only_when_needed() {
-	for bound in ["0.0.0.0:47989", "[::]:47989", "127.0.0.1:47989", "[::1]:47989"] {
-		assert_eq!(operator_listen_address(bound.parse().unwrap()), None, "{bound}");
+	for certificate in &certificates {
+		assert!(client_manager.is_cert_paired(certificate).unwrap());
 	}
 	assert_eq!(
-		operator_listen_address("192.168.1.10:47989".parse().unwrap()),
-		Some("127.0.0.1:47989".parse().unwrap())
+		server.session_manager.session_view().await.map(|view| view.epoch),
+		Some(session.epoch),
+		"the session goes on"
 	);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
 /// The GameStream listeners offer no approval route at all, to anyone: the
@@ -931,6 +895,22 @@ async fn incomplete_http_request_is_closed() {
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
+/// A PC without a free file descriptor for a moment keeps its server, and its game.
+#[tokio::test]
+async fn a_failed_accept_does_not_end_the_server() {
+	let Fixture { server, _directory, .. } = fixture(true, WebLimits::default());
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let listener = crate::ingress::FailsOnce::new(listener, libc::EMFILE);
+	let ingress = Ingress::new("http-test", MAX_HTTP_CONNECTIONS, server.shutdown.clone());
+	tokio::spawn(async move { server.serve_listener(listener, None, ingress).await });
+	let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+	client.write_all(get("/serverinfo", "pc").as_bytes()).await.unwrap();
+	let mut answer = String::new();
+	let _ = client.read_to_string(&mut answer).await;
+	assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+}
+
 /// Global shutdown completes promptly with stalled HTTPS, HTTP, RTSP and
 /// pairing clients, and every handler releases the shared session manager
 /// (whose delay token holds shutdown open until it is dropped).
@@ -994,7 +974,7 @@ async fn body_text(response: Response<Full<Bytes>>) -> String {
 	String::from_utf8(body.to_vec()).unwrap()
 }
 
-fn launch_params(overrides: &[(&str, Option<&str>)]) -> HashMap<String, String> {
+pub(super) fn launch_params(overrides: &[(&str, Option<&str>)]) -> HashMap<String, String> {
 	let mut params: HashMap<String, String> = [
 		("appid", "1"),
 		("mode", "3840x2160x120"),
@@ -1600,7 +1580,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	);
 }
 
-/// Administrative revocation is local and survives restart; another client's
+/// Administrative revocation survives restart; another client's
 /// certificate continues to authorize requests on existing TLS connections.
 #[tokio::test]
 async fn authorized_revocation_survives_restart_and_blocks_https() {
@@ -1618,21 +1598,8 @@ async fn authorized_revocation_survives_restart_and_blocks_https() {
 		.pair("B".into(), "cert-B".into())
 		.unwrap();
 	let uuid = client_manager.persistent_state().get_uuid().unwrap();
-	for (peer, extra) in [
-		(REMOTE, ""),
-		(
-			LOCAL,
-			"Origin: https://attacker.example\r\nSec-Fetch-Site: cross-site\r\n",
-		),
-	] {
-		let (status, _) = http(&server, peer, post("/unpair?uniqueid=A", "localhost:47989", extra, "")).await;
-		assert_eq!(status, 403);
-	}
-	let (status, _) = http(&server, REMOTE, get("/unpair?uniqueid=A", "192.168.1.10:47989")).await;
-	assert_eq!(status, 404);
-	assert!(client_manager.is_cert_paired("cert-A").unwrap());
-	let (status, _) = http(&server, LOCAL, post("/unpair?uniqueid=A", "localhost:47989", "", "")).await;
-	assert_eq!(status, 200);
+	let revoke = || client_manager.revoke_and_stop_session(&server.session_manager, "cert-A");
+	revoke().await.unwrap();
 	let restarted = crate::state::PersistentState::load(_directory.path().join("state.toml")).unwrap();
 	assert_eq!(restarted.get_uuid().unwrap(), uuid);
 	assert!(!restarted.has_paired_cert("cert-A".into()).unwrap());
@@ -1653,8 +1620,11 @@ async fn authorized_revocation_survives_restart_and_blocks_https() {
 			)
 			.is_none()
 	);
-	let (status, _) = http(&server, LOCAL, post("/unpair?uniqueid=A", "localhost:47989", "", "")).await;
-	assert_eq!(status, 400, "absent credentials must not report revocation success");
+	assert_eq!(
+		revoke().await,
+		Err(RevokeError::NotRevoked),
+		"absent credentials must not report revocation success"
+	);
 }
 
 #[tokio::test]
@@ -1717,7 +1687,7 @@ async fn revocation_blocks_keep_alive_and_full_tls_reconnects() {
 		assert_eq!(xml_value(std::str::from_utf8(&response).unwrap(), "PairStatus"), "1");
 
 		client_manager
-			.revoke_and_stop_session(&server.session_manager, None, Some(&fingerprint))
+			.revoke_and_stop_session(&server.session_manager, &fingerprint)
 			.await
 			.unwrap();
 		stream.write_all(get("/applist", "localhost").as_bytes()).await.unwrap();
@@ -1784,7 +1754,7 @@ async fn failed_pairing_persistence_never_authorizes_and_cleans_pending() {
 	crate::durable::fail_next("rename", libc::ENOSPC);
 	assert!(!client.complete(&server).await);
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
-	assert!(client_manager.is_cert_paired(&client.fingerprint()).is_err());
+	assert!(!client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	let restarted = client_manager.restarted(_directory.path().join("state.toml"));
 	assert!(!restarted.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(!restarted.is_paired(client.unique_id).unwrap());
@@ -1830,17 +1800,81 @@ async fn revocation_drains_in_flight_session_authorization() {
 		.pair("A".into(), "cert-A".into())
 		.unwrap();
 	let in_flight = client_manager.authorization_gate.read().await;
-	let server = server.clone();
-	let revoking =
-		tokio::spawn(async move { http(&server, LOCAL, post("/unpair?uniqueid=A", "localhost:47989", "", "")).await });
+	let revoking = tokio::spawn({
+		let (clients, sessions) = (client_manager.clone(), server.session_manager.clone());
+		async move { clients.revoke_and_stop_session(&sessions, "cert-A").await }
+	});
 	for _ in 0..10 {
 		tokio::task::yield_now().await;
 	}
 	assert!(!revoking.is_finished());
 	assert!(client_manager.is_cert_paired("cert-A").unwrap());
 	drop(in_flight);
-	assert_eq!(revoking.await.unwrap().0, 200);
+	revoking.await.unwrap().unwrap();
 	assert!(!client_manager.is_cert_paired("cert-A").unwrap());
+}
+
+/// A paired client sends the head of a POST to the native API and not its body. That may hold up
+/// neither its revocation nor what other devices ask for, and what it sends afterwards is refused.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_post_holds_up_no_revocation() {
+	const SOON: Duration = Duration::from_secs(1);
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let state = client_manager.persistent_state();
+	state.pair("A".into(), "cert-A".into()).unwrap();
+	state.pair("B".into(), "cert-B".into()).unwrap();
+	let as_client = |fingerprint: &str| Caller {
+		fingerprint: Some(fingerprint.into()),
+		..caller(REMOTE.parse().unwrap(), None, true)
+	};
+	let stall = async || {
+		let (mut client, serving) = tokio::io::duplex(64 * 1024);
+		let (server, caller) = (server.clone(), as_client("cert-A"));
+		tokio::spawn(async move {
+			let activity = crate::ingress::ConnectionActivity::untracked();
+			server.serve_http(TokioIo::new(serving), caller, activity).await;
+		});
+		let head = b"POST /api/native/v1/session/end HTTP/1.1\r\nHost: pc\r\nContent-Length: 2\r\n\r\n";
+		client.write_all(head).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		client
+	};
+	let answer = async |mut client: tokio::io::DuplexStream| {
+		let mut answer = vec![0; 4096];
+		let read = client.read(&mut answer).await.unwrap();
+		String::from_utf8(answer[..read].to_vec()).unwrap()
+	};
+
+	// Without the body, the request ends at the deadline.
+	let sent = tokio::time::Instant::now();
+	let unfinished = answer(stall().await).await;
+	assert!(unfinished.starts_with("HTTP/1.1 400"), "{unfinished}");
+	assert_eq!(
+		sent.elapsed().as_secs(),
+		WebLimits::default().header_read_timeout.as_secs()
+	);
+
+	let mut stalled = stall().await;
+	let revoked = client_manager.revoke_and_stop_session(&server.session_manager, "cert-A");
+	let revoked = tokio::time::timeout(SOON, revoked).await;
+	assert!(matches!(revoked, Ok(Ok(()))), "the revocation waits for the body");
+	assert!(!client_manager.is_cert_paired("cert-A").unwrap());
+	let cancel = exchange(&server, as_client("cert-B"), get("/cancel", "pc"));
+	let cancelled = tokio::time::timeout(SOON, cancel)
+		.await
+		.expect("the other device waits");
+	assert!(cancelled.starts_with("HTTP/1.1 200"), "{cancelled}");
+
+	stalled.write_all(b"{}").await.unwrap();
+	let late = answer(stalled).await;
+	assert!(
+		late.starts_with("HTTP/1.1 403") && late.contains("not_paired"),
+		"{late}"
+	);
 }
 
 /// Batch 1.5: a catalog refresh while a session streams changes what
@@ -1907,7 +1941,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 		});
 	}
 
-	let list = body_text(server.app_list()).await;
+	let list = body_text(server.app_list("client").await).await;
 	assert!(list.contains("<AppTitle>Half-Life</AppTitle>"), "{list}");
 	assert!(!list.contains("Portal 2"), "{list}");
 
@@ -2469,29 +2503,46 @@ async fn a_client_can_have_a_steam_of_its_own() {
 	let game = application("Portal 2", &["/usr/bin/steam", "steam://rungameid/620"], None);
 	let own = application("Family", &["/usr/bin/steam"], Some("family"));
 	let other = application("Browser", &["/usr/bin/firefox"], None);
-	fixture.server.library = crate::app_scanner::Library::fixed(&[game.clone(), own.clone(), other.clone()]);
+	let desktop = ApplicationConfig {
+		title: "Desktop".into(),
+		mode: crate::session::application::SessionMode::Desktop,
+		..game.clone()
+	};
+	let applications = [game.clone(), own.clone(), other.clone(), desktop.clone()];
+	fixture.server.library = crate::app_scanner::Library::fixed(&applications);
 	let server = &fixture.server;
 	let clients = &server.client_manager;
 	for client in ["a", "b"] {
 		clients.persistent_state().add_paired_cert(client.into()).unwrap();
 	}
 	let settings = moonshine_management::dto::ClientSettings {
-		steam_profile: Some("alice".into()),
+		profile_choices: vec!["alice".into(), moonshine_management::dto::HOST_PROFILE.into()],
 		..Default::default()
 	};
 	clients.set_settings("a", &settings).unwrap();
-	let profile = |application, client| server.profile_for(application, client);
-	assert_eq!(profile(&game, Some("a")).as_deref(), Some("alice"));
-	assert_eq!(profile(&own, Some("a")).as_deref(), Some("family"));
-	assert_eq!(profile(&other, Some("a")), None);
-	assert_eq!(profile(&game, Some("b")), None);
-	assert_eq!(profile(&game, None), None, "the web interface");
-
-	let desktop = ApplicationConfig {
-		mode: crate::session::application::SessionMode::Desktop,
-		..game.clone()
+	let profile = async |application: &ApplicationConfig, client| {
+		let list = server.client_list(client, super::client_list::Read::Now).await;
+		let id = crate::app_scanner::legacy_id(&application.title);
+		let places = list.places(id).into_iter();
+		places
+			.map(|place| place.profile.unwrap_or("this PC".into()))
+			.collect::<Vec<_>>()
 	};
-	assert_eq!(profile(&desktop, Some("a")), None, "the desktop's own Steam");
+	assert_eq!(profile(&game, Some("a")).await, ["this PC", "alice"]);
+	assert_eq!(profile(&own, Some("a")).await, ["family"]);
+	assert_eq!(profile(&other, Some("a")).await, ["this PC"]);
+	assert_eq!(profile(&game, Some("b")).await, ["this PC"]);
+	assert_eq!(profile(&game, None).await, ["this PC"], "the web interface");
+	assert_eq!(
+		profile(&desktop, Some("a")).await,
+		["this PC"],
+		"the desktop's own Steam"
+	);
+	clients
+		.change_settings("a", |settings| settings.assign("@host", false))
+		.unwrap();
+	assert_eq!(profile(&game, Some("a")).await, ["alice"]);
+	assert!(profile(&own, Some("a")).await.is_empty() && profile(&other, Some("a")).await.is_empty());
 
 	// The application, the profile it runs in, and whether each client is told.
 	for (application, running, told_a, told_b) in [
@@ -2519,6 +2570,44 @@ async fn a_client_can_have_a_steam_of_its_own() {
 		server.session_manager.stop_session().await.unwrap();
 	}
 	assert!(server.resume_warning("a").await.is_none(), "nothing runs");
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+/// A game changed on this PC under the profile that a client comes back to.
+#[tokio::test]
+async fn a_client_is_told_about_a_shared_game_that_changed() {
+	use crate::session::manager::SessionManagerConfig;
+	let mut fixture = fixture(true, WebLimits::default());
+	let game = crate::session::application::ApplicationConfig {
+		title: "Star Kitchen".into(),
+		command: vec!["/usr/bin/steam".into()],
+		profile: Some("alex".into()),
+		..Default::default()
+	};
+	fixture.server.library = crate::app_scanner::Library::fixed(std::slice::from_ref(&game));
+	let profiles = crate::profiles::ProfileUpkeep::open(fixture.client_manager.persistent_state(), &Default::default());
+	let config = SessionManagerConfig {
+		profiles: Some(profiles.clone()),
+		..Default::default()
+	};
+	fixture.server.session_manager = SessionManager::new(config, fixture.server.shutdown.clone()).unwrap();
+	let server = &fixture.server;
+	let mut context = session_context("10.0.0.2".parse().unwrap());
+	context.application_id = crate::app_scanner::legacy_id(&game.title);
+	context.application = game;
+	let _foreground = server.session_manager.reporting_session_for_test(context).await;
+	assert!(server.resume_warning("a").await.is_none());
+	profiles.replaced_for_test("sam", &["Meadow Racer"]);
+	assert!(server.resume_warning("a").await.is_none(), "another profile's");
+	profiles.replaced_for_test("alex", &["Star Kitchen", "Meadow Racer"]);
+	let warning = server.resume_warning("a").await.unwrap();
+	assert_eq!(warning.code, "shared_game_changed");
+	assert!(
+		warning
+			.message
+			.starts_with("Star Kitchen, Meadow Racer changed on this PC")
+	);
+	server.session_manager.stop_session().await.unwrap();
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
@@ -2588,7 +2677,7 @@ async fn missing_box_art_is_not_found_and_a_malformed_request_is_bad() {
 		if let Some(appid) = appid {
 			params.insert("appid".to_string(), appid);
 		}
-		server.app_asset(params)
+		server.app_asset(params, "client")
 	};
 	assert_eq!(asset(Some(legacy_id("Plain").to_string())).await.status(), 404);
 	assert_eq!(asset(Some(legacy_id("Missing").to_string())).await.status(), 404);

@@ -44,6 +44,10 @@ pub(crate) struct ConfigStore {
 	save: tokio::sync::Mutex<()>,
 }
 
+/// `[profiles]` as the prereleases of 0.27 called it. It is still read; a save gives it today's
+/// name, because a file with both tables does not parse.
+const FORMER_PROFILES: (&str, &str) = ("consoles", "profiles");
+
 /// The file's current content.
 struct Snapshot {
 	text: String,
@@ -422,18 +426,17 @@ fn render(original: &str, old: &Value, config: &Config, new: &Value) -> Result<S
 		.map_err(|e| format!("Cannot serialize the configuration: {e}"))?
 		.parse()
 		.map_err(|e| format!("Cannot serialize the configuration: {e}"))?;
-	let original_document = document.clone();
+	let (former, today) = FORMER_PROFILES;
+	if !document.contains_key(today)
+		&& let Some(table) = document.remove(former)
+	{
+		document.insert(today, table);
+	}
 
 	merge_table(document.as_table_mut(), false, serialized.as_item(), old, new, "")?;
 	for key in [APPLICATIONS, SCANNERS, OVERRIDES] {
-		merge_list(
-			&mut document,
-			&original_document,
-			&serialized,
-			key,
-			&old[key],
-			&new[key],
-		);
+		let serialized = serialized.get(key).and_then(Item::as_array_of_tables);
+		merge_list(document.as_table_mut(), false, serialized, key, &old[key], &new[key]);
 	}
 	Ok(document.to_string())
 }
@@ -492,6 +495,10 @@ fn merge_table(
 			merge_table(child, child_inline, serialized_item, old_value, new_value, &path)?;
 			continue;
 		}
+		if let Some(tables) = serialized_item.as_array_of_tables() {
+			merge_list(target, inline, Some(tables), &key, old_value, new_value);
+			continue;
+		}
 		match serialized_item.as_value() {
 			None => {
 				target.remove(&key);
@@ -502,13 +509,13 @@ fn merge_table(
 				match target.get_mut(&key) {
 					// Replace only the value: the key keeps its comments and
 					// the value its surrounding whitespace and trailing comment.
-					Some(existing) => {
+					Some(existing) if !existing.is_array_of_tables() => {
 						if let Some(old) = existing.as_value() {
 							*value.decor_mut() = old.decor().clone();
 						}
 						*existing = Item::Value(value);
 					},
-					None => {
+					_ => {
 						target.insert(&key, Item::Value(value));
 					},
 				}
@@ -536,10 +543,13 @@ fn insert_table(target: &mut dyn TableLike, inline: bool, key: &str, mut table: 
 
 /// Replace a list of tables, reusing the original table (comments and
 /// formatting) for every entry that is unchanged.
+///
+/// The list keeps the form it has in the file: `[[header]]` tables, or an array
+/// of inline tables. A new one gets headers where the parent allows them.
 fn merge_list(
-	document: &mut DocumentMut,
-	original: &DocumentMut,
-	serialized: &DocumentMut,
+	target: &mut dyn TableLike,
+	inline: bool,
+	serialized: Option<&ArrayOfTables>,
 	key: &str,
 	old: &Value,
 	new: &Value,
@@ -550,40 +560,100 @@ fn merge_list(
 	let new_items = new.as_array().cloned().unwrap_or_default();
 	if new_items.is_empty() {
 		// An omitted list means the default entries; an empty list must be explicit.
-		document.insert(key, toml_edit::value(toml_edit::Array::new()));
+		target.insert(key, toml_edit::value(toml_edit::Array::new()));
 		return;
 	}
 	let old_items = old.as_array().cloned().unwrap_or_default();
-	let original_tables: Vec<Table> = original
-		.get(key)
+	let written = target.get(key);
+	let written_array = written.and_then(Item::as_array).cloned().unwrap_or_default();
+	let written_tables: Vec<Table> = written
 		.and_then(Item::as_array_of_tables)
 		.map(|tables| tables.iter().cloned().collect())
 		.unwrap_or_default();
-	let serialized_tables = serialized.get(key).and_then(Item::as_array_of_tables);
-	let first_position = original_tables.iter().filter_map(Table::position).min();
+	// Defaults of a list that the file omits are in `old`, but not in the file.
+	let written_items = old_items.len().min(written_array.len().max(written_tables.len()));
 
-	let mut used = vec![false; old_items.len()];
+	// For each new entry, its place in the file if it is unchanged.
+	let mut used = vec![false; written_items];
+	let find_unchanged = |item: &Value| {
+		let index = (0..written_items).find(|&index| !used[index] && old_items[index] == *item)?;
+		used[index] = true;
+		Some(index)
+	};
+	let reused: Vec<Option<usize>> = new_items.iter().map(find_unchanged).collect();
+	let new_table = |index: usize| {
+		serialized
+			.and_then(|tables| tables.get(index))
+			.cloned()
+			.unwrap_or_default()
+	};
+
+	if !written_array.is_empty() || written_tables.is_empty() && (inline || target.is_dotted()) {
+		let mut array = written_array.clone();
+		array.clear();
+		for (index, reused) in reused.iter().enumerate() {
+			if let Some(entry) = reused.and_then(|index| written_array.get(index)) {
+				array.push_formatted(entry.clone());
+				continue;
+			}
+			let mut entry = toml_edit::Value::InlineTable(new_table(index).into_inline_table());
+			// The space before an entry can hold a comment on the previous one, so a
+			// changed entry keeps it.
+			if new_items.len() == written_array.len()
+				&& let Some(changed) = written_array.get(index)
+			{
+				*entry.decor_mut() = changed.decor().clone();
+			}
+			array.push_formatted(entry);
+		}
+		match target.get_mut(key) {
+			// The key keeps its comments.
+			Some(existing) => *existing = toml_edit::value(array),
+			None => {
+				target.insert(key, toml_edit::value(array));
+			},
+		}
+		return;
+	}
+
+	let first_position = written_tables.iter().filter_map(Table::position).min();
 	let mut tables = ArrayOfTables::new();
-	for (index, item) in new_items.iter().enumerate() {
-		let reused = old_items
-			.iter()
-			.enumerate()
-			.find(|(old_index, old_item)| !used[*old_index] && *old_item == item && *old_index < original_tables.len())
-			.map(|(old_index, _)| {
-				used[old_index] = true;
-				original_tables[old_index].clone()
-			});
-		let mut table = reused.unwrap_or_else(|| {
-			serialized_tables
-				.and_then(|tables| tables.get(index))
-				.cloned()
-				.unwrap_or_default()
-		});
-		// Keep the list where it was in the file, in its new order.
-		set_entry_position(&mut table, first_position.map(|position| position + index as isize));
+	for (index, reused) in reused.into_iter().enumerate() {
+		let mut table = match reused {
+			Some(index) => written_tables[index].clone(),
+			None => new_table(index),
+		};
+		// Keep the list together where it was in the file: tables with the same
+		// position are written in the order of the list.
+		set_entry_position(&mut table, first_position);
 		tables.push(table);
 	}
-	document.insert(key, Item::ArrayOfTables(tables));
+	if let Some(comments) = comments_of_value(target, key)
+		&& let Some(first) = tables.get_mut(0)
+	{
+		first.decor_mut().set_prefix(comments);
+	}
+	target.insert(key, Item::ArrayOfTables(tables));
+}
+
+/// The comments before and after `key = value`, as lines to put above a table
+/// header, which replaces them.
+fn comments_of_value(target: &dyn TableLike, key: &str) -> Option<String> {
+	let before = target.key(key)?.leaf_decor().prefix().and_then(|text| text.as_str());
+	let after = target
+		.get(key)?
+		.as_value()?
+		.decor()
+		.suffix()
+		.and_then(|text| text.as_str());
+	let lines: Vec<_> = [before, after]
+		.into_iter()
+		.flatten()
+		.flat_map(str::lines)
+		.map(str::trim)
+		.filter(|line| !line.is_empty())
+		.collect();
+	(!lines.is_empty()).then(|| format!("\n{}\n", lines.join("\n")))
 }
 
 /// Keep a list entry and its nested tables together when reordering it.
@@ -732,6 +802,25 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 				"custom_unknown_key = \"kept\"\n",
 				"custom_unknown_key = \"kept\"\noptions = \"caps:escape\"\n",
 			);
+		assert_eq!(prepared.text, expected);
+	}
+
+	#[test]
+	fn a_save_gives_the_profiles_table_of_a_prerelease_its_name() {
+		let text = "name = \"Host\"\n\n# Ours.\n[consoles]\nlayers_dir = \"/srv/layers\" # big disk\n\n[sandbox]\nstop_timeout_secs = 7\n";
+		let unchanged = edit(text, |values| values["name"] = json!("Den")).unwrap();
+		let expected = text.replace("Host", "Den").replace("[consoles]", "[profiles]");
+		assert_eq!(unchanged.text, expected);
+
+		let prepared = edit(text, |values| {
+			assert_eq!(values["profiles"]["layers_dir"], "/srv/layers");
+			values["profiles"]["extra_folders"] = json!(["/srv/music"]);
+		})
+		.unwrap();
+		let expected = text.replace(
+			"[consoles]\nlayers_dir = \"/srv/layers\" # big disk\n",
+			"[profiles]\nlayers_dir = \"/srv/layers\" # big disk\nextra_folders = [\"/srv/music\"]\n",
+		);
 		assert_eq!(prepared.text, expected);
 	}
 
@@ -1034,5 +1123,247 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 		let store = ConfigStore::open(path);
 		let error = store.document().unwrap_err();
 		assert!(error.message().contains("not a valid configuration"));
+	}
+
+	/// Every list of tables in the configuration, with three different entries.
+	fn lists_of_tables() -> Vec<(&'static str, [Value; 3])> {
+		let prep = || {
+			[
+				json!({"do": ["/bin/first", "a b"], "undo": []}),
+				json!({"do": [], "undo": ["/bin/second", ""]}),
+				json!({"do": ["/bin/third"], "undo": ["/bin/third", "\"quoted\""]}),
+			]
+		};
+		let command = |name: &str| json!({"name": name, "command": ["/bin/echo", name, "a \"quoted\" word"]});
+		vec![
+			(
+				"/stream/control/command",
+				[command("Lock"), command("Mute"), command("Lamp")],
+			),
+			(
+				"/application",
+				[
+					json!({"title": "Moss Harbor", "command": ["/bin/moss"], "env": {"A": "1"}}),
+					json!({"title": "Tin Comet", "command": ["/bin/tin"], "prep_command": prep()}),
+					json!({"title": "Paper Reef", "command": ["/bin/paper"], "output_scale": 1.5}),
+				],
+			),
+			(
+				"/application_scanner",
+				[
+					json!({"type": "desktop", "directories": ["/srv/a"], "include_terminal": false, "resolve_icons": true}),
+					json!({"type": "lutris", "command": ["/bin/lutris", "{slug}"], "prep_command": prep()}),
+					json!({"type": "desktop", "directories": ["/srv/b"], "include_terminal": true, "resolve_icons": true,
+						"env": {"B": "2"}}),
+				],
+			),
+			(
+				"/application_override",
+				[
+					json!({"key": "steam:1", "title": "Moss Harbor", "env": {"C": "3"}}),
+					json!({"key": "steam:2", "prep_command_mode": "append", "prep_command": prep()}),
+					json!({"key": "steam:3", "clear": ["profile"]}),
+				],
+			),
+			("/application/0/prep_command", prep()),
+			("/application_scanner/0/prep_command", prep()),
+			("/application_override/0/prep_command", prep()),
+		]
+	}
+
+	/// The lists of tables of a serialized configuration, with the first entry standing for all.
+	fn paths_of_tables(table: &dyn TableLike, prefix: &str, out: &mut std::collections::BTreeSet<String>) {
+		for (key, item) in table.iter() {
+			let path = format!("{prefix}/{key}");
+			if let Some(tables) = item.as_array_of_tables() {
+				out.insert(path.clone());
+				for table in tables.iter() {
+					paths_of_tables(table, &format!("{path}/0"), out);
+				}
+			} else if let Some(table) = item.as_table_like() {
+				paths_of_tables(table, &path, out);
+			}
+		}
+	}
+
+	/// Settings around the lists, which no edit of a list may change.
+	const AROUND: [&str; 4] = [
+		"# Pyroshine on the living-room PC.\nname   = 'Den' # shown in Moonlight\n",
+		"[stream]   # the stream\ntimeout = 30 # seconds\n",
+		"[stream.control]\n# Forwarded in the router.\nport=47999\n",
+		"# The desk.\n[compositor.keyboard]\nlayout = \"de\"\ncustom_unknown_key = \"kept\"\n",
+	];
+
+	/// [`AROUND`] with one entry in each list that holds a list of its own.
+	fn file_with_lists() -> String {
+		format!(
+			"{}\n{}\n{}\n[[application]]\ntitle = \"Base\"\ncommand = [\"/bin/base\"]\n\n\
+			 [[application_scanner]]\ntype = \"desktop\"\ndirectories = [\"/srv\"]\n\n\
+			 [[application_override]]\nkey = \"steam:9\"\nprep_command_mode = \"append\"\n\n{}",
+			AROUND[0], AROUND[1], AROUND[2], AROUND[3]
+		)
+	}
+
+	#[test]
+	fn the_tests_know_every_list_of_tables() {
+		let mut complete = crate::management::schema::tests::complete_config();
+		complete["stream"]["control"]["command"] = json!([{"name": "Lock", "command": ["/bin/lock"]}]);
+		let config: Config = serde_json::from_value(complete).unwrap();
+		let document: DocumentMut = toml::to_string(&config).unwrap().parse().unwrap();
+		let mut found = std::collections::BTreeSet::new();
+		paths_of_tables(document.as_table(), "", &mut found);
+		let known = lists_of_tables().iter().map(|(path, _)| path.to_string()).collect();
+		assert_eq!(found, known);
+	}
+
+	/// A save checks itself that the file reads back as what was submitted; this checks the rest.
+	#[test]
+	fn entries_of_every_list_of_tables_can_be_added_changed_reordered_and_removed() {
+		for (path, [first, second, third]) in lists_of_tables() {
+			let set = |text: &str, entries: &[&Value]| {
+				let (parent, key) = path.rsplit_once('/').unwrap();
+				let prepared = edit(text, |values| values.pointer_mut(parent).unwrap()[key] = json!(entries))
+					.unwrap_or_else(|issues| panic!("{path}: {issues:?}\n{text}"));
+				let list = prepared.values.pointer(path).and_then(Value::as_array).cloned();
+				let list = list.unwrap_or_default();
+				assert_eq!(list.len(), entries.len(), "{path}");
+				for (saved, entry) in list.iter().zip(entries) {
+					for (key, value) in entry.as_object().unwrap() {
+						assert_eq!(&saved[key], value, "{path}");
+					}
+				}
+				for around in AROUND {
+					assert!(
+						prepared.text.contains(around),
+						"{path}: {around} is gone:\n{}",
+						prepared.text
+					);
+				}
+				prepared.text
+			};
+			let mut text = file_with_lists();
+			for entries in [
+				vec![&first],
+				vec![&first, &second],
+				vec![&third, &second],
+				vec![&second, &third],
+				vec![&first, &second, &third],
+				vec![&third, &first, &second],
+				vec![&third, &second],
+				vec![],
+				vec![&second, &first],
+			] {
+				text = set(&text, &entries);
+			}
+		}
+	}
+
+	#[test]
+	fn a_pc_command_can_be_added() {
+		let commands = json!([{"name": "Lock", "command": ["loginctl", "lock-sessions"]}]);
+		let entry = "[[stream.control.command]]\nname = \"Lock\"\ncommand = [\"loginctl\", \"lock-sessions\"]\n";
+		let add = |text: &str| {
+			let prepared = edit(text, |values| values["stream"]["control"]["command"] = commands.clone())
+				.unwrap_or_else(|issues| panic!("{issues:?}\n{text}"));
+			assert_eq!(prepared.changed_paths, vec!["stream.control.command"]);
+			prepared.text
+		};
+		// Without [stream.control], in an empty file, and in the file that Pyroshine creates.
+		assert!(add(COMMENTED).contains(entry));
+		assert!(add("").contains(entry));
+		assert!(add(&toml::to_string_pretty(&Config::default()).unwrap()).contains(entry));
+		// Comments on an empty list go to its first entry.
+		assert_eq!(
+			add(
+				"[stream.control]\nport = 47999\n# For the tablet.\ncommand = [] # none yet\n\n[compositor]\nhdr = true\n"
+			),
+			format!(
+				"[stream.control]\nport = 47999\n\n# For the tablet.\n# none yet\n{entry}\n[compositor]\nhdr = true\n"
+			)
+		);
+	}
+
+	#[test]
+	fn pc_commands_keep_their_comments_and_place() {
+		let lock = "# From the couch.\n[[stream.control.command]]\nname = 'Lock' # short\ncommand = [\"/bin/lock\"]\n";
+		let mute = "# At night.\n[[stream.control.command]]\nname = \"Mute\"\ncommand = [ \"/bin/mute\" ]\n";
+		let after = "# The desk.\n[compositor]\nhdr = true\n";
+		let text = format!("{lock}\n{mute}\n{after}");
+		let change = |change: &dyn Fn(&mut Vec<Value>)| {
+			let prepared = edit(&text, |values| {
+				change(values["stream"]["control"]["command"].as_array_mut().unwrap());
+			});
+			prepared.unwrap().text
+		};
+		let new = "[[stream.control.command]]\nname = \"Lamp\"\ncommand = [\"/bin/lamp\"]\n";
+
+		assert_eq!(
+			edit(&text, |values| values["name"] = json!("Den")).unwrap().text,
+			format!("name = \"Den\"\n{text}")
+		);
+		let lamp = || json!({"name": "Lamp", "command": ["/bin/lamp"]});
+		assert_eq!(
+			change(&|list| list.extend([lamp(), lamp()])),
+			format!("{lock}\n{mute}\n{new}\n{new}\n{after}")
+		);
+		assert_eq!(change(&|list| list[1] = lamp()), format!("{lock}\n{new}\n{after}"));
+		assert_eq!(change(&|list| drop(list.remove(1))), format!("{lock}\n{after}"));
+		assert_eq!(change(&|list| list.swap(0, 1)), format!("\n{mute}{lock}\n{after}"));
+		assert_eq!(
+			change(&|list| list.clear()),
+			format!("[stream.control]\ncommand = []\n\n{after}")
+		);
+	}
+
+	#[test]
+	fn a_list_of_tables_written_as_an_array_stays_one() {
+		let text = "[stream.control]\n# For the tablet.\ncommand = [\n  { name = 'Lock', command = ['/bin/lock'] }, # couch\n  { name = 'Mute', command = ['/bin/mute'] },\n] # two\nport = 47999\n";
+		let prepared = edit(text, |values| {
+			let list = values["stream"]["control"]["command"].as_array_mut().unwrap();
+			list[1]["name"] = json!("Quiet");
+		})
+		.unwrap();
+		assert_eq!(
+			prepared.text,
+			text.replace(
+				"{ name = 'Mute', command = ['/bin/mute'] }",
+				"{ name = \"Quiet\", command = [\"/bin/mute\"] }"
+			)
+		);
+
+		// Inside inline tables and dotted keys a header is not possible, or not the file's style.
+		for (text, expected) in [
+			(
+				"stream = { control = { port = 47999 } }\n",
+				"stream = { control = { port = 47999 , command = [{ name = \"Lock\", command = [\"/bin/lock\"] }] } }\n",
+			),
+			(
+				"[stream]\ncontrol.port = 47999\n",
+				"[stream]\ncontrol.port = 47999\ncontrol.command = [{ name = \"Lock\", command = [\"/bin/lock\"] }]\n",
+			),
+		] {
+			let prepared = edit(text, |values| {
+				values["stream"]["control"]["command"] = json!([{"name": "Lock", "command": ["/bin/lock"]}]);
+			})
+			.unwrap();
+			assert_eq!(prepared.text, expected);
+		}
+
+		// Lists inside the entries become arrays with them.
+		let text = "application = [{ title = 'Base', command = ['/bin/base'] }] # one\n";
+		let prepared = edit(text, |values| {
+			values[APPLICATIONS].as_array_mut().unwrap().push(json!({
+				"title": "Tin Comet", "command": ["/bin/tin"], "env": {"A": "1"}, "prep_command": [{"do": ["/bin/on"]}],
+			}));
+		})
+		.unwrap();
+		assert!(
+			prepared
+				.text
+				.starts_with("application = [{ title = 'Base', command = ['/bin/base'] }, {"),
+			"{}",
+			prepared.text
+		);
+		assert!(prepared.text.ends_with("}] # one\n"), "{}", prepared.text);
 	}
 }

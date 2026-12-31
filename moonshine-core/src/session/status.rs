@@ -73,6 +73,10 @@ pub(crate) struct LiveStatus {
 	pub generation: Option<AuthorizationGeneration>,
 	/// Generation created by the session's `/launch`.
 	pub first_generation: Option<AuthorizationGeneration>,
+	/// The player still chooses the profile that the application is to run in.
+	pub choosing: bool,
+	/// The profile it runs in, which is known only after such a choice.
+	pub profile: Option<String>,
 	/// Last protocol progress (launch, resume, ANNOUNCE, PLAY). A session
 	/// that waits longer than the client's patience for its client is
 	/// reported as disconnected rather than starting or reconnecting forever.
@@ -134,6 +138,8 @@ pub(crate) struct ForegroundApplication {
 	pub title: String,
 	/// A window of Steam itself, not of a game.
 	pub steam: bool,
+	/// The Steam app that the window belongs to, or 0.
+	pub app_id: u32,
 }
 
 /// Control-stream ownership of the current generation.
@@ -292,6 +298,8 @@ mod tests {
 			reconnect_pending: false,
 			generation: Some(AuthorizationGeneration::new(1)),
 			first_generation: Some(AuthorizationGeneration::new(1)),
+			choosing: false,
+			profile: None,
 			awaiting_since: Instant::now(),
 		};
 		f(&mut live);

@@ -20,8 +20,8 @@ state and opens the page.
 `pyroshine web url` prints the address. The address and port are set in
 [`[management]`](CONFIGURATION.md#management).
 
-The page has six sections in its menu: **Home** (the stream and the host at a
-glance), **Play**, **Clients**, **Applications**, **Settings** (with
+The page has seven sections in its menu: **Home** (the stream and the host at a
+glance), **Play**, **Clients**, **Profiles**, **Applications**, **Settings** (with
 **Updates** and **Maintenance** tabs) and **Logs** (with **Diagnostics** and
 **Session history** tabs). It follows the device's light or dark appearance;
 the button at the top chooses one. On a phone or tablet the menu is a bar at the
@@ -218,14 +218,284 @@ example night mode only on the TV or a lower bitrate only on the phone:
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
 | **Frame limit** | For games this device starts. A game's own limit comes first |
-| **Steam profile** | A name of your choice. Steam and the Steam games this device starts then use [an account and games of their own](TIPS.md#give-a-device-its-own-steam-account). Empty is the PC's Steam |
 
 **PC default** follows [the configuration](CONFIGURATION.md). A change is saved at once
-and applies the next time the device connects; the frame limit and the Steam profile apply
-to the next game it starts.
+and applies the next time the device connects; the frame limit applies to the next game it
+starts.
+
+Once there are [profiles](#profiles), each device also shows which ones it has. You change that on the
+**Profiles** page.
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
+
+## Profiles
+
+A profile is a separate Steam on this PC for one person, with its own sign-in and
+saves. It can play the games that are installed on this PC, without storing them again. You do not need
+one: without a profile, everything runs in the PC's own account. Once you create one, the page calls
+that account the **Main profile**. Every device keeps it until you give the device another profile.
+
+### Create a profile
+
+1. Open **Profiles** and select **New profile**.
+2. Enter a name, usually the person's, and choose a color and an [icon](#give-a-profile-an-icon).
+3. Choose its **Shared games**:
+
+   | Choice | What the person gets |
+   | --- | --- |
+   | **All installed games** | Every Steam game installed on this PC, also the ones you install later |
+   | **Only the games I choose** | The games you tick |
+   | **None** | No games at first. The person installs their own, which take their own space |
+
+4. Select **Create profile**. It appears as a card.
+5. Select **Choose devices** on the card, tick the person's device and select **Save**. See [choose the
+   devices of a profile](#choose-the-devices-of-a-profile).
+6. Start **Steam** from that device. The first start downloads Steam's own files. The
+   person signs in to their own Steam account in the stream, once.
+
+It worked when Steam shows that person's account with the shared games as installed. The PC's own
+Steam can stay open on the desktop meanwhile.
+
+### Choose the devices of a profile
+
+1. In **Profiles**, select **Choose devices** on the profile's card.
+2. Tick the devices that get it, and clear the ones that lose it.
+3. Read the notes that appear below a device. They say what it gets or loses besides this profile.
+4. Select **Save**. It applies when the device asks for its list of games the next time.
+
+What a device sees follows from its profiles alone:
+
+| The device has | It sees |
+| --- | --- |
+| The **Main profile** | The PC's own Steam games, its other applications and [Desktop Mode](#choose-who-sees-desktop-mode) |
+| Another profile | The Steam games of that profile, and applications that the settings always run in it. Nothing else of the PC, for example on a child's tablet |
+| Several profiles | What each of them has, and every game once |
+
+- A device that you gave no profile has the Main profile. Its card lists such devices under **By default**.
+- The first profile that you give a device takes the place of the Main profile. So the device no longer sees the PC's own
+  Steam, its other applications and Desktop Mode. For both, tick **Keep the Main profile, too** in the note.
+- A device that loses its last profile has the Main profile again, with everything in it. If it
+  should not have that, give it another profile first.
+- To take the Main profile from a device, give the device another profile.
+- A device that you revoke loses its profiles. If it pairs again, it has the Main profile with Desktop Mode until you
+  choose others. The page says so before you revoke it.
+
+### Choose a profile when a game starts
+
+A device that several people use, such as a TV, can have a profile for each of them. When a game starts,
+the stream opens and may first show the device's profiles, each with its [icon](#give-a-profile-an-icon):
+
+- If several of its profiles have the game, choose one, and the game starts in it. **Steam** itself
+  is in all of them.
+- If only one of them has the game, it starts there at once.
+- If you leave the selection, the stream ends and nothing starts.
+- If the game cannot start in that profile, the screen says so. Select **Choose again** to go back to the profiles. The
+  reason is in Pyroshine's log.
+
+| | Move | Choose | Leave |
+| --- | --- | --- | --- |
+| Controller | D-pad or left stick | **A** | **B** |
+| Keyboard | Arrow keys | **Enter** or **Space** | **Escape** |
+| Mouse or touch | | Click or tap the profile | Click or tap **Leave** |
+
+The profile used last comes first. If nobody touches anything for 5 minutes, the stream ends; the screen counts
+down the last minute. If the device disconnects, you have 10 seconds to come back to the selection. **Home** in
+the web interface says **Choosing a profile** meanwhile.
+
+Applications of the PC, Desktop Mode, and applications that the settings always run
+in one profile start without a selection. So does a game that you continue. A profile with a
+[PIN](#protect-a-profile-with-a-pin) still asks for it before an application starts in it.
+
+### Protect a profile with a PIN
+
+A PIN of four digits keeps the people of your household out of each other's profiles, for example on a TV that
+has a profile for each of them.
+
+1. In **Profiles**, select **Set PIN** on the profile's card.
+2. Enter four digits. Tick **Show the PIN** to see them, and the controller buttons that type them.
+3. Select **Set PIN**. The card now shows **PIN**.
+
+From then on, whoever starts something in the profile sees a number pad in the stream first, also on a
+device that has only this profile:
+
+| | Type a digit | Take a digit back | Go back |
+| --- | --- | --- | --- |
+| Controller | Move with the D-pad or left stick and press **A**, or press the digit's own button | **B** | **B** when nothing is typed |
+| Keyboard | The digit keys | **Backspace** | **Escape** |
+| Mouse or touch | Click or tap the key | Click or tap **Delete** | Click or tap **Back** |
+
+Each key of the pad shows the controller button that types its digit, so a PIN can be typed without moving
+over the pad:
+
+| Digit | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Xbox | X | Y | LB | RB | LT | RT | LS | RS | View | Menu |
+| PlayStation | Square | Triangle | L1 | R1 | L2 | R2 | L3 | R3 | Create | Options |
+
+The game starts with the fourth digit if the PIN is right. After five wrong PINs in a row, every further try has to
+wait a minute; the screen counts it down.
+
+- To change or remove the PIN, select **Change PIN** on the card. You do not need the old one: whoever can sign in
+  to the web interface manages the PINs. So a forgotten PIN is no problem.
+- The **Main profile** can have a PIN once there is another profile. Its PIN is not asked for
+  [Desktop Mode](#choose-who-sees-desktop-mode), nor on the **Play** page of the web interface. It is removed
+  when you delete the last other profile.
+- A game that already runs is not asked for the PIN again when the device that started it comes back, or when
+  another device of the profile continues it. End the session when you leave if that matters. No other device can
+  continue it, also not one with the Main profile. Such a device can only end it, for example by starting something else.
+- A copy of a profile has no PIN, and a [backup](#back-up-and-restore-the-settings) has none: set them again after
+  a restore on a new PC.
+- A PIN has only 10,000 possibilities. It stops family members, not somebody who has the device for days. To keep
+  a device out of a profile for good, [take the profile from the device](#choose-the-devices-of-a-profile).
+
+### Choose who sees Desktop Mode
+
+If you use [Desktop Mode](DESKTOP_MODE.md), every device with the Main profile sees it. To keep it from one
+of them, turn the device off under **Devices that see Desktop Mode**, at the end of the **Profiles** page. The same
+switches are in **Settings → Desktop Mode**, also on a PC without profiles.
+
+A device without the Main profile never sees Desktop Mode. A change is saved at once, and a stream that is running goes on.
+
+### Share this PC's games with profiles
+
+A profile can play the Steam games that are installed on this PC without storing them again,
+on every Linux file system. A profile that you create has all of them unless you choose otherwise.
+
+- Install and update games with the PC's own Steam, as always. A profile has the new games and
+  versions with its next start. If its own Steam downloads an update first, the profile
+  keeps its own copy of the changed files until the PC has the update too.
+- Each person needs the games in their own Steam account, or through Steam Families.
+- Saves, settings and Proton prefixes are each profile's own. Your own are not touched, and
+  neither are the installed games: what a profile changes is kept in the profile.
+- If you force a Proton version for a game in the PC's Steam, profiles use the same one from
+  their next start, unless the player chose another one there. The Proton version for all other games is not
+  passed on; each profile has its own.
+- Some old games keep saves or settings in their own folder. An update on the PC leaves a
+  profile's version of such a file alone, unless the update itself changes that file: then the
+  update's file replaces it, as Steam does on any PC. The profile's version also
+  stays when you take the game away from the profile, or remove it from the PC, and is there again when the game is back.
+- Do not update a game on the PC while somebody plays it in a profile. If it happens, **Logs**
+  says so, and Nightjar when it continues the session: end the session and start the game again.
+- A new profile needs about 4 GB for Steam and its runtime, and up to 2 GB for each Windows
+  game that is played in it.
+
+`[profiles]` in the [configuration](CONFIGURATION.md#profiles) changes which libraries are shared.
+
+### A profile for visitors
+
+Tick **Empties itself after each use** when you create or change a profile. When a session in it has ended,
+Pyroshine then does what **Reset** does when you also tick the games:
+
+| Deleted | Kept |
+| --- | --- |
+| The Steam sign-in, all settings, all saves and the games it installed itself. Saves in Steam Cloud are there again wherever the person signs in | The profile's name, devices and settings. This PC's own games never change, and the shared ones are there for the next visitor |
+
+- A break does not end a session: disconnecting, a lost connection or a paused game deletes nothing. Quitting
+  the game in Nightjar or Moonlight and **End session** do, and so does **End the game after a disconnect**
+  if you set it.
+- The next visitor signs in to Steam again, and waits some minutes: Steam first downloads about 1 GB of its own
+  files again.
+- If the PC was turned off during a session, the profile is emptied when Pyroshine starts again.
+- If you turn this on for a profile that somebody used, what is in it now goes after its next session. The page
+  says how much that is and asks first.
+- It works only for a profile that sees **Only its own files**, because what a visitor leaves elsewhere on the PC
+  would stay. That includes folders that you add under **Settings → Profiles** with write access.
+
+The bell at the top of the page says when a profile was emptied.
+
+### Change, copy, reset or delete a profile
+
+Each card shows the devices that have the profile, its shared games and the space it
+takes. The space is measured while nothing streams.
+
+Once a profile was played, its card also shows for how long in the last 7 and 30 days, and
+its most played games. Time counts while a device streams and the game is not paused. It comes
+from the [session history](#session-history), so there is none while that is off or after you
+clear it, and with a history that is kept for less than 30 days the card shows fewer days.
+
+The **Main profile** is the PC itself, so you can only choose its devices and its icon.
+
+| Button | What it does |
+| --- | --- |
+| **Choose devices** | Which devices have it. See [choose the devices of a profile](#choose-the-devices-of-a-profile) |
+| **Change** | Its name, color, [icon](#give-a-profile-an-icon) and shared games, and which files it sees: **Only its own files**, or **This PC's files too** for programs that need files from elsewhere on the PC. Applies the next time it starts |
+| **Copy** | Makes a new profile with the same settings, games, sign-in and saves. See [copy a profile](#copy-a-profile) |
+| **Reset** | Deletes its Steam sign-in, settings and saves. The profile, its devices and its play times stay. Unless you also tick the games, so do the games, Proton versions and runtimes that it installed or updated itself, with everything in their folders: a few old games' saves, but also anything else that was put there, which runs when the next person starts them. Tick the games when the profile goes to somebody else. The person signs in again |
+| **Delete** | Deletes the profile with everything in it. A device that has no other profile gets the Main profile, with the PC's own Steam, its other applications and Desktop Mode. The page names these devices first |
+
+Reset and delete cannot be undone, and only saves in Steam Cloud come back. The PC's
+own games and saves are never touched. Both wait until the session in the profile has
+ended. A profile that an application or launcher in the settings always uses can be
+deleted only after you change that entry under **Applications** and restart Pyroshine.
+
+If a reset says that it cannot tell which games to keep, Steam's list of libraries in that
+profile is damaged. Nothing was deleted. Tick the games as well to reset it anyway.
+
+### Give a profile an icon
+
+1. Select **Change** on the profile's card, or **Change icon** on the card of the Main profile.
+2. Under **Icon**, choose one:
+
+   | Choice | What the profile shows |
+   | --- | --- |
+   | **Letter** | The first letter of its name, on its color |
+   | One of the built-in icons, such as **Rocket** or **Cat** | That icon, on its color |
+   | **Your own picture** | A picture from the device that you use the page on |
+
+3. The large icon at the top shows how it will look. Select **Save**.
+
+For a picture of your own:
+
+- It can be a PNG, JPEG or WebP file with up to 8 MB, 40 megapixels and 8192 pixels on each side. Of an animation,
+  the first picture is used.
+- The whole picture is fitted into a square, so a square one fills the icon. Pyroshine stores only that small copy.
+- **Remove picture**, or choosing another icon, deletes that copy once no other profile has it.
+
+An icon stays when you reset the profile, and goes when you delete it. A copy of the profile has it too.
+A [backup](#back-up-and-restore-the-settings) says which built-in icon a profile has, but does not hold your own
+pictures: a restored profile shows its letter if this PC does not have the picture any more. Choose it again then.
+
+### Copy a profile
+
+1. End the session in the profile, if there is one.
+2. Select **Copy** on its card and choose a name.
+3. Read how much space the copy takes. On btrfs and XFS it is usually none at first: both profiles use the
+   same files on the disk until one of them changes them. On ext4 every file is stored again. A copy
+   leaves at least 1 GiB free: if the disk runs short, it stops, and nothing is left of it.
+4. Select **Copy**. The card shows how far it is, and the new profile appears when it is complete.
+5. Select **Choose devices** on its card. It has none yet.
+
+The copy is signed in with the same Steam account, and Steam may ask to sign in again. For another person,
+tick **Copy without the Steam sign-in, settings and saves**: the copy then has what a
+[reset](#change-copy-reset-or-delete-a-profile) keeps, such as the games that the profile installed.
+
+The games come with everything in their folders. A program that the first person's games or Steam put there
+can run when the next person starts such a game, and Steam's file for each game names the
+account that installed it. So use this for people who trust each other; for somebody you do not know, create a new
+profile instead.
+
+A copy of a [profile for visitors](#a-profile-for-visitors) empties itself, too. While such a profile still has the
+files of its last visitor, it is not copied; try again once it was emptied.
+
+You can go on using the PC meanwhile. While something streams, the copy waits. Starting the profile
+that is copied stops the copy, and so does **Stop copying**; nothing is left of it then. Until it is
+done, that profile cannot be reset or deleted.
+
+| Problem | What to do |
+| --- | --- |
+| **This PC cannot share its games with profiles** | The message says why. Once that is solved, open the page again. Until then, set the profile's shared games to **None** and install games in its own Steam |
+| A profile does not start because its shared games cannot be prepared | The message says why. To start it without them, set its shared games to **None** |
+| A device lists no Steam games | Its profile does not use the PC's games and has none of its own yet. Start **Steam** from the device and install some, or change its **Shared games** |
+| **… is offered nothing** | The device has no profile, not even the Main profile. This comes from settings of an earlier version, or damaged ones. Select **Give it the Main profile**, or choose the device on the card of another one |
+| A device does not see Desktop Mode or the PC's applications | It does not have the Main profile. Select **Choose devices** on the card of the Main profile. For Desktop Mode, also check its switch |
+| A profile you did not create is listed | It was a Steam profile in an earlier version, or an entry in the settings names it. It works as before |
+| Two profiles have the same name | A restored backup can cause this. The page then adds each profile's own ID; give one another name with **Change** |
+
+Which folders are shared, and extra folders that profiles see, are under **Settings →
+Profiles** ([configuration](CONFIGURATION.md#profiles)). To run one application always
+in a profile, see [use another Steam account in the
+stream](TIPS.md#use-another-steam-account-in-the-stream).
 
 ## Play in the browser
 
@@ -234,7 +504,9 @@ installing a client: video, audio, keyboard, mouse, touch, gamepads, an
 on-screen controller and the microphone.
 
 **Browser requirements.** A recent Chrome, Edge or Firefox with WebTransport
-and WebCodecs. Safari on iOS 26.4 or later has them too, but is not tested.
+and WebCodecs. Use Firefox 155 or later: older versions, such as Firefox 153
+ESR, lose packets when a large frame arrives, and the stream can then stop at
+0 fps. Safari on iOS 26.4 or later has them too, but is not tested.
 The page must be open as `localhost`/`127.0.0.1` on the host itself, or over
 HTTPS. The codec is one that both the browser decodes and this GPU encodes:
 HEVC or H.264. AV1 is not offered yet, because Chromium refuses its key frames.
@@ -314,7 +586,8 @@ codes.
 **Sessions.** The browser is a client like Moonlight. A Nightjar or Moonlight
 client that resumes the session takes it over, and **Resume here** continues
 a session whose client left. A session that another device is streaming is not
-taken over: end that stream first.
+taken over: end that stream first. Nor is one that a device started in a profile with a
+[PIN](#protect-a-profile-with-a-pin): continue it on a device of that profile, or end it.
 
 **Network.** The stream uses the page's port over UDP (47990 by default) with
 WebTransport, encrypted with a certificate the page pins. The page's address
@@ -444,6 +717,9 @@ remote audio routing and a reconnect countdown.
   changing displays.
 - **Restore desktop** restores the displays and audio and ends Desktop Mode.
 
+**Devices that see Desktop Mode** has a switch for each device. See
+[choose who sees Desktop Mode](#choose-who-sees-desktop-mode).
+
 **Home** links here while Desktop Mode waits for a reconnect or could not
 restore the displays. See [Desktop Mode](DESKTOP_MODE.md) for setup and for
 recovery when the server is not running.
@@ -552,9 +828,11 @@ affected.
 **Settings → Updates** checks the project's GitHub releases: once a day when
 you turn on automatic checks (off by default), or when you select **Check
 now**. Choose stable releases only, or include prereleases. When a newer
-release exists, the page links to its release notes and shows the update
-steps for how this host was installed. Pyroshine never downloads or installs
-anything itself. Dismiss a release to stop reminders about it.
+release exists, **Settings** and the bell show it on every page, and the
+**Updates** tab links to its release notes and shows the update steps for how
+this host was installed, or general ones if Pyroshine cannot tell. Pyroshine
+never downloads or installs anything itself. Dismiss a release to stop reminders
+about it.
 
 ## Maintenance
 
@@ -571,14 +849,16 @@ settings.
 1. Select **Settings → Maintenance → Save a backup**. The browser downloads
    `pyroshine-settings-<date>.json`.
 2. To go back, or to set up another PC, select **Restore from a file** and choose it.
-3. Check what changes, then select **Restore**.
+3. Check what changes, then select **Restore**. The page warns if a profile that is in use would
+   [empty itself](#a-profile-for-visitors) again, which deletes its sign-in, saves and games after its next use, and if a
+   device would get other profiles, or get or lose Desktop Mode.
 4. Select **Restart Pyroshine** if the page asks for it.
 
 A backup has no passwords, keys or certificates, so it pairs no devices: pair them with
 the other PC first, and then restore. It does hold the commands you configured, so
 restore only files that you made. Each PC keeps its own certificate files and web
-interface folder. A device's Steam profile is in the backup by name only: its folder with
-the sign-in and games stays on this PC.
+interface folder. A profile is in the backup with its name and settings only: its files, with
+the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-profile-an-icon).
 
 The settings from before a restore stay on this PC, in
 `~/.local/share/moonshine/backups/` (the newest five). Restore such a file the same way

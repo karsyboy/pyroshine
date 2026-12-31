@@ -21,11 +21,19 @@ use super::state::{Lifecycle, LiveSession, SessionRecord};
 impl SessionManager {
 	/// Manager with default stream configuration, for RTSP/ingress tests.
 	pub(crate) fn for_test(shutdown: ShutdownManager<ShutdownReason>) -> Self {
+		Self::with_profiles_for_test(shutdown, None)
+	}
+
+	pub(crate) fn with_profiles_for_test(
+		shutdown: ShutdownManager<ShutdownReason>,
+		profiles: Option<crate::profiles::ProfileUpkeep>,
+	) -> Self {
 		Self::new(
 			SessionManagerConfig {
 				address: "127.0.0.1".into(),
 				stream_timeout: std::time::Duration::from_secs(30),
 				inhibit_sleep: false,
+				profiles,
 				..Default::default()
 			},
 			shutdown,
@@ -57,6 +65,7 @@ impl SessionManager {
 				streams: None,
 				application_unit: None,
 				pause: None,
+				choosing: None,
 				start_latches: Vec::new(),
 				started_at: SystemTime::now(),
 				first_generation: None,
@@ -82,6 +91,12 @@ impl SessionManager {
 			hdr: false,
 			desktop: None,
 		});
+	}
+
+	/// `client` has the live test session now, as after its resume.
+	pub(crate) async fn taken_over_for_test(&self, client: &str) {
+		let mut guard = self.core.lock().await;
+		guard.live().expect("a live test session").record.owner = Some(client.into());
 	}
 
 	/// Ask the live test session to stop, as its application's exit does,

@@ -26,6 +26,7 @@ fn paths(directory: &Path) -> LibraryPaths {
 		identity: Some(directory.join("state/library.toml")),
 		retained: Some(directory.join("cache/library-cache.json")),
 		artwork: None,
+		profiles: None,
 	}
 }
 
@@ -756,4 +757,239 @@ async fn updates_follow_the_manifests_of_every_library_folder() {
 	library.rescan().unwrap();
 	until(&library, "a missing disk", |view| view.updates.is_empty()).await;
 	assert_eq!(offered(&library), vec!["Portal", "Portal 2", "Steam"]);
+}
+
+/// The profiles of a library in a temporary folder, whose `home` stands for the home folder.
+fn profile(directory: &Path, id: &str) -> ProfileFolders {
+	ProfileFolders {
+		id: id.into(),
+		host_home: directory.join("home"),
+		home: directory.join("profiles").join(id),
+		layers: None,
+		shared: None,
+		visible: None,
+	}
+}
+
+#[tokio::test]
+async fn a_profile_has_its_own_steam_games_and_the_other_applications() {
+	let directory = tempfile::tempdir().unwrap();
+	let host = directory.path().join("home/.local/share/Steam");
+	let desktop = directory.path().join("applications");
+	std::fs::create_dir_all(&desktop).unwrap();
+	let shortcut = |file: &str, name: &str, exec: &str| {
+		let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
+		std::fs::write(desktop.join(file), text).unwrap();
+	};
+	shortcut("editor.desktop", "Editor", "/bin/true");
+	shortcut(
+		"lantern.desktop",
+		"Lantern on the desktop",
+		"steam steam://rungameid/7001",
+	);
+	steam_root(&host, &[&host]);
+	install(&host, 7001, "Lantern and Tide");
+	install(&host, 7002, "Only Here");
+	install(&host, 7003, "In a Profile of Its Own");
+	let cover = host.join("appcache/librarycache/7001/library_600x900.jpg");
+	std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+	std::fs::write(&cover, "jpg").unwrap();
+	let scanners = vec![
+		steam(&host),
+		toml::from_str(&format!(
+			"type = \"desktop\"\ndirectories = [{:?}]\ninclude_terminal = false\nresolve_icons = false\n",
+			desktop.display().to_string()
+		))
+		.unwrap(),
+	];
+	let own_profile: ApplicationOverride = toml::from_str("key = 'steam:7003'\nprofile = 'sam'").unwrap();
+	let library = Library::start_with(
+		manual(),
+		scanners,
+		vec![own_profile],
+		LibraryConfig::default(),
+		paths(directory.path()),
+		fast(),
+	);
+	assert!(library.ready(WAIT).await);
+	let before = library.catalog();
+	let record = directory.path().join("state/library.toml");
+	let ids = std::fs::read(&record).unwrap();
+
+	let alex = profile(directory.path(), "alex");
+	let new = library.profile(alex.clone()).await;
+	assert_eq!(titles(&new.catalog), ["Editor", "In a Profile of Its Own", "Steam"]);
+	assert_eq!(std::fs::read(&record).unwrap(), ids, "nothing new to record");
+
+	let steam = alex.home.join(".local/share/Steam");
+	std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+	// The list in the profile names the folder by the path of the host's.
+	std::fs::copy(
+		host.join("steamapps/libraryfolders.vdf"),
+		steam.join("steamapps/libraryfolders.vdf"),
+	)
+	.unwrap();
+	install(&steam, 7001, "Lantern and Tide");
+	install(&steam, 7004, "Own Game");
+	shortcuts(&steam, "1", &[(0xf123_4567, "Own Shortcut")]);
+	let found = library.profile(alex.clone()).await.catalog;
+	let expected = [
+		"Editor",
+		"In a Profile of Its Own",
+		"Lantern and Tide",
+		"Own Game",
+		"Own Shortcut",
+		"Steam",
+	];
+	assert_eq!(titles(&found), expected);
+	assert_eq!(titles(&library.last_of_profile("alex").unwrap().catalog), expected);
+	for entry in before.offered().filter(|entry| found.find_key(&entry.key).is_some()) {
+		assert_eq!(found.find(entry.id).map(|found| &found.key), Some(&entry.key));
+	}
+	let lantern = found.find_key("steam:7001").unwrap();
+	assert_eq!(lantern.artwork, [cover], "until its Steam has art");
+	assert_eq!(lantern.application.profile, None, "the client says where it runs");
+
+	// Another profile has the same IDs, also for what is not installed here, and so has this one
+	// after a restart.
+	let sam = profile(directory.path(), "sam");
+	let sams = sam.home.join(".local/share/Steam");
+	std::fs::create_dir_all(sams.join("steamapps")).unwrap();
+	install(&sams, 7004, "Own Game");
+	let id = found.find_key("steam:7004").unwrap().id;
+	assert_eq!(
+		library
+			.profile(sam.clone())
+			.await
+			.catalog
+			.find_key("steam:7004")
+			.unwrap()
+			.id,
+		id
+	);
+	let unchanged = library.profile(alex.clone()).await.catalog;
+	assert!(Arc::ptr_eq(&unchanged, &found), "nothing is read again");
+	assert!(
+		Arc::ptr_eq(&library.catalog(), &before),
+		"the host's catalog is as it was"
+	);
+	assert_eq!(library.view().sources.len(), 2);
+	drop(library);
+	let restarted = start(directory.path(), vec![self::steam(&host)], LibraryConfig::default());
+	assert!(restarted.ready(WAIT).await);
+	assert_eq!(
+		restarted.profile(sam).await.catalog.find_key("steam:7004").unwrap().id,
+		id
+	);
+
+	// Steam is writing a manifest: the game stays.
+	std::fs::write(steam.join("steamapps/appmanifest_7004.acf"), "\"AppState\"\n{").unwrap();
+	let known = restarted.profile(alex.clone()).await.catalog;
+	assert!(known.find_key("steam:7004").is_none(), "never seen by this run");
+	install(&steam, 7004, "Own Game");
+	assert!(
+		restarted
+			.profile(alex.clone())
+			.await
+			.catalog
+			.find_key("steam:7004")
+			.is_some()
+	);
+	std::fs::write(steam.join("steamapps/appmanifest_7004.acf"), "\"AppState\"\n{").unwrap();
+	assert!(
+		restarted
+			.profile(alex.clone())
+			.await
+			.catalog
+			.find_key("steam:7004")
+			.is_some()
+	);
+	std::fs::remove_file(steam.join("steamapps/appmanifest_7004.acf")).unwrap();
+	assert!(restarted.profile(alex).await.catalog.find_key("steam:7004").is_none());
+}
+
+/// A scanner may list the games of a profile for every client. They run in that profile, but not
+/// for the client of another one that has the game itself.
+#[tokio::test]
+async fn a_clients_own_profile_comes_before_a_scanners() {
+	let directory = tempfile::tempdir().unwrap();
+	let host = directory.path().join("Steam");
+	let family = directory.path().join("profiles/family/.local/share/Steam");
+	steam_root(&host, &[&host]);
+	std::fs::create_dir_all(family.join("steamapps")).unwrap();
+	let state = directory.path().join("state.toml");
+	std::fs::write(&state, "[profiles.family]\nview = 'short'\n").unwrap();
+	install(&family, 7001, "Shared Game");
+	install(&family, 7002, "Family's Game");
+	let of_family = ApplicationScannerConfig::Steam(crate::app_scanner::steam::SteamApplicationScannerConfig {
+		// In the profile, its home folder has the path of the host's.
+		profile: Some("family".into()),
+		..steam_config(&dirs::home_dir().unwrap().join(".local/share/Steam"))
+	});
+	let library = Library::start_with(
+		manual(),
+		vec![of_family, steam(&host)],
+		Vec::new(),
+		LibraryConfig::default(),
+		LibraryPaths {
+			profiles: Some(ProfileFiles {
+				state,
+				config: Default::default(),
+			}),
+			..paths(directory.path())
+		},
+		fast(),
+	);
+	assert!(library.ready(WAIT).await);
+	let alex = profile(directory.path(), "alex");
+	let steam = alex.home.join(".local/share/Steam");
+	std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+	install(&steam, 7001, "Shared Game");
+	let found = library.profile(alex).await.catalog;
+	let runs_in = |key: &str| found.find_key(key).unwrap().application.profile.as_deref();
+	assert_eq!(titles(&found), ["Family's Game", "Shared Game", "Steam"]);
+	assert_eq!((runs_in("steam:7001"), runs_in("steam:7002")), (None, Some("family")));
+	assert_eq!(id_of(&library, "Shared Game"), found.find_key("steam:7001").unwrap().id);
+}
+
+#[tokio::test]
+async fn games_of_two_steams_in_a_profile_start_with_their_own_command() {
+	let directory = tempfile::tempdir().unwrap();
+	let alex = profile(directory.path(), "alex");
+	let mut scanners = Vec::new();
+	for (id, folder, command) in [
+		(7001, ".local/share/Steam", "steam"),
+		(7002, ".var/app/com.valvesoftware.Steam/.local/share/Steam", "flatpak"),
+	] {
+		let host = alex.host_home.join(folder);
+		steam_root(&host, &[&host]);
+		let own = alex.home.join(folder);
+		std::fs::create_dir_all(own.join("steamapps")).unwrap();
+		let list = "steamapps/libraryfolders.vdf";
+		std::fs::copy(host.join(list), own.join(list)).unwrap();
+		install(&own, id, &format!("A {command} game"));
+		scanners.push(ApplicationScannerConfig::Steam(
+			crate::app_scanner::steam::SteamApplicationScannerConfig {
+				command: vec![command.into(), "{game_id}".into()],
+				..steam_config(&host)
+			},
+		));
+	}
+	let library = start(directory.path(), scanners, LibraryConfig::default());
+	assert!(library.ready(WAIT).await);
+	let found = library.profile(alex).await.catalog;
+	let command = |key: &str| found.find_key(key).unwrap().application.command.clone();
+	assert_eq!(command("steam:7001"), ["steam", "7001"]);
+	assert_eq!(command("steam:7002"), ["flatpak", "7002"]);
+	assert_eq!(titles(&found), ["A flatpak game", "A steam game", "Steam"]);
+}
+
+/// Without a worker to ask, a profile's client gets everything but the host's Steam games.
+#[tokio::test]
+async fn an_unread_profile_offers_none_of_the_hosts_games() {
+	let directory = tempfile::tempdir().unwrap();
+	let library = Library::fixed(&manual());
+	let found = library.profile(profile(directory.path(), "alex")).await;
+	assert_eq!(titles(&found.catalog), ["Steam"]);
+	assert!(library.last_of_profile("alex").is_none());
 }

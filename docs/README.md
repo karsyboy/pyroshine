@@ -44,6 +44,7 @@ guide for the area you change. Each guide ends with its validation steps.
 | Session states, negotiation, authorization, browser clients and teardown | [Session lifecycle](SESSION_LIFECYCLE.md) |
 | Mode changes, epochs and reconnect acceptance | [Reconnect validation](reconnect-validation.md) |
 | Application discovery, IDs, visibility and box art | [Application catalog](APPLICATION_CATALOG.md) |
+| Profiles: a home folder and a Steam of its own per person | [Profiles](PROFILES.md) |
 | Launch errors and protocol extensions for clients (Nightjar) | [Client integration](CLIENT_INTEGRATION.md) |
 | Management operations, web transport, D-Bus, telemetry, history and the tray | [Management architecture](MANAGEMENT_ARCHITECTURE.md), [web interface](../web/README.md) |
 | Capture backends and the frame contract | [Capture backends](CAPTURE_BACKENDS.md) |

@@ -14,7 +14,7 @@ use crate::session::status::{ClientPresence, LifecycleStatus, ManagerStatus};
 
 /// How long the client of the live session has been away.
 #[derive(Default)]
-struct Away {
+pub(super) struct Away {
 	epoch: Option<SessionEpoch>,
 	/// A session nobody streamed yet is still starting.
 	streamed: bool,
@@ -27,7 +27,12 @@ struct Away {
 impl Away {
 	/// Since when nobody streams the session. A `/resume` starts the wait again,
 	/// so a slow reconnect is not cut off, and one that fails does not end it.
-	fn observe(&mut self, now: Instant, status: &ManagerStatus, presence: &ClientPresence) -> Option<Instant> {
+	pub(super) fn observe(
+		&mut self,
+		now: Instant,
+		status: &ManagerStatus,
+		presence: &ClientPresence,
+	) -> Option<Instant> {
 		let LifecycleStatus::Live(live) = &status.lifecycle else {
 			*self = Self::default();
 			return None;
@@ -119,6 +124,8 @@ mod tests {
 				reconnect_pending: false,
 				generation: Some(AuthorizationGeneration::new(generation)),
 				first_generation: None,
+				choosing: false,
+				profile: None,
 				awaiting_since: start,
 			}),
 			last_stop: None,

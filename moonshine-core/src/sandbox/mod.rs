@@ -9,7 +9,9 @@
 //! - gets a systemd user manager and a session bus of its own, when systemd is installed and
 //!   Pyroshine's cgroup is delegated (see `user_manager.rs`);
 //! - can have a profile: its own home folder, so that for example Steam in the stream can use
-//!   another account than Steam on the desktop.
+//!   another account than Steam on the desktop;
+//! - sees the whole disk or, with a profile, only the system's files and its own home (see
+//!   `view.rs`), and can have shared folders that it changes only for itself (see `layers.rs`).
 //!
 //! The sandbox is not a security boundary. The application can still write to the user's files
 //! (outside a profile) and talk to the session bus. It stops well-behaved games from taking pads
@@ -30,10 +32,12 @@ mod host_commands;
 mod hostdev;
 mod init;
 mod launcher;
+pub mod layers;
 pub mod profiles;
 mod uinput_proxy;
 mod uinput_seat;
 mod user_manager;
+pub mod view;
 
 pub(crate) use freezer::FreezeError;
 pub(crate) use launcher::{
@@ -183,34 +187,74 @@ pub fn check() -> Result<PathBuf, String> {
 	let bwrap = which::which("bwrap").map_err(|_| {
 		"bubblewrap (bwrap) is not installed. Pyroshine starts every application in a bubblewrap sandbox: install the bubblewrap package.".to_string()
 	})?;
+	// The options that not every version has. `--ro-bind-fd` came with 0.10, and to Ubuntu 24.04's 0.9.0
+	// with a security update.
+	// Any file will do. It is not opened for reading: a setuid bubblewrap may be there to run only.
+	let file = rustix::fs::open(
+		&bwrap,
+		rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+		rustix::fs::Mode::empty(),
+	)
+	.map_err(|e| format!("Cannot open {}: {e}", bwrap.display()))?;
 	// On Ubuntu 26.04, AppArmor allows the outer sandbox but takes the capabilities that the inner one
 	// needs. On Ubuntu 24.04, it does not allow the outer one.
 	let output = std::process::Command::new(&bwrap)
-		.args([
-			"--unshare-user",
-			"--unshare-pid",
-			"--bind",
-			"/",
-			"/",
-			"--dev",
-			"/dev",
-			"--proc",
-			"/proc",
-		])
+		.args(CHECKED_OPTIONS)
 		.arg(&bwrap)
 		.args(["--unshare-user", "--dev-bind", "/", "/", "true"])
-		.stdin(std::process::Stdio::null())
+		.stdin(file)
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::piped())
 		.output()
 		.map_err(|e| format!("Cannot run bubblewrap ({}): {e}", bwrap.display()))?;
 	if !output.status.success() {
-		return Err(format!(
-			"bubblewrap cannot create a sandbox, or a sandbox in it (Steam's games need that): {}. Unprivileged user namespaces must be allowed. On Ubuntu, install Pyroshine's AppArmor profile: see TIPS.md.",
-			String::from_utf8_lossy(&output.stderr).trim()
-		));
+		return Err(check_failure(String::from_utf8_lossy(&output.stderr).trim()));
 	}
 	Ok(bwrap)
+}
+
+/// What [`check`] starts bubblewrap with. Its standard input is a file.
+const CHECKED_OPTIONS: &[&str] = &[
+	"--unshare-user",
+	"--unshare-pid",
+	"--as-pid-1",
+	"--bind",
+	"/",
+	"/",
+	"--dev",
+	"/dev",
+	"--proc",
+	"/proc",
+	"--perms",
+	"1777",
+	"--tmpfs",
+	"/tmp",
+	"--ro-bind-fd",
+	"0",
+	"/tmp/file",
+	"--bind-try",
+	"/nonexistent/pyroshine",
+	"/tmp/missing",
+	"--ro-bind-try",
+	"/nonexistent/pyroshine",
+	"/tmp/missing",
+	"--dev-bind-try",
+	"/nonexistent/pyroshine",
+	"/tmp/missing",
+];
+
+/// What to do about bubblewrap's message.
+fn check_failure(message: &str) -> String {
+	if message.contains("Unknown option") {
+		return format!(
+			"The installed bubblewrap is too old for Pyroshine ({message}), so no application can start. Update the \
+			 bubblewrap package; on Ubuntu 24.04, install the security updates."
+		);
+	}
+	format!(
+		"bubblewrap cannot create a sandbox, or a sandbox in it (Steam's games need that): {message}. Unprivileged user \
+		 namespaces must be allowed. On Ubuntu, install Pyroshine's AppArmor profile: see TIPS.md."
+	)
 }
 
 /// A name for the devices of one session. The kernel shows every device to all containers, so a
@@ -226,41 +270,69 @@ pub(crate) fn device_tag(device_name: &str) -> String {
 	format!("moonshine/{device_name}/")
 }
 
-/// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
+/// What [`run_test_sandbox`] runs, and what it sees.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct TestSandbox {
+	pub command: Vec<String>,
+	pub host_gamepads: bool,
+	pub steam_integration: bool,
+	pub pre_commands: Vec<Vec<String>>,
+	pub post_commands: Vec<Vec<String>>,
+	/// The home folder of a profile.
+	pub home: Option<PathBuf>,
+	/// Whether the profile is kept from the services of the PC, unlike one of a version before 0.27.
+	pub kept_apart: bool,
+	pub view: view::View,
+	pub folders: Vec<view::OwnFolder>,
+	pub layers: Vec<layers::LayerMount>,
+}
+
+/// Run `test.command` in a sandbox for the session `session_name` (no compositor, the caller's
 /// environment and output), and wait until it exits or `stop` triggers. For tests and tools such
 /// as `moonshine-sandbox-test`. Call [`run_helper_if_requested`] first in `main`.
 #[doc(hidden)]
 #[allow(clippy::result_unit_err)]
 pub async fn run_test_sandbox(
 	session_name: &str,
-	command: &[String],
-	host_gamepads: bool,
-	steam_integration: bool,
-	pre_commands: &[Vec<String>],
-	post_commands: &[Vec<String>],
+	test: TestSandbox,
 	stop: async_shutdown::ShutdownManager<()>,
 ) -> Result<(), ()> {
 	let config = SandboxConfig::default();
 	let inherit = Some("inherit".to_string());
 	let registry_name = format!("test-{session_name}");
+	let own = (test.folders.iter().map(|folder| &folder.own))
+		.chain(test.layers.iter().flat_map(|layer| [&layer.own, &layer.work]));
+	let own_roots = own.filter_map(|own| Some(own.parent()?.to_path_buf())).collect();
 	let spec = LaunchSpec {
 		sandbox: config,
 		registry_name: registry_name.clone(),
 		name: session_name.to_string(),
 		session_name: session_name.to_string(),
+		runtime_folder: None,
 		device_name: session_name.to_string(),
-		command: command.to_vec(),
+		command: test.command,
 		envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
+		x11_display: std::env::var("DISPLAY")
+			.ok()
+			.and_then(|display| display.strip_prefix(':')?.split('.').next()?.parse().ok()),
 		working_directory: None,
-		pre_commands: pre_commands.to_vec(),
-		post_commands: post_commands.to_vec(),
+		pre_commands: test.pre_commands,
+		post_commands: test.post_commands,
 		prep_commands: Vec::new(),
 		stdout: inherit.clone(),
 		stderr: inherit,
-		host_gamepads,
-		steam_integration,
+		host_gamepads: test.host_gamepads,
+		steam_integration: test.steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
-		profile_home: None,
+		kept_apart: test.kept_apart,
+		profile_home: test.home,
+		view: test.view,
+		covered: Vec::new(),
+		own_roots,
+		emptied: Vec::new(),
+		folders: test.folders,
+		layers: test.layers,
 		seat_input: None,
 	};
 	let application = tokio::select! {
@@ -393,7 +465,21 @@ impl TestGamepad {
 
 #[cfg(test)]
 mod tests {
-	use super::{MAX_STOP_TIMEOUT_SECS, SandboxConfig};
+	use super::{MAX_STOP_TIMEOUT_SECS, SandboxConfig, check_failure};
+
+	#[test]
+	fn an_old_bubblewrap_is_told_from_a_forbidden_sandbox() {
+		let old = check_failure("bwrap: Unknown option --ro-bind-fd");
+		assert!(
+			old.contains("--ro-bind-fd") && old.contains("Update the bubblewrap package"),
+			"{old}"
+		);
+		let forbidden = check_failure("bwrap: setting up uid map: Permission denied");
+		assert!(
+			forbidden.contains("uid map") && forbidden.contains("AppArmor"),
+			"{forbidden}"
+		);
+	}
 
 	#[test]
 	fn the_stop_timeout_defaults_to_five_seconds() {

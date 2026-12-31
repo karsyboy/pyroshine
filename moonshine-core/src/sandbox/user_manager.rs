@@ -353,6 +353,84 @@ fn standalone_bus_at(
 	vec![("DBUS_SESSION_BUS_ADDRESS", address)]
 }
 
+/// The socket of a profile's own system bus, in its runtime folder.
+const SYSTEM_BUS_SOCKET: &str = ".moonshine-system-bus";
+
+/// The rules of a profile's own system bus at `address`: any program may connect and ask the bus
+/// itself, none may take a name, and no service starts on request. So it stays empty.
+fn system_bus_config(address: &str) -> String {
+	let address = address.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+	format!(
+		r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>{address}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <deny own="*"/>
+    <deny send_type="method_call"/>
+    <allow send_destination="org.freedesktop.DBus"/>
+    <allow receive_sender="org.freedesktop.DBus"/>
+  </policy>
+</busconfig>
+"#
+	)
+}
+
+/// Give a profile a system bus of its own with nothing on it, in place of the PC's, which it does
+/// not get (see `view::keep_run_entries`).
+///
+/// A program that finds no system bus at all may leave out the parts that it would look up there
+/// and then call them all the same: Steam's Internet settings fail to open that way. On an empty
+/// bus the same program learns that NetworkManager, UPower, BlueZ and logind are not there.
+///
+/// Like the session bus, the init owns the process and stops it with the sandbox. Without
+/// `dbus-daemon` the profile has no system bus, as before.
+pub(super) fn empty_system_bus(
+	spawn: impl FnOnce(&[String], &[(&str, String)]) -> Option<i32>,
+	stop_requested: impl Fn() -> bool,
+) -> Vec<(&'static str, String)> {
+	let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+		return Vec::new();
+	};
+	empty_system_bus_at(&runtime, spawn, stop_requested)
+}
+
+fn empty_system_bus_at(
+	runtime: &Path,
+	spawn: impl FnOnce(&[String], &[(&str, String)]) -> Option<i32>,
+	stop_requested: impl Fn() -> bool,
+) -> Vec<(&'static str, String)> {
+	let socket = runtime.join(SYSTEM_BUS_SOCKET);
+	let address = crate::runtime::unix_address(&socket);
+	let config = runtime.join(".moonshine-system-bus.conf");
+	if let Err(error) = std::fs::write(&config, system_bus_config(&address)) {
+		eprintln!("moonshine sandbox init: write the system bus's rules: {error}");
+		return Vec::new();
+	}
+	let command = [
+		"dbus-daemon".into(),
+		format!("--config-file={}", config.display()),
+		"--nofork".into(),
+		"--nopidfile".into(),
+	];
+	if !stop_requested() && spawn(&command, &[]).is_some() {
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while Instant::now() < deadline && !stop_requested() {
+			if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+				return vec![("DBUS_SYSTEM_BUS_ADDRESS", address)];
+			}
+			std::thread::sleep(Duration::from_millis(25));
+		}
+	}
+	if !stop_requested() {
+		eprintln!("moonshine sandbox init: no system bus of the profile's own; it has none");
+	}
+	Vec::new()
+}
+
 /// Wait for `READY=1` from the manager. Stops early when it exits, or when Pyroshine asks the
 /// sandbox to stop.
 fn wait_ready(notify: &UnixDatagram, pid: i32, stop_requested: &impl Fn() -> bool) -> bool {
@@ -453,6 +531,62 @@ mod tests {
 				.unwrap()
 				.is_ok()
 		);
+		child.unwrap().kill().await.unwrap();
+	}
+
+	/// A profile's own system bus answers, has no service, lets none be taken and starts none.
+	#[tokio::test]
+	async fn a_profile_s_system_bus_is_empty_and_stays_so() {
+		let runtime = tempfile::tempdir().unwrap();
+		let mut child = None;
+		let envs = empty_system_bus_at(
+			runtime.path(),
+			|command, envs| {
+				let mut process = tokio::process::Command::new(&command[0]);
+				process
+					.args(&command[1..])
+					.envs(envs.iter().map(|(key, value)| (*key, value)));
+				process.kill_on_drop(true);
+				let bus = process.spawn().unwrap();
+				let pid = bus.id().unwrap();
+				child = Some(bus);
+				Some(pid as i32)
+			},
+			|| false,
+		);
+		let address = crate::runtime::unix_address(&runtime.path().join(SYSTEM_BUS_SOCKET));
+		assert_eq!(envs, vec![("DBUS_SYSTEM_BUS_ADDRESS", address.clone())]);
+		let connect = || async {
+			let builder = zbus::connection::Builder::address(address.as_str()).unwrap();
+			tokio::time::timeout(Duration::from_secs(3), builder.build())
+				.await
+				.unwrap()
+				.unwrap()
+		};
+		let connection = connect().await;
+		let proxy = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+		let names = proxy.list_names().await.unwrap();
+		assert!(
+			names
+				.iter()
+				.all(|name| name.as_str() == "org.freedesktop.DBus" || name.starts_with(':')),
+			"{names:?}"
+		);
+		assert!(proxy.list_activatable_names().await.unwrap().len() <= 1);
+		for service in ["org.freedesktop.NetworkManager", "org.freedesktop.login1"] {
+			let name = zbus::names::BusName::try_from(service).unwrap();
+			assert!(!proxy.name_has_owner(name.clone()).await.unwrap(), "{service}");
+			assert!(proxy.get_name_owner(name).await.is_err(), "{service}");
+			let taken = connection.request_name(service).await;
+			assert!(taken.is_err(), "{service}: {taken:?}");
+		}
+		// A second program cannot reach the first one either.
+		let other = connect().await;
+		let unique = connection.unique_name().unwrap().to_owned();
+		let call = other
+			.call_method(Some(unique), "/", Some("org.freedesktop.DBus.Peer"), "Ping", &())
+			.await;
+		assert!(call.is_err(), "{call:?}");
 		child.unwrap().kill().await.unwrap();
 	}
 

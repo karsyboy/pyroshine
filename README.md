@@ -212,4 +212,6 @@ and [moonlight-qt](https://github.com/Nonary/moonlight-qt)
 ([moonlight-stream/moonlight-qt#1956](https://github.com/moonlight-stream/moonlight-qt/pull/1956)).
 
 Licensed under the [BSD 2-Clause License](LICENSE). Original copyright notices
-are preserved; dependencies retain their own licenses.
+are preserved; dependencies retain their own licenses. Text in the stream is drawn with a
+subset of [Noto Sans](https://github.com/notofonts/latin-greek-cyrillic), under the
+[SIL Open Font License](moonshine-core/assets/fonts/OFL.txt).

@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 use futures_util::StreamExt;
 use moonshine_management::dto::{
 	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome,
-	PairingResolution, PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo, SessionPhase, SessionSnapshot,
+	PairingResolution, PairingSnapshot, PendingPairing, Profile, ProfilesSnapshot, SaveOutcome, ServerInfo,
+	SessionPhase, SessionSnapshot,
 };
 use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
@@ -133,6 +134,7 @@ impl Harness {
 		let clients = ClientManager::isolated(directory.path().join("state.toml"));
 		clients.ensure_cleanup(shutdown.clone());
 		let mut config = Config::default();
+		config.profiles.shared_libraries = crate::profiles::SharedLibraries::Folders(Vec::new());
 		config.webserver.enable_pairing = true;
 		config.stream.timeout = 60;
 		let facts = ServerFacts {
@@ -323,6 +325,7 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 		sender.send_replace(title.map(|title| ForegroundApplication {
 			title: title.into(),
 			steam: false,
+			app_id: 0,
 		}));
 		let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
 			loop {
@@ -573,6 +576,8 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 		"{\"steam_profile\":\"\"}",
 		"{\"steam_profile\":\"a\\u0000\"}",
 		"{\"steam_profile\":\"../../etc\"}",
+		"{\"profile\":\"nobody\"}",
+		"{\"profile_choices\":[\"nobody\"]}",
 	] {
 		assert_eq!(
 			error_kind(proxy.set_client_settings(&fingerprint, refused).await.unwrap_err()),
@@ -594,6 +599,157 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	assert_eq!(
 		error_kind(proxy.revoke_client("not-a-fingerprint").await.unwrap_err()),
 		"invalid"
+	);
+}
+
+/// The operator's revocation ends the session of the client it removes, and
+/// nobody else's.
+#[tokio::test]
+async fn revocation_ends_the_revoked_clients_session() {
+	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+	use crate::session::stream::audio::AudioChannels;
+	use crate::session::{SessionContext, SessionKeys};
+
+	let harness = Harness::start().await;
+	let (owner, other) = ("ab".repeat(32), "cd".repeat(32));
+	for fingerprint in [&owner, &other] {
+		harness
+			.clients
+			.persistent_state()
+			.pair("0123456789ABCDEF".into(), fingerprint.clone())
+			.unwrap();
+	}
+	let _foreground = harness
+		.sessions
+		.reporting_session_for_test(SessionContext {
+			application: Default::default(),
+			application_id: 42,
+			launch_metadata: Default::default(),
+			resolution: (1920, 1080),
+			refresh_rate: 60,
+			hdr: false,
+			hdr_mode: None,
+			audio_channels: AudioChannels::Stereo,
+			audio_channel_mask: 3,
+			client_ip: "127.0.0.1".parse().unwrap(),
+			client_identity: Some(owner.clone()),
+			options: Default::default(),
+			browser: None,
+			keys: SessionKeys::Keys(SessionKeyData::new(
+				RemoteInputKey::from_bytes([7; 16]),
+				RemoteInputKeyId::new(1),
+			)),
+		})
+		.await;
+
+	harness.proxy.revoke_client(&other).await.unwrap();
+	assert!(!harness.clients.is_cert_paired(&other).unwrap());
+	assert!(harness.clients.is_cert_paired(&owner).unwrap());
+	assert!(harness.sessions.session_view().await.is_some());
+
+	harness.proxy.revoke_client(&owner).await.unwrap();
+	assert!(!harness.clients.is_cert_paired(&owner).unwrap());
+	assert!(harness.sessions.session_view().await.is_none());
+}
+
+#[tokio::test]
+async fn profiles_are_managed_and_announced() {
+	let harness = Harness::start().await;
+	let proxy = &harness.proxy;
+	let mut changed = proxy
+		.receive_profiles_changed()
+		.await
+		.unwrap()
+		.map(|signal| signal.args().unwrap().snapshot().clone());
+	let list = async || serde_json::from_str::<ProfilesSnapshot>(&proxy.get_profiles().await.unwrap()).unwrap();
+	assert_eq!(list().await, ProfilesSnapshot::default());
+
+	let alex: Profile = serde_json::from_str(&proxy.create_profile("{\"name\":\"Alex\"}").await.unwrap()).unwrap();
+	assert_eq!(alex.id, "alex");
+	assert_eq!(
+		next::<ProfilesSnapshot>(&mut changed).await.profiles,
+		vec![alex.clone()]
+	);
+	// Asking for the profiles measures them.
+	assert_eq!(list().await.profiles, [alex]);
+	let measured: ProfilesSnapshot = next(&mut changed).await;
+	assert_eq!(measured.profiles[0].sizes.unwrap().home_bytes, 0);
+
+	let settings = "{\"name\":\"Sam\",\"view\":\"whole\",\"shared_games\":\"none\"}";
+	let sam: Profile = serde_json::from_str(&proxy.change_profile("alex", settings).await.unwrap()).unwrap();
+	assert_eq!((sam.id.as_str(), sam.settings.name.as_str()), ("alex", "Sam"));
+	assert_eq!(next::<ProfilesSnapshot>(&mut changed).await.profiles, [sam]);
+	assert_eq!(
+		error_kind(proxy.change_profile("alex", "{\"name\":\"Sam\"}").await.unwrap_err()),
+		"invalid"
+	);
+	assert_eq!(
+		error_kind(proxy.create_profile("{\"name\":\"sam\"}").await.unwrap_err()),
+		"conflict"
+	);
+	assert_eq!(
+		error_kind(proxy.reset_profile("nobody", false).await.unwrap_err()),
+		"not_found"
+	);
+	assert_eq!(proxy.get_shared_games().await.unwrap(), "{\"games\":[]}");
+
+	assert_eq!(
+		error_kind(proxy.copy_profile("nobody", "{\"name\":\"Alex\"}").await.unwrap_err()),
+		"not_found"
+	);
+	proxy
+		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
+		.await
+		.unwrap();
+	// Until the copy is a profile. A copy ends with a sync of the whole file system, which takes as
+	// long as everything else that is being written to the disk, so this waits longer than for a
+	// signal. When no word of it comes, say where the copy stands instead of only that.
+	let started = std::time::Instant::now();
+	loop {
+		let word = tokio::time::timeout(Duration::from_secs(60), changed.next()).await;
+		let Ok(Some(word)) = word else {
+			panic!("no word of the copy after {:?}: {:?}", started.elapsed(), list().await);
+		};
+		let now: ProfilesSnapshot = serde_json::from_str(&word).unwrap();
+		if now.profiles.len() >= 2 {
+			break;
+		}
+		assert_eq!(now.copy.and_then(|copy| copy.error), None, "the copy failed");
+	}
+	assert_eq!(
+		list().await.copy.unwrap().id.as_deref(),
+		Some("alex-2"),
+		"the first name of the other one is its id"
+	);
+	proxy.cancel_profile_copy().await.unwrap();
+	assert_eq!(list().await.copy, None);
+	proxy.delete_profile("alex-2", false).await.unwrap();
+
+	let tv = "ab".repeat(32);
+	let state = harness.clients.persistent_state();
+	state.pair("0123456789ABCDEF".into(), tv.clone()).unwrap();
+	let clients = [tv.clone()];
+	proxy.set_profile_clients("alex", &clients).await.unwrap();
+	assert_eq!(list().await.profiles[0].clients[0].fingerprint, tv);
+	assert_eq!(
+		error_kind(proxy.set_profile_clients("nobody", &clients).await.unwrap_err()),
+		"not_found"
+	);
+	proxy.allow_desktop_mode(&tv, false).await.unwrap();
+	let settings = state.client_settings(&tv).unwrap();
+	assert_eq!(
+		(&settings.profile_choices[..], settings.desktop_mode),
+		(&["alex".to_string()][..], false)
+	);
+	proxy.set_profile_clients("alex", &[]).await.unwrap();
+
+	proxy.reset_profile("alex", true).await.unwrap();
+	proxy.delete_profile("alex", false).await.unwrap();
+	let gone = async { while !next::<ProfilesSnapshot>(&mut changed).await.profiles.is_empty() {} };
+	tokio::time::timeout(Duration::from_secs(5), gone).await.unwrap();
+	assert_eq!(
+		error_kind(proxy.delete_profile("alex", false).await.unwrap_err()),
+		"not_found"
 	);
 }
 

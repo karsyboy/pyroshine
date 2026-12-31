@@ -17,7 +17,6 @@ use crate::{
 	config::RuntimeConfig,
 	extensions::HostOffers,
 	hardware_metrics::HardwareMetrics,
-	ingress::Ingress,
 	session::{frame_limit::FrameLimitConfig, manager::SessionManager, stream::video::VideoStreamConfig},
 	tls::TlsAcceptor,
 };
@@ -28,6 +27,8 @@ mod bandwidth;
 pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
 #[cfg(test)]
 mod bandwidth_tests;
+#[cfg(test)]
+mod client_list_tests;
 #[cfg(test)]
 mod device_approval_tests;
 #[cfg(test)]
@@ -41,6 +42,8 @@ mod security_tests;
 
 mod applications;
 mod authorization;
+mod choosing;
+mod client_list;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
@@ -62,7 +65,7 @@ pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
 use self::responses::{Rejection, bad_request, json_error, json_response, not_found};
 pub(crate) use self::server::WebLimits;
-use self::server::{MAX_HTTP_CONNECTIONS, bind_listener, operator_listen_address, resolve_listen_address};
+use self::server::resolve_listen_address;
 
 type Params = std::collections::HashMap<String, String>;
 
@@ -105,6 +108,7 @@ pub struct Webserver {
 	/// The application catalog. Each request reads the snapshot current when
 	/// it starts; a refresh never changes a request (or a session) in flight.
 	library: Library,
+	profiles: client_list::ClientProfiles,
 	unique_id: String,
 	client_manager: ClientManager,
 	session_manager: SessionManager,
@@ -162,6 +166,7 @@ impl Webserver {
 			encryption_policy: settings.stream.encryption_policy(),
 			webserver_config: settings.webserver.clone(),
 			library,
+			profiles: client_list::ClientProfiles::new(client_manager.persistent_state(), settings),
 			unique_id: identity.unique_id,
 			client_manager,
 			session_manager,
@@ -190,33 +195,6 @@ impl Webserver {
 		// Run HTTP webserver.
 		let http_address = resolve_listen_address(address, server.webserver_config.port)?;
 		server.spawn_listener("http", http_address, None, ShutdownReason::HttpShutdown);
-
-		// Operator revocation (`POST /unpair`) is restricted to loopback peers.
-		// When the configured address does not accept loopback connections,
-		// give the operator a loopback-only listener on the same port. Failing
-		// to bind it only disables local revocation, not the GameStream service.
-		if let Some(operator_address) = operator_listen_address(http_address) {
-			tokio::spawn({
-				let server = server.clone();
-				async move {
-					let shutdown = server.shutdown.clone();
-					let _ = shutdown
-						.wrap_cancel(async move {
-							let served = async {
-								let listener = bind_listener(operator_address)?;
-								tracing::debug!("Local revocation available on {operator_address}");
-								let ingress =
-									Ingress::new("http-operator", MAX_HTTP_CONNECTIONS, server.shutdown.clone());
-								server.serve_listener(listener, None, ingress).await
-							};
-							if let Err(error) = served.await {
-								tracing::warn!(address = %operator_address, %error, "Local revocation is unavailable");
-							}
-						})
-						.await;
-				}
-			});
-		}
 
 		// Run HTTPS webserver.
 		let https_address = resolve_listen_address(address, server.webserver_config.port_https)?;
@@ -266,17 +244,12 @@ impl Webserver {
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
 				self.serve_paired(path, params, &caller).await
 			},
-			// The loopback PIN page trusted any local process and user; approval
-			// now needs the web interface's administrator sign-in, the tray or
-			// `pyroshine pair` (all through the management operations).
+			// The loopback PIN page trusted any local process and user, and the
+			// applications in a session share this network; approval now needs the
+			// web interface's administrator sign-in, the tray or `pyroshine pair`
+			// (all through the management operations). For the same reason no plain
+			// HTTP route revokes a client.
 			(&Method::GET, "/pin") | (&Method::POST, "/submit-pin") if !caller.https => self.operator_page_moved(),
-			(&Method::POST, "/unpair") if !caller.https => match self.verify_operator(&request, caller.address) {
-				Some(refusal) => refusal,
-				None => {
-					let param = |name: &str| params.get(name).map(String::as_str);
-					self.unpair(param("uniqueid"), param("fingerprint")).await
-				},
-			},
 			_ => {
 				tracing::warn!("Unhandled {method} request with URI '{path}'");
 				not_found()
@@ -331,11 +304,11 @@ impl Webserver {
 		match path {
 			"/serverinfo" => self.server_info(caller).await,
 			"/pair" => self.pair(params, caller).await,
-			"/applist" => self.app_list(),
-			"/appasset" => self.app_asset(params).await,
+			"/applist" => self.app_list(fingerprint).await,
+			"/appasset" => self.app_asset(params, fingerprint).await,
 			// TLS self-revocation targets the authenticated credential, never a
 			// caller-supplied uniqueid or fingerprint.
-			"/unpair" => self.unpair(None, Some(fingerprint)).await,
+			"/unpair" => self.unpair(fingerprint).await,
 			"/launch" => {
 				self.launch(params, caller.local_address, caller.address, caller.fingerprint.clone())
 					.await
@@ -409,10 +382,10 @@ impl Webserver {
 			.unwrap()
 	}
 
-	async fn unpair(&self, id: Option<&str>, fingerprint: Option<&str>) -> Response<Full<Bytes>> {
+	async fn unpair(&self, fingerprint: &str) -> Response<Full<Bytes>> {
 		match self
 			.client_manager
-			.revoke_and_stop_session(&self.session_manager, id, fingerprint)
+			.revoke_and_stop_session(&self.session_manager, fingerprint)
 			.await
 		{
 			Ok(()) => {},

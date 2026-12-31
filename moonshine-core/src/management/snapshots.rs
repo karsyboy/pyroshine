@@ -11,13 +11,13 @@ use crate::session::stream::audio::{AudioCodec, AudioQuality, AudioStreamContext
 use crate::session::stream::video::EncoderPreference;
 use crate::session::stream::video::EncoderTable;
 use crate::session::stream::video::{
-	ColorPrimaries, ColorRange, EncoderBackend, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
-	VideoCodec, VideoStreamConfig,
+	ColorPrimaries, ColorRange, EncoderBackend, NegotiatedVideoFormat, TransferFunction, VideoCodec, VideoStreamConfig,
 };
 use crate::state::StateError;
 use moonshine_management::dto::{
 	self, ApplicationSummary, AudioDetails, ClientsSnapshot, EncoderDetails, LastStop, PairedClient, PairingSnapshot,
-	PendingPairing, RequestedMode, SessionDetails, SessionPhase, SessionSnapshot, TransportDetails, VideoDetails,
+	PendingPairing, RequestedMode, SessionDetails, SessionPhase, SessionProfile, SessionSnapshot, TransportDetails,
+	VideoDetails,
 };
 use std::net::IpAddr;
 use std::time::Instant;
@@ -32,7 +32,12 @@ impl Management {
 			_ => {
 				let gpu = self.server.lock().unwrap().capabilities.gpu.clone();
 				self.sessions.session_view().await.map(|view| {
-					session_details(view, &gpu, &self.running_config.stream.video, &self.host.encoder_table)
+					let profile = view.profile.clone().map(|id| self.session_profile(id));
+					let video = &self.running_config.stream.video;
+					SessionDetails {
+						profile,
+						..session_details(view, &gpu, video, &self.host.encoder_table)
+					}
 				})
 			},
 		};
@@ -52,6 +57,14 @@ impl Management {
 					hint: stop.cause.as_ref().and_then(|cause| cause.hint.clone()),
 				}
 			}),
+		}
+	}
+
+	fn session_profile(&self, id: String) -> SessionProfile {
+		let record = self.profiles.registry.record(&id);
+		SessionProfile {
+			name: record.map_or_else(|_| id.clone(), |record| record.settings.name),
+			id,
 		}
 	}
 
@@ -202,6 +215,8 @@ fn session_details(
 				title: application.title,
 			}),
 		steam_game: view.steam_game.map(steam_game_details),
+		profile: None,
+		choosing_profile: view.choosing,
 		capture: view.capture.map(capture_details),
 		client_address: display_address(view.client_ip),
 		started_at_ms: unix_millis(view.started_at),
@@ -237,11 +252,7 @@ fn session_details(
 					ColorPrimaries::Bt2020 => "BT.2020",
 				}
 				.into(),
-				matrix: match format.matrix {
-					MatrixCoefficients::Bt709 => "BT.709",
-					MatrixCoefficients::Bt2020Ncl => "BT.2020 NCL",
-				}
-				.into(),
+				matrix: format.matrix.label().into(),
 				range: match format.range {
 					ColorRange::Limited => "limited",
 					ColorRange::Full => "full",

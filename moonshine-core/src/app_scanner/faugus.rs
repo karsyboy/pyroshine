@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
+use crate::untrusted::{LAUNCHER_FILE, read_text};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FaugusApplicationScannerConfig {
@@ -62,6 +63,7 @@ pub struct FaugusApplicationScannerConfig {
 	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
 	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -180,7 +182,7 @@ pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
 	let games_json = data_dir.join(GAMES_JSON);
 	let key = games_json.display().to_string();
 
-	let contents = match std::fs::read_to_string(&games_json) {
+	let contents = match read_text(&games_json, LAUNCHER_FILE) {
 		Ok(contents) => contents,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			tracing::debug!(
@@ -218,6 +220,9 @@ pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
 	let (mut invalid, mut hidden, mut steam) = (0, 0, 0);
 
 	for (index, entry) in entries.iter().enumerate() {
+		if is_full(&config.profile, applications.len()) {
+			break;
+		}
 		let Some(game) = FaugusGame::from_json(entry) else {
 			invalid += 1;
 			continue;

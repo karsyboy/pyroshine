@@ -23,9 +23,11 @@ use crate::session::lifecycle::WorkerGuard;
 use crate::session::live_mode::NewestRequest;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::GamePause;
+use crate::session::profile_choice::ProfileSelection;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::encryption::EncryptionPolicy;
+use crate::session::stream::port_socket::ControlSocket;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
@@ -107,12 +109,16 @@ pub(crate) struct ClientControls {
 	/// Pause the application this long after its client left.
 	pub pause_after_disconnect: Option<Duration>,
 	pub clipboard: Option<Clipboard>,
+	/// The player chooses a profile in the stream first. Controllers steer that.
+	pub selection: Option<Arc<ProfileSelection>>,
 }
 
 pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: InputHandler,
 	host: Host,
+	/// The host's socket.
+	socket: ControlSocket,
 	controls: ClientControls,
 	commands: Vec<PcCommand>,
 }
@@ -127,13 +133,14 @@ impl ControlStream {
 		controllers: Vec<GamepadInfo>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
-		let input_handler = InputHandler::new(
+		let mut input_handler = InputHandler::new(
 			input_tx,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
 			device_tag,
 			controllers,
 		)?;
+		input_handler.selection = controls.selection.clone();
 
 		let socket_address = SocketAddr::new(
 			address.parse().map_err(|_| StreamSetupError::Address(address))?,
@@ -142,16 +149,16 @@ impl ControlStream {
 
 		// One client owns a session at a time, and refused peers are dropped at
 		// once (`disconnect_now`), so 16 slots cover reconnect overlap. ENet
-		// scans every slot on each service call.
+		// scans every slot whenever it is waited for.
 		let host_config = HostConfig {
-			address: Some(socket_address),
 			peer_count: 16,
 			channel_limit: 0x30,
 			intercept: Some(roaming::is_roaming),
 			..Default::default()
 		};
 
-		let host = Host::new(host_config).map_err(StreamSetupError::Control)?;
+		let socket = ControlSocket::bind(socket_address).map_err(StreamSetupError::Socket)?;
+		let host = Host::from_socket(Arc::new(socket.clone()), host_config).map_err(StreamSetupError::Control)?;
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 
@@ -159,6 +166,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			socket,
 			controls,
 			commands: config.commands,
 		})
@@ -194,7 +202,15 @@ impl ControlStream {
 		};
 		tokio::spawn(async move {
 			let _worker = worker;
-			run_control_loop(stream_timeout, self.host, self.input_handler, media, context, self.stop).await;
+			run_control_loop(
+				stream_timeout,
+				(self.host, self.socket),
+				self.input_handler,
+				media,
+				context,
+				self.stop,
+			)
+			.await;
 		});
 	}
 }

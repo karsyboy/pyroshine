@@ -16,6 +16,8 @@ jobs:
   vendored-sources:
     name: Vendored sources
     runs-on: ubuntu-24.04
+    # Every job has a limit: one that hangs would otherwise hold a runner for six hours.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Test vendor maintenance tooling
@@ -38,6 +40,7 @@ jobs:
   changelog:
     name: Changelog
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Test changelog and release tooling
@@ -62,6 +65,7 @@ jobs:
   bench-tooling:
     name: Benchmark and hardware-test tooling
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       # Result validation/comparison, the baseline workload sets and the
@@ -74,6 +78,7 @@ jobs:
     # Pin to ubuntu-24.04 (glibc 2.39) so CI validates the same baseline the
     # release binaries are built against.
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     strategy:
       # Let all legs run to completion even if one fails.
@@ -127,6 +132,11 @@ jobs:
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
 
+      # A full disk stops a job without a word, so every run says how close it came.
+      - name: Disk space left
+        if: always()
+        run: df -h / "$RUNNER_TEMP"
+
       # Named gates for the session state machine (lifecycle, teardown
       # ownership, authorization generations) and wire/protocol contracts.
       # They also run above; a failure here names the regressed contract.
@@ -153,6 +163,26 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # What an application of a profile sees of the PC and of other profiles, on
+      # real mounts and layers: the tests that look from inside a sandbox. They
+      # need bubblewrap and user namespaces, which a hosted runner has, and no GPU.
+      # The other hardware tests stay skipped, as the report above says.
+      - name: Sandbox tests
+        if: matrix.name == 'Test Suite'
+        run: |
+          # Ubuntu 24.04 keeps programs without an AppArmor profile out of user namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # The tests of pausing need a control group of their own, which the user's
+          # service manager gives.
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+          tests=$(python3 -c 'import tomllib; print(" ".join(test["name"] for test in tomllib.load(open("scripts/hardware_tests.toml", "rb"))["test"] if test.get("requires") == ["sandbox"]))')
+          # shellcheck disable=SC2086 # one argument for each name
+          systemd-run --user --scope --quiet -p Delegate=yes \
+            python3 scripts/hardware_tests.py run --require sandbox --only $tests \
+            --json "$RUNNER_TEMP/sandbox-tests.json"
+
       # Characterizations of open review findings must keep failing for their
       # recorded reason (scripts/known_defects.toml). GPU entries are reported
       # as not run here.
@@ -165,6 +195,7 @@ jobs:
   web:
     name: Web interface
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: web

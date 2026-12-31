@@ -26,12 +26,16 @@ use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::VideoStreamIo;
 use async_shutdown::ShutdownManager;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::watch;
 
 use super::context::SessionContext;
+use super::runtime_folder::RuntimeFolder;
 use super::unit::{application_unit_name, pulse_runtime_subdir};
-use super::{application, application_environment, capture, failure, frame_limit, keys, status, stream};
+use super::{
+	application, application_environment, capture, failure, frame_limit, keys, profile_choice, status, stream,
+};
 
 /// Configuration and shared channels used to build production sessions.
 ///
@@ -50,6 +54,8 @@ impl SessionBackend for SystemSession {
 	type Initialized = InitializedSession;
 	type Launched = LaunchedSession;
 	type Active = ActiveSession;
+	type Place = ApplicationPlace;
+	type Application = Application;
 
 	async fn initialize(
 		&self,
@@ -76,9 +82,20 @@ impl SessionBackend for SystemSession {
 		session: InitializedSession,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
-		session
-			.launch(&self.config.frame_limit, &self.config.sandbox, launch_stop)
-			.await
+		session.launch(&self.config, launch_stop).await
+	}
+
+	fn place(launched: &LaunchedSession) -> Option<ApplicationPlace> {
+		launched.place.clone()
+	}
+
+	async fn launch_application(
+		&self,
+		place: &ApplicationPlace,
+		context: &SessionContext,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<Application, SessionFailure> {
+		place.launch(context, &self.config, launch_stop).await
 	}
 
 	async fn start(
@@ -184,10 +201,31 @@ impl SessionBackend for SystemSession {
 	}
 }
 
-/// A stream socket could not be created. The common cause is another process
-/// (often another streaming host such as Sunshine) holding its port.
+/// The session's own folder for the sockets of its application.
+async fn create_runtime_folder() -> Result<RuntimeFolder, StreamSetupError> {
+	let runtime = dirs::runtime_dir().ok_or(StreamSetupError::NoRuntimeDirectory)?;
+	tokio::task::spawn_blocking(move || RuntimeFolder::create(&runtime))
+		.await
+		.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+		.map_err(StreamSetupError::RuntimeFolder)
+}
+
+/// A stream could not be created. The common cause is another process (often
+/// another streaming host such as Sunshine) holding its port.
 fn stream_setup_failure(stream: &str, port: u16, error: &StreamSetupError) -> SessionFailure {
 	tracing::error!(stream, port, %error, "Cannot set up a stream");
+	let port_in_use = match error {
+		StreamSetupError::Socket(e) | StreamSetupError::Control(tokio_enet::Error::Io(e)) => {
+			e.kind() == std::io::ErrorKind::AddrInUse
+		},
+		_ => false,
+	};
+	if !port_in_use {
+		return SessionFailure::see_log(
+			"stream_setup_failed",
+			format!("Pyroshine could not open the {stream} stream: {error}."),
+		);
+	}
 	SessionFailure::new(
 		"stream_setup_failed",
 		format!("Pyroshine could not open the {stream} stream on UDP port {port}."),
@@ -211,6 +249,7 @@ pub(crate) struct InitializedSession {
 	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	/// Names the session's input devices.
 	device_name: String,
+	runtime_folder: Option<RuntimeFolder>,
 	context: SessionContext,
 	capture: CaptureSource,
 	audio_stream: AudioStream,
@@ -260,10 +299,21 @@ impl InitializedSession {
 				capture: config.desktop.audio,
 			},
 		};
-		let audio = AudioStream::new(config.audio.clone(), config.address.clone(), audio_source, stop.clone())
-			.await
-			.map_err(|error| stream_setup_failure("audio", config.audio.port, &error))?
-			.with_counters(backend.counters.clone());
+		let sound_failure = |error| stream_setup_failure("audio", config.audio.port, &error);
+		let runtime_folder = match capture_backend {
+			CaptureBackend::Isolated => Some(create_runtime_folder().await.map_err(sound_failure)?),
+			CaptureBackend::Desktop => None,
+		};
+		let audio = AudioStream::new(
+			config.audio.clone(),
+			config.address.clone(),
+			audio_source,
+			runtime_folder.as_ref().map(RuntimeFolder::path),
+			stop.clone(),
+		)
+		.await
+		.map_err(sound_failure)?
+		.with_counters(backend.counters.clone());
 		let video_stream = VideoStream::new(
 			config.video.clone(),
 			config.encoder_table.clone(),
@@ -304,6 +354,7 @@ impl InitializedSession {
 				cursor: endpoints.cursor,
 				pause_after_disconnect: config.pause_after_disconnect,
 				clipboard: endpoints.clipboard.clone(),
+				selection: context.launch_metadata.selection.clone(),
 			},
 			device_tag,
 			controllers,
@@ -315,6 +366,7 @@ impl InitializedSession {
 			clipboard: endpoints.clipboard,
 			seat_input,
 			device_name,
+			runtime_folder,
 			context,
 			capture,
 			audio_stream: audio,
@@ -332,14 +384,14 @@ impl InitializedSession {
 	/// cancellation after systemd accepted the unit is still cleaned up.
 	pub(crate) async fn launch(
 		self,
-		frame_limit: &frame_limit::FrameLimitConfig,
-		sandbox: &crate::sandbox::SandboxConfig,
+		config: &SessionManagerConfig,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
 			clipboard,
 			seat_input,
 			device_name,
+			runtime_folder,
 			context,
 			capture,
 			audio_stream: mut audio,
@@ -379,7 +431,9 @@ impl InitializedSession {
 			return Ok(LaunchedSession {
 				clipboard,
 				context,
+				runtime_folder,
 				application: None,
+				place: None,
 				video_stream,
 				capture,
 				audio,
@@ -387,55 +441,51 @@ impl InitializedSession {
 				hdr_metadata_rx,
 			});
 		};
-		let pulse_socket_path = audio.pulse_socket_path.clone();
-		let extra_env = application_environment::snapshot(&context, capabilities.hdr());
+		let place = ApplicationPlace {
+			seat_input,
+			device_name,
+			pulse_socket_path: audio.pulse_socket_path.clone(),
+			runtime_folder: runtime_folder.as_ref().map(|folder| folder.path().to_path_buf()),
+			xdisplay: display.xdisplay,
+			wayland_display: display.wayland_display.clone(),
+			hdr: capabilities.hdr(),
+			stop,
+			cause,
+		};
+		// The application waits for the player's choice.
+		if let Some(selection) = &context.launch_metadata.selection {
+			let socket = dirs::runtime_dir().unwrap_or_default().join(&place.wayland_display);
+			profile_choice::open(selection.clone(), socket).map_err(|error| {
+				tracing::error!(%error, "Cannot show the selection of a profile");
+				SessionFailure::see_log(
+					"profile_choice_failed",
+					"The selection of a profile could not be shown.",
+				)
+			})?;
+			return Ok(LaunchedSession {
+				clipboard,
+				context,
+				runtime_folder,
+				application: None,
+				place: Some(place),
+				video_stream,
+				capture,
+				audio,
+				control_stream,
+				hdr_metadata_rx,
+			});
+		}
 
 		if launch_stop.is_shutdown_triggered() {
 			return Err(SessionFailure::cancelled());
 		}
-		let application = launch_stop
-			.wrap_cancel(Application::spawn(
-				context.application.clone(),
-				ApplicationContext {
-					seat_input,
-					unit_name: application_unit_name().to_string(),
-					session_name: pulse_runtime_subdir().to_string(),
-					device_name,
-					sandbox: sandbox.clone(),
-					pulse_socket_path,
-					xdisplay: display.xdisplay,
-					wayland_display: display.wayland_display.clone(),
-					// Keep HDR-capable application paths enabled so a later reconnect can
-					// switch SDR/HDR without relaunching the application.
-					hdr: capabilities.hdr(),
-					// Fixed for the application's lifetime: a resume at another frame
-					// rate keeps the limit the launching stream set.
-					frame_limit: frame_limit::resolve(
-						&frame_limit.for_client(context.options.settings.frame_limit),
-						&context.application.frame_limit,
-						context.refresh_rate,
-					),
-					extra_env,
-				},
-				stop,
-				cause,
-			))
-			.await;
-		let application = match application {
-			Ok(result) => result?,
-			Err(_) => {
-				// Dropping Application::spawn requests cancellation of its registered owner.
-				// Await it *here*, while capture, audio and control are still owned by this
-				// future. The manager joins the sticky result again before allowing Idle.
-				let _ = application::stop_application_unit(application_unit_name()).await;
-				return Err(SessionFailure::cancelled());
-			},
-		};
-
+		let application = place.launch(&context, config, launch_stop).await?;
 		Ok(LaunchedSession {
 			clipboard,
 			context,
+			runtime_folder,
 			application: Some(application),
+			place: None,
 			video_stream,
 			capture,
 			audio,
@@ -445,12 +495,81 @@ impl InitializedSession {
 	}
 }
 
+/// What an application needs of the session that it starts in.
+#[derive(Clone)]
+pub(crate) struct ApplicationPlace {
+	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
+	device_name: String,
+	pulse_socket_path: PathBuf,
+	runtime_folder: Option<PathBuf>,
+	xdisplay: u32,
+	wayland_display: String,
+	hdr: bool,
+	stop: ShutdownManager<SessionShutdownReason>,
+	cause: StopCauseSlot,
+}
+
+impl ApplicationPlace {
+	/// Start the application of `context`, unless `launch_stop` comes first.
+	async fn launch(
+		&self,
+		context: &SessionContext,
+		config: &SessionManagerConfig,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<Application, SessionFailure> {
+		let application = launch_stop
+			.wrap_cancel(Application::spawn(
+				context.application.clone(),
+				ApplicationContext {
+					seat_input: self.seat_input.clone(),
+					unit_name: application_unit_name().to_string(),
+					session_name: pulse_runtime_subdir().to_string(),
+					device_name: self.device_name.clone(),
+					sandbox: config.sandbox.clone(),
+					pulse_socket_path: self.pulse_socket_path.clone(),
+					runtime_folder: self.runtime_folder.clone(),
+					xdisplay: self.xdisplay,
+					wayland_display: self.wayland_display.clone(),
+					// Keep HDR-capable application paths enabled so a later reconnect can
+					// switch SDR/HDR without relaunching the application.
+					hdr: self.hdr,
+					// Fixed for the application's lifetime: a resume at another frame
+					// rate keeps the limit the launching stream set.
+					frame_limit: frame_limit::resolve(
+						&config.frame_limit.for_client(context.options.settings.frame_limit),
+						&context.application.frame_limit,
+						context.refresh_rate,
+					),
+					extra_env: application_environment::snapshot(context, self.hdr),
+					profiles: config.profiles.clone(),
+				},
+				self.stop.clone(),
+				self.cause.clone(),
+			))
+			.await;
+		match application {
+			Ok(result) => result,
+			Err(_) => {
+				// Dropping Application::spawn requests cancellation of its registered owner.
+				// Await it *here*, while capture, audio and control are still owned by the
+				// session. The manager joins the sticky result again before allowing Idle.
+				let _ = application::stop_application_unit(application_unit_name()).await;
+				Err(SessionFailure::cancelled())
+			},
+		}
+	}
+}
+
 /// Launched session state — capture and app running, waiting for RTSP negotiation.
 pub(crate) struct LaunchedSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	context: SessionContext,
-	/// The launched application; `None` in Desktop Mode.
+	/// `None` in Desktop Mode.
+	runtime_folder: Option<RuntimeFolder>,
+	/// The launched application; `None` in Desktop Mode, and while the player chooses its profile.
 	application: Option<Application>,
+	/// In that case, where it is to start.
+	place: Option<ApplicationPlace>,
 	video_stream: VideoStream,
 	capture: LiveCapture,
 	audio: AudioStream,
@@ -496,8 +615,10 @@ impl LaunchedSession {
 		let Self {
 			clipboard,
 			context,
+			runtime_folder,
 			capture,
 			application,
+			place: _,
 			audio,
 			video_stream,
 			control_stream,
@@ -573,6 +694,7 @@ impl LaunchedSession {
 			ActiveSession {
 				clipboard,
 				_application: application,
+				_runtime_folder: runtime_folder,
 				capture,
 				video_handle: video_handle_for_resume,
 				audio_handle: audio_handle_for_resume,
@@ -593,6 +715,8 @@ impl LaunchedSession {
 pub(crate) struct ActiveSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	_application: Option<Application>,
+	/// Removed with the session.
+	_runtime_folder: Option<RuntimeFolder>,
 	capture: LiveCapture,
 	video_handle: VideoStreamHandle,
 	audio_handle: stream::audio::AudioStartHandle,
@@ -725,5 +849,36 @@ mod hdr_fallback_tests {
 		assert!(ok(true, false, false), "Desktop Mode streams SDR for an HDR client");
 		assert!(!ok(true, false, true), "an HDR-capable compositor must apply HDR");
 		assert!(!ok(false, true, true));
+	}
+}
+
+#[cfg(test)]
+mod stream_setup_tests {
+	use super::{StreamSetupError, stream_setup_failure};
+	use std::io::{Error, ErrorKind};
+
+	#[test]
+	fn only_a_used_port_is_reported_as_one() {
+		let used = || Error::from(ErrorKind::AddrInUse);
+		for error in [
+			StreamSetupError::Socket(used()),
+			StreamSetupError::Control(tokio_enet::Error::Io(used())),
+		] {
+			let failure = stream_setup_failure("audio", 48000, &error);
+			assert!(failure.message.contains("UDP port 48000"), "{}", failure.message);
+			assert!(failure.hint.unwrap().contains("no other program"));
+		}
+		for error in [
+			StreamSetupError::PulseSocket(used()),
+			StreamSetupError::NoRuntimeDirectory,
+			StreamSetupError::Socket(ErrorKind::AddrNotAvailable.into()),
+		] {
+			let failure = stream_setup_failure("audio", 48000, &error);
+			assert_eq!(
+				failure.message,
+				format!("Pyroshine could not open the audio stream: {error}.")
+			);
+			assert!(!failure.hint.unwrap().contains("48000"));
+		}
 	}
 }

@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
-import Autocomplete from "@mui/material/Autocomplete";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
@@ -11,6 +10,7 @@ import Divider from "@mui/material/Divider";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
+import Link from "@mui/material/Link";
 import LinearProgress from "@mui/material/LinearProgress";
 import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
@@ -30,8 +30,10 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, ClientSettings, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientPermissions, ClientSettings, Profile, ProfilesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
+import { ProfileBadge } from "../components/ProfileParts";
+import { comesWithMain, profilesOf, faceOf, hasMainProfile, hasNothing, list, MAIN_PROFILE, namedProfilesOf } from "../state/profiles";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
 
@@ -298,78 +300,6 @@ function NumberSetting({
   );
 }
 
-/// The names that `validate_name` in `sandbox/profiles.rs` takes.
-const PROFILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
-
-/// What the profile `name` means beside the ones that `others` use.
-export function profileHelp(name: string, others: PairedClient[]): string {
-  if (name === "") {
-    return "Empty: this PC's Steam. With a name, such as anna, games this device starts use a separate Steam with its own sign-in and downloads.";
-  }
-  if (!PROFILE_NAME.test(name)) {
-    return "Use only unaccented letters, digits, dashes, underscores and dots, without spaces or a dot at the start.";
-  }
-  const label = (client: PairedClient) => client.label ?? "another device";
-  const same = others.filter((client) => client.settings.steam_profile === name);
-  if (same.length > 0) return `The same Steam as on ${same.map(label).join(", ")}.`;
-  const similar = others.find((client) => client.settings.steam_profile?.toLowerCase() === name.toLowerCase());
-  if (similar) return `Not the same Steam as “${similar.settings.steam_profile}” on ${label(similar)}: capital letters count.`;
-  return "A separate Steam with its own sign-in and downloads. Applies to the next game this device starts.";
-}
-
-/// The profile's name, saved when the field is left, Enter is pressed or a name of another
-/// device is picked. Empty is `null`.
-function ProfileSetting({
-  value,
-  others,
-  busy,
-  onSave,
-}: {
-  value: string | null;
-  others: PairedClient[];
-  /** While a change is saved. The field keeps the focus, for whoever uses the keyboard. */
-  busy: boolean;
-  onSave: (value: string | null) => void;
-}) {
-  const [text, setText] = useState(value ?? "");
-  const [saved, setSaved] = useState(value);
-  if (value !== saved) {
-    setSaved(value);
-    setText(value ?? "");
-  }
-  const save = (entered: string) => {
-    const name = entered.trim();
-    if ((name === "" || PROFILE_NAME.test(name)) && name !== (value ?? "")) onSave(name || null);
-  };
-  const name = text.trim();
-  return (
-    <Autocomplete
-      freeSolo
-      options={[...new Set(others.flatMap((client) => client.settings.steam_profile ?? []))].sort()}
-      value={value}
-      inputValue={text}
-      readOnly={busy}
-      onInputChange={(_, input) => setText(input)}
-      onChange={(_, picked) => save(picked ?? "")}
-      onBlur={() => save(text)}
-      renderInput={(params) => (
-        <TextField
-          {...params}
-          label="Steam profile"
-          placeholder="This PC's Steam"
-          error={name !== "" && !PROFILE_NAME.test(name)}
-          helperText={profileHelp(name, others)}
-          slotProps={{
-            ...params.slotProps,
-            inputLabel: { ...params.slotProps.inputLabel, shrink: true },
-            htmlInput: { ...params.slotProps.htmlInput, maxLength: 64, spellCheck: false, autoCapitalize: "none" },
-          }}
-        />
-      )}
-    />
-  );
-}
-
 /// How one client's streams differ from the settings. Each change saves at once.
 export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   const daemon = useDaemon();
@@ -446,28 +376,73 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
             onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
           />
         )}
-        <ProfileSetting
-          value={settings.steam_profile}
-          others={(daemon.clients?.clients ?? []).filter((other) => other.fingerprint !== client.fingerprint)}
-          busy={busy}
-          onSave={(steam_profile) => void change({ steam_profile })}
-        />
       </Box>
     </Box>
   );
 }
 
-function ClientRow({ client }: { client: PairedClient }) {
+/// Which profiles a device has, with the way to the page that changes that. Nothing on a PC without profiles.
+export function ClientProfiles({ client, snapshot }: { client: PairedClient; snapshot: ProfilesSnapshot | null }) {
+  const nothing = hasNothing(client);
+  const profiles = snapshot?.profiles ?? [];
+  if (profiles.length === 0 && !nothing) return null;
+  const named = namedProfilesOf(client, profiles);
+  return (
+    <Typography variant="body2" sx={{ mt: 0.75, overflowWrap: "anywhere" }}>
+      {nothing ? "No profile: it is offered nothing" : named.length === 1 ? "Profile: " : "Profiles: "}
+      {named.map(({ id, label }, index) => (
+        <Fragment key={id}>
+          {index > 0 && (index === named.length - 1 ? " and " : ", ")}
+          <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.5, verticalAlign: "bottom" }}>
+            <ProfileBadge profile={faceOf(id, snapshot)} size={18} />
+            <span>{label}</span>
+          </Box>
+        </Fragment>
+      ))}{" "}
+      ·{" "}
+      <Link href="#/profiles" aria-label="Change on the Profiles page">
+        Change
+      </Link>
+    </Typography>
+  );
+}
+
+/// What revoking a device does with its profiles. Nothing for one that has only the Main profile anyway.
+export function RevokedProfiles({ client, profiles }: { client: PairedClient; profiles: Profile[] }) {
+  const own = profilesOf(client, profiles).filter((name) => name !== MAIN_PROFILE);
+  if (own.length === 0 && !hasNothing(client)) return null;
+  // Its other settings are forgotten too, so Desktop Mode is on again.
+  const main = hasMainProfile(client) ? "only the Main profile" : `the Main profile, with ${comesWithMain([])}, and Desktop Mode`;
+  const again = `if it pairs again, it has ${main}, until you choose others.`;
+  return (
+    <Box sx={{ mt: 1.5, overflowWrap: "anywhere" }}>
+      {own.length === 0
+        ? `I${again.slice(1)}`
+        : `It also loses the ${own.length === 1 ? "profile" : "profiles"} that you gave it (${list(own)}): ${again} What is in ${own.length === 1 ? "that profile" : "those profiles"} stays on this PC.`}
+    </Box>
+  );
+}
+
+/// `opened`: a link asks for this client's settings.
+function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }) {
   const daemon = useDaemon();
   const now = useNow(15000);
   const [editing, setEditing] = useState(false);
   const [label, setLabel] = useState(client.label ?? "");
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [expanded, setExpanded] = useState<"permissions" | "settings" | null>(null);
+  const [expanded, setExpanded] = useState<"permissions" | "settings" | null>(opened ? "settings" : null);
+  const row = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!opened) return;
+    setExpanded("settings");
+    row.current?.scrollIntoView({ block: "start" });
+  }, [opened]);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const changed = Object.values(client.settings).filter((value) => value !== null).length;
+  const { profile: _last, profile_choices: _profiles, desktop_mode: _desktop, ...streams } = client.settings;
+  const changed = Object.values(streams).filter((value) => value !== null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
+  const profiles = daemon.profiles?.profiles ?? [];
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
   const rename = async () => {
@@ -492,7 +467,7 @@ function ClientRow({ client }: { client: PairedClient }) {
   };
 
   return (
-    <Box sx={{ py: 2, px: 3 }}>
+    <Box ref={row} sx={{ py: 2, px: 3 }}>
       <Stack direction="row" sx={{ alignItems: "center", gap: 2, flexWrap: "wrap" }}>
         <Devices color="action" />
         <Box sx={{ flex: "1 1 260px", minWidth: 0 }}>
@@ -543,6 +518,7 @@ function ClientRow({ client }: { client: PairedClient }) {
               ? `Last seen ${relative(client.last_seen_ms, now)} from ${client.last_address}`
               : "Not seen since Pyroshine started"}
           </Typography>
+          <ClientProfiles client={client} snapshot={daemon.profiles} />
         </Box>
         <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>
           <Button
@@ -585,7 +561,7 @@ function ClientRow({ client }: { client: PairedClient }) {
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
         {streaming && " If it owns the running session, that ends too."}
-        {client.settings.steam_profile && ` The Steam profile “${client.settings.steam_profile}” with its games stays on this PC.`}
+        <RevokedProfiles client={client} profiles={profiles} />
       </ConfirmDialog>
     </Box>
   );
@@ -699,7 +675,8 @@ function PairingLinkCard({ clients }: { clients: PairedClient[] }) {
   );
 }
 
-export function ClientsPage({ request }: { request: string | null }) {
+/// `opened` is the fingerprint of the client whose settings a link opens.
+export function ClientsPage({ request, opened = null }: { request: string | null; opened?: string | null }) {
   const daemon = useDaemon();
   const requests = daemon.pairing?.requests ?? [];
   const deadlines = useDeadlines(requests);
@@ -765,7 +742,7 @@ export function ClientsPage({ request }: { request: string | null }) {
           clients.map((client, index) => (
             <Box key={client.fingerprint}>
               {index > 0 && <Divider />}
-              <ClientRow client={client} />
+              <ClientRow client={client} opened={client.fingerprint === opened} />
             </Box>
           ))
         )}

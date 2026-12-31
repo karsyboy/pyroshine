@@ -146,7 +146,7 @@ pub(super) fn check_egl(report: &mut HealthReport, node: Option<&PathBuf>) -> Op
 		},
 	};
 
-	let egl_context = match smithay::backend::egl::EGLContext::new(&egl_display) {
+	let egl_context = match crate::egl::context(&egl_display, None) {
 		Ok(c) => c,
 		Err(e) => {
 			report.add_failed(

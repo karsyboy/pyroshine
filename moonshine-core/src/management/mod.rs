@@ -4,7 +4,7 @@
 //! One control surface over the daemon's own components, not a parallel
 //! implementation: sessions end through `SessionManager`, pairing approval
 //! goes through `ClientManager` with its request tokens, revocation uses the
-//! same path as the loopback `/unpair` route, and configuration edits go
+//! same path as a client's own `/unpair`, and configuration edits go
 //! through the configuration store (`config_store`). The operations live in
 //! `ops`; two transports expose them:
 //!
@@ -37,6 +37,7 @@ mod hub;
 mod library;
 mod local_bus;
 mod ops;
+mod profiles;
 pub(crate) mod schema;
 pub(crate) mod telemetry;
 mod timeline;
@@ -59,6 +60,7 @@ use crate::app_scanner::Library;
 use crate::clients::ClientManager;
 use crate::config::{Config, HostCapabilities};
 use crate::healthcheck;
+use crate::profiles::Profiles;
 use crate::session::manager::SessionManager;
 
 mod capabilities;
@@ -104,6 +106,7 @@ pub(crate) struct Management {
 	library: Library,
 	clients: ClientManager,
 	config: ConfigStore,
+	profiles: profiles::ProfileManagement,
 	/// `health` is replaced by `RunHealthCheck`; the rest is fixed at startup.
 	server: Mutex<ServerInfo>,
 	/// The running configuration, for re-running the health check.
@@ -177,6 +180,7 @@ impl Management {
 			health_running: tokio::sync::Mutex::new(()),
 			events: Mutex::new(VecDeque::with_capacity(EVENT_LOG)),
 			config: ConfigStore::open(facts.config_path),
+			profiles: profiles::ProfileManagement::new(Profiles::open(clients.persistent_state(), config)),
 			pairing_enabled: config.webserver.enable_pairing,
 			host: facts.host,
 			hdr_advertised: facts.hdr_advertised,

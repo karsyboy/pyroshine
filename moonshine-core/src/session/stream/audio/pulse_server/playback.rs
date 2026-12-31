@@ -183,6 +183,11 @@ impl PlaybackStream {
 		self.state == StreamState::Playing
 	}
 
+	/// How much sound waits to be played.
+	pub(super) fn buffered_bytes(&self) -> usize {
+		self.buffer.len_bytes()
+	}
+
 	/// Audio the client wrote.
 	pub(super) fn write(
 		&mut self,
@@ -337,13 +342,17 @@ impl PlaybackStream {
 	}
 }
 
+/// The most audio that one stream buffers, as in PulseAudio (`MAX_MEMBLOCKQ_LENGTH`): a second at the highest rate and
+/// channel count would be 98 MB.
+const MAX_STREAM_BUFFER: u64 = 4 * 1024 * 1024;
+
 /// Negotiate playback buffer attributes, as PulseAudio's
 /// `fix_playback_buffer_attr` does, for a spec accepted by `format::validate_sample_spec`.
 ///
 /// `u32::MAX` selects a default. Arithmetic is done in `u64` so client values
 /// cannot overflow, and the result always satisfies:
 /// every value is a whole number of frames; `frame <= minreq`;
-/// `2 * minreq <= tlength <= maxlength <= 1 s`; `prebuf <= tlength`.
+/// `2 * minreq <= tlength <= maxlength <= 1 s` and [`MAX_STREAM_BUFFER`]; `prebuf <= tlength`.
 pub(super) fn configure_buffer(attr: &mut pulse::stream::BufferAttr, spec: &pulse::SampleSpec) {
 	let frame = (spec.channels as u64 * spec.format.bytes_per_sample() as u64).max(1);
 	let align_up = |bytes: u64, unit: u64| bytes.div_ceil(unit) * unit;
@@ -352,7 +361,7 @@ pub(super) fn configure_buffer(attr: &mut pulse::stream::BufferAttr, spec: &puls
 	let len_10ms = align_down(frame * u64::from(spec.sample_rate) / 100).max(frame);
 	// Half a block, but at least one frame (a block may be a single frame).
 	let half_10ms = align_up(len_10ms / 2, frame).max(frame);
-	let cap = len_10ms * 100;
+	let cap = (len_10ms * 100).min(align_down(MAX_STREAM_BUFFER));
 
 	let mut max_length = match attr.max_length {
 		u32::MAX => len_10ms * 20,
@@ -389,8 +398,7 @@ pub(super) fn configure_buffer(attr: &mut pulse::stream::BufferAttr, spec: &puls
 		requested => align_up(u64::from(requested), minimum_request_length).min(target_length),
 	};
 
-	// Every value is bounded by `cap` (1 s of at most 32 x 4-byte channels at
-	// PA_RATE_MAX), which fits in u32.
+	// Every value is bounded by `cap`, which fits in u32.
 	let narrow = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
 	attr.max_length = narrow(max_length);
 	attr.minimum_request_length = narrow(minimum_request_length);
@@ -463,6 +471,18 @@ mod tests {
 			.tick(&mut BytesMut::new(), pulse::MAX_VERSION, 0, 240, &mut mix, || {})
 			.unwrap();
 		mix.iter().all(|sample| *sample == 0.5)
+	}
+
+	#[test]
+	fn sound_that_waits_counts_for_its_client() {
+		let (socket, _peer) = mio::net::UnixStream::pair().unwrap();
+		let mut client = crate::session::stream::audio::pulse_server::client::Client::new(0, socket);
+		for channel in 0..3 {
+			let mut stream = stream(attr(6 * BLOCK, 6 * BLOCK));
+			write(&mut stream, 2 * BLOCK);
+			client.playback_streams.insert(channel, stream);
+		}
+		assert_eq!(client.shares().held, 3 * 2 * BLOCK);
 	}
 
 	#[test]

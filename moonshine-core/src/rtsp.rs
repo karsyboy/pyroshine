@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::config::RuntimeConfig;
-use crate::ingress::Ingress;
+use crate::ingress::{Ingress, Listener};
 use crate::session::authorization::canonical_ip;
 use crate::session::failure::Problem;
 use crate::session::manager::SessionManager;
@@ -18,6 +18,7 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use crate::session::stream::video::VideoStreamConfig;
+use crate::session::stream::video::transport::link_budget::HostRoute;
 
 mod secure;
 
@@ -67,6 +68,8 @@ pub struct RtspServer {
 	session_manager: SessionManager,
 	supported_codecs: u32,
 	limits: RtspLimits,
+	/// Looks up the route to a client; replaced in tests.
+	route_to: fn(IpAddr) -> HostRoute,
 }
 
 impl RtspServer {
@@ -87,6 +90,7 @@ impl RtspServer {
 			session_manager,
 			supported_codecs: runtime.host.supported_codecs,
 			limits: RtspLimits::default(),
+			route_to: HostRoute::to,
 		};
 
 		tokio::spawn({
@@ -124,6 +128,7 @@ impl RtspServer {
 			session_manager,
 			supported_codecs: 0,
 			limits,
+			route_to: HostRoute::to,
 		}
 	}
 
@@ -135,9 +140,9 @@ impl RtspServer {
 	}
 
 	/// Accept connections, each handled in its own bounded, cancellable task.
-	pub(crate) async fn serve_listener(&self, listener: TcpListener, ingress: Ingress) -> std::io::Result<()> {
+	pub(crate) async fn serve_listener(&self, listener: impl Listener, ingress: Ingress) -> std::io::Result<()> {
 		loop {
-			let (connection, address) = listener.accept().await?;
+			let (connection, address) = ingress.accept(&listener).await?;
 			tracing::trace!("Accepted connection from {}", address);
 
 			let Some(permit) = ingress.admit(address) else {

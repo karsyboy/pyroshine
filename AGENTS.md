@@ -52,18 +52,24 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | --- | --- |
 | Root `src/` | `main.rs` (composition root), `cli.rs`, `daemon.rs` (the server process), `probe.rs` (isolated host probes), `services.rs` (server wiring), `shutdown.rs`, `restart.rs`, `runtime.rs`; subcommands in `commands.rs`, `pair.rs`, `diag.rs` and `web.rs` |
 | Root `src/tray/` | Desktop tray (`ksni`, notifications, browser launcher; no GUI toolkit), run by the server as a child process (`launcher.rs`) |
-| `config.rs`, `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host checks, encoder probing (`encoders.rs`) and capability bits (`codecs.rs`); capture/encode GPU identity |
+| `config.rs`, `healthcheck.rs`, `healthcheck/`, `gpu.rs`, `egl.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host checks, encoder probing (`encoders.rs`) and capability bits (`codecs.rs`); capture/encode GPU identity; the one place that creates OpenGL contexts |
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `clients/`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, permissions and stream settings (`settings.rs`), pairing links (`invitation.rs`), approval by other clients (`approval.rs`) and pairing over SPAKE2 (`pake.rs`), durable `state.toml`, atomic private writes, TLS identity, AES helpers |
-| `webserver/`, `power.rs` | GameStream HTTP/HTTPS API, Rubylight's native API (`native_api.rs`), sleep and shutdown through logind (`power.rs` in both), approval of new clients (`device_approval.rs`), operator pairing, PyroWave bandwidth probe, network test (`path_test.rs`) |
+| `profiles.rs`, `profiles/` | Profiles, a home folder of its own per person: records, files, `[profiles]` settings (`config.rs`), copies of them (`copy.rs`), their icons (`icons.rs`), their PINs (`pin.rs`), and the PC's Steam games in them (`libraries.rs`, `sync.rs`, `layer.rs`, `steam_files.rs`, and `compat_tools.rs` for the Proton version of each), kept in step by `upkeep.rs` |
+| `untrusted.rs` | Reading and changing files that a program in the sandbox may have written, for code outside of it |
+| `service_capabilities.rs` | Keeping a capability that the service manager gave the server (NixOS: `CAP_SYS_NICE`) from every program it starts, and giving it to an in-place restart |
+| `parent_thread.rs` | The one thread that starts the programs which ask for a signal at their parent's death (bwrap, the private management bus): a runtime thread may end while they run |
+| `webserver/`, `power.rs` | GameStream HTTP/HTTPS API, what each client is offered (`client_list.rs`), Rubylight's native API (`native_api.rs`), sleep and shutdown through logind (`power.rs` in both), approval of new clients (`device_approval.rs`), operator pairing, PyroWave bandwidth probe, network test (`path_test.rs`) |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
+| `session/x11_display.rs`, `session/runtime_folder.rs` | What keeps a session's sockets its own: the X display name that it holds, and its runtime folder |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
+| `session/profile_choice.rs`, `session/profile_choice/` | The selection of a profile in the stream, before the application starts: its window (a Wayland client of the session's compositor), picture, text, icons and input; the start after it is in `session/manager/choosing.rs`, and what may start in `webserver/choosing.rs` |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/application/`, `session/inhibit.rs` | Application launch in its sandbox, its configuration, environment and exit reports; sleep inhibition |
-| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, pausing (`freezer.rs`), host pre/post commands, profiles |
+| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, pausing (`freezer.rs`), host pre/post commands, profiles, how much of the disk an application sees (`view.rs`), layered folders (`layers.rs`) |
 | `session/capture/` | Capture backend seam, start/readiness contract, frame contract (`frame.rs`) and capture admission (`admission.rs`) |
 | `session/compositor/` | Game Mode capture backend: headless Smithay compositor, the capture steps (`state/`: scene, pacing, direct and composited export), protocol handlers (`handlers/`), focus, cursor, clipboard, Steam classification, input injection, XWayland, color management |
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard (`guard.rs`, `guard/`), KDE/GNOME adapters (`native/`), lifecycle RPC, recovery and reconnect grace |
@@ -103,6 +109,7 @@ Other areas:
 | Components, data flow, invariants | `docs/ARCHITECTURE.md` |
 | Session states, negotiation, authorization, teardown | `docs/SESSION_LIFECYCLE.md`; reconnects: `docs/reconnect-validation.md` |
 | Application discovery and IDs | `docs/APPLICATION_CATALOG.md` |
+| Profiles, their files and which one an application runs in | `docs/PROFILES.md` |
 | Web interface, management API, tray | `docs/MANAGEMENT_ARCHITECTURE.md`, `docs/MANAGEMENT.md`, `web/README.md`; security: `docs/SECURITY_ADMINISTRATION.md` |
 | Client-facing protocol extensions | `docs/CLIENT_INTEGRATION.md` |
 | Configuration fields and defaults | `docs/CONFIGURATION.md` and the owning Rust config types |

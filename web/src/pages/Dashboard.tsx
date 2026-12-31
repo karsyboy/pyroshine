@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -20,10 +20,12 @@ import CheckCircleOutlined from "@mui/icons-material/CheckCircleOutlined";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
-import type { AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
+import type { AudioDetails, CapturePathStats, CaptureStats, Profile, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
 import { fecPolicy, pacingDescription } from "../util/transport";
+import { ProfileBadge } from "../components/ProfileParts";
+import { CHOOSING, profileLabel, faceOf } from "../state/profiles";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
 import { DesktopRecoveryNotice } from "./DesktopMode";
@@ -176,11 +178,14 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
     : session
       ? `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz`
       : null;
-  const title = session ? (session.foreground_application?.title ?? session.application.title) : headlines[phase];
-  const launchedFrom =
-    session && session.foreground_application && session.foreground_application.title !== session.application.title
+  const choosing = session?.choosing_profile ?? false;
+  const title = choosing ? CHOOSING : session ? (session.foreground_application?.title ?? session.application.title) : headlines[phase];
+  const launchedFrom = choosing
+    ? `For ${session!.application.title}`
+    : session && session.foreground_application && session.foreground_application.title !== session.application.title
       ? `Started from ${session.application.title}`
       : null;
+  const profile = !choosing && session?.profile && profileLabel(session.profile, daemon.profiles?.profiles);
   const chips = session ? formatChips(session, daemon.stats).filter((chip) => chip === "Encrypted" || chip === "VRR capture") : [];
 
   return (
@@ -217,7 +222,23 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
             </Typography>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
               {session
-                ? [launchedFrom, `Streaming to ${session.client_address}`].filter(Boolean).join(" · ")
+                ? [
+                    launchedFrom,
+                    profile && (
+                      <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.75, verticalAlign: "bottom" }}>
+                        <ProfileBadge profile={faceOf(session.profile!.id, daemon.profiles)} size={20} />
+                        <span>In the profile {profile}</span>
+                      </Box>
+                    ),
+                    `Streaming to ${session.client_address}`,
+                  ]
+                    .filter(Boolean)
+                    .map((part, index) => (
+                      <Fragment key={index}>
+                        {index > 0 && " · "}
+                        {part}
+                      </Fragment>
+                    ))
                 : daemon.server
                   ? `Clients on your network can find “${daemon.server.name}” and start streaming.`
                   : null}
@@ -256,7 +277,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
         )}
         {phase === "client_disconnected" && session && (
           <Alert severity="warning" variant="outlined">
-            Client disconnected. {session.capture?.mode === "desktop" ? "Displays and audio switch back if it doesn't reconnect in time." : `${session.application.title} keeps running until you end the session or the client reconnects.`}
+            Client disconnected. {choosing ? "The session ends in a moment if it doesn't reconnect." : session.capture?.mode === "desktop" ? "Displays and audio switch back if it doesn't reconnect in time." : `${session.application.title} keeps running until you end the session or the client reconnects.`}
           </Alert>
         )}
         {phase === "reconnecting" && (
@@ -630,7 +651,7 @@ function captureRows(capture: SessionDetails["capture"]): [string, string][] {
   return rows;
 }
 
-function StreamDetails({ session }: { session: SessionDetails }) {
+function StreamDetails({ session, profiles }: { session: SessionDetails; profiles?: Profile[] }) {
   const video = session.video;
   // Always a wrapping row: in a column the cards' 300px flex basis becomes
   // their height, and Card's overflow: hidden clipped the facts on phones.
@@ -680,6 +701,9 @@ function StreamDetails({ session }: { session: SessionDetails }) {
                 : []),
               ["Moonlight application", session.application.title],
               ["Application ID", String(session.application.id)],
+              ...(session.choosing_profile
+                ? [["Profile", CHOOSING] as [string, string]]
+                : session.profile ? [["Profile", profileLabel(session.profile, profiles)] as [string, string]] : []),
               ["Client", session.client_address],
               ["Requested mode", `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz${session.requested.hdr ? " · HDR" : ""}`],
               ["Started", new Date(session.started_at_ms).toLocaleTimeString()],
@@ -823,7 +847,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
           Collecting performance statistics…
         </Typography>
       )}
-      {session && <StreamDetails session={session} />}
+      {session && <StreamDetails session={session} profiles={daemon.profiles?.profiles} />}
       {!session && <Overview navigate={navigate} />}
       <ConfirmDialog
         open={confirm}
@@ -834,7 +858,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         onConfirm={() => void end()}
         onClose={() => setConfirm(false)}
       >
-        {session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
+        {session?.choosing_profile ? "This disconnects the client. No game runs yet." : session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
       </ConfirmDialog>
     </>
   );

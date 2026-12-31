@@ -25,6 +25,9 @@
 //!   (read-only, full disk), the error is reported to the web interface and
 //!   recording continues to be attempted; history never stops a session.
 //!
+//! A session in a profile also records how long it was played, for the
+//! Profiles page ([`play`]).
+//!
 //! A session that was still open when Pyroshine stopped is closed at the
 //! next start with the reason `interrupted`.
 
@@ -37,8 +40,8 @@ use std::time::{Duration, SystemTime};
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	FecSummary, FindingCount, HistoryEntry, HistoryEvent, HistoryMode, HistoryPage, HistoryStop, HistoryVideo,
-	NetworkStats, PerformanceSummary, SessionDetails, SessionPhase, SessionSnapshot, StageSummary, StreamStats,
-	TimelinePoint,
+	NetworkStats, PerformanceSummary, PlayTimesSnapshot, SessionDetails, SessionPhase, SessionSnapshot, StageSummary,
+	StreamStats, TimelinePoint,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,11 @@ use tokio::sync::oneshot;
 
 use super::telemetry::unix_millis;
 use super::timeline::Timeline;
+
+mod play;
+
+pub(crate) use self::play::Game;
+use self::play::{Periods, Play, Totals};
 
 /// `[history]`: the session history.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,6 +129,8 @@ pub(crate) struct Write {
 	/// Identifies the session's row across writes.
 	pub key: String,
 	pub entry: HistoryEntry,
+	/// Only of a session in a profile. A write without one keeps what is stored.
+	play: Option<Play>,
 	/// The session ended with this write.
 	pub finished: bool,
 }
@@ -366,6 +376,7 @@ struct Open {
 	phase: SessionPhase,
 	stats: Accumulator,
 	timeline: Timeline,
+	play: Option<Play>,
 	/// Windows since the last write.
 	unsaved_windows: u32,
 }
@@ -381,6 +392,7 @@ impl Open {
 				timeline: (!timeline.is_empty()).then_some(timeline),
 				..self.entry.clone()
 			},
+			play: self.play.clone(),
 			finished,
 		}
 	}
@@ -531,6 +543,7 @@ impl Recorder {
 							foreground_application: None,
 							client_address: None,
 							client_label: None,
+							profile: None,
 							started_at_ms: details.started_at_ms,
 							ended_at_ms: None,
 							requested: None,
@@ -547,14 +560,25 @@ impl Recorder {
 						phase: snapshot.phase,
 						stats: Accumulator::default(),
 						timeline: Timeline::new(),
+						play: None,
 						unsaved_windows: 0,
 					});
+				}
+				let mut changed = opened;
+				if let Some(open) = &mut self.open
+					&& let Some(profile) = &details.profile
+					&& open.entry.profile.is_none()
+					// The player may choose it after the session began.
+					&& !details.choosing_profile
+				{
+					open.entry.profile = Some(profile.clone());
+					open.play = Some(Play::new(&profile.id));
+					changed = true;
 				}
 				let label = self.record_address.then(|| label(&details.client_address)).flatten();
 				self.update(details, label, now_ms);
 				let open = self.open.as_mut().expect("open session");
 				let previous = std::mem::replace(&mut open.phase, snapshot.phase);
-				let mut changed = opened;
 				match (previous, snapshot.phase) {
 					(SessionPhase::Streaming, SessionPhase::ClientDisconnected) => {
 						open.entry.disconnects += 1;
@@ -579,6 +603,31 @@ impl Recorder {
 			None => writes.extend(self.finish(snapshot, now_ms)),
 		}
 		writes
+	}
+
+	/// What is played from now on in the session `epoch`, if that is the open one and in a profile.
+	fn set_game(&mut self, epoch: u64, game: Option<Game>) {
+		let open = self.open.as_mut().filter(|open| open.entry.epoch == epoch);
+		if let Some(play) = open.and_then(|open| open.play.as_mut()) {
+			play.set_game(game);
+		}
+	}
+
+	/// `profile` was deleted: its last session may still have to be written.
+	fn forget_play(&mut self, profile: &str) {
+		if let Some(open) = &mut self.open {
+			open.play.take_if(|play| play.is_in(profile));
+		}
+	}
+
+	/// Count a statistics window as played. Nobody plays while the game is paused.
+	fn observe_play(&mut self, stats: &StreamStats, paused: bool) {
+		let open = self.open.as_mut().filter(|open| open.entry.epoch == stats.epoch);
+		if let Some(play) = open.and_then(|open| open.play.as_mut())
+			&& !paused
+		{
+			play.add(stats.at_ms, stats.window_ms);
+		}
 	}
 
 	/// Add a statistics window; returns a checkpoint write every
@@ -735,6 +784,7 @@ impl Store {
 			self.write(&Write {
 				key: key.clone(),
 				entry,
+				play: None,
 				finished: true,
 			})?;
 		}
@@ -766,6 +816,12 @@ impl Store {
 				timeline
 			],
 		)?;
+		// The session itself is saved, which is what the page and the caller ask about.
+		if let Some(play) = &write.play
+			&& let Err(error) = play::write(&self.connection, &write.key, play)
+		{
+			tracing::warn!("Cannot save the play time of a session in a profile: {error}");
+		}
 		Ok(())
 	}
 
@@ -854,6 +910,13 @@ enum Command {
 	Clear {
 		reply: Reply<()>,
 	},
+	PlayTimes {
+		totals: Totals,
+		reply: Reply<Totals>,
+	},
+	ForgetPlay {
+		profile: String,
+	},
 }
 
 struct Shared {
@@ -867,7 +930,8 @@ struct Shared {
 /// Handle to the history: recording and queries.
 pub(crate) struct History {
 	config: HistoryConfig,
-	recorder: Mutex<Recorder>,
+	/// Locked until what it writes is queued, so that writes keep their order.
+	recorder: Arc<Mutex<Recorder>>,
 	commands: Option<mpsc::SyncSender<Command>>,
 	shared: Arc<Shared>,
 }
@@ -889,7 +953,7 @@ impl History {
 			*shared.error.lock().unwrap() = Some("Session history is turned off ([history] enabled = false).".into());
 			return Self {
 				config: config.clone(),
-				recorder: Mutex::new(Recorder::new(config.record_client_address)),
+				recorder: Arc::new(Mutex::new(Recorder::new(config.record_client_address))),
 				commands: None,
 				shared,
 			};
@@ -909,7 +973,7 @@ impl History {
 		};
 		Self {
 			config: config.clone(),
-			recorder: Mutex::new(Recorder::new(config.record_client_address)),
+			recorder: Arc::new(Mutex::new(Recorder::new(config.record_client_address))),
 			commands,
 			shared,
 		}
@@ -932,18 +996,20 @@ impl History {
 		if self.commands.is_none() {
 			return;
 		}
-		let writes = self
-			.recorder
-			.lock()
-			.unwrap()
-			.observe(snapshot, unix_millis(SystemTime::now()), label);
-		self.submit(writes);
+		let mut recorder = self.recorder.lock().unwrap();
+		self.submit(recorder.observe(snapshot, unix_millis(SystemTime::now()), label));
 	}
 
-	pub(crate) fn observe_stats(&self, stats: &StreamStats) {
+	/// What is played from now on in the session `epoch`; for one in a profile.
+	pub(crate) fn set_game(&self, epoch: u64, game: Option<Game>) {
+		self.recorder.lock().unwrap().set_game(epoch, game);
+	}
+
+	pub(crate) fn observe_stats(&self, stats: &StreamStats, paused: bool) {
 		if self.commands.is_some() {
-			let checkpoint = self.recorder.lock().unwrap().observe_stats(stats);
-			self.submit(checkpoint.into_iter().collect());
+			let mut recorder = self.recorder.lock().unwrap();
+			recorder.observe_play(stats, paused);
+			self.submit(recorder.observe_stats(stats).into_iter().collect());
 		}
 	}
 
@@ -1002,6 +1068,47 @@ impl History {
 	pub(crate) async fn clear(&self) -> Result<(), ManagementError> {
 		self.ask(|reply| Command::Clear { reply }).await
 	}
+
+	/// How long `profiles` were played, up to now. Each comes with the time at which it was
+	/// created, or 0. Without a history nothing was.
+	pub(crate) async fn play_times(
+		&self,
+		profiles: impl IntoIterator<Item = (String, u64)>,
+	) -> Result<PlayTimesSnapshot, ManagementError> {
+		let periods = Periods::new(self.config.retention_days, unix_millis(SystemTime::now()));
+		let mut totals = Totals::new(profiles, periods);
+		if self.shared.available.load(Ordering::Acquire) {
+			totals = self.ask(|reply| Command::PlayTimes { totals, reply }).await?;
+			// Afterwards, so that a session that ends meanwhile does not count twice.
+			let recorder = self.recorder.lock().unwrap();
+			if let Some((open, play)) = recorder.open.as_ref().and_then(|open| Some((open, open.play.clone()?))) {
+				totals.add(open.entry.started_at_ms, play);
+			}
+		}
+		Ok(PlayTimesSnapshot {
+			recent_days: periods.recent_days,
+			days: periods.days,
+			profiles: totals.play_times(),
+		})
+	}
+
+	/// What to call when a profile was deleted: another one can get its id. It does not wait.
+	pub(crate) fn forgetting(&self) -> impl FnOnce(&str) + Send + 'static {
+		let (commands, recorder) = (self.commands.clone(), self.recorder.clone());
+		move |profile| {
+			let mut recorder = recorder.lock().unwrap();
+			recorder.forget_play(profile);
+			let forget = Command::ForgetPlay {
+				profile: profile.into(),
+			};
+			if commands.is_some_and(|commands| commands.try_send(forget).is_err()) {
+				tracing::warn!(
+					profile,
+					"The play time of a deleted profile stays in the session history"
+				);
+			}
+		}
+	}
 }
 
 fn unavailable<T>() -> Result<T, String> {
@@ -1028,6 +1135,8 @@ fn writer(
 					Command::Page { reply, .. } => drop(reply.send(unavailable())),
 					Command::Entry { reply, .. } => drop(reply.send(unavailable())),
 					Command::Clear { reply } => drop(reply.send(unavailable())),
+					Command::PlayTimes { reply, .. } => drop(reply.send(unavailable())),
+					Command::ForgetPlay { .. } => {},
 				}
 			}
 			return;
@@ -1100,6 +1209,18 @@ fn writer(
 			Command::Clear { reply } => {
 				let _ = reply.send(store.clear().map_err(|error| error.to_string()));
 			},
+			Command::PlayTimes { mut totals, reply } => {
+				let read = play::read(&store.connection, &mut totals);
+				let _ = reply.send(read.map(|()| totals).map_err(|error| error.to_string()));
+			},
+			Command::ForgetPlay { profile } => {
+				if let Err(error) = play::forget(&store.connection, &profile) {
+					tracing::warn!(
+						profile,
+						"The play time of a deleted profile stays in the session history: {error}"
+					);
+				}
+			},
 		}
 	}
 }
@@ -1107,13 +1228,15 @@ fn writer(
 #[cfg(test)]
 mod tests {
 	use moonshine_management::dto::{
-		ApplicationSummary, EncoderDetails, Finding, GpuStats, LastStop, RequestedMode, StageStats, VideoDetails,
+		ApplicationSummary, EncoderDetails, Finding, GpuStats, LastStop, RequestedMode, SessionProfile, StageStats,
+		VideoDetails,
 	};
 
 	use super::*;
 
 	fn details(epoch: u64, video: bool) -> SessionDetails {
 		SessionDetails {
+			choosing_profile: false,
 			epoch,
 			application: ApplicationSummary {
 				id: 7,
@@ -1121,6 +1244,7 @@ mod tests {
 			},
 			foreground_application: None,
 			steam_game: None,
+			profile: None,
 			capture: None,
 			client_address: "192.168.1.50".into(),
 			started_at_ms: 1_000,
@@ -1300,6 +1424,50 @@ mod tests {
 		assert_eq!(performance.gpu_busy_avg_percent, Some(50.0));
 		assert_eq!(performance.gpu_temperature_max_c, Some(60.0));
 		assert_eq!(performance.findings[0].windows, 2);
+	}
+
+	#[test]
+	fn a_record_names_the_profile_and_nothing_for_the_host() {
+		let mut recorder = Recorder::new(true);
+		let profile = SessionProfile {
+			id: "alex".into(),
+			name: "Alex".into(),
+		};
+		let mut in_profile = details(1, false);
+		in_profile.profile = Some(profile.clone());
+		let started = snapshot(SessionPhase::Starting, Some(in_profile), None);
+		let writes = recorder.observe(&started, 1_000, no_label);
+		assert_eq!(writes[0].entry.profile, Some(profile));
+
+		let on_host = snapshot(SessionPhase::Starting, Some(details(2, false)), None);
+		let writes = recorder.observe(&on_host, 2_000, no_label);
+		let entry = &writes.last().unwrap().entry;
+		assert_eq!((entry.epoch, &entry.profile), (2, &None));
+		assert!(!serde_json::to_string(entry).unwrap().contains("profile"));
+	}
+
+	/// The player chooses the profile in the stream, and maybe another one after a failure.
+	#[test]
+	fn a_record_gets_the_profile_once_it_is_chosen() {
+		let mut recorder = Recorder::new(true);
+		let at = |profile: Option<&str>, choosing_profile: bool| {
+			let details = SessionDetails {
+				choosing_profile,
+				profile: profile.and_then(|profile| in_profile(1, profile).profile),
+				..details(1, false)
+			};
+			snapshot(SessionPhase::Streaming, Some(details), None)
+		};
+		assert_eq!(
+			recorder.observe(&at(None, true), 1_000, no_label)[0].entry.profile,
+			None
+		);
+		assert!(recorder.observe(&at(Some("sam"), true), 2_000, no_label).is_empty());
+		assert!(recorder.observe(&at(None, true), 3_000, no_label).is_empty());
+		let writes = recorder.observe(&at(Some("alex"), false), 4_000, no_label);
+		assert_eq!(writes[0].entry.profile.as_ref().unwrap().id, "alex");
+		assert!(recorder.open.as_ref().unwrap().play.as_ref().unwrap().is_in("alex"));
+		assert!(recorder.observe(&at(Some("alex"), false), 5_000, no_label).is_empty());
 	}
 
 	#[test]
@@ -1592,6 +1760,275 @@ mod tests {
 		assert_eq!(change.at_ms, 310_000);
 	}
 
+	fn in_profile(epoch: u64, profile: &str) -> SessionDetails {
+		SessionDetails {
+			profile: Some(SessionProfile {
+				id: profile.into(),
+				name: profile.into(),
+			}),
+			..details(epoch, true)
+		}
+	}
+
+	/// A stored session of `minutes` in a profile.
+	fn played(key: u64, profile: &str, started: u64, minutes: u64) -> Write {
+		let mut write = entry(key, started);
+		let mut play = Play::new(profile);
+		play.add(started + minutes * 60_000, minutes * 60_000);
+		write.entry.ended_at_ms = Some(started + minutes * 60_000);
+		write.play = Some(play);
+		write
+	}
+
+	fn play_times(store: &Store, profiles: &[&str], now_ms: u64) -> Vec<(String, u64)> {
+		let profiles = profiles.iter().map(|id| (id.to_string(), 0));
+		let mut totals = Totals::new(profiles, Periods::new(90, now_ms));
+		play::read(&store.connection, &mut totals).unwrap();
+		totals
+			.play_times()
+			.into_iter()
+			.map(|time| (time.id, time.played_ms / 60_000))
+			.collect()
+	}
+
+	#[test]
+	fn only_streaming_without_a_pause_is_play() {
+		let mut recorder = Recorder::new(true);
+		let streaming = snapshot(SessionPhase::Streaming, Some(in_profile(1, "alex")), None);
+		recorder.observe(&streaming, 1_000, no_label);
+		let mut window = stats(1, 60.0);
+		window.window_ms = 60_000;
+		for (paused, epoch) in [(false, 1), (true, 1), (false, 2), (false, 1)] {
+			window.epoch = epoch;
+			recorder.observe_play(&window, paused);
+		}
+		// Its client is away: there are no windows.
+		let away = snapshot(SessionPhase::ClientDisconnected, Some(in_profile(1, "alex")), None);
+		let writes = recorder.observe(&away, 500_000, no_label);
+		let stored = |write: &Write| {
+			let directory = tempfile::tempdir().unwrap();
+			let store = Store::open(
+				&directory.path().join("history.sqlite3"),
+				&Default::default(),
+				SystemTime::now(),
+			)
+			.unwrap();
+			store.write(write).unwrap();
+			play_times(&store, &["alex"], 1_000_000)
+		};
+		assert_eq!(stored(&writes[0]), [], "it still runs, which the recorder knows");
+		let writes = recorder.observe(&snapshot(SessionPhase::Idle, None, Some(stop(1))), 600_000, no_label);
+		assert_eq!(stored(&writes[0]), [("alex".to_string(), 2)]);
+	}
+
+	#[test]
+	fn a_history_without_profiles_is_stored_as_before() {
+		let directory = tempfile::tempdir().unwrap();
+		let store = Store::open(
+			&directory.path().join("history.sqlite3"),
+			&Default::default(),
+			SystemTime::now(),
+		)
+		.unwrap();
+		let schema = || -> String {
+			let all = "SELECT group_concat(sql, char(10)) FROM sqlite_schema";
+			store.connection.query_row(all, [], |row| row.get(0)).unwrap()
+		};
+		let before = schema();
+		store.write(&entry(1, 1_000)).unwrap();
+		play::forget(&store.connection, "alex").unwrap();
+		assert_eq!(play_times(&store, &["alex"], 2_000), []);
+		assert_eq!(schema(), before);
+
+		// Pages do not tell about play times.
+		store.write(&played(2, "alex", 2_000, 5)).unwrap();
+		assert_ne!(schema(), before);
+		let (_, page) = store.page(10, None).unwrap();
+		assert_eq!(page.len(), 2);
+		assert!(!serde_json::to_string(&page).unwrap().contains("play"));
+	}
+
+	/// The prereleases of 0.27 stored a profile as `console`, in the record and in the play.
+	#[test]
+	fn what_a_prerelease_recorded_of_a_console_is_read_as_a_profile() {
+		let directory = tempfile::tempdir().unwrap();
+		let now = SystemTime::now();
+		let started = unix_millis(now) - 3_600_000;
+		let store = Store::open(&directory.path().join("history.sqlite3"), &Default::default(), now).unwrap();
+		for (key, profile) in [(1, "alex"), (2, "sam")] {
+			let mut write = played(key, profile, started, 10);
+			write.entry.profile = in_profile(key, profile).profile;
+			store.write(&write).unwrap();
+		}
+		let rename = "UPDATE sessions SET record = replace(record, '\"profile\":', '\"console\":'),
+			play = replace(play, '\"profile\":', '\"console\":')";
+		assert_eq!(store.connection.execute(rename, []).unwrap(), 2);
+		let stored: String = store
+			.connection
+			.query_row("SELECT record || play FROM sessions LIMIT 1", [], |row| row.get(0))
+			.unwrap();
+		assert!(
+			stored.contains("\"console\":") && !stored.contains("\"profile\":"),
+			"{stored}"
+		);
+
+		let (_, page) = store.page(10, None).unwrap();
+		let mut ids: Vec<_> = page.iter().map(|entry| entry.profile.clone().unwrap().id).collect();
+		ids.sort();
+		assert_eq!(ids, ["alex", "sam"]);
+		let times = || play_times(&store, &["alex", "sam"], unix_millis(now));
+		assert_eq!(times(), [("alex".to_string(), 10), ("sam".to_string(), 10)]);
+		play::forget(&store.connection, "alex").unwrap();
+		assert_eq!(times(), [("sam".to_string(), 10)]);
+	}
+
+	#[test]
+	fn play_times_survive_a_restart_and_go_with_their_profile() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("history.sqlite3");
+		let now = SystemTime::now();
+		let now_ms = unix_millis(now);
+		let started = now_ms - 3_600_000;
+		let store = Store::open(&path, &Default::default(), now).unwrap();
+		store.write(&played(1, "alex", started, 10)).unwrap();
+		store.write(&played(2, "sam", started, 20)).unwrap();
+		let mut open = played(3, "alex", started, 5);
+		(open.entry.ended_at_ms, open.finished) = (None, false);
+		store.write(&open).unwrap();
+		drop(store);
+
+		let store = Store::open(&path, &Default::default(), now).unwrap();
+		store.close_interrupted().unwrap();
+		let both = ["alex", "sam"];
+		let times = |store: &Store| play_times(store, &both, now_ms);
+		assert_eq!(times(&store), [("alex".to_string(), 15), ("sam".to_string(), 20)]);
+
+		// Also beside a session whose play is damaged.
+		store.write(&played(4, "sam", started, 30)).unwrap();
+		let damage = "UPDATE sessions SET play = '{' WHERE session_key LIKE '%-4'";
+		assert_eq!(store.connection.execute(damage, []).unwrap(), 1);
+		play::forget(&store.connection, "alex").unwrap();
+		assert_eq!(times(&store), [("sam".to_string(), 20)]);
+		assert_eq!(store.page(10, None).unwrap().0, 4, "the sessions stay");
+
+		// What cannot be read is left out.
+		let damage = "UPDATE sessions SET play = 'x' WHERE play IS NOT NULL";
+		store.connection.execute(damage, []).unwrap();
+		assert_eq!(times(&store), []);
+	}
+
+	#[test]
+	fn a_session_is_saved_also_if_its_play_time_cannot_be() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("history.sqlite3");
+		let store = Store::open(&path, &Default::default(), SystemTime::now()).unwrap();
+		store.write(&played(1, "alex", 1_000, 10)).unwrap();
+		let refuse = "CREATE TRIGGER full BEFORE UPDATE OF play ON sessions BEGIN SELECT RAISE(ABORT, 'full'); END";
+		store.connection.execute_batch(refuse).unwrap();
+		store.write(&played(2, "alex", 2_000, 10)).unwrap();
+		assert_eq!(store.page(10, None).unwrap().0, 2);
+		assert_eq!(play_times(&store, &["alex"], 1_000_000), [("alex".to_string(), 10)]);
+	}
+
+	#[test]
+	fn a_game_of_another_session_does_not_count() {
+		let mut recorder = Recorder::new(true);
+		let streaming = snapshot(SessionPhase::Streaming, Some(in_profile(1, "alex")), None);
+		recorder.observe(&streaming, 1_000, no_label);
+		let window = StreamStats {
+			window_ms: 60_000,
+			..stats(1, 60.0)
+		};
+		let games = [(1, "Harbor Lights"), (2, "Moss & Iron")];
+		for (epoch, title) in games {
+			recorder.set_game(
+				epoch,
+				serde_json::from_value(serde_json::json!({ "app_id": epoch, "title": title })).unwrap(),
+			);
+			recorder.observe_play(&window, false);
+		}
+		let mut totals = Totals::new([("alex".to_string(), 0)], Periods::new(90, 1_000_000));
+		totals.add(1_000, recorder.open.unwrap().play.unwrap());
+		let played = totals.play_times().remove(0).games;
+		let played: Vec<_> = played
+			.iter()
+			.map(|game| (game.title.as_str(), game.played_ms))
+			.collect();
+		assert_eq!(played, [("Harbor Lights", 120_000)]);
+	}
+
+	/// The index alone answers, so records and timelines are not read.
+	#[test]
+	fn play_times_come_from_their_index() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("history.sqlite3");
+		let store = Store::open(&path, &Default::default(), SystemTime::now()).unwrap();
+		store.write(&played(1, "alex", 1_000, 10)).unwrap();
+		let plan: String = store
+			.connection
+			.query_row(
+				&format!("EXPLAIN QUERY PLAN {}", play::FINISHED),
+				params![0, 1],
+				|row| row.get(3),
+			)
+			.unwrap();
+		assert!(plan.contains("COVERING INDEX sessions_played"), "{plan}");
+	}
+
+	#[tokio::test]
+	async fn play_times_include_the_session_that_runs() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("history.sqlite3");
+		let history = History::start(path, &Default::default(), |_| {});
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while !history.shared.available.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		let profiles = || [("alex".to_string(), 0)];
+		let played = async || history.play_times(profiles()).await.unwrap().profiles;
+		assert_eq!(played().await, []);
+
+		let mut session = in_profile(1, "alex");
+		session.started_at_ms = unix_millis(SystemTime::now());
+		history.observe(&snapshot(SessionPhase::Streaming, Some(session), None), no_label);
+		let mut window = stats(1, 60.0);
+		(window.at_ms, window.window_ms) = (unix_millis(SystemTime::now()), 120_000);
+		history.observe_stats(&window, false);
+		let running = played().await;
+		assert_eq!(running[0].played_ms, 120_000);
+		// It counts once, also after it was stored.
+		history.observe(&snapshot(SessionPhase::Idle, None, None), no_label);
+		assert_eq!(played().await, running);
+
+		history.forgetting()("alex");
+		assert_eq!(played().await, []);
+
+		// Deleted after its session ended, but before that is written.
+		let mut session = in_profile(2, "alex");
+		session.started_at_ms = unix_millis(SystemTime::now());
+		history.observe(&snapshot(SessionPhase::Streaming, Some(session), None), no_label);
+		window.epoch = 2;
+		history.observe_stats(&window, false);
+		history.forgetting()("sam");
+		assert_eq!(played().await, running, "another profile");
+		history.forgetting()("alex");
+		history.observe(&snapshot(SessionPhase::Idle, None, None), no_label);
+		assert_eq!(played().await, []);
+		assert_eq!(history.page(10, None).await.total, 2);
+	}
+
+	#[tokio::test]
+	async fn without_a_history_nothing_was_played() {
+		let config = HistoryConfig {
+			enabled: false,
+			..Default::default()
+		};
+		let history = History::start("/nowhere".into(), &config, |_| {});
+		history.forgetting()("alex");
+		let times = history.play_times([("alex".to_string(), 0)]).await.unwrap();
+		assert_eq!((times.recent_days, times.days, times.profiles), (7, 30, vec![]));
+	}
+
 	#[test]
 	fn a_damaged_database_is_replaced_and_kept_aside() {
 		let directory = tempfile::tempdir().unwrap();
@@ -1645,7 +2082,7 @@ mod tests {
 		let mut session = details(1, true);
 		session.started_at_ms = now - 60_000;
 		history.observe(&snapshot(SessionPhase::Streaming, Some(session), None), no_label);
-		history.observe_stats(&stats(1, 60.0));
+		history.observe_stats(&stats(1, 60.0), false);
 		let ended = LastStop { at_ms: now, ..stop(1) };
 		history.observe(&snapshot(SessionPhase::Idle, None, Some(ended)), no_label);
 		let entry = tokio::time::timeout(Duration::from_secs(5), saved.recv())

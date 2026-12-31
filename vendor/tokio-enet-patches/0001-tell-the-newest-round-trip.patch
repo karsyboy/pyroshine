@@ -1,0 +1,76 @@
+diff --color '--color=never' -ruN a/rustfmt.toml b/rustfmt.toml
+--- a/rustfmt.toml
++++ b/rustfmt.toml
+@@ -0,0 +1 @@
++style_edition = "2024"
+diff --color '--color=never' -ruN a/src/peer.rs b/src/peer.rs
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -167,6 +167,8 @@
+     pub(crate) last_round_trip_time_variance: u32,
+     pub(crate) lowest_round_trip_time: u32,
+     pub(crate) highest_round_trip_time_variance: u32,
++    /// The newest acknowledgement's round trip, until it is taken.
++    pub(crate) measured_round_trip: Option<u32>,
+ 
+     // Throttling.
+     pub(crate) packet_throttle: u32,
+@@ -240,6 +242,7 @@
+             last_round_trip_time_variance: 0,
+             lowest_round_trip_time: DEFAULT_ROUND_TRIP_TIME,
+             highest_round_trip_time_variance: 0,
++            measured_round_trip: None,
+             packet_throttle: DEFAULT_PACKET_THROTTLE,
+             packet_throttle_limit: PACKET_THROTTLE_SCALE,
+             packet_throttle_counter: 0,
+@@ -320,6 +323,16 @@
+         Duration::from_millis(self.round_trip_time.into())
+     }
+ 
++    /// Take the round trip that the newest acknowledgement measured. None when nothing was
++    /// acknowledged since the last call.
++    ///
++    /// [`Self::round_trip_time`] is a mean in whole milliseconds, moved by an eighth of the
++    /// difference each time, so it can stay up to 7 ms off.
++    pub fn take_measured_round_trip(&mut self) -> Option<Duration> {
++        let measured = self.measured_round_trip.take()?;
++        Some(Duration::from_millis(measured.into()))
++    }
++
+     /// Get the number of channels.
+     pub fn channel_count(&self) -> usize {
+         self.channels.len()
+@@ -778,6 +791,7 @@
+ 
+     /// Update the round-trip time with that of a command acknowledged at `now`.
+     pub(crate) fn update_round_trip_time(&mut self, round_trip_time: u32, now: u32) {
++        self.measured_round_trip = Some(round_trip_time);
+         if self.last_acknowledge_time.is_some() {
+             self.throttle(round_trip_time);
+             let diff = round_trip_time.abs_diff(self.round_trip_time);
+diff --color '--color=never' -ruN a/tests/lossy_link.rs b/tests/lossy_link.rs
+--- a/tests/lossy_link.rs
++++ b/tests/lossy_link.rs
+@@ -182,6 +182,22 @@
+     assert!(round_trip.abs_diff(ROUND_TRIP) < Duration::from_millis(3));
+ }
+ 
++/// Also beside packets that nobody acknowledges, which measure nothing.
++#[tokio::test(start_paused = true)]
++async fn the_newest_round_trip_can_be_taken_once() {
++    let (mut link, id, _) = connected().await;
++    let mut measured = Vec::new();
++    for _ in 0..100 {
++        send(&mut link, id, [1], PacketMode::Unsequenced);
++        run(&mut link, Duration::from_millis(50)).await;
++        measured.extend(link.client.peer_mut(id).unwrap().take_measured_round_trip());
++    }
++    // Two pings a second.
++    assert!((8..=12).contains(&measured.len()), "{measured:?}");
++    let exact = |rtt: &Duration| rtt.abs_diff(ROUND_TRIP) <= Duration::from_millis(1);
++    assert!(measured.iter().all(exact), "{measured:?}");
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn a_connection_goes_on_soon_after_an_outage() {
+     let (mut link, id, server_id) = connected().await;

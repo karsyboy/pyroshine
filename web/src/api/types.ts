@@ -37,6 +37,15 @@ export interface SessionDetails {
   audio: AudioDetails | null;
   /** What the session streams; absent from older daemons and before capture runs. */
   capture?: CaptureDetails | null;
+  /** The profile it runs in; absent when it runs in this PC's own account. */
+  profile?: SessionProfile | null;
+  /** The player still chooses the profile in the stream, or it is being started. Absent when not. */
+  choosing_profile?: boolean;
+}
+
+export interface SessionProfile {
+  id: string;
+  name: string;
 }
 
 export interface CaptureDetails {
@@ -232,6 +241,12 @@ export interface ClientPermissions {
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
 
+/// Stands for the Main profile, this PC's own account, in a list of profile ids.
+export const HOST_PROFILE = "@host";
+
+/// In place of the profiles of a device that has none at all and is offered nothing. Assigning it to one ends that.
+export const NO_PROFILE = "@none";
+
 /// How a client's streams differ from the settings; `null` is as they say.
 export interface ClientSettings {
   /** The most it gets of what it asks for. */
@@ -240,8 +255,12 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
-  /** The sandbox profile in which Steam runs for it. */
-  steam_profile: string | null;
+  /** The id of the profile that it used last, or if it used none yet of its first; `null` is the Main profile. */
+  profile: string | null;
+  /** The profiles it is assigned to, by id or `HOST_PROFILE`. Empty: to none, and it has the Main profile. Only `NO_PROFILE`: it has not even that. */
+  profile_choices: string[];
+  /** Whether it is offered Desktop Mode. Only a device that has the Main profile ever is. */
+  desktop_mode: boolean;
 }
 
 export interface PairedClient {
@@ -270,6 +289,12 @@ export interface RestorePlan {
   changed_paths: string[];
   /** Paired clients that change, by name. */
   clients: string[];
+  /** Profiles that are added or change, by name. */
+  profiles: string[];
+  /** Of these, by their present names, the ones whose files the next use would delete, because they begin to empty themselves. */
+  emptied_profiles: string[];
+  /** Of the clients, the ones that get other profiles, or get or lose Desktop Mode. */
+  reassigned_clients: string[];
   /** Clients in the backup that are not paired with this PC. */
   unknown_clients: number;
   /** Applications that become hidden or visible. */
@@ -285,6 +310,156 @@ export interface Restored {
 export interface ClientsSnapshot {
   clients: PairedClient[];
   legacy_client_ids: string[];
+}
+
+/// How much of this PC a profile sees: everything but the home folder, or only the system, its own
+/// home folder and the folders that `profiles.extra_folders` adds.
+export type ProfileView = "whole" | "short";
+
+/// The games of the shared Steam libraries that a profile has; a list holds Steam app IDs.
+export type SharedGames = "all" | "none" | number[];
+
+/// What a change of a profile sends, complete.
+export interface ProfileSettings {
+  /** 1 to 40 characters; two profiles cannot have the same. */
+  name: string;
+  /** `#rrggbb`. */
+  color: string | null;
+  /** The name of a built-in icon, or `picture:` and the hash of an uploaded one. Absent: the first letter of the name. */
+  icon?: string;
+  view: ProfileView;
+  shared_games: SharedGames;
+  /** After each session in it that ended, it is reset without its games. Absent when it is not. */
+  empties_itself?: boolean;
+}
+
+/// A profile to create. The server makes its id, and chooses `short` and `all` unless told.
+export type NewProfile = Pick<ProfileSettings, "name"> & Partial<ProfileSettings>;
+
+export interface Profile extends ProfileSettings {
+  /** Never changes; `ClientSettings.profile` and an application's `profile` refer to it. */
+  id: string;
+  /** Null for a home folder from before 0.27. */
+  created_at_ms: number | null;
+  /** Its home folder on this PC, which its first session makes. */
+  home: string;
+  /** Null until measured. Loading the profiles starts that, and a `profiles` event brings it. */
+  sizes: ProfileSizes | null;
+  /** The devices that are assigned to it. */
+  clients: ProfileClient[];
+  /** What the settings always run in it. While there is any, it cannot be deleted. */
+  applications: string[];
+  /** A session runs in it: it can be neither reset nor deleted. */
+  in_session: boolean;
+  /** The player types a PIN before something starts in it. Absent when not. The PIN is never sent. */
+  has_pin?: boolean;
+}
+
+export interface ProfileSizes {
+  /** Settings, saves and the launchers themselves: what a reset deletes. */
+  home_bytes: number;
+  /** Games it installed and its changes to shared ones: what a reset keeps unless told. */
+  games_bytes: number;
+  /** What a copy takes at most; 0 where both profiles usually share their files on the disk. */
+  copy_bytes: number;
+  measured_at_ms: number;
+}
+
+export interface NewProfileCopy {
+  name: string;
+  /** Without one, the original's. */
+  color?: string;
+  /** Only what a reset would keep. */
+  reset: boolean;
+}
+
+export interface ProfileCopy {
+  /** The id of the profile that is copied. */
+  source: string;
+  /** What the new profile is called. */
+  name: string;
+  /** `waiting`: until a session ends. */
+  state: "copying" | "waiting" | "finished" | "failed";
+  done_bytes: number;
+  /** 0 until it is known. */
+  total_bytes: number;
+  /** The new profile, once it is finished. */
+  id: string | null;
+  /** Files that cannot be copied: pipes, sockets, and what nobody may read. */
+    left_out: number;
+  /** A copy of only the games may lack some, because a folder could not be read. */
+  games_left_out: boolean;
+  error: string | null;
+}
+
+export interface ProfileClient {
+  fingerprint: string;
+  label: string | null;
+  /** It used this one last. */
+  current: boolean;
+  /** Only in the Main profile: it is assigned to no profile, and so has this one. Absent when not. */
+  by_default?: boolean;
+}
+
+/// The account that runs Pyroshine, with its own Steam and all its applications.
+export interface MainProfile {
+  /** The devices that have it. Only these can have Desktop Mode, unless `ClientSettings.desktop_mode` says no. */
+  clients: ProfileClient[];
+  /** A session runs in it, which may be Desktop Mode. */
+  in_session: boolean;
+  /** As `ProfileSettings.icon`. */
+  icon?: string;
+  /** As `Profile.has_pin`. It counts while there are other profiles. */
+  has_pin?: boolean;
+}
+
+/// An icon that the server brings.
+export interface BuiltinIcon {
+  name: string;
+  label: string;
+}
+
+export interface ProfilesSnapshot {
+  /** By name, without the Main profile. */
+  profiles: Profile[];
+  /** Absent without other profiles: every device has it then. */
+  main_profile?: MainProfile;
+  /** The copy that runs, or how the last one ended until it is dismissed. Absent without one. */
+  copy?: ProfileCopy | null;
+  /** Why this PC cannot give profiles the shared games; null when it can or that was not checked. */
+  shared_games_unavailable: string | null;
+}
+
+/// How long the profiles were played, from the session history: while a device streamed and the
+/// game was not paused.
+export interface PlayTimesSnapshot {
+  /** The shorter period: 7 days up to now, or less if the history keeps less. */
+  recent_days: number;
+  /** The longer one: 30 days, or less. */
+  days: number;
+  /** Only those that were played in the longer period. */
+  profiles: ProfilePlayTime[];
+}
+
+export interface ProfilePlayTime {
+  id: string;
+  recent_ms: number;
+  /** In the longer period, which includes the shorter one. */
+  played_ms: number;
+  /** Up to three, most played first. */
+  games: { title: string; played_ms: number }[];
+}
+
+/// The games that profiles can share, by title.
+export interface SharedGamesSnapshot {
+  games: SharedGame[];
+}
+
+export interface SharedGame {
+  /** What a list in `SharedGames` holds. */
+  app_id: number;
+  title: string;
+  size_bytes: number | null;
 }
 
 export interface StageStats {
@@ -442,7 +617,10 @@ export interface Overview {
   session: SessionSnapshot | null;
   pairing: PairingSnapshot | null;
   clients: ClientsSnapshot | null;
+  profiles: ProfilesSnapshot | null;
   stats: StreamStats | null;
+  /** The result of the last update check, and its settings. */
+  update: UpdateStatus | null;
   /** The web interface itself: its address and the version its files were built for. */
   web?: { url: string | null; assets_version?: string | null } | null;
 }
@@ -505,7 +683,12 @@ export type FieldKind =
   | { type: "command_list" }
   | { type: "prep_command_list" }
   | { type: "named_command_list" }
-  | { type: "path_list"; expands: boolean }
+  | {
+      type: "path_list";
+      expands: boolean;
+      /** The string "auto" is a value too: Pyroshine finds the paths itself. */
+      automatic?: boolean;
+    }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }
   | { type: "applications"; item: FieldSpec[] }
@@ -608,6 +791,8 @@ export interface HistoryEntry {
   foreground_application?: string | null;
   client_address?: string | null;
   client_label?: string | null;
+  /** The profile it ran in, by the name it had then; absent when it ran in this PC's own account. */
+  profile?: SessionProfile | null;
   started_at_ms: number;
   ended_at_ms?: number | null;
   requested?: { width: number; height: number; refresh_rate: number; hdr: boolean } | null;

@@ -4,18 +4,33 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use moonshine_management::dto::{ClientPermissions, ClientSettings};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_PROFILE, NO_PROFILE};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+mod former_names;
+mod profile_copy;
+
+pub(crate) use profile_copy::profiles_in;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct StateData {
 	unique_id: String,
 	#[serde(default)]
 	clients: HashSet<String>,
 	#[serde(default)]
 	paired_certs: HashSet<String>,
+	/// What the state has about profiles is also in their copy (see [`profile_copy`]). Older
+	/// versions drop this name, which shows that one of them wrote the file.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	profiles_saved: bool,
+	/// As [`moonshine_management::dto::ProfileSettings::icon`], for the Main profile, which has no record.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	main_profile_icon: Option<String>,
+	/// What [`crate::profiles`] stores of the PIN of the Main profile, which has no record.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	main_profile_pin: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
 	client_certs: HashMap<String, HashSet<String>>,
@@ -32,6 +47,10 @@ struct StateData {
 	/// table so that one that cannot be read costs no client its trust.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	client_settings: BTreeMap<String, toml::Table>,
+	/// Per profile id, what [`crate::profiles`] keeps of it. Tables for the same reason, and
+	/// so that names this version does not know stay.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	profiles: BTreeMap<String, toml::Table>,
 }
 
 type PermissionOverrides = BTreeMap<String, bool>;
@@ -83,11 +102,53 @@ impl StateData {
 			unique_id: uuid::Uuid::new_v4().to_string(),
 			clients: Default::default(),
 			paired_certs: Default::default(),
+			profiles_saved: false,
+			main_profile_icon: None,
+			main_profile_pin: None,
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
 			client_settings: Default::default(),
+			profiles: Default::default(),
 		}
+	}
+
+	/// Change the record of the profile `id`; returns whether that made a difference.
+	fn change_profile(
+		&mut self,
+		id: &str,
+		change: impl FnOnce(&mut toml::Table) -> Result<(), toml::ser::Error>,
+	) -> Result<bool, StateError> {
+		let before = self.profiles.get(id).cloned();
+		let mut record = before.clone().unwrap_or_default();
+		change(&mut record)?;
+		let changed = before.as_ref() != Some(&record);
+		self.profiles.insert(id.to_string(), record);
+		Ok(changed)
+	}
+
+	/// Change the stream settings of a paired certificate; returns whether that made a difference.
+	fn change_client_settings(
+		&mut self,
+		fingerprint: &str,
+		change: impl FnOnce(&mut ClientSettings),
+	) -> Result<bool, StateError> {
+		if !self.paired_certs.contains(fingerprint) {
+			return Err(StateError::UnknownClient);
+		}
+		let mut before = self.client_settings.remove(fingerprint).unwrap_or_default();
+		// Writing the state marks them again, which is no change of theirs.
+		settings::mark(&mut before, false);
+		let mut settings = settings::read(Some(&before));
+		change(&mut settings);
+		settings.settle();
+		let mut stored = before.clone();
+		settings::write(&mut stored, &settings)?;
+		let changed = stored != before;
+		if !stored.is_empty() {
+			self.client_settings.insert(fingerprint.to_string(), stored);
+		}
+		Ok(changed)
 	}
 }
 
@@ -108,15 +169,29 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 	Some(dirs::data_dir()?.join("moonshine").join("state.toml"))
 }
 
+/// The state in `text`, the content of the state file at `path`, whichever version wrote it.
+/// Without what is only in the copy of the profiles' settings.
+fn parse(text: &str, path: &std::path::Path) -> Result<StateData, toml::de::Error> {
+	let mut state: toml::Table = toml::from_str(text)?;
+	former_names::in_state_in(&mut state, path.parent());
+	state.try_into()
+}
+
+/// The state file at `path`, with what an older version dropped from it, without locking or
+/// changing anything.
+fn read_only(path: &std::path::Path) -> Option<StateData> {
+	let text = std::fs::read_to_string(path).ok()?;
+	let mut data = parse(&text, path).ok()?;
+	data.recover_profiles(path);
+	Some(data)
+}
+
 /// Values in the state file that identify this host or its clients, with
 /// the placeholder a support report shows instead: the server ID, client IDs,
-/// operator-assigned client names and the clients' Steam profiles. Reads the
+/// operator-assigned client names, and the ids and names of profiles. Reads the
 /// file without locking or rewriting it, so it is safe while the server runs.
 pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)> {
-	let Some(data) = std::fs::read_to_string(path)
-		.ok()
-		.and_then(|text| toml::from_str::<StateData>(&text).ok())
-	else {
+	let Some(data) = read_only(path) else {
 		return Vec::new();
 	};
 	let mut values = vec![(data.unique_id, "<server-id>".to_string())];
@@ -144,16 +219,20 @@ pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)
 	let mut profiles: Vec<_> = data
 		.client_settings
 		.values()
-		.filter_map(|stored| settings::read(Some(stored)).steam_profile)
+		.flat_map(|stored| settings::read(Some(stored)).profile_choices)
+		.filter(|id| id != HOST_PROFILE && id != NO_PROFILE)
+		.chain(data.profiles.keys().cloned())
+		.chain(crate::profiles::folders_beside(path))
 		.collect();
 	profiles.sort();
 	profiles.dedup();
-	values.extend(
-		profiles
-			.into_iter()
-			.enumerate()
-			.map(|(index, profile)| (profile, format!("<steam-profile-{}>", index + 1))),
-	);
+	let mut names = Vec::new();
+	for (index, id) in profiles.into_iter().enumerate() {
+		let name = data.profiles.get(&id).and_then(|record| record.get("name")?.as_str());
+		names.extend(name.map(|name| (name.to_string(), format!("<profile-name-{}>", index + 1))));
+		values.push((id, format!("<profile-{}>", index + 1)));
+	}
+	values.extend(names);
 	values
 }
 
@@ -186,11 +265,17 @@ pub enum StateError {
 	},
 	#[error("cannot serialize the state: {0}")]
 	Serialize(#[from] toml::ser::Error),
-	/// An earlier commit failed, so what is on disk is unknown.
+	/// The new state file is in its place, but after a power cut it may be the old one.
+	#[error("cannot make sure that the state file {} stays on the disk: {source}", path.display())]
+	NotSynced { path: PathBuf, source: std::io::Error },
+	/// An earlier commit failed so that what is on disk is unknown.
 	#[error("authorization is disabled until the server restarts")]
 	Unavailable,
 	#[error("no such paired client")]
 	UnknownClient,
+	/// Settings that no client can have.
+	#[error("{0}")]
+	Settings(String),
 	#[error("an earlier operation on the state panicked")]
 	Poisoned,
 }
@@ -203,6 +288,61 @@ impl StateError {
 			source,
 		}
 	}
+}
+
+/// Write `data` completely beside the state file at `path`. That needs all the space that it takes, so a
+/// full disk is noticed here, before anything is replaced.
+fn stage(path: &std::path::Path, data: &StateData) -> Result<tempfile::NamedTempFile, StateError> {
+	let serialized = toml::to_string_pretty(data)?;
+	crate::durable::stage(path, serialized.as_bytes()).map_err(|source| StateError::file("write", path, source))
+}
+
+fn publish(staged: tempfile::NamedTempFile, path: &std::path::Path) -> Result<(), StateError> {
+	use crate::durable::PublishError;
+	crate::durable::publish(staged, path).map_err(|error| match error {
+		PublishError::NotReplaced(source) => StateError::file("replace", path, source),
+		PublishError::NotSynced(source) => StateError::NotSynced {
+			path: path.to_path_buf(),
+			source,
+		},
+	})
+}
+
+/// Write `data` to the state file at `path`, and what it has about profiles to their copy first (see
+/// [`profile_copy`]). After every error but [`StateError::NotSynced`] the state file is as it was, and
+/// the copy as `before` needs it, the state that the file has.
+fn persist(path: &std::path::Path, before: Option<&StateData>, data: &mut StateData) -> Result<(), StateError> {
+	crate::durable::off_worker(|| {
+		let copy = data.prepare_copy()?;
+		data.profiles_saved = copy.is_some();
+		let staged = stage(path, data)?;
+		let replace = || {
+			if profile_copy::save(path, copy.as_deref()) == data.profiles_saved {
+				return publish(staged, path);
+			}
+			// There should be no copy any more, but there is.
+			data.profiles_saved = true;
+			publish(stage(path, data)?, path)
+		};
+		let replaced = replace();
+		if let (Err(error), Some(before)) = (&replaced, before)
+			&& !matches!(error, StateError::NotSynced { .. })
+			&& let Ok(copy) = before.clone().prepare_copy()
+		{
+			profile_copy::save(path, copy.as_deref());
+		}
+		replaced
+	})
+}
+
+/// [`persist`] for `data` that partly came back from the copy: the copy changes only once the state file
+/// has all of it.
+fn persist_before_copy(path: &std::path::Path, data: &mut StateData) -> Result<(), StateError> {
+	let copy = data.prepare_copy()?;
+	data.profiles_saved = copy.is_some();
+	publish(stage(path, data)?, path)?;
+	profile_copy::save(path, copy.as_deref());
+	Ok(())
 }
 
 impl PersistentState {
@@ -242,30 +382,57 @@ impl PersistentState {
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
 			Err(source) => return Err(StateError::file("inspect", &path, source)),
 		};
-		let data = if exists {
+		// What the file says, if it already has today's names.
+		let mut on_disk = None;
+		let mut was_marked = false;
+		let mut data = if exists {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|source| StateError::file("read", &path, source))?;
-			let data: StateData = toml::from_str(&serialized).map_err(|source| StateError::Parse {
+			if let Some(folder) = path.parent() {
+				former_names::move_files(folder);
+			}
+			let mut data = parse(&serialized, &path).map_err(|source| StateError::Parse {
 				path: path.clone(),
 				source: Box::new(source),
 			})?;
+			on_disk = former_names::has_none(&serialized).then(|| data.clone());
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
+			was_marked = data.profiles_saved;
+			let recovered = data.recover_profiles(&path);
+			if recovered != Default::default() {
+				tracing::info!(
+					profiles = recovered.profiles,
+					clients = recovered.clients,
+					"An older Pyroshine ran with this state and dropped settings of profiles and clients; they are back"
+				);
+			}
 
 			data
 		} else {
 			StateData::new()
 		};
 
-		let state = Self {
+		let saved = if exists && !was_marked {
+			// The copy may be the only file that has what came back from it.
+			persist_before_copy(&path, &mut data)
+		} else {
+			persist(&path, None, &mut data)
+		};
+		match saved {
+			// The disk may be full. Whichever of the two files it has, both say the same.
+			Err(error) if on_disk.is_some_and(|on_disk| on_disk == data) => {
+				tracing::warn!(%error, "Cannot write the state file at the start; it has nothing to change")
+			},
+			saved => saved?,
+		}
+
+		Ok(Self {
 			data: Arc::new(RwLock::new(data)),
 			path,
 			available: Arc::new(AtomicBool::new(true)),
 			_writer_lock: None,
-		};
-		state.save()?;
-
-		Ok(state)
+		})
 	}
 
 	/// Location of the state file.
@@ -278,23 +445,29 @@ impl PersistentState {
 		Ok(data.unique_id.clone())
 	}
 
-	fn persist(&self, data: &StateData) -> Result<(), StateError> {
-		let serialized = toml::to_string_pretty(data)?;
-		crate::durable::replace(&self.path, serialized.as_bytes()).map_err(|e| {
-			// A directory sync failure after rename has an uncertain durable outcome.
-			// Refuse authorization until restart/recovery instead of using stale trust.
-			self.available.store(false, Ordering::Release);
-			tracing::error!("Failed to commit state; authorization disabled until restart: {e}");
-			StateError::file("commit", &self.path, e)
-		})
-	}
-
+	#[cfg(test)]
 	pub(crate) fn save(&self) -> Result<(), StateError> {
-		let data = self.data.write().map_err(|_| StateError::Poisoned)?;
-		self.persist(&data)
+		let mut data = self.data.write().map_err(|_| StateError::Poisoned)?;
+		persist(&self.path, None, &mut data)
 	}
 
+	/// Change the state, or after an error nothing. If it is then unknown which state the disk has,
+	/// nobody is authorized until a restart.
 	fn transaction(&self, mutate: impl FnOnce(&mut StateData) -> Result<bool, StateError>) -> Result<bool, StateError> {
+		self.commit(true, mutate)
+	}
+
+	/// [`Self::transaction`] for a change that does not alter who may do what. The same clients are
+	/// trusted whichever state the disk has, so a failure never takes away anyone's access.
+	fn note(&self, mutate: impl FnOnce(&mut StateData) -> Result<bool, StateError>) -> Result<bool, StateError> {
+		self.commit(false, mutate)
+	}
+
+	fn commit(
+		&self,
+		decides_access: bool,
+		mutate: impl FnOnce(&mut StateData) -> Result<bool, StateError>,
+	) -> Result<bool, StateError> {
 		let mut data = self.data.write().map_err(|_| StateError::Poisoned)?;
 		if !self.available.load(Ordering::Acquire) {
 			return Err(StateError::Unavailable);
@@ -302,7 +475,14 @@ impl PersistentState {
 		let mut next = data.clone();
 		let changed = mutate(&mut next)?;
 		if changed {
-			self.persist(&next)?;
+			persist(&self.path, Some(&data), &mut next).inspect_err(|error| {
+				if decides_access && matches!(error, StateError::NotSynced { .. }) {
+					self.available.store(false, Ordering::Release);
+					tracing::error!("Failed to commit the state; authorization disabled until restart: {error}");
+				} else {
+					tracing::error!("Failed to commit the state, which stays as it was: {error}");
+				}
+			})?;
 			*data = next;
 		}
 		Ok(changed)
@@ -389,7 +569,7 @@ impl PersistentState {
 	/// Set or clear the operator's name for a paired certificate. Fails for
 	/// an unknown certificate.
 	pub(crate) fn set_label(&self, fingerprint: &str, label: Option<String>) -> Result<bool, StateError> {
-		self.transaction(|data| {
+		self.note(|data| {
 			if !data.paired_certs.contains(fingerprint) {
 				return Err(StateError::UnknownClient);
 			}
@@ -455,17 +635,132 @@ impl PersistentState {
 	}
 
 	/// Fails for an unknown certificate.
+	#[cfg(test)]
 	pub(crate) fn set_client_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<bool, StateError> {
+		self.change_client_settings(fingerprint, |current| current.clone_from(settings))
+	}
+
+	/// Change some of the settings without losing another change to them. Fails for an
+	/// unknown certificate.
+	pub(crate) fn change_client_settings(
+		&self,
+		fingerprint: &str,
+		change: impl FnOnce(&mut ClientSettings),
+	) -> Result<bool, StateError> {
+		self.transaction(|data| data.change_client_settings(fingerprint, change))
+	}
+
+	/// Note that the client used `profile` last, or the Main profile, if it still has the choice.
+	pub(crate) fn remember_profile(&self, fingerprint: &str, profile: Option<String>) -> Result<bool, StateError> {
+		self.note(|data| {
+			data.change_client_settings(fingerprint, |settings| {
+				// The operator may have taken it away meanwhile.
+				if settings.is_assigned_to(profile.as_deref().unwrap_or(HOST_PROFILE)) {
+					settings.profile = profile;
+				}
+			})
+		})
+	}
+
+	/// Assign the paired certificates in `clients` to the profile `id`, and no others. After an error
+	/// nothing has changed.
+	pub(crate) fn set_profile_clients(&self, id: &str, clients: &HashSet<String>) -> Result<bool, StateError> {
 		self.transaction(|data| {
-			if !data.paired_certs.contains(fingerprint) {
+			if !clients.is_subset(&data.paired_certs) {
 				return Err(StateError::UnknownClient);
 			}
-			let before = data.client_settings.remove(fingerprint).unwrap_or_default();
-			let mut stored = before.clone();
-			settings::write(&mut stored, settings)?;
-			let changed = stored != before;
-			if !stored.is_empty() {
-				data.client_settings.insert(fingerprint.to_string(), stored);
+			let mut changed = false;
+			for client in data.paired_certs.clone() {
+				let assigned = clients.contains(&client);
+				let mut settings = settings::read(data.client_settings.get(&client));
+				if settings.is_assigned_to(id) == assigned {
+					continue;
+				}
+				settings.assign(id, assigned);
+				settings::validate(&settings).map_err(StateError::Settings)?;
+				changed |= data.change_client_settings(&client, |current| *current = settings)?;
+			}
+			Ok(changed)
+		})
+	}
+
+	pub(crate) fn main_profile_icon(&self) -> Result<Option<String>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.main_profile_icon.clone())
+	}
+
+	pub(crate) fn set_main_profile_icon(&self, icon: Option<String>) -> Result<bool, StateError> {
+		self.note(|data| {
+			let changed = data.main_profile_icon != icon;
+			data.main_profile_icon = icon;
+			Ok(changed)
+		})
+	}
+
+	pub(crate) fn main_profile_pin(&self) -> Result<Option<String>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.main_profile_pin.clone())
+	}
+
+	pub(crate) fn set_main_profile_pin(&self, pin: Option<String>) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			let changed = data.main_profile_pin != pin;
+			data.main_profile_pin = pin;
+			Ok(changed)
+		})
+	}
+
+	/// What is recorded of each profile, by id.
+	pub(crate) fn profiles(&self) -> Result<BTreeMap<String, toml::Table>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.profiles.clone())
+	}
+
+	pub(crate) fn profile(&self, id: &str) -> Result<Option<toml::Table>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(data.profiles.get(id).cloned())
+	}
+
+	/// Change what is recorded of the profile `id`, which is nothing for a new one.
+	pub(crate) fn change_profile(
+		&self,
+		id: &str,
+		change: impl FnOnce(&mut toml::Table) -> Result<(), toml::ser::Error>,
+	) -> Result<bool, StateError> {
+		self.transaction(|data| data.change_profile(id, change))
+	}
+
+	/// The same for something that does not alter who may use the profile, or what it sees.
+	pub(crate) fn note_in_profile(&self, id: &str, change: impl FnOnce(&mut toml::Table)) -> Result<bool, StateError> {
+		self.note(|data| {
+			data.change_profile(id, |record| {
+				change(record);
+				Ok(())
+			})
+		})
+	}
+
+	/// Forget the profile `id`, also in the settings of the clients that are assigned to it, and with the
+	/// `last` one the PIN of the Main profile. Which one that is, the caller knows: there may be
+	/// profiles without a record.
+	pub(crate) fn remove_profile(&self, id: &str, last: bool) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			let mut changed = data.profiles.remove(id).is_some();
+			// It counts only while there are other profiles, and nobody would remember it when
+			// there is one again.
+			if last {
+				changed |= data.main_profile_pin.take().is_some();
+			}
+			let naming: Vec<_> = data
+				.client_settings
+				.iter()
+				.filter(|(client, stored)| {
+					data.paired_certs.contains(*client) && settings::read(Some(stored)).is_assigned_to(id)
+				})
+				.map(|(client, _)| client.clone())
+				.collect();
+			for fingerprint in naming {
+				changed |= data.change_client_settings(&fingerprint, |settings| settings.assign(id, false))?;
 			}
 			Ok(changed)
 		})
@@ -632,18 +927,101 @@ mod tests {
 			let state = PersistentState::load(path.clone()).unwrap();
 			state.pair("B".into(), "cert-B".into()).unwrap();
 			let uuid = state.get_uuid().unwrap();
+			let before = std::fs::read(&path).unwrap();
 			crate::durable::fail_next(operation, libc::ENOSPC);
 			assert!(state.pair("A".into(), "cert-A".into()).is_err());
 			assert!(!state.data.read().unwrap().clients.contains("A"));
-			assert!(state.has_paired_cert("cert-A".into()).is_err());
-			let restarted = PersistentState::load(path).unwrap();
+			// Only after the rename it is unknown which of the two states the disk has.
+			let is_unknown = operation == "dir_sync";
+			if is_unknown {
+				for certificate in ["cert-A", "cert-B"] {
+					assert!(matches!(
+						state.has_paired_cert(certificate.into()),
+						Err(StateError::Unavailable)
+					));
+				}
+				assert!(matches!(
+					state.revoke(None, Some("cert-B")),
+					Err(StateError::Unavailable)
+				));
+			} else {
+				assert_eq!(std::fs::read(&path).unwrap(), before, "{operation}");
+				assert!(!state.has_paired_cert("cert-A".into()).unwrap(), "{operation}");
+				assert!(state.has_paired_cert("cert-B".into()).unwrap(), "{operation}");
+			}
+			let restarted = PersistentState::load(path.clone()).unwrap();
 			assert_eq!(restarted.get_uuid().unwrap(), uuid);
 			assert!(restarted.has_paired_cert("cert-B".into()).unwrap());
-			assert_eq!(
-				restarted.has_paired_cert("cert-A".into()).unwrap(),
-				operation == "dir_sync"
-			);
+			assert_eq!(restarted.has_paired_cert("cert-A".into()).unwrap(), is_unknown);
+			if !is_unknown {
+				// The operator can still take trust away, and that lasts.
+				assert_eq!(state.revoke(None, Some("cert-B")).unwrap(), ["cert-B"]);
+				let restarted = PersistentState::load(path).unwrap();
+				assert!(!restarted.has_paired_cert("cert-B".into()).unwrap());
+			}
 		}
+	}
+
+	/// Whichever state the disk has then, the same clients may do the same.
+	#[test]
+	fn a_failed_change_that_is_not_about_access_locks_nobody_out() {
+		type Change = fn(&PersistentState) -> Result<bool, StateError>;
+		// Each with the number of other files that it replaces first: the profiles' copy, or none.
+		let changes: [(usize, Change); 4] = [
+			(1, |state| state.remember_profile("tv", Some("sam".into()))),
+			(1, |state| {
+				state.note_in_profile("alex", |record| {
+					record.insert("to_empty".into(), true.into());
+				})
+			}),
+			(0, |state| state.set_label("tv", Some("Living room".into()))),
+			(0, |state| state.set_main_profile_icon(Some("rocket".into()))),
+		];
+		for (others, change) in changes {
+			for (operation, earlier) in [("write", 0), ("file_sync", 0), ("rename", others), ("dir_sync", others)] {
+				let dir = tempfile::tempdir().unwrap();
+				let path = dir.path().join("state.toml");
+				std::fs::write(
+					&path,
+					"unique_id = 'u'\npaired_certs = ['tv']\n[profiles.alex]\n[profiles.sam]\n\
+					 [client_settings.tv]\nsteam_profile = 'alex'\nprofile_choices = ['alex', 'sam']\n",
+				)
+				.unwrap();
+				let state = PersistentState::load(path).unwrap();
+				let before = state.data.read().unwrap().clone();
+				crate::durable::fail_after(operation, earlier, libc::ENOSPC);
+				assert!(change(&state).is_err(), "{operation}");
+				assert_eq!(*state.data.read().unwrap(), before, "{operation}");
+				assert!(state.has_paired_cert("tv".into()).unwrap(), "{operation}");
+				assert!(change(&state).unwrap(), "{operation}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_start_on_a_full_disk_works_if_there_is_nothing_to_write() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("state.toml");
+		std::fs::write(
+			&path,
+			"unique_id = 'u'\npaired_certs = ['a', 'b', 'c']\n[profiles.alex]\n\
+			 [client_settings.a]\nsteam_profile = 'alex'\nprofile_choices = ['alex']\n",
+		)
+		.unwrap();
+		crate::durable::set_disk_full(true);
+		assert!(
+			PersistentState::load(path.clone()).is_err(),
+			"the mark of the profiles' copy is missing"
+		);
+		crate::durable::set_disk_full(false);
+		let state = PersistentState::load(path.clone()).unwrap();
+		let data = state.data.read().unwrap().clone();
+		crate::durable::set_disk_full(true);
+		let state = PersistentState::load(path);
+		let new = PersistentState::load(dir.path().join("new.toml"));
+		crate::durable::set_disk_full(false);
+		assert_eq!(*state.unwrap().data.read().unwrap(), data);
+		assert!(new.is_err(), "the server's ID would be another one at each start");
 	}
 
 	#[test]
@@ -754,6 +1132,40 @@ mod tests {
 		restarted.revoke(None, Some("a")).unwrap();
 		restarted.pair("A".into(), "a".into()).unwrap();
 		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
+	}
+
+	/// Written by the versions before 0.27. Reading it changes nothing, neither what a client
+	/// gets nor the file.
+	#[test]
+	fn a_state_file_from_before_profiles_stays_as_it_is() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("state.toml");
+		let text = r#"unique_id = "u"
+clients = []
+paired_certs = ["a"]
+
+[client_certs]
+
+[client_settings.a]
+max_bitrate_kbps = 20000
+steam_profile = "alex"
+"#;
+		std::fs::write(&path, text).unwrap();
+		let state = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(
+			state.client_settings("a").unwrap(),
+			ClientSettings {
+				max_bitrate_kbps: Some(20_000),
+				profile: Some("alex".into()),
+				profile_choices: vec!["alex".into()],
+				..Default::default()
+			}
+		);
+		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+		// Nor does a write of something else.
+		state.set_label("a", Some("TV".into())).unwrap();
+		state.set_label("a", None).unwrap();
+		assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 	}
 
 	#[test]

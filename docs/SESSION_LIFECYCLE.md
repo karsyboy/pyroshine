@@ -28,6 +28,7 @@ nothing.
 | Step | Owner and contract |
 | --- | --- |
 | HTTP launch | Authenticated GameStream API initializes and launches the application and compositor |
+| Choice of a profile | Only if a launch has [several profiles](PROFILES.md#the-selection-in-the-stream): it launches the compositor alone, and the application starts later in the running session, whatever its streams do meanwhile (`manager/choosing.rs`) |
 | RTSP ANNOUNCE | Validates negotiated formats and numeric domains; for an active session, pauses the live epoch, then publishes pending video/audio contexts |
 | RTSP PLAY | After checking every prerequisite, constructs initial streams or commits a reconnect transition. The first PLAY applies the ANNOUNCE output mode (resolution, refresh rate, HDR) to the running compositor before starting streams, or fails; the session context then reports the negotiated mode, as after a reconnect |
 | Control `StartB` | Opens the persistent audio/video start latches; tools open the same latches through the manager |
@@ -170,7 +171,7 @@ client streams is refused. While the generation is current:
 | --- | --- |
 | Video | The packet consumer (the conventional one, or PyroWave's) reads the current authorization per frame; for a browser it hands the encoded frame, with its in-flight credit, to the packet handler instead of packetizing. A PyroWave frame goes whole (its wire-v1 bytes, copied because the consumer keeps the encoded buffer for a replay), and its completion is reported at once so a staged live rate applies. Either frame's statistics (`FrameReport`) travel with it and are published once, when the frame is sent or dropped: packets and bytes count when QUIC takes them, which is not delivery to the browser. The handler forwards it under the same start, pause and generation rules as a batch, so capture admission still bounds the frames in flight. |
 | Audio | The handler forwards the Opus payload of each data packet; audio FEC is not sent. |
-| Control | The control loop adopts the browser's command receiver as the active owner (presence is attached at once), dispatches input, key-frame and invalidation requests and `Start` as the active peer's messages, sends it feedback, and detaches it like a disconnected peer when its link closes. A new generation (a Moonlight `/resume`) sends the browser `Ended`. Browser commands are awaited between ENet polls, so input does not wait for the ENet timeout. |
+| Control | The control loop adopts the browser's command receiver as the active owner (presence is attached at once), dispatches input, key-frame and invalidation requests and `Start` as the active peer's messages, sends it feedback, and detaches it like a disconnected peer when its link closes. A new generation (a Moonlight `/resume`) sends the browser `Ended`. Browser commands wake the loop as ENet datagrams do. After a full batch of 64 it reads ENet's socket once before the next. |
 | Microphone | The receiver takes the browser's plain Opus packets on the same decode path. |
 
 `management/web/stream.rs` carries the endpoint over WebTransport (QUIC, UDP
@@ -213,7 +214,7 @@ and the session is not stopping. A failed transition never leaves half-applied
 state: it starts a full teardown. Duplicate, premature or stale requests are
 rejected without touching the retained application or streams.
 
-The application's launch environment is created once from its initial context,
+The application's launch environment is created once, from the context that the session has when the application starts,
 including the catalog identity and authenticated client metadata. A browser's
 original HDR preference is kept separately from its selected initial format.
 The manager continues to publish negotiated mode changes after PLAY, but these
@@ -248,7 +249,9 @@ application exit (through a per-session watchdog that only hands over), a failed
 transition, or service shutdown. In order, it stops the application's sandbox
 while the compositor and audio still serve it. An in-flight Game Mode launch
 has its own cancellation boundary: it stops the application owner while retaining
-capture/audio handles, then hands back to teardown. Other in-flight transitions
+capture/audio handles, then hands back to teardown. The start of an application after the
+[choice of its profile](PROFILES.md#the-selection-in-the-stream) is no transition, because streams start and resume
+beside it. It has the same boundary: teardown cancels it and waits for it first. Other in-flight transitions
 retain their worker cancellation boundary. Teardown triggers the session stop,
 drops the owned state, waits for every worker and transition,
 drops state handed back by transitions, then reports `Idle` and returns freed
@@ -314,7 +317,9 @@ children. Existing custom units must allow the same stop budget.
 A deadline breach, an unconfirmed application exit, or a host command or
 helper whose termination is unconfirmed is terminal: new sessions are refused
 and the service shuts down for its supervisor to restart it. The last two are
-reported separately. A hook that merely fails is not terminal. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
+reported separately. The process then ends without the drivers' exit handlers
+(`kept::exit_process`): Mesa's waits for its threads, and one of them may be what
+hangs. A hook that merely fails is not terminal. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
 with status 0 only when the session manager is idle. A requested in-place
 restart does not exec a new process after incomplete teardown. The failed owner
 is retained only in the current process: the existing systemd restart policy may

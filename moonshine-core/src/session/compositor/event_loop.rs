@@ -15,7 +15,7 @@ use smithay::reexports::wayland_server::Display;
 use super::capture;
 use super::config::{BenchPointer, CompositorConfig, VrrCapture};
 use super::graphics::Graphics;
-use super::handle::{CompositorContext, CompositorOutputs, CompositorReconfigure, CompositorRequests};
+use super::handle::{CompositorContext, CompositorOutputs, CompositorReconfigure, CompositorRequests, StartError};
 use super::input::{drain_pending_text, process_input};
 use super::state::MoonshineCompositor;
 use crate::session::capture::input::CaptureInputEvent;
@@ -23,7 +23,8 @@ use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{CapturePacing, OutputMode};
 use crate::session::manager::SessionShutdownReason;
 
-type WaylandDispatcher<'a> = Dispatcher<'a, Generic<Display<MoonshineCompositor>, std::io::Error>, MoonshineCompositor>;
+pub(super) type WaylandDispatcher =
+	Dispatcher<'static, Generic<Display<MoonshineCompositor>, std::io::Error>, MoonshineCompositor>;
 
 /// Main compositor loop running on a dedicated thread.
 pub(super) fn run_compositor(
@@ -33,7 +34,7 @@ pub(super) fn run_compositor(
 	requests: CompositorRequests,
 	scaling_fit: Arc<AtomicBool>,
 	stop: ShutdownManager<SessionShutdownReason>,
-) -> Result<(), String> {
+) -> Result<(), StartError> {
 	let capture_demand = outputs.frame_tx.take_demand_source();
 	let graphics = Graphics::open(&config.gpu, config.hdr)?;
 	outputs.frame_tx.set_context(graphics.capture_context.clone());
@@ -53,6 +54,7 @@ pub(super) fn run_compositor(
 		scaling_fit,
 	)?;
 	let display = serve_clients(&handle, display)?;
+	state.wayland = Some(display.clone());
 
 	// Sources that only serve a live session. Teardown removes them before
 	// it dispatches the loop to terminate XWayland.
@@ -77,7 +79,10 @@ pub(super) fn run_compositor(
 		context.refresh_rate,
 		context.output_scale
 	);
-	state.start_xwayland();
+	if let Err(error) = state.start_xwayland() {
+		tear_down(event_loop, state, display, session_sources);
+		return Err(error);
+	}
 
 	tracing::debug!(
 		shutdown_triggered = stop.is_shutdown_triggered(),
@@ -91,6 +96,12 @@ pub(super) fn run_compositor(
 			.dispatch(None, &mut state)
 			.map_err(|e| format!("Event loop dispatch error: {e}"))?;
 		state.report_cursor();
+		if state.x11.connection_lost() {
+			tracing::error!(
+				"The session's X server ended, or a program closed Pyroshine's connection to it; stopping the session"
+			);
+			let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
+		}
 		if state.capture_failed {
 			let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
 		}
@@ -108,12 +119,15 @@ pub(super) fn run_compositor(
 fn serve_clients(
 	handle: &LoopHandle<'static, MoonshineCompositor>,
 	display: Display<MoonshineCompositor>,
-) -> Result<WaylandDispatcher<'static>, String> {
+) -> Result<WaylandDispatcher, String> {
 	let dispatcher = Dispatcher::new(
 		Generic::new(display, Interest::READ, Mode::Level),
 		|_, display, state: &mut MoonshineCompositor| {
+			// Not again from within (`MoonshineCompositor::read_xwayland`).
+			let display_of_state = state.wayland.take();
 			// SAFETY: the Display is dropped only after the loop stops.
 			dispatch_wayland_clients(unsafe { display.get_mut() }, state);
+			state.wayland = display_of_state;
 			Ok(PostAction::Continue)
 		},
 	);
@@ -310,9 +324,11 @@ fn complete_captures_on_demand(
 fn tear_down(
 	mut event_loop: EventLoop<'static, MoonshineCompositor>,
 	mut state: MoonshineCompositor,
-	display: WaylandDispatcher<'static>,
+	display: WaylandDispatcher,
 	session_sources: Vec<RegistrationToken>,
 ) {
+	// Teardown dispatches XWayland itself, and drops the display at a known point.
+	state.wayland = None;
 	state.shutdown_session_processes();
 	for token in session_sources {
 		event_loop.handle().remove(token);

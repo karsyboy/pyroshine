@@ -209,7 +209,7 @@ impl MoonshineCompositor {
 			{
 				return Err(DirectReject::Scaling);
 			}
-			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
+			let Some(((sw, sh), _)) = self.window_source_size(window).filter(|&((w, h), _)| w > 0 && h > 0) else {
 				return Err(DirectReject::Scaling);
 			};
 			Size::from((sw, sh))
@@ -478,6 +478,7 @@ impl MoonshineCompositor {
 		frame.origin = CaptureOrigin {
 			path,
 			composition_reason: None,
+			latch_to_capture: self.pacing.latch_to_capture(frame.created_at),
 		};
 		frame.overlays = overlays;
 		let source_time = self.pacing.source_time();
@@ -507,7 +508,7 @@ impl MoonshineCompositor {
 		};
 
 		if send_callbacks {
-			self.send_frame_callbacks(&source.window);
+			self.let_clients_draw(Some(&source.window));
 		}
 		let mut feedback = OutputPresentationFeedback::new(&self.output);
 		take_presentation_feedback_surface_tree(

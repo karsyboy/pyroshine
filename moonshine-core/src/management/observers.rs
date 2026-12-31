@@ -1,6 +1,7 @@
 //! Follows the session, pairing, problems and statistics and publishes their
 //! changes.
 
+use super::history::Game;
 use super::hub::EventKind;
 use super::telemetry::unix_millis;
 use crate::clients::PairingEvent;
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::{broadcast, watch};
 
-use super::{Management, findings, library, telemetry};
+use super::{Management, findings, library, profiles, telemetry};
 
 /// Follow the daemon's state and publish every change to the hub.
 pub(super) async fn follow(management: &Management) {
@@ -21,6 +22,9 @@ pub(super) async fn follow(management: &Management) {
 		follow_stats(management),
 		follow_problems(management),
 		library::follow_library(management),
+		profiles::follow_profiles(management),
+		profiles::follow_copies(management),
+		profiles::follow_emptied(management),
 	);
 }
 
@@ -59,6 +63,16 @@ async fn follow_sessions(management: &Management) {
 			management
 				.history
 				.observe(&snapshot, |address| management.client_label(address));
+			management.publish_profiles();
+		}
+		// A window can become a game's without another title, which changes no snapshot.
+		if snapshot
+			.session
+			.as_ref()
+			.is_some_and(|session| session.profile.is_some())
+			&& let Some(session) = management.sessions.session_view().await
+		{
+			management.history.set_game(session.epoch.get(), Game::of(&session));
 		}
 		if manager.last_stop != reported_stop {
 			reported_stop = manager.last_stop.clone();
@@ -184,6 +198,7 @@ async fn follow_pairing(management: &Management) {
 		}
 		if clients_changed && let Ok(clients) = management.clients_snapshot() {
 			management.hub.publish(EventKind::Clients, json(&clients));
+			management.publish_profiles();
 		}
 	}
 }
@@ -205,6 +220,7 @@ async fn follow_stats(management: &Management) {
 		if let Some(epoch) = streaming {
 			let receiver = management.sessions.frame_stats_receiver();
 			let counters = management.sessions.stream_counters();
+			let pause = management.sessions.subscribe_pause().await;
 			let (target, application, capture) = {
 				let snapshot = session.borrow();
 				let details = snapshot.session.as_ref().filter(|session| session.epoch == epoch);
@@ -256,7 +272,8 @@ async fn follow_stats(management: &Management) {
 				|| management.hub.is_observed(),
 				|stats| {
 					management.record_stats(stats);
-					management.history.observe_stats(stats);
+					let paused = pause.as_ref().is_some_and(|pause| pause.borrow().is_some());
+					management.history.observe_stats(stats, paused);
 					if management.hub.is_observed() {
 						management.hub.publish(EventKind::Stats, json(stats));
 					}

@@ -53,6 +53,38 @@ describe("foreground session display", () => {
   });
 });
 
+describe("profile of the session", () => {
+  const snapshot: SessionSnapshot = { ...fixture, phase: "streaming" };
+
+  it("is named beside the title and in the details", () => {
+    const html = render({ ...snapshot, session: { ...snapshot.session!, profile: { id: "alex", name: "Alex" } } });
+    expect(html.replace(/<style.*?<\/style>|<[^>]+>/g, "")).toContain("In the profile Alex · Streaming to");
+    expect(html).toContain("Alex</dd>");
+  });
+
+  it.each([null, undefined])("is not mentioned without one (%s)", (profile) => {
+    expect(render({ ...snapshot, session: { ...snapshot.session!, profile } })).not.toMatch(/profile/i);
+  });
+
+  it("is being chosen, and no game runs yet", () => {
+    const session = { ...snapshot.session!, foreground_application: null, choosing_profile: true };
+    const text = (html: string) => html.replace(/<style.*?<\/style>|<[^>]+>/g, "");
+    const html = render({ ...snapshot, session });
+    expect(html).toMatch(/<h5[^>]*>Choosing a profile<\/h5>/);
+    expect(text(html)).toContain("For Steam · Streaming to");
+    expect(html).toContain("Choosing a profile</dd>");
+    // The chosen one starts it.
+    const starting = render({ ...snapshot, session: { ...session, profile: { id: "alex", name: "Alex" } } });
+    expect(starting).toMatch(/<h5[^>]*>Choosing a profile<\/h5>/);
+    expect(starting).not.toContain("In the profile");
+    // Nothing keeps running for a client that left.
+    const left = text(render({ ...snapshot, phase: "client_disconnected", session }));
+    expect(left).toContain("The session ends in a moment");
+    expect(left).not.toContain("keeps running");
+    expect(render({ ...snapshot, session: { ...session, choosing_profile: undefined } })).toMatch(/<h5[^>]*>Steam<\/h5>/);
+  });
+});
+
 describe("Steam game state", () => {
   const snapshot: SessionSnapshot = { ...fixture, phase: "streaming" };
 

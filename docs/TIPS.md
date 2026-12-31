@@ -20,6 +20,7 @@ before `journalctl`.
 | Steam opens on the host, or "Steam is already running on the host" | [Quit desktop Steam](#close-a-desktop-steam-before-streaming-steam), or [give the stream its own Steam](#use-another-steam-account-in-the-stream) |
 | A launch or stream fails with an error | [Read why it failed](#read-why-a-launch-or-stream-failed) |
 | Keyboard, mouse or gamepads do not work | [Check input access](#keyboard-mouse-or-gamepads-do-not-work) |
+| Moonlight on a Steam Deck has no gyro | [Give Moonlight the Deck's own controller](#use-the-gyro-of-a-steam-deck-with-moonlight) |
 | "Slow connection to PC" at high PyroWave bitrates | [Fix the host's network queue](#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host) |
 | The web interface does not load, or there is no tray | [Web interface troubleshooting](MANAGEMENT.md#troubleshooting); `pyroshine pair` still works |
 | New settings have no effect | Select **Restart now** after saving, or restart the service; this ends an active stream |
@@ -121,7 +122,7 @@ is missing, package users should check that the package manager installed the
 dependencies; portable users must install the
 [host libraries](INSTALLATION.md#run-the-script). For a portable install,
 `ldd /opt/pyroshine/bin/pyroshine` lists missing direct libraries; Vulkan,
-EGL and encoder libraries loaded at runtime must also work.
+EGL, libX11, libXRes and encoder libraries loaded at runtime must also work.
 
 ### Ubuntu: allow the application sandbox
 
@@ -280,6 +281,31 @@ virtual controllers in the stream need `/dev/cuse` (the `cuse` module); the
 health check reports it as "uinput proxy". On a kernel without CUSE they use
 `/dev/uinput`, and your desktop can see them.
 
+### Use the gyro of a Steam Deck with Moonlight
+
+In the Deck's Game Mode, Steam gives Moonlight only a virtual Xbox pad, which
+has no gyro, back buttons or trackpads. To give Moonlight the Deck's own
+controller, use Moonlight 6.2 or later and run this once on the Deck, in its
+desktop mode:
+
+```sh
+flatpak override --user \
+  --env=SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11ff \
+  --env=SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 \
+  com.moonlight_stream.Moonlight
+```
+
+Steam tells the programs it starts to ignore the Deck's own controller. The
+first variable replaces that list with Steam's virtual Xbox pad only. The
+second makes Moonlight ignore the virtual pad as well; without it the game
+sees two controllers.
+
+The stream then gets a [Steam Controller](NATIVE_CONTROLLERS.md) with gyro,
+back buttons and trackpads, and Steam's controller layout for Moonlight on the
+Deck no longer has an effect in the stream. To undo this, run
+`flatpak override --user --reset com.moonlight_stream.Moonlight`, which also
+removes your other overrides for Moonlight.
+
 ## Stream quality and performance
 
 ### Stop high PyroWave bitrates from losing frames on the host
@@ -389,7 +415,7 @@ GPU details, the configuration, the service status and recent log, and
 `vulkaninfo --summary`.
 
 Identifying values are replaced: the home directory, user and host names, the
-server name, client names and IDs, the Steam profiles of devices, certificate
+server name, client names and IDs, the IDs and names of profiles, certificate
 fingerprints, UUIDs and IP addresses (`<lan-ip-1>`, `<ip-1>`, numbered
 consistently). Review the files before sharing.
 
@@ -408,19 +434,20 @@ field.
 ### Use another Steam account in the stream
 
 Give the application a profile: a home folder of its own
-(`~/.local/share/moonshine/profiles/<name>`) with its own `/tmp`.
+(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`. (The prereleases of
+0.27 called this a console, and `console` is still read.)
 
 ```toml
 [[application]]
-title = "Steam (Alice)"
+title = "Steam (Alex)"
 command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
-profile = "alice"
+profile = "alex"
 ```
 
 The first stream starts a new Steam: it downloads its files (about 3 GB) and
 asks you to sign in. Sign in within the stream; Steam keeps the login in the
 profile. The profile's Steam and the desktop's Steam do not see each other, so
-the desktop's Steam can keep running (an application with a profile is not
+the desktop's Steam can keep running (an application in a profile is not
 checked for it).
 
 To list the profile's own games, add a Steam scanner with the same profile:
@@ -430,30 +457,39 @@ To list the profile's own games, add a Steam scanner with the same profile:
 type = "steam"
 library = "~/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
-profile = "alice"
+profile = "alex"
 ```
 
 The other scanners take a `profile` too (see
-[configuration](CONFIGURATION.md#application_scanner)). Each profile has its
-own Steam library, so it downloads its games again, and Steam lets one
-account play one game at a time.
+[configuration](CONFIGURATION.md#application_scanner)). A profile that you
+only name here has no games at first and downloads its own. To let it play the PC's
+installed games, set its **Shared games** on the web interface's **Profiles** page
+(see [share this PC's games with
+profiles](MANAGEMENT.md#share-this-pcs-games-with-profiles)). Steam lets one account play
+one game at a time.
 
 #### Give a device its own Steam account
 
-1. In the web interface, open **Clients → Stream settings** of the device.
-2. Under **Steam profile**, enter a name, for example `anna`. Devices with the same
-   name share one Steam; `Anna` is another one.
+1. In the web interface, open **Profiles** and [create a profile](MANAGEMENT.md#create-a-profile),
+   for example `Alex`.
+2. Select **Choose devices** on its card, tick the device and select **Save**.
+   Devices with the same profile share one Steam.
 3. Start Steam or a Steam game from the device, and sign in within the stream, as above.
 
 Good to know:
 
-- Only Steam and its games run in the profile. An application with a `profile` in the
-  configuration keeps that one, and the web interface's **Play** page always uses the
-  PC's Steam.
-- The device still lists the games of the PC's Steam. Steam offers to install a game that
-  the profile does not have. Non-Steam games added to the PC's Steam are not in the
-  profile.
-- A running game keeps its account. When a device with another profile, or with none,
+- The profile takes the place of the **Main profile**, which is the PC's own Steam with the PC's
+  other applications and Desktop Mode. To let the device have both, tick **Keep the Main profile, too**. See
+  [what a device sees](MANAGEMENT.md#choose-the-devices-of-a-profile).
+- Only Steam and its games run in the device's profile. An application with a `profile` in
+  the configuration keeps that one, and the web interface's **Play** page always uses the
+  Main profile.
+- A profile that does not use the PC's installed games has none at first, so start **Steam** in it
+  first.
+- A device with several profiles [asks which one to use](MANAGEMENT.md#choose-a-profile-when-a-game-starts)
+  when a game starts that more than one of them has.
+- Non-Steam games added to the PC's Steam are not in the profile.
+- A running game keeps its account. When a device that does not have the game's profile
   continues it, Nightjar says so. Quit the game and start it again to change the account.
 - A `pre_command` that closes the desktop's Steam still runs. You do not need it for a
   profile.
@@ -462,18 +498,10 @@ Good to know:
 
 #### Delete a profile
 
-Pyroshine never deletes a profile. When you clear the setting or revoke the device, its
-folder stays in `~/.local/share/moonshine/profiles`; enter the same name again to go on
-using it.
-
-To delete a profile, remove its folder while no stream uses it. This deletes
-its login, settings, games and any saves that are not in the cloud. If `rm`
-refuses, run `chmod -R u+w` on the folder first (Steam leaves some folders
-read-only):
-
-```sh
-rm -rf ~/.local/share/moonshine/profiles/<name>
-```
+When you take a profile from a device or revoke the device, the profile stays on
+this PC with its sign-in and saves; choose the device again to go on using it. To delete it with
+everything in it, use **Delete** on its card under **Profiles**. See [change, reset or
+delete a profile](MANAGEMENT.md#change-copy-reset-or-delete-a-profile).
 
 ### Leave a Steam stream from Steam's power menu
 
@@ -723,3 +751,15 @@ mismatched geometry or clipped panels.
 
 This starts the desktop of a user who is already signed in. A display manager
 or login screen cannot run as a streamed application.
+
+A desktop that runs this way has the limits of the application sandbox:
+
+- Tasks that need an administrator do not work, such as `sudo` or a
+  system-wide Flatpak installation. The sandbox does not let programs gain
+  rights, and there is no password prompt. Do them outside the stream, for
+  example over SSH. Flatpak installations with `--user` are not affected.
+- Flatpak applications cannot use the document portal, which hands them
+  files outside their own folders. Give the application the folder instead,
+  for example `flatpak override --user --filesystem=~/Documents <application>`.
+- KDE Plasma's settings show no mouse or touchpad, because the client sends
+  the input. Change the pointer speed on the client.

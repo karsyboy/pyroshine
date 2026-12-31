@@ -79,6 +79,13 @@ pub struct SessionDetails {
 	/// Steam game (`steam://rungameid/<id>`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub steam_game: Option<SteamGameDetails>,
+	/// Absent when it runs in the account that runs Pyroshine.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<SessionProfile>,
+	/// The player chooses the profile in the stream now, or it is being started; the application does
+	/// not run yet. Absent when not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub choosing_profile: bool,
 }
 
 /// Steam's own state of the game a session launched, read from Steam's logs.
@@ -523,10 +530,11 @@ impl Default for ClientPermissions {
 	}
 }
 
-/// How a paired client's streams differ from the configuration. `None` is what
-/// the configuration says.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// How a paired client's streams differ from the configuration, where `None` is what the
+/// configuration says, and which profiles it has. Reading one brings the profiles in the one form
+/// that [`Self::settle`] describes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ReadClientSettings")]
 pub struct ClientSettings {
 	/// The most the client gets of what it asks for, in kbit/s.
 	pub max_bitrate_kbps: Option<u32>,
@@ -536,21 +544,416 @@ pub struct ClientSettings {
 	pub frame_limit: Option<ClientFrameLimit>,
 	pub night_mode: Option<bool>,
 	pub headphone_surround: Option<bool>,
-	/// The sandbox profile, a home folder of its own, in which Steam runs when the
-	/// client starts it or one of its games.
-	pub steam_profile: Option<String>,
+	/// The profile, by id, that the client used last, or if it used none yet the first of
+	/// [`Self::profile_choices`]. `None` is the Main profile, the account that runs Pyroshine.
+	/// Read by its former name too, `steam_profile`.
+	pub profile: Option<String>,
+	/// The profiles that the client is assigned to, by id or [`HOST_PROFILE`]. It is offered what
+	/// runs in them and nothing else. Empty: it is assigned to none, and has the Main profile.
+	/// Only [`NO_PROFILE`]: it has not even that.
+	pub profile_choices: Vec<String>,
+	/// Whether the client is offered Desktop Mode. Only a client that has the Main profile ever is.
+	pub desktop_mode: bool,
 }
+
+impl Default for ClientSettings {
+	fn default() -> Self {
+		ReadClientSettings::default().into()
+	}
+}
+
+/// [`ClientSettings`] as they are written anywhere, also by the versions before the profiles that
+/// a client is assigned to were one list.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ReadClientSettings {
+	max_bitrate_kbps: Option<u32>,
+	adaptive_bitrate: Option<bool>,
+	frame_limit: Option<ClientFrameLimit>,
+	night_mode: Option<bool>,
+	headphone_surround: Option<bool>,
+	// `console…`: the names in a backup of a prerelease of 0.27.
+	#[serde(alias = "steam_profile", alias = "console")]
+	profile: Option<String>,
+	#[serde(alias = "console_choices")]
+	profile_choices: Vec<String>,
+	/// The client was offered nothing of the account that runs Pyroshine.
+	#[serde(alias = "console_only")]
+	profile_only: bool,
+	desktop_mode: Option<bool>,
+}
+
+impl From<ReadClientSettings> for ClientSettings {
+	fn from(read: ReadClientSettings) -> Self {
+		let mut settings = Self {
+			max_bitrate_kbps: read.max_bitrate_kbps,
+			adaptive_bitrate: read.adaptive_bitrate,
+			frame_limit: read.frame_limit,
+			night_mode: read.night_mode,
+			headphone_surround: read.headphone_surround,
+			profile: read.profile,
+			profile_choices: read.profile_choices,
+			desktop_mode: read.desktop_mode.unwrap_or(true),
+		};
+		if read.profile_only {
+			settings.profile_choices.retain(|choice| choice != HOST_PROFILE);
+			if settings.profile.is_none() && settings.profile_choices.is_empty() {
+				settings.profile_choices.push(NO_PROFILE.into());
+			}
+		}
+		settings.settle();
+		settings
+	}
+}
+
+/// How much of this PC a profile sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileView {
+	/// Everything, except that its home folder takes the place of the host's.
+	Whole,
+	/// The system, its own home folder and the folders that the configuration adds.
+	Short,
+}
+
+/// The games of the shared Steam libraries that a profile has: `"all"`, `"none"` or a list of
+/// Steam app IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedGames {
+	All,
+	None,
+	#[serde(untagged)]
+	Only(Vec<u32>),
+}
+
+/// What the operator sets for a profile. A change names every field but `color`, `icon` and
+/// `empties_itself`, which it clears if it does not name them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSettings {
+	/// Shown to people: 1 to 40 characters, different from the other profiles'.
+	pub name: String,
+	/// `#rrggbb`.
+	#[serde(default)]
+	pub color: Option<String>,
+	/// The name of a [`BuiltinIcon`], or `picture:` and the SHA-256 of a picture that was uploaded. Absent: the
+	/// first letter of the name, which also stands for a name that the server does not know.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
+	pub view: ProfileView,
+	pub shared_games: SharedGames,
+	/// After each session in it that ended, it is reset as `ResetProfile` does without the games.
+	/// Absent when it is not.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub empties_itself: bool,
+}
+
+/// A profile to create. Pyroshine makes its id from the name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProfile {
+	pub name: String,
+	#[serde(default)]
+	pub color: Option<String>,
+	/// As [`ProfileSettings::icon`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
+	#[serde(default = "NewProfile::view")]
+	pub view: ProfileView,
+	#[serde(default = "NewProfile::shared_games")]
+	pub shared_games: SharedGames,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub empties_itself: bool,
+}
+
+impl NewProfile {
+	fn view() -> ProfileView {
+		ProfileView::Short
+	}
+
+	fn shared_games() -> SharedGames {
+		SharedGames::All
+	}
+}
+
+impl From<NewProfile> for ProfileSettings {
+	fn from(new: NewProfile) -> Self {
+		Self {
+			name: new.name,
+			color: new.color,
+			icon: new.icon,
+			view: new.view,
+			shared_games: new.shared_games,
+			empties_itself: new.empties_itself,
+		}
+	}
+}
+
+/// What a copy of a profile is to be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProfileCopy {
+	/// Its name, by the rules of [`ProfileSettings::name`].
+	pub name: String,
+	/// `#rrggbb`. Absent: the original's.
+	#[serde(default)]
+	pub color: Option<String>,
+	/// Only what a reset of the original would keep: the games that it installed.
+	#[serde(default)]
+	pub reset: bool,
+}
+
+/// The profiles of this PC, sent by `GetProfiles` and `ProfilesChanged`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilesSnapshot {
+	/// By name, without the Main profile.
+	pub profiles: Vec<Profile>,
+	/// Absent without other profiles: every client has it then.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub main_profile: Option<MainProfile>,
+	/// Why this PC cannot give profiles the shared games, and what to do, in sentences for the
+	/// administrator. `None`: it can, or that has not been checked.
+	pub shared_games_unavailable: Option<String>,
+	/// The copy of a profile that runs, or how the last one ended until `CancelProfileCopy`
+	/// or the next one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub copy: Option<ProfileCopy>,
+}
+
+/// How far a copy of a profile is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileCopyState {
+	Copying,
+	/// Until a session ends, so that it does not disturb the game.
+	Waiting,
+	/// The new profile is in the list.
+	Finished,
+	/// There is no new profile, and nothing is left of it.
+	Failed,
+}
+
+/// A copy of a profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileCopy {
+	/// The id of the profile that is copied.
+	pub source: String,
+	/// What the new profile is called.
+	pub name: String,
+	pub state: ProfileCopyState,
+	pub done_bytes: u64,
+	/// 0 until it is known.
+	pub total_bytes: u64,
+	/// The id of the new profile, once it is finished.
+	pub id: Option<String>,
+	/// How many entries were left out: pipes, sockets, devices and files that nobody may read.
+	pub left_out: u64,
+	/// A copy of only the games may lack some, because a folder could not be read.
+	#[serde(default)]
+	pub games_left_out: bool,
+	/// Why it failed, in sentences for the administrator.
+	pub error: Option<String>,
+}
+
+/// One profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+	/// Names its folders and never changes. [`ClientSettings::profile`] and an application's
+	/// `profile` refer to it.
+	pub id: String,
+	#[serde(flatten)]
+	pub settings: ProfileSettings,
+	/// Absent for a home folder from before 0.27.
+	pub created_at_ms: Option<u64>,
+	/// Its home folder on this PC, which its first launch makes.
+	pub home: String,
+	/// Absent until measured, which starts when somebody asks for the profiles and no session
+	/// runs; `ProfilesChanged` follows.
+	pub sizes: Option<ProfileSizes>,
+	/// The paired clients that are assigned to it.
+	pub clients: Vec<ProfileClient>,
+	/// The configured applications and scanners that always run in it. While there are any,
+	/// it cannot be deleted.
+	pub applications: Vec<String>,
+	/// A session runs in it. It can be neither reset nor deleted.
+	pub in_session: bool,
+	/// The player types a PIN before something starts in it. The PIN itself is never sent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub has_pin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSizes {
+	/// Settings, saves and the launchers themselves: what a reset deletes.
+	pub home_bytes: u64,
+	/// Games that it installed, and its changes to shared ones: what a reset keeps.
+	pub games_bytes: u64,
+	/// What a copy of the profile takes at most. 0 where the file system lets both share the space: usually
+	/// a copy takes none then, but single files may not be shared.
+	#[serde(default)]
+	pub copy_bytes: u64,
+	pub measured_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileClient {
+	pub fingerprint: String,
+	pub label: Option<String>,
+	/// It is the one that the client used last, [`ClientSettings::profile`].
+	pub current: bool,
+	/// Only for the Main profile: the client has it because it is assigned to no profile. Assigned
+	/// to one, it does not have the Main profile any more.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub by_default: bool,
+}
+
+/// The Main profile: the account that runs Pyroshine, with its own Steam and all its applications.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainProfile {
+	/// The paired clients that have it. Only these can have Desktop Mode, unless
+	/// [`ClientSettings::desktop_mode`] says no.
+	pub clients: Vec<ProfileClient>,
+	/// A session runs in it, which may be Desktop Mode.
+	pub in_session: bool,
+	/// As [`ProfileSettings::icon`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub icon: Option<String>,
+	/// As [`Profile::has_pin`].
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub has_pin: bool,
+}
+
+/// An icon that Pyroshine brings for profiles, sent by `GET profiles/icons`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinIcon {
+	/// What [`ProfileSettings::icon`] names. The same in every version.
+	pub name: String,
+	/// For people.
+	pub label: String,
+}
+
+/// The games of the shared Steam libraries, sent by `GetSharedGames`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedGamesSnapshot {
+	/// By title.
+	pub games: Vec<SharedGame>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedGame {
+	/// What [`SharedGames::Only`] lists.
+	pub app_id: u32,
+	pub title: String,
+	/// The space it uses, once, for all profiles.
+	pub size_bytes: Option<u64>,
+}
+
+/// How long the profiles were played, from the session history, sent by `GET profiles/played`.
+/// Time counts while a client streams and the game is not paused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayTimesSnapshot {
+	/// The shorter period, in days up to now: 7, or less if the history keeps less.
+	pub recent_days: u32,
+	/// The longer period: 30, or less if the history keeps less.
+	pub days: u32,
+	/// Those that were played in the longer period, by id. Without a history there are none.
+	pub profiles: Vec<ProfilePlayTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePlayTime {
+	/// [`Profile::id`].
+	pub id: String,
+	/// In the shorter period.
+	pub recent_ms: u64,
+	/// In the longer period, which includes the shorter one.
+	pub played_ms: u64,
+	/// Up to three games with the most time in the longer period, most played first. Empty if
+	/// only Steam itself was open.
+	pub games: Vec<PlayedGame>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayedGame {
+	/// The title in the application list, or of the game's window. A program in the profile can
+	/// choose the latter, so it is nothing but text to show.
+	pub title: String,
+	pub played_ms: u64,
+}
+
+/// The profile a session runs in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionProfile {
+	pub id: String,
+	pub name: String,
+}
+
+/// Stands for the account that runs Pyroshine where a list of profiles needs it. No profile
+/// can have this id.
+pub const HOST_PROFILE: &str = "@host";
+
+/// In place of the profiles of a client that has none at all, not even the Main profile. No operation
+/// takes a client's last profile away like that; it is what a client keeps that an earlier version
+/// limited to profiles that it did not have, or whose profiles cannot be read.
+pub const NO_PROFILE: &str = "@none";
 
 impl ClientSettings {
 	/// The names of the fields.
-	pub const NAMES: [&str; 6] = [
+	pub const NAMES: [&str; 8] = [
 		"max_bitrate_kbps",
 		"adaptive_bitrate",
 		"frame_limit",
 		"night_mode",
 		"headphone_surround",
-		"steam_profile",
+		"profile",
+		"profile_choices",
+		"desktop_mode",
 	];
+
+	/// Whether the client has the Main profile: it is assigned to it, or to none.
+	pub fn has_main_profile(&self) -> bool {
+		self.profile_choices.is_empty() || self.is_assigned_to(HOST_PROFILE)
+	}
+
+	/// Whether the client is assigned to the profile `id`, or with [`HOST_PROFILE`] to the Main profile.
+	pub fn is_assigned_to(&self, id: &str) -> bool {
+		self.profile_choices.iter().any(|choice| choice == id)
+	}
+
+	/// Assign the client to the profile `id`, or no longer.
+	pub fn assign(&mut self, id: &str, assigned: bool) {
+		if assigned == self.is_assigned_to(id) {
+			return;
+		}
+		if assigned {
+			self.profile_choices.push(id.into());
+		} else {
+			self.profile_choices.retain(|choice| choice != id);
+			self.profile.take_if(|profile| profile == id);
+		}
+		self.settle();
+	}
+
+	/// Bring the profiles in their one form: each is named once, [`Self::profile`] is one of
+	/// [`Self::profile_choices`], and it is `None` only for a client that has the Main profile or
+	/// no profile at all.
+	pub fn settle(&mut self) {
+		let choices = &mut self.profile_choices;
+		let last = self.profile.take().filter(|profile| profile != HOST_PROFILE);
+		if let Some(last) = &last
+			&& !choices.contains(last)
+		{
+			choices.insert(0, last.clone());
+		}
+		let mut seen = std::collections::HashSet::new();
+		choices.retain(|choice| seen.insert(choice.clone()));
+		if choices.len() > 1 {
+			choices.retain(|choice| choice != NO_PROFILE);
+		}
+		let first = || choices.iter().find(|choice| *choice != NO_PROFILE).cloned();
+		self.profile = last.or_else(|| match choices.iter().any(|choice| choice == HOST_PROFILE) {
+			true => None,
+			false => first(),
+		});
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1120,6 +1523,9 @@ pub enum FieldKind {
 	/// A list of paths.
 	PathList {
 		expands: bool,
+		/// The string `auto` is a value too: Pyroshine finds the paths itself.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		automatic: bool,
 	},
 	/// A list of short strings (for example host names).
 	TextList {
@@ -1183,6 +1589,11 @@ pub struct HistoryEntry {
 	/// when it is known.
 	#[serde(default)]
 	pub client_label: Option<String>,
+	/// The profile it ran in, by the name it had then. Absent when it ran in the account that
+	/// runs Pyroshine, and from older records. `console`: its name in the records of a prerelease
+	/// of 0.27.
+	#[serde(default, skip_serializing_if = "Option::is_none", alias = "console")]
+	pub profile: Option<SessionProfile>,
 	pub started_at_ms: u64,
 	/// Absent while the session runs.
 	#[serde(default)]
@@ -1460,7 +1871,7 @@ pub struct ReleaseInfo {
 /// How this installation is updated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallGuidance {
-	/// `arch`, `debian`, `rpm`, `nix`, `portable` or `unknown`.
+	/// `arch`, `debian`, `rpm`, `ostree`, `nix`, `portable` or `unknown`.
 	pub kind: String,
 	pub label: String,
 	/// Commands or steps, in order.
@@ -1489,6 +1900,94 @@ pub struct DesktopOutputMode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The profiles of the settings that `json` describes: the last one, and those it is assigned to.
+	fn profiles(json: serde_json::Value) -> (Option<String>, Vec<String>) {
+		let settings: ClientSettings = serde_json::from_value(json).unwrap();
+		let again = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+		assert_eq!(settings, again, "one form");
+		(settings.profile, settings.profile_choices)
+	}
+
+	#[test]
+	fn the_profiles_of_a_client_are_read_in_one_form() {
+		use serde_json::json;
+		for (stored, last, choices) in [
+			(json!({}), None, &[][..]),
+			(json!({ "profile": "alex" }), Some("alex"), &["alex"]),
+			(json!({ "steam_profile": "alex" }), Some("alex"), &["alex"]),
+			(json!({ "profile": "@host" }), None, &[]),
+			(json!({ "profile_choices": ["@host"] }), None, &["@host"]),
+			(
+				json!({ "profile_choices": ["alex", "sam"] }),
+				Some("alex"),
+				&["alex", "sam"],
+			),
+			(
+				json!({ "profile_choices": ["alex", "@host", "alex"] }),
+				None,
+				&["alex", "@host"],
+			),
+			(
+				json!({ "profile": "sam", "profile_choices": ["alex", "sam"] }),
+				Some("sam"),
+				&["alex", "sam"],
+			),
+			(
+				json!({ "profile": "robin", "profile_choices": ["alex", "@host"] }),
+				Some("robin"),
+				&["robin", "alex", "@host"],
+			),
+			// As the versions before wrote a client that was limited to its profiles.
+			(
+				json!({ "profile": "alex", "profile_only": true }),
+				Some("alex"),
+				&["alex"],
+			),
+			(
+				json!({ "profile": "alex", "profile_choices": ["alex", "@host"], "profile_only": true }),
+				Some("alex"),
+				&["alex"],
+			),
+			(json!({ "profile_only": true }), None, &["@none"]),
+			(
+				json!({ "profile_choices": ["@host"], "profile_only": true }),
+				None,
+				&["@none"],
+			),
+			(json!({ "profile_choices": ["@none", "alex"] }), Some("alex"), &["alex"]),
+		] {
+			let expected = (
+				last.map(str::to_owned),
+				choices.iter().map(|id| id.to_string()).collect(),
+			);
+			assert_eq!(profiles(stored.clone()), expected, "{stored}");
+		}
+	}
+
+	#[test]
+	fn a_client_without_an_assignment_has_the_main_profile() {
+		let mut settings = ClientSettings::default();
+		assert!(settings.has_main_profile() && settings.desktop_mode);
+		settings.assign("alex", true);
+		assert!(!settings.has_main_profile(), "its first profile takes its place");
+		settings.assign("sam", true);
+		assert_eq!(settings.profile.as_deref(), Some("alex"));
+		settings.assign("alex", false);
+		assert_eq!(settings.profile.as_deref(), Some("sam"));
+		settings.assign(HOST_PROFILE, true);
+		assert!(settings.has_main_profile());
+		assert_eq!(settings.profile.as_deref(), Some("sam"), "it goes on with the last one");
+		settings.assign("sam", false);
+		assert_eq!(settings.profile_choices, [HOST_PROFILE]);
+		settings.assign(HOST_PROFILE, false);
+		assert_eq!(settings, ClientSettings::default());
+
+		let mut nothing: ClientSettings = serde_json::from_str(r#"{ "profile_only": true }"#).unwrap();
+		assert!(!nothing.has_main_profile());
+		nothing.assign("alex", true);
+		assert_eq!(nothing.profile_choices, ["alex"]);
+	}
 
 	#[test]
 	fn session_fixture_preserves_launch_identity_and_round_trips() {

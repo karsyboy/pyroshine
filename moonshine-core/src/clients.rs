@@ -174,8 +174,8 @@ pub(crate) struct PairedClientView {
 /// Why the canonical revocation did not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RevokeError {
-	/// Unknown or already revoked credential, an ambiguous legacy ID, or a
-	/// trust state that cannot be committed.
+	/// Unknown or already revoked credential, or a trust state that cannot be
+	/// committed.
 	NotRevoked,
 	/// Trust was revoked, but stopping the active session failed.
 	SessionStopFailed,
@@ -444,26 +444,50 @@ impl ClientManager {
 
 	/// Store them for the client's next launch or resume.
 	pub(crate) fn set_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<(), StateError> {
-		if self.state.set_client_settings(fingerprint, settings)? {
+		self.change_settings(fingerprint, |current| current.clone_from(settings))
+	}
+
+	/// Change some of them, for example its profile, and leave the others as they are.
+	pub(crate) fn change_settings(
+		&self,
+		fingerprint: &str,
+		change: impl FnOnce(&mut ClientSettings),
+	) -> Result<(), StateError> {
+		if self.state.change_client_settings(fingerprint, change)? {
 			self.emit(PairingEvent::TrustChanged);
 		}
 		Ok(())
 	}
 
+	/// Note which of its profiles a client used last. A failure takes away nobody's access.
+	pub(crate) fn remember_profile(&self, fingerprint: &str, profile: Option<String>) -> Result<(), StateError> {
+		if self.state.remember_profile(fingerprint, profile)? {
+			self.emit(PairingEvent::TrustChanged);
+		}
+		Ok(())
+	}
+
+	/// Tell followers that something else changed the clients' settings in the state.
+	pub(crate) fn announce_settings(&self) {
+		self.emit(PairingEvent::TrustChanged);
+	}
+
 	/// The canonical revocation: revoke durable trust, drain in-flight
 	/// launch/resume/cancel requests, clear pending approvals and stop the
-	/// session if a revoked client owns it.
+	/// session if a revoked client owns it. Names one certificate: many clients
+	/// pair with the same client ID.
 	///
 	/// Another client's session goes on: each resume replaces the keys and the
 	/// authorization, so an earlier owner holds nothing that still works.
 	pub(crate) async fn revoke_and_stop_session(
 		&self,
 		sessions: &SessionManager,
-		id: Option<&str>,
-		fingerprint: Option<&str>,
+		fingerprint: &str,
 	) -> Result<(), RevokeError> {
 		let _authorization = self.authorization_gate.write().await;
-		let revoked = self.revoke(id, fingerprint).map_err(|_| RevokeError::NotRevoked)?;
+		let revoked = self
+			.revoke(None, Some(fingerprint))
+			.map_err(|_| RevokeError::NotRevoked)?;
 		if revoked.is_empty() {
 			return Err(RevokeError::NotRevoked);
 		}

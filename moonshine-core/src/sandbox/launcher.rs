@@ -29,25 +29,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use super::device_helper::{READY, SOCKET_FD};
+use super::device_helper::{KEEP_X11_LOCKS, READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::host_commands::{CLEANUP_TIMEOUT, CommandError, HostCommands, StopRequest, stop_requested};
 use super::hostdev::Entry;
 use super::init::{GO_FD, InitSpec, READY_FD};
+use super::layers::{LayerError, LayerMount, LayerReport, Layers};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
+use super::view::{self, OwnFolder, View};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::application::PrepCommand;
+use crate::untrusted::Folder;
 
 mod mounts;
 mod process_io;
 mod registry;
+mod users;
 
 use self::mounts::{
-	INIT_PATH, STEAMOS_SESSION_SELECT, hidden_paths, private_runtime, run_entries, sandbox_devices, start_directory,
-	steam_path, x11_locks, x11_sockets,
+	CONTROL_GROUPS, INIT_PATH, STEAMOS_SESSION_SELECT, Sight, private_runtime, sandbox_devices, steam_path, x11_sockets,
 };
-pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
+pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args, x11_locks};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
 use self::process_io::{describe_exit, dup_to_fixed, open_own_executable, pipe, read_child_pid, read_ready, write_all};
 use self::registry::{Resources, Running, registry, unregister};
@@ -80,6 +83,7 @@ const INFO_FD: RawFd = 3;
 const EXE_FD: RawFd = 5;
 const MANAGER_FD: RawFd = 6;
 const SESSION_SELECT_FD: RawFd = 8;
+const USERS_FD: RawFd = 9;
 
 /// What to start in the sandbox.
 pub(crate) struct LaunchSpec {
@@ -88,12 +92,17 @@ pub(crate) struct LaunchSpec {
 	pub registry_name: String,
 	/// The application's name, for its lines in the journal.
 	pub name: String,
+	/// Names the sandbox's cgroup.
 	pub session_name: String,
+	/// The session's own folder in the runtime folder, which the application sees and may write to.
+	pub runtime_folder: Option<PathBuf>,
 	/// Tags the session's pads (see [`super::device_tag`]) and names its uinput proxy.
 	pub device_name: String,
 	pub command: Vec<String>,
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
+	/// The display of the session's X server. The application sees no other.
+	pub x11_display: Option<u32>,
 	/// The expanded, absolute working directory.
 	pub working_directory: Option<String>,
 	pub pre_commands: Vec<Vec<String>>,
@@ -108,6 +117,23 @@ pub(crate) struct LaunchSpec {
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
+	/// Whether the application's profile is kept from the services of the PC. One of a version before
+	/// 0.27 is not, and neither is the host; needs a `profile_home`.
+	pub kept_apart: bool,
+	/// How much of the computer's files the application sees.
+	pub view: View,
+	/// Paths that the short view does not show, wherever another folder has them. What the application
+	/// has of its own in them is on top.
+	pub covered: Vec<PathBuf>,
+	/// Folders of the application's own, shown at other paths. The layers are mounted after them.
+	pub folders: Vec<OwnFolder>,
+	/// Shared folders with a folder of the application's own on top.
+	pub layers: Vec<LayerMount>,
+	/// The folders that hold what the application has of its own in `folders` and `layers`. It may
+	/// have written anything below them, so no link is followed there.
+	pub own_roots: Vec<PathBuf>,
+	/// Paths where the application sees an empty folder, whatever `folders` and `layers` show there.
+	pub emptied: Vec<PathBuf>,
 	/// Game Mode: the compositor's input channel for the uinput proxy's keyboard and pointer
 	/// relay. `None` keeps devices on the kernel path alone (Desktop Mode, sandbox tests).
 	pub seat_input: Option<super::uinput_seat::InputSender>,
@@ -118,6 +144,8 @@ pub(crate) struct LaunchSpec {
 pub(crate) enum LaunchError {
 	/// bubblewrap is missing, or the sandbox could not be set up.
 	Setup(String),
+	/// The application's layers could not be mounted.
+	Layers(LayerError),
 	/// A pre command failed or took too long.
 	PreCommand,
 	/// The pre command could not be confirmed terminated.
@@ -467,6 +495,8 @@ struct ChildPipes {
 	/// The content of `/run/host/container-manager`.
 	manager: OwnedFd,
 	session_select: Option<OwnedFd>,
+	/// See [`users::with_own_user`].
+	users: Option<OwnedFd>,
 }
 
 /// Pyroshine's ends of the pipes.
@@ -477,7 +507,7 @@ struct ParentPipes {
 }
 
 impl ChildPipes {
-	fn open(steam_integration: bool) -> Result<(Self, ParentPipes), LaunchError> {
+	fn open(steam_integration: bool, users: Option<&[u8]>) -> Result<(Self, ParentPipes), LaunchError> {
 		let executable = open_own_executable()?;
 		let (info_read, info) = pipe()?;
 		let (go, go_write) = pipe()?;
@@ -491,6 +521,7 @@ impl ChildPipes {
 			session_select: steam_integration
 				.then(|| pipe_with(STEAMOS_SESSION_SELECT.as_bytes()))
 				.transpose()?,
+			users: users.map(users::file_with).transpose()?,
 		};
 		let parent = ParentPipes {
 			info: info_read,
@@ -500,7 +531,7 @@ impl ChildPipes {
 		Ok((child, parent))
 	}
 
-	fn numbers(&self) -> [Option<(RawFd, RawFd)>; 6] {
+	fn numbers(&self) -> [Option<(RawFd, RawFd)>; 7] {
 		[
 			Some((self.info.as_raw_fd(), INFO_FD)),
 			Some((self.go.as_raw_fd(), GO_FD)),
@@ -510,8 +541,25 @@ impl ChildPipes {
 			self.session_select
 				.as_ref()
 				.map(|read| (read.as_raw_fd(), SESSION_SELECT_FD)),
+			self.users.as_ref().map(|file| (file.as_raw_fd(), USERS_FD)),
 		]
 	}
+}
+
+/// Make the folder `own`, unless it is there. An error when it, or a folder between it and the one of
+/// `roots` that holds it, is a link: the application could have put it there, and bwrap would show
+/// what it leads to.
+fn make_own_folder(own: &Path, roots: &[PathBuf]) -> std::io::Result<()> {
+	// The outermost one: another root may be in it, below a link.
+	let root = roots
+		.iter()
+		.filter(|root| own.starts_with(root))
+		.min_by_key(|root| root.components().count());
+	let (Some(root), Some(inside)) = (root, root.and_then(|root| own.strip_prefix(root).ok())) else {
+		return Err(std::io::Error::other("it is in none of the folders for such files"));
+	};
+	std::fs::create_dir_all(root)?;
+	Folder::open(root)?.make(inside).map(|_| ())
 }
 
 async fn start_sandbox(
@@ -522,7 +570,34 @@ async fn start_sandbox(
 	stop: &StopRequest,
 	process: &mut SandboxProcess,
 ) -> Result<(), LaunchError> {
-	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration)?;
+	if matches!(spec.view, View::Short { .. }) && spec.profile_home.is_none() {
+		return Err(LaunchError::Setup(
+			"The short view needs a home folder of its own.".into(),
+		));
+	}
+	for folder in &spec.folders {
+		make_own_folder(&folder.own, &spec.own_roots)
+			.map_err(|e| format!("Cannot create the folder {}: {e}", folder.own.display()))?;
+	}
+	for path in spec.layers.iter().flat_map(|layer| [&layer.own, &layer.work]) {
+		make_own_folder(path, &spec.own_roots).map_err(|error| {
+			LaunchError::Layers(LayerError::Create {
+				path: path.clone(),
+				error,
+			})
+		})?;
+	}
+	let (layers, layer_report) = match spec.layers.as_slice() {
+		[] => (None, None),
+		layers => {
+			let (layers, report) = Layers::prepare(layers).map_err(LaunchError::Layers)?;
+			(Some(layers), Some(report))
+		},
+	};
+	// What only a profile that is kept apart is kept from, or has of its own.
+	let kept_apart = spec.kept_apart || matches!(spec.view, View::Short { .. });
+	let users = kept_apart.then(users::with_own_user).flatten();
+	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration, users.as_deref())?;
 	// The compositor's sockets live in the service runtime, not in a runtime
 	// named by the application's configuration. Always isolate that directory.
 	let runtime_dir = dirs::runtime_dir()
@@ -537,6 +612,8 @@ async fn start_sandbox(
 		command: spec.command.clone(),
 		stop_timeout: spec.sandbox.stop_timeout(),
 		user_manager,
+		// In place of the PC's, which `view::keep_run_entries` keeps from it.
+		empty_system_bus: kept_apart,
 	})
 	.map_err(|e| format!("Cannot encode the init's spec: {e}"))?;
 	process.resources.uinput_proxy = start_uinput_proxy(spec).await;
@@ -569,22 +646,42 @@ async fn start_sandbox(
 			_ => None,
 		})
 		.collect();
+	let sight = Sight::new(spec, home);
+	let extra = sight
+		.short
+		.as_ref()
+		.map(|short| short.extra.clone())
+		.unwrap_or_default();
+	let (x11_socket, x11_covered) = x11_sockets(spec.x11_display);
 	let mut args = bwrap_args(&MountPlan {
+		short: sight.short,
+		covers: sight.covers,
+		folders: sight.folders,
+		emptied: spec.emptied.clone(),
 		devices,
 		uinput: process
 			.resources
 			.uinput_proxy
 			.as_ref()
 			.map(|proxy| proxy.node().to_path_buf()),
-		run_entries: run_entries(),
+		control_groups: (spec.kept_apart && Path::new(CONTROL_GROUPS).is_dir()).then(|| {
+			process
+				.resources
+				.cgroup
+				.as_ref()
+				.map(|cgroup| cgroup.path().to_path_buf())
+		}),
+		run_entries: sight.run_entries,
+		own_locks: kept_apart,
+		own_users: users.is_some(),
 		home: home.to_path_buf(),
 		profile_home: spec.profile_home.clone(),
-		working_directory: start_directory(spec, home),
+		working_directory: sight.working_directory,
 		steam_helpers: spec.steam_integration,
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
-		x11_sockets: x11_sockets(),
-		x11_locks: x11_locks(),
-		hidden: hidden_paths(&spec.sandbox.hide, home, spec.profile_home.is_some()),
+		x11_socket,
+		x11_covered,
+		hidden: sight.hidden,
 	});
 	args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
 
@@ -592,7 +689,8 @@ async fn start_sandbox(
 	let mut command = bwrap_command(spec, bwrap, &args, &runtime_dir)?;
 	let fds = child_pipes.numbers();
 	let cgroup_procs = process.resources.cgroup.as_ref().map(SandboxCgroup::procs_fd);
-	// SAFETY: only async-signal-safe calls (write, dup2) between fork and exec.
+	// SAFETY: only async-signal-safe calls (write, umask, dup2 and those of `Layers::enter`)
+	// between fork and exec.
 	unsafe {
 		command.pre_exec(move || {
 			// Into the sandbox's cgroup, before the fds move: the fixed numbers could replace
@@ -604,23 +702,34 @@ async fn start_sandbox(
 			// Pyroshine's service keeps its own files private (`UMask=0077`); applications
 			// get the usual mask, as a user service would.
 			libc::umask(APPLICATION_UMASK);
+			// Before the fds move, too. bwrap then runs in the namespace with the layers.
+			if let Some(layers) = &layers {
+				layers.enter()?;
+			}
 			dup_to_fixed(&fds)
 		});
 	}
 	tracing::info!(
 		command = ?spec.command,
 		profile = ?spec.profile_home,
+		view = ?spec.view,
+		layers = spec.layers.len(),
 		user_manager = process.resources.cgroup.is_some(),
 		"Launching application in a sandbox."
 	);
 	tracing::debug!(?args, "bwrap arguments");
 	// Store bwrap immediately: partial setup is also stopped and reaped by the owner.
-	process.child = Some(
-		command
-			.kill_on_drop(true)
-			.spawn()
-			.map_err(|e| LaunchError::Setup(format!("Failed to start bwrap: {e}")))?,
-	);
+	command.kill_on_drop(true);
+	// `--die-with-parent` means the thread that starts bwrap, and this one may end while the
+	// application runs. The command, whose `pre_exec` holds this side's copy of the layers, is
+	// dropped there.
+	let started = crate::parent_thread::spawn(command);
+	process.child = Some(started.map_err(|e| {
+		layer_report.and_then(LayerReport::failure).map_or_else(
+			|| LaunchError::Setup(format!("Failed to start bwrap: {e}")),
+			LaunchError::Layers,
+		)
+	})?);
 	// The child has its copies now.
 	drop(child_pipes);
 
@@ -646,8 +755,10 @@ async fn start_sandbox(
 	) {
 		return Err(LaunchError::Setup("The sandbox's init did not start.".into()));
 	}
+	// bwrap goes on without a folder that went away since it was listed.
+	view::existing(&extra);
 	check_stop(stop)?;
-	let helper_socket = start_device_helper(init_pid, &mut process.resources.helper)
+	let helper_socket = start_device_helper(init_pid, spec.profile_home.is_none(), &mut process.resources.helper)
 		.await
 		.map_err(|e| format!("The sandbox-devices helper failed: {e}"))?;
 	check_stop(stop)?;
@@ -709,6 +820,11 @@ fn bwrap_command(
 		"DBUS_SESSION_BUS_ADDRESS",
 		crate::runtime::unix_address(&runtime_dir.join("bus")),
 	);
+	if spec.kept_apart {
+		// It does not get the PC's system bus (see `view::keep_run_entries`). Its init gives it
+		// an empty one of its own (`user_manager::empty_system_bus`).
+		command.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+	}
 	for variable in [
 		"DBUS_SESSION_BUS_PID",
 		"DBUS_SESSION_BUS_WINDOWID",
@@ -770,7 +886,12 @@ fn prepare_user_manager(spec: &LaunchSpec, runtime_dir: &Path) -> Option<(Sandbo
 }
 
 /// Start the device helper for the sandbox whose init has `init_pid`, and wait for its `ready`.
-async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Child>) -> Result<OwnedFd, String> {
+/// `hosts_tmp`: whether the sandbox has the host's `/tmp`.
+async fn start_device_helper(
+	init_pid: i32,
+	hosts_tmp: bool,
+	helper: &mut Option<std::process::Child>,
+) -> Result<OwnedFd, String> {
 	let (ours, theirs) = rustix::net::socketpair(
 		rustix::net::AddressFamily::UNIX,
 		rustix::net::SocketType::SEQPACKET,
@@ -781,6 +902,9 @@ async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Ch
 
 	let mut command = std::process::Command::new("/proc/self/exe");
 	command.arg(DEVICES_ARG).arg(init_pid.to_string());
+	if hosts_tmp {
+		command.arg(KEEP_X11_LOCKS);
+	}
 	let fds = [Some((theirs.as_raw_fd(), SOCKET_FD))];
 	// SAFETY: only async-signal-safe calls (dup2) between fork and exec.
 	unsafe {
@@ -822,13 +946,18 @@ const _: () = assert!(
 );
 
 #[cfg(test)]
+mod view_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::sandbox::device_helper::HOSTDEV;
 	use crate::sandbox::launcher::mounts::PrivateRuntime;
 	use crate::sandbox::launcher::mounts::STEAM_HELPERS;
 	use crate::sandbox::launcher::mounts::env_value;
+	use crate::sandbox::launcher::mounts::hidden_paths;
 	use crate::sandbox::launcher::mounts::is_x11_lock;
+	use crate::sandbox::launcher::mounts::start_directory;
 	use crate::sandbox::launcher::process_io::parse_child_pid;
 	use crate::sandbox::launcher::registry::terminate_helper;
 	use crate::sandbox::launcher::registry::wait_for_helper_exit;
@@ -846,7 +975,7 @@ mod tests {
 		vec!["sh".into(), "-c".into(), script.into()]
 	}
 
-	fn hook_spec(dir: &Path) -> LaunchSpec {
+	pub(super) fn hook_spec(dir: &Path) -> LaunchSpec {
 		let name = format!("lifecycle-test-{}", uuid::Uuid::new_v4());
 		LaunchSpec {
 			sandbox: SandboxConfig::default(),
@@ -854,8 +983,10 @@ mod tests {
 			name: name.clone(),
 			device_name: name.clone(),
 			session_name: name,
+			runtime_folder: None,
 			command: hook("exit 0"),
 			envs: vec!["PATH=/usr/bin:/bin".into()],
+			x11_display: None,
 			working_directory: Some(dir.to_string_lossy().into_owned()),
 			pre_commands: Vec::new(),
 			post_commands: Vec::new(),
@@ -866,6 +997,13 @@ mod tests {
 			steam_integration: false,
 			launch_timeout: Duration::ZERO,
 			profile_home: None,
+			kept_apart: false,
+			view: View::Whole,
+			covered: Vec::new(),
+			folders: Vec::new(),
+			layers: Vec::new(),
+			own_roots: Vec::new(),
+			emptied: Vec::new(),
 			seat_input: None,
 		}
 	}
@@ -1206,9 +1344,9 @@ mod tests {
 		assert!(has(&a, &["--bind", "/", "/"]));
 		assert!(!a.iter().any(|x| x == "/tmp"));
 		assert!(has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
-		assert!(has(&a, &["--dev-bind", "/dev/dri", "/dev/dri"]));
+		assert!(has(&a, &["--dev-bind-try", "/dev/dri", "/dev/dri"]));
 		assert!(has(&a, &["--symlink", "/run/systemd/journal/dev-log", "/dev/log"]));
-		assert!(has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(has(&a, &["--bind-try", "/run/user", "/run/user"]));
 		assert!(has(&a, &["--symlink", "/var/lock", "/run/lock"]));
 		assert!(has(&a, &["--chdir", "/home/alice"]));
 		assert!(has(&a, &["--dev-bind", "/dev", HOSTDEV]));
@@ -1241,7 +1379,7 @@ mod tests {
 			&["--bind", "/run/user/1000/wayland-1", "/run/user/1000/wayland-1"]
 		));
 		assert!(!a.iter().any(|arg| arg.ends_with("/bus")));
-		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(!has(&a, &["--bind-try", "/run/user", "/run/user"]));
 		// Under the private /run/user, and the session's sockets over the tmpfs.
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("/run/user") < pos("/run/user/1000"));
@@ -1262,7 +1400,7 @@ mod tests {
 			..Default::default()
 		};
 		let a = args(&plan);
-		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(!has(&a, &["--bind-try", "/run/user", "/run/user"]));
 		assert!(has(&a, &["--perms", "0700", "--tmpfs", "/run/pyroshine-test"]));
 		assert!(has(
 			&a,
@@ -1311,20 +1449,6 @@ mod tests {
 	}
 
 	#[test]
-	fn the_host_x11_lock_files_cannot_be_removed_without_a_profile() {
-		let plan = MountPlan {
-			home: "/home/alice".into(),
-			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
-			x11_locks: vec!["/tmp/.X1-lock".into()],
-			..Default::default()
-		};
-		let a = args(&plan);
-		assert!(has(&a, &["--perms", "1777", "--tmpfs", "/tmp/.X11-unix"]));
-		assert!(has(&a, &["--bind", "/tmp/.X11-unix/X1", "/tmp/.X11-unix/X1"]));
-		assert!(has(&a, &["--ro-bind", "/tmp/.X1-lock", "/tmp/.X1-lock"]));
-	}
-
-	#[test]
 	fn only_display_lock_files_are_protected() {
 		assert!(is_x11_lock(".X0-lock"));
 		assert!(is_x11_lock(".X12-lock"));
@@ -1340,13 +1464,10 @@ mod tests {
 			home: "/home/alice".into(),
 			profile_home: Some("/home/alice/.local/share/moonshine/profiles/bob".into()),
 			working_directory: Some("/home/alice/Games".into()),
-			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
-			x11_locks: vec!["/tmp/.X1-lock".into()],
+			x11_socket: Some("/tmp/.X11-unix/X1".into()),
 			..Default::default()
 		};
 		let a = args(&plan);
-		// The private /tmp has no lock files of the host.
-		assert!(!a.iter().any(|x| x == "/tmp/.X1-lock"));
 		assert!(has(
 			&a,
 			&[
@@ -1356,7 +1477,7 @@ mod tests {
 			]
 		));
 		assert!(has(&a, &["--tmpfs", "/tmp"]));
-		// The sandbox's own X11 folder over the private /tmp, and the host's sockets in it.
+		// The sandbox's own X11 folder over the private /tmp, and the session's socket in it.
 		assert!(has(&a, &["--perms", "1777", "--tmpfs", "/tmp/.X11-unix"]));
 		assert!(has(&a, &["--bind", "/tmp/.X11-unix/X1", "/tmp/.X11-unix/X1"]));
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();

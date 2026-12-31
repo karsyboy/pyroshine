@@ -61,9 +61,8 @@ pub fn standalone_runtime_dir() -> PathBuf {
 	PathBuf::from(format!("/tmp/pyroshine-{}", uid()))
 }
 
-/// Resolve the account name through NSS, not through a possibly stale USER
-/// variable. The packaged template uses the account name as its instance.
-fn account_name() -> Option<String> {
+/// Read this process's user from NSS, wherever the system keeps its users.
+pub(crate) fn account<T>(read: impl FnOnce(&libc::passwd) -> T) -> Option<T> {
 	let mut buffer = vec![0u8; 16384];
 	let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
 	let mut result = std::ptr::null_mut();
@@ -80,9 +79,21 @@ fn account_name() -> Option<String> {
 	if status != 0 || result.is_null() {
 		return None;
 	}
-	// SAFETY: getpwuid_r succeeded, and the C string is in the live buffer.
-	let name = unsafe { std::ffi::CStr::from_ptr((*result).pw_name) }.to_str().ok()?;
-	(!name.is_empty() && !name.contains('/')).then(|| name.to_owned())
+	// SAFETY: getpwuid_r succeeded, and what the record points to is in the live buffer.
+	Some(read(unsafe { &*result }))
+}
+
+/// Resolve the account name through NSS, not through a possibly stale USER
+/// variable. The packaged template uses the account name as its instance.
+fn account_name() -> Option<String> {
+	// SAFETY: the record of `account` has a C string.
+	let name = account(|user| {
+		unsafe { std::ffi::CStr::from_ptr(user.pw_name) }
+			.to_str()
+			.map(str::to_owned)
+	})?
+	.ok()?;
+	(!name.is_empty() && !name.contains('/')).then_some(name)
 }
 
 pub fn management_socket(runtime: &Path) -> PathBuf {

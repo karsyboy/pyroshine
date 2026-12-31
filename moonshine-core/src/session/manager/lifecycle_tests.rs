@@ -39,9 +39,12 @@ enum Op {
 	Resume,
 	ChangeMode,
 	StopApplication,
+	/// The start of the application after the choice of its profile.
+	LaunchChosen,
 }
 
-const ALL_OPS: [Op; 7] = [
+const ALL_OPS: [Op; 8] = [
+	Op::LaunchChosen,
 	Op::Initialize,
 	Op::Launch,
 	Op::Start,
@@ -135,6 +138,8 @@ struct PlanRecord {
 }
 
 struct FakeSession {
+	/// The player is to choose the profile.
+	chooses: bool,
 	_resources: Vec<Resource>,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
@@ -197,6 +202,7 @@ impl FakeBackend {
 
 	fn session(&self, stop: &ShutdownManager<SessionShutdownReason>, resources: usize) -> FakeSession {
 		FakeSession {
+			chooses: false,
 			_resources: (0..resources).map(|_| Resource::new(&self.counters)).collect(),
 			stop: stop.clone(),
 		}
@@ -214,10 +220,34 @@ impl SessionBackend for FakeBackend {
 	type Initialized = FakeSession;
 	type Launched = FakeSession;
 	type Active = FakeSession;
+	type Place = ();
+	type Application = Resource;
+
+	fn place(launched: &FakeSession) -> Option<()> {
+		launched.chooses.then_some(())
+	}
+
+	async fn launch_application(
+		&self,
+		(): &(),
+		_context: &SessionContext,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<Resource, SessionFailure> {
+		self.counters.unit_created.store(true, Ordering::SeqCst);
+		self.counters.unit_creates.fetch_add(1, Ordering::SeqCst);
+		let result = launch_stop.wrap_cancel(self.gate(Op::LaunchChosen)).await;
+		match result {
+			Ok(Ok(())) => Ok(Resource::new(&self.counters)),
+			failed => {
+				self.counters.unit_created.store(false, Ordering::SeqCst);
+				Err(failed.map_or_else(|_| SessionFailure::cancelled(), |_| injected()))
+			},
+		}
+	}
 
 	async fn initialize(
 		&self,
-		_context: SessionContext,
+		context: SessionContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
 		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
@@ -230,7 +260,8 @@ impl SessionBackend for FakeBackend {
 		*self.foreground_tx.lock().unwrap() = Some(foreground_tx);
 		// Like the gamepad thread: a worker that exists from initialization.
 		self.spawn_worker(&stop, None).map_err(|()| injected())?;
-		let session = self.session(&stop, 1);
+		let mut session = self.session(&stop, 1);
+		session.chooses = context.launch_metadata.selection.is_some();
 		self.gate(Op::Initialize).await.map_err(|()| injected())?;
 		Ok(session)
 	}
@@ -240,9 +271,11 @@ impl SessionBackend for FakeBackend {
 		session: FakeSession,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<FakeSession, SessionFailure> {
-		// systemd accepted the transient unit; the start job is still running.
-		self.counters.unit_created.store(true, Ordering::SeqCst);
-		self.counters.unit_creates.fetch_add(1, Ordering::SeqCst);
+		if !session.chooses {
+			// systemd accepted the transient unit; the start job is still running.
+			self.counters.unit_created.store(true, Ordering::SeqCst);
+			self.counters.unit_creates.fetch_add(1, Ordering::SeqCst);
+		}
 		launch_stop
 			.wrap_cancel(self.gate(Op::Launch))
 			.await
@@ -251,7 +284,8 @@ impl SessionBackend for FakeBackend {
 		if self.stop_on_launch_return.load(Ordering::SeqCst) {
 			let _ = session.stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
 		}
-		let launched = self.session(&session.stop, 2);
+		let mut launched = self.session(&session.stop, 2);
+		launched.chooses = session.chooses;
 		drop(session);
 		Ok(launched)
 	}
@@ -503,7 +537,7 @@ fn keys_with_id(id: u32) -> SessionKeyData {
 	SessionKeyData::new(RemoteInputKey::from_bytes([id as u8; 16]), RemoteInputKeyId::new(id))
 }
 
-fn context() -> SessionContext {
+pub(super) fn context() -> SessionContext {
 	SessionContext {
 		application: Default::default(),
 		application_id: 1,
@@ -595,6 +629,7 @@ async fn launch_metadata_survives_resume_and_negotiated_mode_changes() {
 		enable_sops: true,
 		surround_params: "original".into(),
 		requested_hdr: None,
+		selection: None,
 	};
 	launch.hdr_mode = Some(true);
 	launch.hdr = true;
@@ -875,6 +910,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 		sender.send_replace(Some(ForegroundApplication {
 			title: title.into(),
 			steam: false,
+			app_id: 0,
 		}));
 		changes.changed().await.unwrap();
 		changes.borrow_and_update();
@@ -890,6 +926,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	sender.send_replace(Some(ForegroundApplication {
 		title: "Grim Dawn".into(),
 		steam: false,
+		app_id: 0,
 	}));
 	h.core
 		.resume_session(keys(), ResumeRequest::default(), h.client)
@@ -920,6 +957,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	sender.send_replace(Some(ForegroundApplication {
 		title: "Old game".into(),
 		steam: false,
+		app_id: 0,
 	}));
 	assert!(h.core.session_view().await.unwrap().foreground_application.is_none());
 	h.core.stop(SessionShutdownReason::UserStopped).await.unwrap();
@@ -1004,7 +1042,7 @@ async fn hold_at(h: &Harness, op: Op) -> tokio::task::JoinHandle<Result<(), ()>>
 			let generation = h.active().await.generation();
 			tokio::spawn(async move { core.change_mode(generation, OTHER_MODE).await.map(drop).map_err(drop) })
 		},
-		Op::StopApplication => unreachable!("not a transition"),
+		Op::StopApplication | Op::LaunchChosen => unreachable!("not a transition"),
 	};
 	h.entered(op, 1).await;
 	task
@@ -3074,4 +3112,164 @@ async fn conditional_stop_preserves_an_unrelated_application() {
 	h.assert_released().await;
 	assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 1);
 	assert!(!h.core.stop_session_if_application(1, &SessionScope::Any).await.unwrap());
+}
+
+/// Sessions whose player chooses the profile first.
+mod choosing {
+	use super::*;
+	use crate::session::application::ApplicationConfig;
+	use crate::session::profile_choice::tests::selection;
+	use crate::session::profile_choice::{ProfileSelection, Stage};
+	use crate::session::status::{ClientPresence, LifecycleStatus};
+
+	impl Harness {
+		/// A session in which `selection` is made, streaming.
+		async fn choosing(&self) -> Arc<ProfileSelection> {
+			let selection = selection(&["Alex", "Sam"]);
+			let mut launch = context();
+			launch.launch_metadata.selection = Some(selection.clone());
+			launch.application.command = vec!["steam".into(), "steam://rungameid/7001".into()];
+			self.core.initialize_session(launch).await.unwrap();
+			self.core.launch_session().await.unwrap();
+			let grant = self.grant().await;
+			self.announce(&grant).await.unwrap();
+			self.core.start_session(&grant).await.unwrap();
+			selection
+		}
+
+		/// Whether the player still chooses, and the session's profile.
+		async fn profile(&self) -> (bool, Option<String>) {
+			let view = self.core.session_view().await.unwrap();
+			let status = self.core.subscribe_status().borrow().clone();
+			let LifecycleStatus::Live(live) = status.lifecycle else {
+				panic!()
+			};
+			assert_eq!(
+				(live.choosing, &live.profile),
+				(view.choosing, &view.profile),
+				"followers hear of it"
+			);
+			(view.choosing, view.profile)
+		}
+	}
+
+	fn in_alex() -> ApplicationConfig {
+		ApplicationConfig {
+			command: vec!["steam".into(), "steam://rungameid/7001".into()],
+			profile: Some("alex".into()),
+			..Default::default()
+		}
+	}
+
+	#[tokio::test]
+	async fn the_application_starts_in_the_running_session() {
+		let h = Harness::new();
+		let selection = h.choosing().await;
+		assert_eq!(h.calls(Op::LaunchChosen), 0);
+		assert!(!h.counters().unit_created.load(Ordering::SeqCst), "nothing runs");
+		assert_eq!(h.profile().await, (true, None));
+		let steam = h.core.subscribe_steam_game().await.unwrap();
+		assert_eq!(*steam.borrow(), None);
+
+		h.core.launch_chosen(selection.clone(), in_alex()).await.unwrap();
+		assert!(matches!(*selection.stage().borrow(), Stage::Starting(_)));
+		assert_eq!(h.profile().await, (false, Some("alex".into())));
+		assert!(steam.borrow().is_some(), "its game is followed from now on");
+		assert_eq!(h.phase().await, "active");
+		let again = h.core.launch_chosen(selection.clone(), in_alex()).await;
+		assert!(again.is_err(), "there is nothing to choose any more");
+		h.core.end_selection(&selection, None).await;
+		assert_eq!(h.phase().await, "active");
+		h.core.stop_session().await.unwrap();
+		h.assert_released().await;
+	}
+
+	#[tokio::test]
+	async fn after_a_failure_nothing_runs_and_the_choice_is_open_again() {
+		let h = Harness::new();
+		let selection = h.choosing().await;
+		h.fail(Op::LaunchChosen);
+		let failure = h.core.launch_chosen(selection.clone(), in_alex()).await.unwrap_err();
+		assert_eq!(failure.code, "test_failure");
+		assert_eq!(h.profile().await, (true, None));
+		h.clear_failure(Op::LaunchChosen);
+		h.core.launch_chosen(selection, in_alex()).await.unwrap();
+		assert_eq!(h.profile().await, (false, Some("alex".into())));
+		h.core.stop_session().await.unwrap();
+		h.assert_released().await;
+	}
+
+	/// The profile is the session's from the moment on in which it is chosen, so that nobody empties it.
+	#[tokio::test]
+	async fn a_stop_ends_a_start_that_is_under_way() {
+		let h = Harness::new();
+		let selection = h.choosing().await;
+		h.hold(Op::LaunchChosen);
+		let core = h.core.clone();
+		let chosen = selection.clone();
+		let starting = tokio::spawn(async move { core.launch_chosen(chosen, in_alex()).await });
+		h.entered(Op::LaunchChosen, 1).await;
+		assert_eq!(h.profile().await, (true, Some("alex".into())));
+		let busy = h.core.launch_chosen(selection.clone(), in_alex()).await.unwrap_err();
+		assert_eq!(busy.code, "session_busy");
+		h.core.end_selection(&selection, Some("Nobody chose.")).await;
+		assert_eq!(starting.await.unwrap().unwrap_err(), SessionFailure::cancelled());
+		h.assert_released().await;
+		let stop = h.core.subscribe_status().borrow().last_stop.clone().unwrap();
+		assert_eq!(stop.reason, SessionShutdownReason::UserStopped);
+		assert_eq!(stop.cause.unwrap().detail, "Nobody chose.");
+		assert_eq!(stop.failure, None);
+	}
+
+	/// The start succeeds at the moment at which the session is stopped.
+	#[tokio::test]
+	async fn an_application_that_started_too_late_is_stopped() {
+		let h = Harness::new();
+		let selection = h.choosing().await;
+		h.hold(Op::LaunchChosen);
+		let core = h.core.clone();
+		let starting = tokio::spawn(async move { core.launch_chosen(selection, in_alex()).await });
+		h.entered(Op::LaunchChosen, 1).await;
+		let stop = h.session_stop();
+		let guard = h.core.inner.lock().await;
+		h.release(Op::LaunchChosen);
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
+		drop(guard);
+		assert_eq!(starting.await.unwrap().unwrap_err(), SessionFailure::cancelled());
+		h.wait_idle().await;
+		h.assert_released().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_client_that_stays_away_leaves_the_selection() {
+		let h = Harness::new();
+		let selection = h.choosing().await;
+		let generation = h.grant().await.generation();
+		let presence = |attached| ClientPresence {
+			generation,
+			attached,
+			was_attached: true,
+			left_at: (!attached).then(|| tokio::time::Instant::now().into_std()),
+			..Default::default()
+		};
+		let (sender, receiver) = watch::channel(presence(true));
+		let core = h.core.clone();
+		let asked = selection.clone();
+		let answer = tokio::spawn(async move { core.await_answer(&asked, receiver).await });
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		assert!(!answer.is_finished(), "it streams");
+		sender.send_replace(presence(false));
+		tokio::time::sleep(Duration::from_secs(5)).await;
+		sender.send_replace(presence(true));
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		assert!(!answer.is_finished(), "it came back");
+		sender.send_replace(presence(false));
+		let answer = tokio::time::timeout(Duration::from_secs(30), answer).await;
+		use crate::session::profile_choice::Answer;
+		assert_eq!(answer.unwrap().unwrap(), Some(Answer::Nobody));
+
+		h.core.stop_session().await.unwrap();
+		assert_eq!(h.core.await_answer(&selection, sender.subscribe()).await, None);
+	}
 }

@@ -91,7 +91,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		done: watch::Sender<TeardownStatus>,
 	) {
 		let LiveSession {
-			record,
+			mut record,
 			state,
 			transition,
 		} = live;
@@ -119,7 +119,8 @@ impl<B: SessionBackend> SessionCore<B> {
 			// Wait for handback so a late registration cannot escape stop_application.
 			let cancelling_launch =
 				!desktop_session && transition.is_some_and(|transition| transition.kind == TransitionKind::Launch);
-			if cancelling_launch {
+			// The same for the start of an application after the choice of its profile.
+			if cancelling_launch || record.choosing.is_some() {
 				let _ = record.launch_stop.trigger_shutdown(reason);
 				record.launch_stop.wait_shutdown_complete().await;
 			}
@@ -132,7 +133,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				application_result = self.stop_application(unit).await;
 			}
 			let _ = record.stop.trigger_shutdown(reason);
-			drop(state);
+			drop((state, record.choosing.take()));
 			// Every worker and transition holds this open until its sockets,
 			// threads, GPU objects and checked-out state are released.
 			record.stop.wait_shutdown_complete().await;
@@ -216,6 +217,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				// application may still run: never report idle. Restarting the service
 				// is the only safe recovery.
 				guard.teardown_failed = true;
+				crate::kept::left_behind();
 				drop(guard);
 				tracing::error!(
 					%epoch,

@@ -263,3 +263,56 @@ async fn a_moved_client_negotiates_only_over_encrypted_rtsp() {
 	assert!(manager.authorize_rtsp(home).await.is_none());
 	assert!(manager.authorize_rtsp(away).await.is_none());
 }
+
+/// A browser is as a client with the Main profile: what a client started behind a PIN is not for it.
+#[tokio::test]
+async fn a_browser_does_not_join_a_clients_session_behind_a_pin() {
+	use crate::profiles::{ProfileUpkeep, pin};
+	use crate::session::browser::{BrowserEndpoint, BrowserStart, BrowserVideoOffer};
+
+	let folder = tempfile::tempdir().unwrap();
+	let path = folder.path().join("state.toml");
+	let stored = pin::stored(pin::Pin::parse("1234").unwrap()).unwrap();
+	let profiles = format!("[profiles.alex]\nname = 'Alex'\npin = '{stored}'\n[profiles.sam]\nname = 'Sam'\n");
+	std::fs::write(&path, format!("unique_id = 'u'\n{profiles}")).unwrap();
+	let state = crate::state::PersistentState::load(path).unwrap();
+	let profiles = ProfileUpkeep::open(&state, &Default::default());
+	let sessions = SessionManager::with_profiles_for_test(ShutdownManager::new(), Some(profiles));
+	let peer: IpAddr = "192.168.1.20".parse().unwrap();
+	for (profile, client, joins) in [
+		(Some("alex"), Some("tv"), false),
+		(Some("alex"), None, true),
+		(Some("sam"), Some("tv"), true),
+		(None, Some("tv"), true),
+	] {
+		let mut context = super::lifecycle_tests::context();
+		context.application.profile = profile.map(str::to_owned);
+		context.client_identity = client.map(str::to_owned);
+		let _foreground = sessions.reporting_session_for_test(context).await;
+		sessions.negotiated_for_test("/dev/null".into()).await;
+		sessions.authorize_client_for_test(peer).await;
+		let start = BrowserStart {
+			application: None,
+			launch_metadata: Default::default(),
+			peer,
+			// It decodes nothing, so a browser that may join is refused for that.
+			video: BrowserVideoOffer {
+				template: video(VideoCodec::H264),
+				sdr: Vec::new(),
+				hdr: Vec::new(),
+				game_codecs: 0,
+				game_hdr: false,
+			},
+			audio: audio(),
+		};
+		let refused = sessions.stream_to_browser(start, BrowserEndpoint::new().0).await;
+		let refused = refused.unwrap_err();
+		let expected = if joins {
+			"no codec that this browser decodes"
+		} else {
+			"a profile with a PIN"
+		};
+		assert!(refused.contains(expected), "{profile:?} {client:?}: {refused}");
+		sessions.stop_session().await.unwrap();
+	}
+}

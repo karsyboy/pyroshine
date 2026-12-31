@@ -26,6 +26,8 @@ pub(crate) const CSRF_HEADER: &str = "x-csrf-token";
 /// Largest JSON body: a complete configuration with many applications.
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a file, over a slow wireless network.
+const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The frontend runs only its own bundled code: no inline scripts, no
 /// third-party origins, never framed. Material UI injects `<style>` tags.
@@ -215,24 +217,7 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
 			"Send the request as application/json.",
 		));
 	}
-	let collected = tokio::time::timeout(BODY_TIMEOUT, Limited::new(request.into_body(), limit).collect()).await;
-	let bytes = match collected {
-		Ok(Ok(collected)) => collected.to_bytes(),
-		Ok(Err(_)) => {
-			return Err(error(
-				StatusCode::PAYLOAD_TOO_LARGE,
-				"invalid",
-				"The request is too large.",
-			));
-		},
-		Err(_) => {
-			return Err(error(
-				StatusCode::REQUEST_TIMEOUT,
-				"invalid",
-				"The request body did not arrive in time.",
-			));
-		},
-	};
+	let bytes = read_body(request, limit, BODY_TIMEOUT, "The request is too large.").await?;
 	serde_json::from_slice(&bytes).map_err(|parse| {
 		error(
 			StatusCode::BAD_REQUEST,
@@ -240,6 +225,44 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
 			&format!("The request is not valid: {parse}"),
 		)
 	})
+}
+
+/// Read a file of at most `limit` bytes; `too_large` is the answer to a longer one. Only as
+/// `application/octet-stream`, which an HTML form cannot send either.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn read_file(
+	request: Request<Incoming>,
+	limit: usize,
+	too_large: &str,
+) -> Result<Bytes, Response<Body>> {
+	let kind = request.headers().get(header::CONTENT_TYPE);
+	if kind.is_none_or(|kind| kind.as_bytes() != b"application/octet-stream") {
+		return Err(error(
+			StatusCode::UNSUPPORTED_MEDIA_TYPE,
+			"invalid",
+			"Send the file as application/octet-stream.",
+		));
+	}
+	read_body(request, limit, FILE_TIMEOUT, too_large).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_body(
+	request: Request<Incoming>,
+	limit: usize,
+	patience: Duration,
+	too_large: &str,
+) -> Result<Bytes, Response<Body>> {
+	let collected = tokio::time::timeout(patience, Limited::new(request.into_body(), limit).collect()).await;
+	match collected {
+		Ok(Ok(collected)) => Ok(collected.to_bytes()),
+		Ok(Err(_)) => Err(error(StatusCode::PAYLOAD_TOO_LARGE, "invalid", too_large)),
+		Err(_) => Err(error(
+			StatusCode::REQUEST_TIMEOUT,
+			"invalid",
+			"The request body did not arrive in time.",
+		)),
+	}
 }
 
 /// The session token from the `Cookie` headers, if any.
