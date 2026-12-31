@@ -11,7 +11,7 @@
 //! Reconciliation rules, in order:
 //!
 //! 1. Manual `[[application]]` entries come first and keep the ID earlier
-//!    releases gave them ([`legacy_id`] of the title).
+//!    releases gave them (`legacy_id` of the title).
 //! 2. A discovered identity (`steam:620`) found twice (two scanners of the
 //!    same launcher) is offered once; the later one is a duplicate.
 //! 3. A launcher shortcut (a desktop entry running `steam://rungameid/620`)

@@ -12,11 +12,12 @@ mod host;
 mod ports;
 mod report;
 
+#[cfg(test)]
+pub(crate) use self::codecs::CODEC_AV1_MAIN8;
 pub use self::codecs::{
-	CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_PROFILES, CODEC_PYROWAVE,
-	CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, LEGACY_CODEC_PYROWAVE, LEGACY_CODEC_PYROWAVE_444,
-	LEGACY_CODEC_PYROWAVE_HDR, LEGACY_CODEC_PYROWAVE_RECORD_HDR444, codec_profile_labels, legacy_pyrowave_modes,
-	profile_bit, server_codec_mode_support, supports_video_format,
+	CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444,
+	CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, codec_profile_labels, profile_bit, server_codec_mode_support,
+	supports_video_format,
 };
 pub(crate) use self::encoders::probe_vulkan_capabilities;
 use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion};
@@ -27,7 +28,9 @@ use self::host::{
 	check_shared_games, check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
 };
 use self::ports::{check_ports, check_ports_in_server};
-pub use self::report::{Capabilities, CheckOutcome, CheckResult, HealthReport, log_health_report, print_health_report};
+#[cfg(test)]
+pub(crate) use self::report::CheckResult;
+pub use self::report::{Capabilities, CheckOutcome, HealthReport, log_health_report, print_health_report};
 
 /// Probe GPU capabilities and HDR support without the full health check.
 ///
