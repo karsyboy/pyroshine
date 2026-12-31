@@ -171,7 +171,7 @@ moonshine-desktop-probe --width 2880 --height 1920 --fps 120 --duration 10 --tim
 ```
 
 Capture reports include the requested mode, the guard's observed native mode
-(`null` with older guards), PipeWire's rational rate/ceiling, format/modifier,
+(`null` if the desktop does not report it), PipeWire's rational rate/ceiling, format/modifier,
 plane count, actual pool, sync mode and first completed frame. Delivered FPS is
 measured separately and can be lower on idle desktops. `--timings` adds bounded
 histograms for callback time, producer-ready delay, acquire-to-publish delay and
@@ -275,6 +275,11 @@ KDE's EIS region physical scale also identifies the virtual output after a UI
 scale change: its logical size, multiplied by that factor, must describe the
 captured pixel mode (allowing logical-pixel rounding). An arbitrary sole region
 cannot substitute for a missing managed output.
+
+The virtual output always has the stream's size and lies at the desktop's
+origin; Desktop Mode refuses a [size change during a stream](CLIENT_INTEGRATION.md#another-size-or-frame-rate-during-a-stream).
+A pointer or touch position in the picture is therefore the same relative
+position in that region, with no letterbox to account for.
 
 ## Validation
 

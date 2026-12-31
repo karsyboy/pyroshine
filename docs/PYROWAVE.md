@@ -48,7 +48,8 @@ own Granite copy. CI and release packaging use `scripts/build-pyrowave.sh`,
 which copies the tree, runs its `checkout_granite.sh` (clone at the pin, then
 the Granite patches), verifies every transitive revision and runs packet
 validation. `scripts/vendor-pyrowave.sh --check` verifies the tree against the
-base and patches, and that `SOURCE_REVISION` in `pyrowave.rs` and Nix's
+base and patches, that the generated shader headers belong to the shaders
+([generated files](../vendor/README.md#generated-files)), and that `SOURCE_REVISION` in `pyrowave.rs` and Nix's
 `upstreamRevision` name the same base; a unit test checks the same pins.
 
 To update the base or a patch, follow the [vendor guide](../vendor/README.md#updating),

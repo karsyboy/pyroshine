@@ -47,7 +47,7 @@ interface DaemonState extends Overview {
   refresh: () => Promise<void>;
 }
 
-const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update: null };
+const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update: null, web: null };
 
 const Context = createContext<DaemonState | null>(null);
 

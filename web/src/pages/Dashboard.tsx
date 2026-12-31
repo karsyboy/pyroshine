@@ -571,20 +571,11 @@ function GpuSection({ gpu }: { gpu: GpuStats }) {
   );
 }
 
-const QUALITY_LABELS: Record<string, string> = { standard: "Standard", high: "High", maximum: "Maximum" };
-
-function audioQuality(audio: AudioDetails): string {
-  if (!audio.quality) return "—";
-  return QUALITY_LABELS[audio.quality] ?? audio.quality;
-}
+const QUALITY_LABELS: Record<AudioDetails["quality"], string> = { standard: "Standard", high: "High", maximum: "Maximum" };
 
 function opusLayout(audio: AudioDetails): string {
-  const streams = audio.opus_streams ?? 0;
-  const coupled = audio.opus_coupled_streams ?? 0;
-  if (audio.high_quality && audio.channels > 2) {
-    return streams ? `High-quality surround · ${streams} mono streams` : "High-quality surround";
-  }
-  if (!streams) return "Standard";
+  const { opus_streams: streams, opus_coupled_streams: coupled } = audio;
+  if (audio.high_quality && audio.channels > 2) return `High-quality surround · ${streams} mono streams`;
   const mono = streams - coupled;
   const parts = [coupled ? `${coupled} stereo` : "", mono ? `${mono} mono` : ""].filter(Boolean);
   return `${streams} ${streams === 1 ? "stream" : "streams"} (${parts.join(" + ")})`;
@@ -608,11 +599,11 @@ function AudioCard({ session }: { session: SessionDetails }) {
                     ["Bitrate", bitrate(audio.opus_bitrate_bps)],
                   ] as [string, string][])
                 : ([
-                    ["Quality", audioQuality(audio)],
+                    ["Quality", QUALITY_LABELS[audio.quality]],
                     ["Opus bitrate", bitrate(audio.opus_bitrate_bps)],
                     ["Opus layout", opusLayout(audio)],
                   ] as [string, string][])),
-              ["Sample rate", audio.sample_rate_hz ? `${audio.sample_rate_hz / 1000} kHz` : "—"],
+              ["Sample rate", `${audio.sample_rate_hz / 1000} kHz`],
               ["Packet duration", `${audio.packet_duration_ms} ms`],
               ["Encryption", audio.encrypted ? "AES-128-CBC" : "Off"],
             ]}
@@ -627,7 +618,6 @@ function AudioCard({ session }: { session: SessionDetails }) {
 
 const inputLabels: Record<string, string> = {
   libei: "Keyboard and pointer (libei)",
-  portal: "Keyboard and pointer (portal)",
   none: "View-only",
 };
 
@@ -829,7 +819,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
           {lastStop.hint && <Hint text={lastStop.hint} />}
         </Alert>
       )}
-      {daemon.session?.phase === "streaming" && daemon.stats?.findings && daemon.stats.epoch === session?.epoch && (
+      {daemon.session?.phase === "streaming" && daemon.stats && daemon.stats.epoch === session?.epoch && (
         <Diagnosis findings={daemon.stats.findings} />
       )}
       {daemon.history.length > 0 && <LiveCharts history={daemon.history} live={daemon.session?.phase === "streaming"} targets={targets} />}

@@ -220,9 +220,9 @@ impl ClientList {
 }
 
 impl Webserver {
-	/// What `client` is offered. Callers without a certificate get the catalog of this PC.
-	pub(super) async fn client_list(&self, client: Option<&str>, read: Read) -> ClientList {
-		let settings = client.map_or_else(ClientSettings::default, |client| self.client_manager.settings(client));
+	/// What `client` is offered.
+	pub(super) async fn client_list(&self, client: &str, read: Read) -> ClientList {
+		let settings = self.client_manager.settings(client);
 		let mut shelves = Vec::new();
 		for profile in profiles_of(&settings) {
 			shelves.push(self.shelf(profile, read).await);
@@ -324,7 +324,7 @@ impl Webserver {
 	}
 
 	async fn sessions_for(&self, client: &str, only_to_end: bool) -> Result<SessionScope, Rejection> {
-		let scope = self.session_scope(Some(client));
+		let scope = self.session_scope(client);
 		let settings = self.client_manager.settings(client);
 		let session = self.session_manager.session_view().await;
 		if session.as_ref().is_some_and(|session| session.choosing) {
@@ -371,7 +371,7 @@ impl Webserver {
 		if own && !desktop && in_its_profile {
 			return Ok(allowed);
 		}
-		let list = self.client_list(Some(client), Read::Now).await;
+		let list = self.client_list(client, Read::Now).await;
 		match list.starts_in(session.application_id, &session.profile) {
 			true => Ok(allowed),
 			false => Err(unknown_application(session.application_id)),

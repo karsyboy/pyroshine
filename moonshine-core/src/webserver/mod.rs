@@ -288,16 +288,15 @@ impl Webserver {
 		} else {
 			None
 		};
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+		let fingerprint = match self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			Ok(fingerprint) => fingerprint,
 			// Moonlight reads the status from XML for host discovery and
 			// pairing confirmation. Keep the existing errors on other routes.
-			return if matches!(path, "/serverinfo" | "/pair") {
-				responses::xml_error(refusal.status().as_u16(), "Client certificate is not authorized.")
-			} else {
-				refusal
-			};
-		}
-		let fingerprint = caller.fingerprint.as_deref().unwrap_or_default();
+			Err(refusal) if matches!(path, "/serverinfo" | "/pair") => {
+				return responses::xml_error(refusal.status().as_u16(), "Client certificate is not authorized.");
+			},
+			Err(refusal) => return refusal,
+		};
 		if path == "/launch" && !self.client_manager.permissions(fingerprint).launch {
 			return Rejection::new(403, "This device may not start applications on this PC").response();
 		}
@@ -310,11 +309,11 @@ impl Webserver {
 			// caller-supplied uniqueid or fingerprint.
 			"/unpair" => self.unpair(fingerprint).await,
 			"/launch" => {
-				self.launch(params, caller.local_address, caller.address, caller.fingerprint.clone())
+				self.launch(params, caller.local_address, caller.address, fingerprint)
 					.await
 			},
 			"/resume" => {
-				self.resume(params, caller.local_address, caller.address, caller.fingerprint.clone())
+				self.resume(params, caller.local_address, caller.address, fingerprint)
 					.await
 			},
 			"/cancel" => self.cancel(fingerprint).await,
@@ -349,7 +348,7 @@ impl Webserver {
 				.expect("a static response")
 				.map(BodyExt::boxed_unsync)
 		};
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+		if let Err(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
 			return refusal.map(BodyExt::boxed_unsync);
 		}
 		if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) == 0 {

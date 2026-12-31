@@ -409,7 +409,7 @@ mod tests {
 				"epoch": 1, "at_ms": 0, "window_ms": 1000, "frames": 60, "fps": 60.0, "key_frames": 0,
 				"encoded_bitrate_bps": 1.0, "wire_bitrate_bps": 1.0, "transport_overhead_percent": null,
 				"packets": 1, "failed_packets": 0, "discarded_packets": 0, "stale_frames_dropped": 0,
-				"samples_dropped": 0, "stages": []
+				"samples_dropped": 0, "stages": [], "findings": []
 			}))
 			.unwrap(),
 		];

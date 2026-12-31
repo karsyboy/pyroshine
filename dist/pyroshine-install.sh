@@ -352,6 +352,13 @@ install_opt() {
 
     # The application-menu entry for the web interface (the server shows the tray itself)
     "sed 's|^Exec=pyroshine |Exec=${PYROSHINE_HOME}/bin/pyroshine |' '${S}/share/pyroshine/pyroshine.desktop' > /usr/local/share/applications/pyroshine.desktop"
+    # Its icons, which a tarball before 0.27 does not have. The new time of the theme's folder
+    # tells desktops to read it again.
+    "for icon in '${S}'/share/icons/hicolor/*/apps/pyroshine.png; do [[ -e \"\$icon\" ]] || continue; install -Dm644 \"\$icon\" \"/usr/local/share/\${icon##*/share/}\"; done"
+    "touch /usr/local/share/icons/hicolor"
+
+    # The licenses of the server and of the font that is built into it
+    "install -m644 '${S}/LICENSE' '${S}/NotoSans-OFL.txt' '${PYROSHINE_HOME}/'"
 
     # PATH
     "echo 'export PATH=\"\${PATH}:${PYROSHINE_HOME}/bin\"' > /etc/profile.d/pyroshine.sh"
@@ -398,6 +405,8 @@ uninstall_cmds() {
         "rm -f /etc/profile.d/pyroshine.sh"
         "rm -f /etc/atomic-update.conf.d/pyroshine.conf"
         "rm -f /usr/local/share/applications/pyroshine.desktop"
+        "rm -f /usr/local/share/icons/hicolor/*/apps/pyroshine.png"
+        "if [[ -d /usr/local/share/icons/hicolor ]]; then touch /usr/local/share/icons/hicolor; fi"
         "if [[ -f /etc/apparmor.d/pyroshine ]]; then rm -f /etc/apparmor.d/pyroshine; printf pyroshine > /sys/kernel/security/apparmor/.remove 2>/dev/null || true; fi"
         "systemctl daemon-reload || true"
         "udevadm control --reload || true"
@@ -556,7 +565,7 @@ main() {
   glibc="${glibc#glibc }"
   [[ -n "$glibc" ]] || die "Pyroshine needs glibc, and this system does not use it"
   if [[ "$(printf '%s\n' "$MIN_GLIBC" "$glibc" | sort -V | head -n1)" != "$MIN_GLIBC" ]]; then
-    die "Pyroshine needs glibc ${MIN_GLIBC} or newer, and ${OS_NAME} has ${glibc}. Upgrade the distro, or build from source (see docs/BUILDING.md)."
+    die "Pyroshine needs glibc ${MIN_GLIBC} or newer, and ${OS_NAME} has ${glibc}. Upgrade the distro, or build from source (see https://github.com/${REPO}/blob/main/docs/BUILDING.md)."
   fi
 
   if [[ "$METHOD" == "pacman" ]]; then

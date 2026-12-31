@@ -85,11 +85,11 @@ impl Default for FrameLimitConfig {
 /// Per-application (or per-scanner) overrides; unset fields use `[frame_limit]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameLimitOverride {
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub frame_limit_mode: Option<FrameLimitMode>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub frame_limit_fps: Option<u32>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub frame_limit_method: Option<FrameLimitMethod>,
 }
 
@@ -128,10 +128,6 @@ impl FrameLimitOverride {
 			Some(fps) => validate_fps(&format!("frame_limit_fps of {owner}"), fps),
 			None => Ok(()),
 		}
-	}
-
-	pub fn is_empty(&self) -> bool {
-		*self == Self::default()
 	}
 }
 
@@ -468,7 +464,6 @@ mod tests {
 			..Default::default()
 		};
 		assert!(application.validate("Game").unwrap_err().contains("Game"));
-		assert!(FrameLimitOverride::default().is_empty());
 		assert!(toml::from_str::<FrameLimitConfig>("mode = \"fast\"").is_err());
 	}
 

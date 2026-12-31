@@ -41,6 +41,10 @@ Related repositories:
   (`nix/package.nix`). The packaged service and the Nix module both run in the
   `pyroshine` group. Upstream's `moonshine-*` copies are not kept.
 - Preserve license notices and attribution.
+- Code that reads an older form (a former name, a file of an older version)
+  is marked `UPGRADE: from <version>, remove in <version>` and kept by the
+  rules in `docs/RELEASING.md` ("How long upgrade code is kept"). It never
+  goes in a way that gives a client more access.
 
 ## Repository map
 
@@ -170,7 +174,8 @@ Other areas:
 - Vendor trees are generated: never edit them by hand. Change a numbered patch
   in `vendor/pixelforge-patches/`, `vendor/tokio-enet-patches/` or `vendor/pyrowave-patches/` (Granite
   changes are patches inside the PyroWave series) and run the matching
-  `scripts/vendor-*.sh`. `--check` verifies the reconstruction and pins;
+  `scripts/vendor-*.sh`. PyroWave's compiled shader headers are not in the patches;
+  regenerate them as `vendor/README.md` describes. `--check` verifies the reconstruction and pins;
   `--test` runs the dependency's tests. Follow each `LOCAL_CHANGES.md` and
   `vendor/README.md`, and keep Nix in step.
 - The core crate uses the patched tokio-enet path dependency. Verify it with
@@ -209,7 +214,6 @@ scripts/vendor-pixelforge.sh --check
 scripts/vendor-pyrowave.sh --check
 scripts/vendor-pixelforge.sh --test
 python3 scripts/hardware_tests.py check-registry
-python3 scripts/known_defects.py
 ```
 
 CI also builds PyroWave and runs the ignored
@@ -220,8 +224,7 @@ Management tests need `dbus-daemon`.
 
 - Every `#[ignore]`d test must be listed in `scripts/hardware_tests.toml` with
   its requirements; add the entry with the test.
-- When fixing a finding in `scripts/known_defects.toml`, un-ignore its tests
-  and remove its entry in the same change; never weaken a test to pass.
+- Never weaken a test to make it pass.
 - Keep `management/web/tests.rs` (authentication, CSRF, Host and origin
   checks, limits) passing; never weaken a web protection to make a client work.
 - Fix reproducible bugs with a regression test when that is practical. Test

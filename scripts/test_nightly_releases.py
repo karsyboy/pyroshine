@@ -24,8 +24,8 @@ class FakeGithub:
         self.lose_uploads = False
 
     def publish(self, tag, packages=True):
-        # Debian and RPM versions spell a prerelease with `~`.
-        version, native = tag[1:], tag[1:].replace("-", "~")
+        # Debian and RPM versions spell a prerelease with `~`, which the workflow makes a `.`.
+        version, native = tag[1:], tag[1:].replace("-", ".")
         files = {}
         if packages:
             for name in (f"pyroshine_{native}_amd64.deb", f"pyroshine-{native}.x86_64.rpm",
@@ -33,7 +33,6 @@ class FakeGithub:
                          "pyroshine-install.sh", "release-validation.json"):
                 files[name] = f"{name} of {tag}".encode()
             files["SHA256SUMS"] = "".join(f"{digest(d)}  {n}\n" for n, d in files.items()).encode()
-            files = {name.replace("~", "."): data for name, data in files.items()}
         self.store[tag] = {"prerelease": "-" in tag, "body": f"Notes of {tag}\n", "files": files}
 
     def releases(self):
@@ -115,7 +114,7 @@ class NightlyReleaseTests(unittest.TestCase):
         sums = dict(reversed(line.split("  ")) for line in files.pop("SHA256SUMS").decode().splitlines())
         self.assertEqual(sums, {name: digest(content) for name, content in files.items()})
         self.assertNotIn("pyroshine-install.sh", files)
-        self.assertIn("pyroshine_0.26.0~prerelease.1_amd64.deb", files)
+        self.assertIn("pyroshine_0.26.0.prerelease.1_amd64.deb", files)
         self.assertEqual(len(files), 5)
 
     def test_zips_move_on_and_the_oldest_drops_off(self):

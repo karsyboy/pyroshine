@@ -953,7 +953,11 @@ fn a_pin_is_asked_for_tried_and_taken_away() {
 		assert_eq!(profiles.try_pin(profile, Some(pin("1234"))).unwrap(), Tried::Right);
 	}
 	let text = fixture.text();
-	assert!(text.contains("pbkdf2-sha256$") && !text.contains("1234"), "{text}");
+	// No value of the file is the PIN. Its digits in a row may be part of the random salt or of the hash.
+	let has_pin = text
+		.split(|c: char| !c.is_ascii_alphanumeric())
+		.any(|value| value == "1234");
+	assert!(text.contains("pbkdf2-sha256$") && !has_pin, "{text}");
 
 	// A change of its settings keeps it, and so does a restart.
 	let settings = profiles.get("alex").unwrap().unwrap().settings;
@@ -1042,7 +1046,7 @@ fn a_use_that_cannot_be_noted_on_a_full_disk_locks_nobody_out() {
 	assert!(noted.is_err());
 	assert!(fixture.state.has_paired_cert("a".into()).unwrap());
 	assert!(fixture.profiles.to_empty().unwrap().is_empty());
-	assert_eq!(fixture.state.revoke(None, Some("b")).unwrap(), ["b"]);
+	assert!(fixture.state.revoke("b").unwrap());
 }
 
 /// After a power cut, files that are back in their place must not belong to a profile that counts as

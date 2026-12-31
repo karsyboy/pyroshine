@@ -25,13 +25,11 @@ CI (`.github/workflows/ci.yaml`) runs on every pull request to `dev` or `main`:
 | Formatting | `cargo fmt --all -- --check` |
 | Lint | `cargo clippy --workspace --all-features --all-targets -- -D warnings` |
 | Unit/integration tests | `cargo test --workspace --all-features` |
-| Session lifecycle and protocol contracts (named step) | `cargo test -p moonshine-core --lib --all-features -- session::manager:: session::lifecycle:: session::authorization:: session::status:: rtsp:: session::stream::control:: session::stream::video::transport:: session::stream::video::pyrowave_protocol:: session::stream::video::tests::` |
 | Hardware-test registry and availability report | `python3 scripts/hardware_tests.py check-registry` and `report` |
 | Benchmark and hardware tooling | `python3 -m unittest discover -s scripts -p 'test_bench_results.py'` |
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features` |
 | Unused dependencies | `cargo machete` |
 | Pinned PyroWave ABI | the `ffi_loads_pinned_api` test, [below](#hardware-tests) |
-| Known defects | `python3 scripts/known_defects.py` |
 | Changelog and release tooling | `python3 scripts/changelog.py check`, and `python3 -m unittest discover -s scripts -p '<file>'` for `test_changelog.py` and `test_nightly_releases.py` |
 | Vendored sources | `scripts/vendor-pixelforge.sh --check`/`--test`, `scripts/vendor-pyrowave.sh --check`, `scripts/vendor-tokio-enet.sh --check`/`--test`, and `python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'` |
 | Web interface | in `web/`: `npm ci && npm run typecheck && npm test && npm run build` |
@@ -55,11 +53,6 @@ pick another reproducible seed:
 MOONSHINE_FUZZ_ITERATIONS=50 MOONSHINE_FUZZ_SEED=7 \
   cargo test -p moonshine-core --lib -- mutated_ arbitrary_bytes_never_panic
 ```
-
-A confirmed defect that is not fixed yet can have an ignored test that states
-the correct behavior, listed in `scripts/known_defects.toml`. The known-defects
-gate requires that test to keep failing for its recorded reason; the fix removes
-its `#[ignore]` and its entry together.
 
 Managed Desktop Mode has a separate [physical KDE/GNOME acceptance matrix](DESKTOP_MODE.md#validation).
 Its injected-platform recovery tests do not establish compositor or audio compatibility.

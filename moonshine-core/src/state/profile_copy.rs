@@ -67,7 +67,7 @@ struct ProfileCopy {
 	clients: BTreeMap<String, toml::Table>,
 	/// The PIN of the Main profile, as the state file has it. Without it, an older version would
 	/// leave the Main profile open.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 }
 
@@ -369,7 +369,7 @@ mod tests {
 		let fixture = Fixture::new();
 		let state = fixture.load();
 		state.remove_profile("alex", false).unwrap();
-		state.revoke(None, Some("phone")).unwrap();
+		state.revoke("phone").unwrap();
 		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
 		assert!(!copy.contains("alex") && !copy.contains("phone"), "{copy}");
 		fixture.before_client_settings();

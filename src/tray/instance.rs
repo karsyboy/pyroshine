@@ -52,15 +52,13 @@ pub async fn session_bus() -> zbus::Result<zbus::Connection> {
 		.await
 }
 
-/// Prefer the daemon's private management bus. An explicit tray address also
-/// supports attached and test instances whose socket may not yet exist.
+/// Prefer the daemon's private management bus. An explicit address
+/// (`MOONSHINE_MANAGEMENT_BUS`) also supports attached and test instances whose
+/// socket may not yet exist.
 /// Older installations without a private socket can use the session bus.
 /// The icon, notifications and the browser portal stay on the session bus.
 pub async fn management_bus(session: &zbus::Connection) -> zbus::Result<zbus::Connection> {
-	match std::env::var("PYROSHINE_MANAGEMENT_BUS")
-		.ok()
-		.or_else(moonshine_core::runtime::management_address)
-	{
+	match moonshine_core::runtime::management_address() {
 		Some(address) => {
 			zbus::connection::Builder::address(address.as_str())?
 				.method_timeout(Duration::from_secs(30))

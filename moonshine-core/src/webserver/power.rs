@@ -95,15 +95,11 @@ impl Webserver {
 	) -> Response<Full<Bytes>> {
 		let _authorization = self.client_manager.authorization_gate.read().await;
 		let mut reply = SleepReply::default();
-		if self
-			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
-		{
+		let Ok(client) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) else {
 			reply.status = StatusCode::UNAUTHORIZED;
 			reply.message = "This device is not paired with this PC.".into();
 			return reply.response();
-		}
-		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		};
 		let sleep = PowerAction::Sleep;
 		reply.supported = self.power.can(sleep).await;
 		reply.allowed = self.client_manager.permissions(client).power;

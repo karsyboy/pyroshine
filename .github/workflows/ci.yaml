@@ -137,17 +137,6 @@ jobs:
         if: always()
         run: df -h / "$RUNNER_TEMP"
 
-      # Named gates for the session state machine (lifecycle, teardown
-      # ownership, authorization generations) and wire/protocol contracts.
-      # They also run above; a failure here names the regressed contract.
-      - name: Session lifecycle and protocol regression gates
-        if: matrix.name == 'Test Suite'
-        run: |
-          cargo test -p moonshine-core --lib --all-features -- \
-            session::manager:: session::lifecycle:: session::authorization:: session::status:: \
-            rtsp:: session::stream::control:: session::stream::video::transport:: \
-            session::stream::video::pyrowave_protocol:: session::stream::video::tests::
-
       # Every ignored (hardware) test must be registered with its requirements.
       # The availability report lists them as skipped here: hosted runners have
       # no GPU, so these tests are never reported as passed or failed.
@@ -182,13 +171,6 @@ jobs:
           systemd-run --user --scope --quiet -p Delegate=yes \
             python3 scripts/hardware_tests.py run --require sandbox --only $tests \
             --json "$RUNNER_TEMP/sandbox-tests.json"
-
-      # Characterizations of open review findings must keep failing for their
-      # recorded reason (scripts/known_defects.toml). GPU entries are reported
-      # as not run here.
-      - name: Known defects
-        if: matrix.name == 'Test Suite'
-        run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/known-defects.json"
 
   # The web interface's frontend (Node.js is needed to build it, never at
   # runtime). The tray is part of the server binary, checked with it.

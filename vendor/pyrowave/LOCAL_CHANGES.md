@@ -6,7 +6,10 @@ The files the standalone library build and its tests need (CMake, the C API and
 codec sources, `shaders/`, `bitstream/`, `pkg-config/`, `tests/`, the Granite
 checkout script) are copied with their MIT license. Metal, Android, evaluation
 data and the development tools are left out. This directory is generated: it is
-exactly that revision plus the numbered patches in `../pyrowave-patches/`.
+exactly that revision plus the numbered patches in `../pyrowave-patches/`, except
+for `shaders/slangmosh.hpp` and `shaders/slangmosh_scaler.hpp`. These generated
+headers are kept here only, and `../pyrowave-patches/GENERATED` ties them to
+their sources ([Generated files](../README.md#generated-files)).
 
 Granite is not vendored. The patched `checkout_granite.sh` clones Themaister's
 Granite at the pinned commit (with Volk and Vulkan-Headers) and applies the
@@ -55,12 +58,11 @@ scripts/vendor-pyrowave.sh --check
 scripts/vendor-pyrowave.sh --test
 ```
 
-A patch that changes a Granite shader must regenerate `shaders/slangmosh_scaler.hpp`
-with `slangmosh` (see `slangmosh.sh`) in the same patch, and a patch that changes
-a shader in `shaders/` regenerates `shaders/slangmosh.hpp` the same way. Build
-`slangmosh` from the pinned Granite revision: it then reproduces the committed
-header byte for byte from unchanged shaders. When the base moves, start from
-upstream's regenerated copy, check that upstream did not change the C API 1.0
+A change to a Granite shader must regenerate `shaders/slangmosh_scaler.hpp`, and
+a change to a shader in `shaders/` must regenerate `shaders/slangmosh.hpp`,
+following [Generated files](../README.md#generated-files). `slangmosh` built
+from the pinned Granite revision reproduces the committed headers byte for byte
+from unchanged shaders. When the base moves, check that upstream did not change the C API 1.0
 functions the patches build on, and check that Nightjar's pinned decoder still
 accepts the bitstream.
 

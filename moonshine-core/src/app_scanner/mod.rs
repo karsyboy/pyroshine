@@ -51,8 +51,10 @@ use updates::GameUpdates;
 
 pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
+pub use self::identity::HiddenApplication;
 pub(crate) use self::identity::app_uuid;
-pub use self::identity::{HiddenApplication, legacy_id};
+#[cfg(test)]
+pub(crate) use self::identity::legacy_id;
 pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -287,7 +289,7 @@ pub(crate) struct Discovered {
 	/// here by their paths without links, and no other file counts for them.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub icons_in_place: Vec<PathBuf>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub artwork_origin: Option<ArtworkOrigin>,
 	/// Other identities of the same application (`lutris:id:42`), which
 	/// launcher shortcuts may refer to.
@@ -295,7 +297,7 @@ pub(crate) struct Discovered {
 	pub aliases: Vec<String>,
 	/// Identity of the application a shortcut starts through its launcher
 	/// (a desktop entry running `steam://rungameid/620` is `steam:620`).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub launches: Option<String>,
 }
 

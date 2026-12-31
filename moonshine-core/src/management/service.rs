@@ -76,18 +76,23 @@ impl ManagementService {
 				let _ = shutdown.wrap_cancel(follow(&management)).await;
 			}
 		}));
-		if std::env::var_os("MOONSHINE_MANAGEMENT_BUS").is_some() {
-			// An explicit test bus must not claim the live desktop's name.
+		if let Ok(address) = std::env::var("MOONSHINE_MANAGEMENT_BUS") {
+			// A test instance beside the live service: it must not claim the live
+			// desktop's name.
+			tracing::info!(address, "Serving the management interface on MOONSHINE_MANAGEMENT_BUS");
 			tasks.push(tokio::spawn({
 				let management = management.clone();
 				let shutdown = shutdown.clone();
 				async move {
-					let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus)).await;
+					let bus = || zbus::connection::Builder::address(address.as_str());
+					let _ = shutdown.wrap_cancel(dbus::serve(management, bus)).await;
 				}
 			}));
 		} else {
-			// CLI works on the private bus before login. The desktop bridge
-			// exposes the same operations for older clients and tracks tray presence.
+			// The commands and the tray use the private bus, which works before login.
+			// The desktop's session bus shows whether the tray runs. The same operations
+			// are there for `busctl --user`, and for the commands when there is no private
+			// bus, for example without `dbus-daemon`.
 			// The private bus task owns a shutdown delay token and reaps its
 			// daemon before an in-place restart; do not abort it in Drop.
 			local_bus::spawn(management.clone(), shutdown.clone());
@@ -120,17 +125,5 @@ impl ManagementService {
 			}));
 		}
 		Self { tasks, tray_requests }
-	}
-}
-
-/// An explicit management transport for a test instance beside the live
-/// service. The default private bus is started by `local_bus` instead.
-fn management_bus() -> zbus::Result<zbus::connection::Builder<'static>> {
-	match std::env::var("MOONSHINE_MANAGEMENT_BUS") {
-		Ok(address) => {
-			tracing::info!(address, "Serving the management interface on MOONSHINE_MANAGEMENT_BUS");
-			zbus::connection::Builder::address(address.as_str())
-		},
-		Err(_) => zbus::connection::Builder::session(),
 	}
 }
