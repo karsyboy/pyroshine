@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 use super::Context;
 use super::http::{
 	Body, MAX_BODY, auth_error, authenticate, changes_state, clear_cookie, error, json, json_bytes, management_error,
-	no_content, read_file, read_json, same_origin, session_cookie,
+	no_content, read_json, read_picture, same_origin, session_cookie,
 };
 use crate::management::Management;
 use crate::management::auth::{Auth, AuthError, AuthStatus, MAX_LIFETIME, NewSession, Session};
@@ -687,8 +687,7 @@ impl SignedIn<'_> {
 
 	/// `POST profiles/icons`: the body is the picture's file.
 	async fn add_profile_icon(&self, request: Request<Incoming>) -> Answer {
-		const TOO_LARGE: &str = "This file is too large. A picture for an icon can have 8 MB.";
-		let upload = read_file(request, crate::profiles::MAX_UPLOAD, TOO_LARGE).await?;
+		let upload = read_picture(request).await?;
 		audit!(self, "add_profile_icon", bytes = upload.len());
 		let icon = self.management.op_add_profile_icon(upload, &self.actor).await?;
 		Ok(json(&json!({ "icon": icon })))
