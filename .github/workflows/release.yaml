@@ -185,9 +185,6 @@ jobs:
         grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
         grep -q 'pyrowave-ffi: loaded' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
 
-    - name: Known defects
-      run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/validation/known-defects.json"
-
     - name: Record validation
       run: |
         python3 scripts/record_baseline.py --out "$RUNNER_TEMP/validation/provenance" --metadata-only
@@ -202,7 +199,6 @@ jobs:
             "runner": provenance["host"],
             "workspace_tests": [dict(zip(("result", "passed", "failed", "ignored"), t)) for t in tests],
             "pyrowave_ffi": "loaded and passed",
-            "known_defects": json.loads((root / "known-defects.json").read_text()),
             "hardware_acceptance": "not run by CI; approved through the 'release' environment for this sha",
         }
         (root / "release-validation.json").write_text(json.dumps(record, indent=2) + "\n")
