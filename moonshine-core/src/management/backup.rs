@@ -66,13 +66,11 @@ struct ProfileBackup {
 	#[serde(flatten)]
 	settings: ProfileSettings,
 	/// In seconds since 1970.
-	#[serde(default)]
 	created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ClientBackup {
-	#[serde(default)]
 	name: Option<String>,
 	/// By name, so that a permission added later has its default.
 	#[serde(default)]

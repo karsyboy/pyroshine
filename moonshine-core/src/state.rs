@@ -26,10 +26,10 @@ struct StateData {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	profiles_saved: bool,
 	/// As [`moonshine_management::dto::ProfileSettings::icon`], for the Main profile, which has no record.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_icon: Option<String>,
 	/// What [`crate::profiles`] stores of the PIN of the Main profile, which has no record.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	main_profile_pin: Option<String>,
 	/// Explicit associations only; legacy sets cannot safely be zipped together.
 	#[serde(default)]
@@ -89,10 +89,10 @@ fn resolve_permissions(overrides: Option<&PermissionOverrides>) -> Result<Client
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ClientMetadata {
 	/// Name assigned by the host operator.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	label: Option<String>,
 	/// Unix time of the most recent completed pairing, in seconds.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	paired_at: Option<u64>,
 }
 

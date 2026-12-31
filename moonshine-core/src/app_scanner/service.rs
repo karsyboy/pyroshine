@@ -521,7 +521,6 @@ struct UnitState {
 	key: String,
 	entries: Vec<Discovered>,
 	/// Since when the entries are retained from an earlier scan.
-	#[serde(default)]
 	stale_since: Option<u64>,
 	#[serde(skip)]
 	error: Option<UnitError>,

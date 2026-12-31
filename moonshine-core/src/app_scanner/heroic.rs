@@ -31,11 +31,11 @@ pub struct HeroicApplicationScannerConfig {
 	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
 	/// systemd StandardError value for launched applications.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
 	/// Seconds to wait for each scanned application to reach an active state after launch.
@@ -162,7 +162,6 @@ struct HeroicGame {
 	app_name: String,
 	title: String,
 
-	#[serde(default)]
 	runner: Option<String>,
 
 	#[serde(default)]
@@ -172,11 +171,9 @@ struct HeroicGame {
 	install: HeroicInstall,
 
 	/// Portrait cover art, the better fit for Moonlight's box art area.
-	#[serde(default)]
 	art_square: Option<String>,
 
 	/// Landscape cover art, used when there is no portrait art.
-	#[serde(default)]
 	art_cover: Option<String>,
 }
 
@@ -201,7 +198,7 @@ struct HeroicInstalledGame {
 	/// Matches the `app_name` of the game's library entry.
 	///
 	/// Heroic tolerates entries without one and skips them, so this is optional.
-	#[serde(default, rename = "appName")]
+	#[serde(rename = "appName")]
 	app_name: Option<String>,
 
 	#[serde(default)]

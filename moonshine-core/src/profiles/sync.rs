@@ -130,7 +130,6 @@ type Settled = BTreeMap<String, String>;
 /// What was known when the profile started, for the sync after the session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Played {
-	#[serde(default)]
 	since: Option<Moment>,
 	/// By library, the shared games that the profile had and that Steam had not begun to update.
 	/// Whatever an update did to their files was after that.

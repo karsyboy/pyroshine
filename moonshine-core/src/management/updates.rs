@@ -145,7 +145,6 @@ struct GithubRelease {
 	draft: bool,
 	#[serde(default)]
 	prerelease: bool,
-	#[serde(default)]
 	published_at: Option<String>,
 }
 

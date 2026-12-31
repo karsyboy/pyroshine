@@ -71,7 +71,6 @@ pub(crate) struct Target {
 	pub id: String,
 	pub node_id: u32,
 	pub serial: Option<u64>,
-	#[serde(default)]
 	pub observed_mode: Option<Mode>,
 	pub output: String,
 	pub mode: Mode,

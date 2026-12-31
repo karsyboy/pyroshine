@@ -105,7 +105,6 @@ impl From<BrowserCodec> for VideoCodec {
 pub(crate) struct StreamRequest {
 	/// The application to launch, as Moonlight knows its ID; `None` to resume the running
 	/// session. Ignored when the browser joins the running session.
-	#[serde(default)]
 	pub application_id: Option<i32>,
 	pub width: u32,
 	pub height: u32,
