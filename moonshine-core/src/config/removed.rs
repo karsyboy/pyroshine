@@ -18,12 +18,20 @@ struct Removed {
 }
 
 // UPGRADE: from 0.26, remove in 0.29
-const REMOVED: &[Removed] = &[Removed {
-	setting: "compositor.virtual_connector_strategy",
-	default: Some("\"single_application\""),
-	since: "0.27.0",
-	now: "compositor.steam_mode alone decides whether Steam chooses the focused window",
-}];
+const REMOVED: &[Removed] = &[
+	Removed {
+		setting: "compositor.virtual_connector_strategy",
+		default: Some("\"single_application\""),
+		since: "0.27.0",
+		now: "compositor.steam_mode alone decides whether Steam chooses the focused window",
+	},
+	Removed {
+		setting: "stream.video.log_frame_spikes",
+		default: Some("false"),
+		since: "0.27.0",
+		now: "the summaries of stream.video.log_stats have the times of the frames",
+	},
+];
 
 /// A removed setting that a file names.
 struct Found {
@@ -119,7 +127,10 @@ pub(crate) mod tests {
 
 	/// A file for each removed setting: its name, a value that somebody chose, and the text.
 	pub(crate) fn files() -> Vec<(&'static str, String)> {
-		let chosen = [("compositor.virtual_connector_strategy", "\"per_window\"")];
+		let chosen = [
+			("compositor.virtual_connector_strategy", "\"per_window\""),
+			("stream.video.log_frame_spikes", "true"),
+		];
 		assert_eq!(
 			chosen.map(|(setting, _)| setting).as_slice(),
 			REMOVED.iter().map(|removed| removed.setting).collect::<Vec<_>>(),

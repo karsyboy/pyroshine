@@ -138,7 +138,6 @@
         "fec_mode": "fixed",
         "fec_percentage": 20,
         "fec_threads": 0,
-        "log_frame_spikes": false,
         "log_stats": true,
         "max_packet_size": 0,
         "port": 47998,
@@ -2530,20 +2529,6 @@
         },
         "label": "Periodic statistics",
         "path": "stream.video.log_stats",
-        "required": false,
-        "section": "history"
-      },
-      {
-        "advanced": true,
-        "applies_when": [],
-        "caution": null,
-        "heading": "Logging",
-        "help": "Warn when one frame's encoding and packetization exceeds the frame budget.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Frame spike warnings",
-        "path": "stream.video.log_frame_spikes",
         "required": false,
         "section": "history"
       },

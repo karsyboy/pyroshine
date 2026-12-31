@@ -63,7 +63,6 @@ async fn a_browser_frame_is_counted_when_it_is_done_and_not_when_it_is_handed_ov
 		inject_hdr: false,
 		recovers_invalidation: false,
 		hdr_metadata: None,
-		buffer_index: 0,
 	};
 	let (encoded, future) = tokio::sync::oneshot::channel();
 	let packet = Packet {
@@ -123,7 +122,6 @@ async fn the_conversion_includes_the_wait_for_the_encoder() {
 			inject_hdr: false,
 			recovers_invalidation: false,
 			hdr_metadata: None,
-			buffer_index: 0,
 		};
 		let (encoded, future) = tokio::sync::oneshot::channel();
 		let packet = Packet {
@@ -231,7 +229,6 @@ async fn unreadable_frames_ask_for_a_new_encoder_and_leave_the_clients_numbers()
 			inject_hdr: false,
 			recovers_invalidation: false,
 			hdr_metadata: None,
-			buffer_index: 0,
 		};
 		let (encoded, future) = tokio::sync::oneshot::channel();
 		assert!(encoded.send(result).is_ok());

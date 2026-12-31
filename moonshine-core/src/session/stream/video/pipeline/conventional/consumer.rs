@@ -63,9 +63,6 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	pub(super) recovers_invalidation: bool,
 	/// HDR mastering metadata to inject, if any.
 	pub(super) hdr_metadata: Option<HdrMetadata>,
-	/// Source GBM buffer index (for spike diagnostics); `usize::MAX` for the
-	/// IDR re-encode path, which has no captured frame.
-	pub(super) buffer_index: usize,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
@@ -123,7 +120,6 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	PacketConsumer {
 		diagnostics: PipelineWindow::new(config.log_stats),
 		latency: LatencySummary::new(config.log_stats),
-		frame_interval: Duration::from_micros(1_000_000 / u64::from(outputs.context.fps)),
 		outputs,
 		packetizer,
 		encoder,
@@ -171,7 +167,6 @@ struct PacketConsumer {
 	frame_number: u32,
 	sequence_number: u32,
 	rtp_clock: RtpClock,
-	frame_interval: Duration,
 	logged_padding: bool,
 	latency: LatencySummary,
 	diagnostics: PipelineWindow,
@@ -436,17 +431,14 @@ impl PacketConsumer {
 		// Up to here this thread's own work; the observer reports the send.
 		let queued_at = Instant::now();
 		let enqueue = queued_at - packetized_at;
-		self.report(
-			&FrameStats {
-				enqueue,
-				send: enqueue,
-				total: queued_at.duration_since(context.created_at),
-				wire_bytes,
-				packet_count,
-				..stats
-			},
-			context.buffer_index,
-		);
+		self.report(&FrameStats {
+			enqueue,
+			send: enqueue,
+			total: queued_at.duration_since(context.created_at),
+			wire_bytes,
+			packet_count,
+			..stats
+		});
 		Ok(NEXT)
 	}
 
@@ -482,26 +474,7 @@ impl PacketConsumer {
 		}
 	}
 
-	fn report(&mut self, stats: &FrameStats, buffer_index: usize) {
-		// Warn on spike frames (total > frame interval) so they stand out.
-		if self.outputs.config.log_frame_spikes && stats.total > self.frame_interval {
-			tracing::warn!(
-				total_us = stats.total.as_micros() as u64,
-				channel_us = stats.channel_wait.as_micros() as u64,
-				import_us = stats.import.as_micros() as u64,
-				convert_us = stats.convert.as_micros() as u64,
-				submit_us = stats.submit.as_micros() as u64,
-				consumer_queue_us = stats.consumer_queue.as_micros() as u64,
-				encode_wait_us = stats.encode_wait.as_micros() as u64,
-				packetize_us = stats.packetize.as_micros() as u64,
-				enqueue_us = stats.enqueue.as_micros() as u64,
-				encoded_bytes = stats.encoded_bytes,
-				is_key_frame = stats.is_key_frame,
-				buffer_index,
-				"SPIKE: frame latency exceeds {}us",
-				self.frame_interval.as_micros()
-			);
-		}
+	fn report(&mut self, stats: &FrameStats) {
 		self.latency.record(stats);
 		self.diagnostics
 			.record(stats, self.encoder.credits.outstanding(), self.outputs.queued(), None);

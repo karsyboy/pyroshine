@@ -38,11 +38,6 @@ pub struct VideoStreamConfig {
 	#[serde(default)]
 	pub encrypt: bool,
 
-	/// Whether to emit a WARN log when a single frame takes longer to encode and
-	/// packetize than the frame budget.
-	#[serde(default)]
-	pub log_frame_spikes: bool,
-
 	/// Emit periodic capture, pipeline, transport, and runtime statistics.
 	/// Disabling this also skips diagnostic accumulation and process sampling;
 	/// benchmark frame statistics and operational warnings remain available.
@@ -165,7 +160,6 @@ impl Default for VideoStreamConfig {
 			// A client that is offered this turns its own control off.
 			adaptive_bitrate: false,
 			encrypt: false,
-			log_frame_spikes: false,
 			log_stats: true,
 			pyrowave_queue: pyrowave::PyroWaveQueueMode::Auto,
 			pyrowave_pacing: PyroWavePacing::Auto,

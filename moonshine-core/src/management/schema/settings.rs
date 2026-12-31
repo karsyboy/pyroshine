@@ -1002,22 +1002,13 @@ fn history() -> Section {
 	)
 	.part(
 		"Logging",
-		vec![
-			setting(
-				"stream.video.log_stats",
-				"Periodic statistics",
-				"Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their \
+		vec![setting(
+			"stream.video.log_stats",
+			"Periodic statistics",
+			"Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their \
 				 collection.",
-				FieldKind::Bool,
-			),
-			setting(
-				"stream.video.log_frame_spikes",
-				"Frame spike warnings",
-				"Warn when one frame's encoding and packetization exceeds the frame budget.",
-				FieldKind::Bool,
-			)
-			.advanced(),
-		],
+			FieldKind::Bool,
+		)],
 	)
 }
 

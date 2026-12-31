@@ -14,8 +14,8 @@ The packaged systemd service sets `MOONSHINE_LOG=moonshine=info`. Direct server
 launches otherwise default to `error`; use `MOONSHINE_LOG=info` for these summaries.
 With `[stream.video] log_stats = true` (default), active sessions report
 five-second windows. Setting it false disables summary accumulation and process
-sampling, but preserves benchmark `FrameStats`, operational warnings/errors and
-`log_frame_spikes`. See [configuration](CONFIGURATION.md#streamvideo).
+sampling, but preserves benchmark `FrameStats` and operational warnings/errors.
+See [configuration](CONFIGURATION.md#streamvideo).
 
 ```sh
 journalctl -u "pyroshine@$USER" --since '30 minutes ago' -o short-iso --no-pager
