@@ -24,7 +24,7 @@ use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::console_pictures::{ConsolePlaces, open_in, open_in_place};
+use super::profile_pictures::{ProfilePlaces, open_in, open_in_place};
 
 /// Where an entry's box art came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,7 +117,7 @@ impl From<PathBuf> for Picture {
 /// Rendered box art, cached on disk.
 pub(crate) struct ArtworkCache {
 	directory: Option<PathBuf>,
-	consoles: ConsolePlaces,
+	profiles: ProfilePlaces,
 	state: Mutex<CacheState>,
 }
 
@@ -155,14 +155,14 @@ impl ArtworkCache {
 	pub(crate) fn new(directory: Option<PathBuf>) -> Self {
 		Self {
 			directory,
-			consoles: Default::default(),
+			profiles: Default::default(),
 			state: Mutex::default(),
 		}
 	}
 
-	/// Take a picture in a console's folder only if the file is that console's own.
-	pub(super) fn with_consoles(self, consoles: ConsolePlaces) -> Self {
-		Self { consoles, ..self }
+	/// Take a picture in a profile's folder only if the file is that profile's own.
+	pub(super) fn with_profiles(self, profiles: ProfilePlaces) -> Self {
+		Self { profiles, ..self }
 	}
 
 	/// Render the first candidate that can be decoded. Blocking (file I/O
@@ -189,7 +189,7 @@ impl ArtworkCache {
 			super::expand_path(&picture.path).ok_or_else(|| format!("Cannot expand {}", picture.path.display()))?
 		};
 		let failed = |error| format!("{}: {error}", path.display());
-		let own = match self.consoles.folders_of(&path) {
+		let own = match self.profiles.folders_of(&path) {
 			Some(folders) => Some(open_in(&path, &folders).map_err(failed)?),
 			None if picture.in_place => Some(open_in_place(&path).map_err(failed)?),
 			None => None,

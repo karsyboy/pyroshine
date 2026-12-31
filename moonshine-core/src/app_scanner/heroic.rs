@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_CONSOLE, SourceScan, Unit, UnitError, expand_path_for, is_full};
+use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_PROFILE, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -50,10 +50,10 @@ pub struct HeroicApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
-	/// The console of the scanned applications (see `ApplicationConfig::profile`). The scanner
-	/// reads the launcher's data in the console's home folder: a path in the home folder means
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
-	#[serde(rename = "console", alias = "profile")]
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -239,7 +239,7 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 
 	let mut libraries = find_libraries(&config_dir);
 	if config.profile.is_some() {
-		libraries.truncate(MOST_FILES_IN_CONSOLE);
+		libraries.truncate(MOST_FILES_IN_PROFILE);
 	}
 	for library_path in libraries {
 		let key = library_path
@@ -264,7 +264,7 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 			let stores = installed_manifests.len();
 			if is_full(&config.profile, applications.len())
 				|| config.profile.is_some()
-					&& stores >= MOST_FILES_IN_CONSOLE
+					&& stores >= MOST_FILES_IN_PROFILE
 					&& !installed_manifests.contains_key(runner)
 			{
 				break;

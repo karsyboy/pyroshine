@@ -155,8 +155,8 @@ function SessionsCard() {
 
 /// What a restore changes, before it does.
 export function RestoreSummary({ plan }: { plan: RestorePlan }) {
-  const { changed_paths: paths, clients, consoles, applications } = plan;
-  const nothing = paths.length === 0 && clients.length === 0 && consoles.length === 0 && applications === 0;
+  const { changed_paths: paths, clients, profiles, applications } = plan;
+  const nothing = paths.length === 0 && clients.length === 0 && profiles.length === 0 && applications === 0;
   return (
     <Stack sx={{ gap: 1.5 }}>
       <Typography variant="body2">
@@ -180,9 +180,9 @@ export function RestoreSummary({ plan }: { plan: RestorePlan }) {
           Name, permissions or stream settings change for: {clients.join(", ")}.
         </Typography>
       )}
-      {consoles.length > 0 && (
+      {profiles.length > 0 && (
         <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
-          These consoles are added or change: {consoles.join(", ")}. Their files are not in a backup.
+          These profiles are added or change: {profiles.join(", ")}. Their files are not in a backup.
         </Typography>
       )}
       {applications > 0 && (

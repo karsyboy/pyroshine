@@ -63,7 +63,7 @@ pub async fn run(config_path: PathBuf, health_check: bool) -> Result<(), Startup
 		settings.application_scanners.clone(),
 		settings.application_overrides.clone(),
 		settings.library.clone(),
-		app_scanner::service::LibraryPaths::standard(&settings.consoles),
+		app_scanner::service::LibraryPaths::standard(&settings.profiles),
 	);
 	let (host, health) = probe::host(&settings, health_check).await?;
 	if !host.dma_buf {

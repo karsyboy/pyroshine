@@ -34,7 +34,7 @@ use super::context::SessionContext;
 use super::runtime_folder::RuntimeFolder;
 use super::unit::{application_unit_name, pulse_runtime_subdir};
 use super::{
-	application, application_environment, capture, console_choice, failure, frame_limit, keys, status, stream,
+	application, application_environment, capture, failure, frame_limit, keys, profile_choice, status, stream,
 };
 
 /// Configuration and shared channels used to build production sessions.
@@ -455,11 +455,11 @@ impl InitializedSession {
 		// The application waits for the player's choice.
 		if let Some(selection) = &context.launch_metadata.selection {
 			let socket = dirs::runtime_dir().unwrap_or_default().join(&place.wayland_display);
-			console_choice::open(selection.clone(), socket).map_err(|error| {
-				tracing::error!(%error, "Cannot show the selection of a console");
+			profile_choice::open(selection.clone(), socket).map_err(|error| {
+				tracing::error!(%error, "Cannot show the selection of a profile");
 				SessionFailure::see_log(
-					"console_choice_failed",
-					"The selection of a console could not be shown.",
+					"profile_choice_failed",
+					"The selection of a profile could not be shown.",
 				)
 			})?;
 			return Ok(LaunchedSession {
@@ -541,7 +541,7 @@ impl ApplicationPlace {
 						context.refresh_rate,
 					),
 					extra_env: application_environment::snapshot(context, self.hdr),
-					consoles: config.consoles.clone(),
+					profiles: config.profiles.clone(),
 				},
 				self.stop.clone(),
 				self.cause.clone(),
@@ -566,7 +566,7 @@ pub(crate) struct LaunchedSession {
 	context: SessionContext,
 	/// `None` in Desktop Mode.
 	runtime_folder: Option<RuntimeFolder>,
-	/// The launched application; `None` in Desktop Mode, and while the player chooses its console.
+	/// The launched application; `None` in Desktop Mode, and while the player chooses its profile.
 	application: Option<Application>,
 	/// In that case, where it is to start.
 	place: Option<ApplicationPlace>,

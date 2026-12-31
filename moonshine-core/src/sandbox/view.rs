@@ -53,7 +53,7 @@ impl ExtraFolder {
 }
 
 /// A folder of the application's own, shown at another path, in both views. It is made when it does
-/// not exist. For example the `steamapps` folder that a console has for a shared library.
+/// not exist. For example the `steamapps` folder that a profile has for a shared library.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnFolder {
 	pub own: PathBuf,
@@ -77,7 +77,7 @@ const VAR: &[&str] = &[
 	"/var/usrlocal",
 ];
 
-/// The entries of `/run` in a console: name resolution, what programs ask of systemd (see [`SYSTEMD`]),
+/// The entries of `/run` in a profile: name resolution, what programs ask of systemd (see [`SYSTEMD`]),
 /// and the graphics drivers and programs of NixOS. Not `/run/media` (other disks) and not the sockets
 /// of services that give access to the whole disk, such as Docker's. Nor `/run/lock`, where everybody may
 /// leave files on some systems: the sandbox has one of its own.
@@ -136,22 +136,22 @@ fn entries_in(root: &Path, names: &[&str], var: &[&str]) -> Vec<Entry> {
 	kept.into_iter().map(Entry::Bind).chain(links).collect()
 }
 
-/// What a console keeps of `/run/systemd`: name resolution, the journal, and what tells programs that
+/// What a profile keeps of `/run/systemd`: name resolution, the journal, and what tells programs that
 /// systemd runs. Not the sockets of its services, logind's and the manager's among them.
 ///
-/// Nor `userdb`, where programs look up users: a caller with the user's own ID, as the ones in a console
+/// Nor `userdb`, where programs look up users: a caller with the user's own ID, as the ones in a profile
 /// have, also gets the hash of their password (`userwork.c` and `homed-varlink.c` in systemd's source).
-/// A console gets the user's name another way (`launcher/users.rs`).
+/// A profile gets the user's name another way (`launcher/users.rs`).
 const SYSTEMD: &[&str] = &["journal", "netif", "resolve", "seats", "sessions", "system", "users"];
 
-/// The entries of `/run` that a console with the whole view keeps besides [`RUN`]: other disks.
+/// The entries of `/run` that a profile with the whole view keeps besides [`RUN`]: other disks.
 const RUN_OF_THE_WHOLE_VIEW: &[&str] = &["media", "mount"];
 
-/// The entries of the host's `/run` (see `launcher::mounts::run_entries`) that a console keeps, and the
+/// The entries of the host's `/run` (see `launcher::mounts::run_entries`) that a profile keeps, and the
 /// one that `/etc/resolv.conf` leads to.
 ///
 /// It is a list of what is kept, since other services have their sockets there too, and some give the
-/// user more rights than a console should have. The system bus is one: logind lets a user end all of
+/// user more rights than a profile should have. The system bus is one: logind lets a user end all of
 /// their logins, and does not ask who in particular calls (`bus_user_method_kill` and
 /// `check_good_user` in systemd's source).
 pub(super) fn keep_run_entries(entries: &mut Vec<(PathBuf, Option<PathBuf>)>, whole: bool) {
@@ -288,7 +288,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_console_keeps_only_what_is_listed_of_run() {
+	fn a_profile_keeps_only_what_is_listed_of_run() {
 		let run = tempfile::tempdir().unwrap();
 		for path in [
 			"systemd/resolve",

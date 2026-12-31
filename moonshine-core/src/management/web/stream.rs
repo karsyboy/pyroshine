@@ -516,7 +516,7 @@ async fn start(
 	peer: IpAddr,
 ) -> Result<(StreamParams, BrowserLink), String> {
 	// As for `/launch`: whoever has the gate keeps new sessions out, such as for the deletion of
-	// a console that the application runs in.
+	// a profile that the application runs in.
 	let _authorization = management.clients.authorization_gate.read().await;
 	let start = negotiate(management, request, peer)?;
 	let (endpoint, link) = BrowserEndpoint::new();
@@ -1903,7 +1903,7 @@ mod tests {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
-	/// While a console is deleted, nothing starts in it, in the browser either.
+	/// While a profile is deleted, nothing starts in it, in the browser either.
 	#[tokio::test]
 	async fn a_browser_start_waits_for_the_authorization_gate() {
 		let directory = tempfile::tempdir().unwrap();

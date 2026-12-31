@@ -119,7 +119,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			// Wait for handback so a late registration cannot escape stop_application.
 			let cancelling_launch =
 				!desktop_session && transition.is_some_and(|transition| transition.kind == TransitionKind::Launch);
-			// The same for the start of an application after the choice of its console.
+			// The same for the start of an application after the choice of its profile.
 			if cancelling_launch || record.choosing.is_some() {
 				let _ = record.launch_stop.trigger_shutdown(reason);
 				record.launch_stop.wait_shutdown_complete().await;

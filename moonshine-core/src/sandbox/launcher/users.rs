@@ -1,10 +1,10 @@
-//! The user's name in a console, which cannot ask systemd for it (see `SYSTEMD` in `sandbox/view.rs`).
+//! The user's name in a profile, which cannot ask systemd for it (see `SYSTEMD` in `sandbox/view.rs`).
 
 use std::ffi::CStr;
 use std::io::{Seek, Write};
 use std::os::fd::OwnedFd;
 
-/// What a console gets in the place of [`mounts::USERS`](super::mounts::USERS) when its user is not in
+/// What a profile gets in the place of [`mounts::USERS`](super::mounts::USERS) when its user is not in
 /// there, but in systemd-homed or a directory service: the same with a line for them. `None` when it has
 /// them, as on most PCs.
 pub(super) fn with_own_user() -> Option<Vec<u8>> {
@@ -14,7 +14,7 @@ pub(super) fn with_own_user() -> Option<Vec<u8>> {
 	}
 	let line = crate::runtime::account(line).flatten();
 	if line.is_none() {
-		tracing::warn!("Cannot look up Pyroshine's user, so applications in the console do not know its name.");
+		tracing::warn!("Cannot look up Pyroshine's user, so applications in the profile do not know its name.");
 	}
 	Some(add(users, &line?))
 }

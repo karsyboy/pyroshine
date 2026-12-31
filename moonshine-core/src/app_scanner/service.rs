@@ -37,24 +37,24 @@ use tokio::sync::watch;
 
 use super::artwork::{ArtworkCache, Picture};
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
-pub use super::console::ConsoleFiles;
-use super::console::{ConsoleFolders, Scanner, steam_scanners};
-use super::console_pictures::{ConsolePlaces, Owner, entries, keep_own};
 use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
 use super::play_data::PlayDataReader;
+pub use super::profile::ProfileFiles;
+use super::profile::{ProfileFolders, Scanner, steam_scanners};
+use super::profile_pictures::{Owner, ProfilePlaces, entries, keep_own};
 use super::steam::SteamApplicationScannerConfig;
 use super::updates::GameUpdates;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, SourceScan, UnitError};
-use crate::consoles::ConsolesConfig;
+use crate::profiles::ProfilesConfig;
 use crate::session::application::ApplicationConfig;
-use moonshine_management::dto::ConsoleView;
+use moonshine_management::dto::ProfileView;
 
-mod console;
+mod profile;
 
-pub(crate) use self::console::ConsoleLibrary;
+pub(crate) use self::profile::ProfileLibrary;
 
 /// Quiet period that ends a burst of metadata changes.
 pub const QUIET: Duration = Duration::from_secs(2);
@@ -173,9 +173,9 @@ enum Request {
 		applications: Vec<HiddenApplication>,
 		reply: tokio::sync::oneshot::Sender<Result<(), LibraryError>>,
 	},
-	Console {
-		folders: ConsoleFolders,
-		reply: tokio::sync::oneshot::Sender<ConsoleLibrary>,
+	Profile {
+		folders: ProfileFolders,
+		reply: tokio::sync::oneshot::Sender<ProfileLibrary>,
 	},
 	Stop,
 }
@@ -224,8 +224,8 @@ pub struct Library {
 	artwork: Arc<ArtworkCache>,
 	renders: Arc<tokio::sync::Semaphore>,
 	play_data: Arc<PlayDataReader>,
-	/// The last answer about each console.
-	consoles: Arc<Mutex<HashMap<String, ConsoleLibrary>>>,
+	/// The last answer about each profile.
+	profiles: Arc<Mutex<HashMap<String, ProfileLibrary>>>,
 }
 
 fn unix_millis() -> u64 {
@@ -277,16 +277,16 @@ pub struct LibraryPaths {
 	pub retained: Option<PathBuf>,
 	/// Rendered box art.
 	pub artwork: Option<PathBuf>,
-	/// For the Steam scanners with a console. `None`: they read it as a profile.
-	pub consoles: Option<ConsoleFiles>,
+	/// For the Steam scanners with a profile. `None`: they read it as a sandbox profile from before 0.27.
+	pub profiles: Option<ProfileFiles>,
 }
 
 impl LibraryPaths {
-	pub fn standard(consoles: &ConsolesConfig) -> Self {
+	pub fn standard(profiles: &ProfilesConfig) -> Self {
 		Self {
-			consoles: crate::state::state_path().map(|state| ConsoleFiles {
+			profiles: crate::state::state_path().map(|state| ProfileFiles {
 				state,
-				config: consoles.clone(),
+				config: profiles.clone(),
 			}),
 			identity: super::identity::default_path(),
 			retained: dirs::cache_dir().map(|cache| cache.join("moonshine").join("library-cache.json")),
@@ -372,14 +372,14 @@ impl Library {
 		paths: &LibraryPaths,
 	) -> Self {
 		let artwork =
-			ArtworkCache::new(paths.artwork.clone()).with_consoles(ConsolePlaces::new(paths.consoles.as_ref()));
+			ArtworkCache::new(paths.artwork.clone()).with_profiles(ProfilePlaces::new(paths.profiles.as_ref()));
 		Self {
 			view,
 			control: None,
 			artwork: Arc::new(artwork),
 			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
 			play_data: Arc::new(PlayDataReader::new(scanners)),
-			consoles: Default::default(),
+			profiles: Default::default(),
 		}
 	}
 
@@ -601,27 +601,27 @@ struct Worker {
 	last_refresh_ms: Option<u64>,
 	/// Counts the times that the catalog was built.
 	builds: u64,
-	console_files: Option<ConsoleFiles>,
-	/// What was found in the consoles that a client asked for.
-	consoles: HashMap<String, console::ConsoleState>,
+	profile_files: Option<ProfileFiles>,
+	/// What was found in the profiles that a client asked for.
+	profiles: HashMap<String, profile::ProfileState>,
 }
 
-/// Where a Steam scanner with a console finds its games, unless it reads it as a profile.
-fn console_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Option<ConsoleFolders> {
+/// Where a Steam scanner with a profile finds its games, unless it reads it as one from before 0.27.
+fn profile_of(config: &ApplicationScannerConfig, files: Option<&ProfileFiles>) -> Option<ProfileFolders> {
 	files?.of(config)
 }
 
-/// Whose pictures the scanner finds, if it reads a console's files.
-fn owner_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> Option<Owner> {
+/// Whose pictures the scanner finds, if it reads a profile's files.
+fn owner_of(config: &ApplicationScannerConfig, files: Option<&ProfileFiles>) -> Option<Owner> {
 	let profile = config.profile()?;
 	let (home, layers, visible) = match files {
 		Some(files) => {
-			let console = crate::consoles::on_disk(&files.state, &files.config, profile);
-			let visible = (console.settings.view == ConsoleView::Short).then(|| {
+			let profile = crate::profiles::on_disk(&files.state, &files.config, profile);
+			let visible = (profile.settings.view == ProfileView::Short).then(|| {
 				let folders = files.config.extra_folders().unwrap_or_default();
 				folders.into_iter().map(|folder| folder.path).collect()
 			});
-			(console.home, Some(console.layers), visible)
+			(profile.home, Some(profile.layers), visible)
 		},
 		None => (crate::sandbox::profiles::profile_dir(profile).ok()?, None, None),
 	};
@@ -634,18 +634,18 @@ fn owner_of(config: &ApplicationScannerConfig, files: Option<&ConsoleFiles>) -> 
 	})
 }
 
-/// The Steam scanners that the configuration runs in the same console as `config`.
+/// The Steam scanners that the configuration runs in the same profile as `config`.
 fn beside<'a>(sources: &'a [Source], config: &SteamApplicationScannerConfig) -> Vec<&'a SteamApplicationScannerConfig> {
 	steam_scanners(sources.iter().map(|source| &source.config), config.profile.as_deref())
 }
 
 /// What the source at `index` reads.
-fn targets_of(sources: &[Source], index: usize, files: Option<&ConsoleFiles>) -> Vec<WatchTarget> {
+fn targets_of(sources: &[Source], index: usize, files: Option<&ProfileFiles>) -> Vec<WatchTarget> {
 	let config = &sources[index].config;
-	let mut targets = match (config, console_of(config, files)) {
-		(ApplicationScannerConfig::Steam(config), Some(console)) => {
+	let mut targets = match (config, profile_of(config, files)) {
+		(ApplicationScannerConfig::Steam(config), Some(profile)) => {
 			let beside = beside(sources, config);
-			console.watch_targets(
+			profile.watch_targets(
 				Scanner {
 					config,
 					beside: &beside,
@@ -656,7 +656,7 @@ fn targets_of(sources: &[Source], index: usize, files: Option<&ConsoleFiles>) ->
 		_ => config.watch_targets(),
 	};
 	if let Some(files) = files.filter(|_| config.kind() == ScannerKind::Steam && config.profile().is_some()) {
-		// The console's settings say which of the two it is.
+		// The profile's settings say which of the two it is.
 		targets.push(WatchTarget::probe(files.state.clone()));
 	}
 	targets
@@ -743,8 +743,8 @@ impl Worker {
 			notice: None,
 			last_refresh_ms: None,
 			builds: 0,
-			console_files: paths.consoles,
-			consoles: HashMap::new(),
+			profile_files: paths.profiles,
+			profiles: HashMap::new(),
 		}
 	}
 
@@ -796,10 +796,10 @@ impl Worker {
 					Ok(Request::RestoreHidden { applications, reply }) => {
 						let _ = reply.send(self.restore_hidden(applications));
 					},
-					Ok(Request::Console { folders, reply }) => {
+					Ok(Request::Profile { folders, reply }) => {
 						// The client may have given up while this waited.
 						if !reply.is_closed() {
-							let _ = reply.send(self.console(folders));
+							let _ = reply.send(self.profile(folders));
 						}
 					},
 					Err(crossbeam_channel::TryRecvError::Empty) => break,
@@ -833,7 +833,7 @@ impl Worker {
 		}
 		for index in changes.rearm {
 			if index < self.sources.len() {
-				let targets = targets_of(&self.sources, index, self.console_files.as_ref());
+				let targets = targets_of(&self.sources, index, self.profile_files.as_ref());
 				watcher.arm(index, &targets);
 				self.sources[index].targets = targets;
 			}
@@ -844,7 +844,7 @@ impl Worker {
 	fn poll(&mut self) {
 		self.last_poll = Instant::now();
 		for index in 0..self.sources.len() {
-			let targets = targets_of(&self.sources, index, self.console_files.as_ref());
+			let targets = targets_of(&self.sources, index, self.profile_files.as_ref());
 			let source = &mut self.sources[index];
 			let current = fingerprint(&targets);
 			if source.fingerprint != Some(current) {
@@ -910,11 +910,11 @@ impl Worker {
 		let started = Instant::now();
 		let now_ms = unix_millis();
 		let config = &self.sources[index].config;
-		let console = console_of(config, self.console_files.as_ref());
-		let mut result = match (config, &console) {
-			(ApplicationScannerConfig::Steam(config), Some(console)) => {
+		let profile = profile_of(config, self.profile_files.as_ref());
+		let mut result = match (config, &profile) {
+			(ApplicationScannerConfig::Steam(config), Some(profile)) => {
 				let beside = beside(&self.sources, config);
-				console.scan(
+				profile.scan(
 					Scanner {
 						config,
 						beside: &beside,
@@ -924,10 +924,10 @@ impl Worker {
 			},
 			_ => config.scan(&mut self.icons),
 		};
-		// A program in a console can have named any picture.
-		let owner = owner_of(config, self.console_files.as_ref());
+		// A program in a profile can have named any picture.
+		let owner = owner_of(config, self.profile_files.as_ref());
 		if let Some(owner) = &owner {
-			super::limit_console(&mut result);
+			super::limit_profile(&mut result);
 			keep_own(entries(&mut result), owner);
 		}
 		let duration = started.elapsed();
@@ -974,7 +974,7 @@ impl Worker {
 		} else {
 			None
 		};
-		let targets = targets_of(&self.sources, index, self.console_files.as_ref());
+		let targets = targets_of(&self.sources, index, self.profile_files.as_ref());
 		let source = &mut self.sources[index];
 		source.targets = targets;
 		source.fingerprint = Some(fingerprint(&source.targets));

@@ -394,12 +394,12 @@ impl IdentityStore {
 		assigned
 	}
 
-	/// The IDs of the applications `present` in a console. One that this PC has or had too keeps
+	/// The IDs of the applications `present` in a profile. One that this PC has or had too keeps
 	/// that ID. Another one is recorded like an application that was removed long ago, so that it has
-	/// its ID in every console, and also here once it is installed here, and is the first one to go
+	/// its ID in every profile, and also here once it is installed here, and is the first one to go
 	/// when there are too many. It does not get the ID of its title,
 	/// which an application of this PC with the same title would inherit.
-	pub(crate) fn assign_in_console(
+	pub(crate) fn assign_in_profile(
 		&mut self,
 		present: &[(String, String)],
 		reserved: &HashSet<i32>,
@@ -619,12 +619,12 @@ mod tests {
 	}
 
 	#[test]
-	fn a_game_has_one_id_here_and_in_every_console() {
+	fn a_game_has_one_id_here_and_in_every_profile() {
 		let none = HashSet::new();
 		let mut store = IdentityStore::in_memory();
 		let here = store.assign(&present(&[("steam:1", "Shared")]), &none, 1);
-		let in_console = present(&[("steam:1", "Shared"), ("steam:2", "Own")]);
-		let first = store.assign_in_console(&in_console, &none, 2);
+		let in_profile = present(&[("steam:1", "Shared"), ("steam:2", "Own")]);
+		let first = store.assign_in_profile(&in_profile, &none, 2);
 		assert_eq!(first["steam:1"], here["steam:1"]);
 		assert_eq!(store.record("steam:1").unwrap().removed_ms, None, "it is still here");
 		assert_ne!(first["steam:2"], first["steam:1"]);
@@ -632,19 +632,19 @@ mod tests {
 		// Another launcher's game of the same title does not take the ID over.
 		let host = present(&[("steam:1", "Shared"), ("heroic:gog/2", "Own")]);
 		assert_ne!(store.assign(&host, &none, 3)["heroic:gog/2"], first["steam:2"]);
-		assert_eq!(store.assign_in_console(&in_console, &none, 4), first);
+		assert_eq!(store.assign_in_profile(&in_profile, &none, 4), first);
 
 		// Installed here too, it keeps the ID.
-		assert_eq!(store.assign(&in_console, &none, 5), first);
+		assert_eq!(store.assign(&in_profile, &none, 5), first);
 		assert_eq!(store.record("steam:2").unwrap().removed_ms, None);
 
-		// Any number of games in a console costs no removed game of this PC its ID.
+		// Any number of games in a profile costs no removed game of this PC its ID.
 		let removed = store.assign(&present(&[("steam:3", "Removed")]), &none, 6)["steam:3"];
 		store.assign(&host, &none, 7);
 		let many: Vec<_> = (0..MAX_RECORDS + 5)
 			.map(|index| (format!("steam:9{index}"), format!("Made Up {index}")))
 			.collect();
-		assert_eq!(store.assign_in_console(&many, &none, 8).len(), many.len());
+		assert_eq!(store.assign_in_profile(&many, &none, 8).len(), many.len());
 		assert_eq!(store.len(), MAX_RECORDS);
 		assert_eq!(store.record("steam:3").unwrap().id, removed);
 
@@ -652,7 +652,7 @@ mod tests {
 		let reserved = HashSet::from([first["steam:2"]]);
 		let mut store = IdentityStore::in_memory();
 		assert_ne!(
-			store.assign_in_console(&in_console, &reserved, 1)["steam:2"],
+			store.assign_in_profile(&in_profile, &reserved, 1)["steam:2"],
 			first["steam:2"]
 		);
 	}

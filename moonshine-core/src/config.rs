@@ -6,9 +6,9 @@ pub use crate::app_scanner::LibraryConfig;
 pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::overrides::ApplicationOverride;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
-pub use crate::consoles::ConsolesConfig;
 pub use crate::management::history::HistoryConfig;
 pub use crate::management::web::ManagementConfig;
+pub use crate::profiles::ProfilesConfig;
 pub use crate::sandbox::SandboxConfig;
 pub use crate::session::application::{ApplicationConfig, SessionMode};
 pub use crate::session::capture::portal::DesktopConfig;
@@ -79,12 +79,14 @@ pub struct Config {
 	pub inhibit_sleep: bool,
 
 	/// The sandbox every Game Mode application runs in: only the session's own gamepads, and
-	/// consoles.
+	/// profiles.
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
 
-	/// What the consoles, a home folder of its own per person, share.
-	pub consoles: ConsolesConfig,
+	/// What the profiles, a home folder of its own per person, share. The prereleases of 0.27 called
+	/// the table `[consoles]`.
+	#[serde(alias = "consoles")]
+	pub profiles: ProfilesConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -162,7 +164,7 @@ impl Config {
 		self.management.validate()?;
 		self.history.validate()?;
 		self.sandbox.validate()?;
-		self.consoles.validate()?;
+		self.profiles.validate()?;
 
 		for (path, mode) in [
 			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
@@ -223,7 +225,7 @@ impl Config {
 			crate::session::application::validate_environment(&application.env, &owner)?;
 			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
 			if let Some(profile) = &application.profile {
-				crate::consoles::validate_id(profile).map_err(|e| format!("console of {owner}: {e}"))?;
+				crate::profiles::validate_id(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
 		}
 		for scanner in &self.application_scanners {
@@ -232,7 +234,7 @@ impl Config {
 			crate::session::application::validate_environment(scanner.env(), &owner)?;
 			crate::session::application::validate_prep_commands(scanner.prep_commands(), &owner)?;
 			if let Some(profile) = scanner.profile() {
-				crate::consoles::validate_id(profile).map_err(|e| format!("console of {owner}: {e}"))?;
+				crate::profiles::validate_id(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
 		}
 		let mut override_keys = std::collections::HashSet::new();
@@ -410,7 +412,7 @@ impl Default for Config {
 			frame_limit: FrameLimitConfig::default(),
 			inhibit_sleep: true,
 			sandbox: SandboxConfig::default(),
-			consoles: ConsolesConfig::default(),
+			profiles: ProfilesConfig::default(),
 		}
 	}
 }
@@ -705,9 +707,10 @@ touchpad_options_switch = "l3_r3"
 		}
 	}
 
-	/// An application's, a scanner's and an override's console was called a profile.
+	/// The prereleases of 0.27 called a profile a console: that of an application, a scanner and an
+	/// override, and the table of what profiles share.
 	#[test]
-	fn consoles_are_read_by_their_former_name_too() {
+	fn profiles_are_read_by_the_name_of_the_prereleases_too() {
 		let read = |name: &str| {
 			toml::from_str::<Config>(&format!(
 				r#"
@@ -733,18 +736,25 @@ clear = ["{name}"]
 			))
 			.unwrap()
 		};
-		let config = read("profile");
+		let config = read("console");
 		assert_eq!(config.validate(), Ok(()));
 		assert_eq!(config.applications[0].profile.as_deref(), Some("alex"));
 		assert_eq!(config.application_scanners[0].profile(), Some("sam"));
 		assert_eq!(config.application_overrides[0].profile.as_deref(), Some("alex"));
 		let json = |config| serde_json::to_value::<Config>(config).unwrap();
-		assert_eq!(json(config), json(read("console")));
+		assert_eq!(json(config), json(read("profile")));
+
+		let shared = |name: &str| {
+			let text = format!("[{name}]\nlayers_dir = '/srv/layers'\n");
+			toml::from_str::<Config>(&text).unwrap().profiles
+		};
+		assert_eq!(shared("consoles").layers_dir, "/srv/layers");
+		assert_eq!(shared("consoles"), shared("profiles"));
 
 		for name in ["../alex", ""] {
-			let text = format!("[[application]]\ntitle = 'Steam'\ncommand = ['steam']\nconsole = '{name}'");
+			let text = format!("[[application]]\ntitle = 'Steam'\ncommand = ['steam']\nprofile = '{name}'");
 			let error = toml::from_str::<Config>(&text).unwrap().validate().unwrap_err();
-			assert!(error.contains("console ID"), "{error}");
+			assert!(error.contains("profile ID"), "{error}");
 		}
 	}
 }

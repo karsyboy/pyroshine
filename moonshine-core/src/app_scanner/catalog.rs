@@ -214,8 +214,8 @@ pub(crate) fn reconcile(
 	)
 }
 
-/// [`reconcile`] for what a console has.
-pub(super) fn reconcile_in_console(
+/// [`reconcile`] for what a profile has.
+pub(super) fn reconcile_in_profile(
 	manual: &[ApplicationConfig],
 	sources: &[SourceInput<'_>],
 	overrides: &[ApplicationOverride],
@@ -223,7 +223,7 @@ pub(super) fn reconcile_in_console(
 	title_icon: TitleIcon<'_>,
 	now_ms: u64,
 ) -> Vec<CatalogEntry> {
-	let assign = IdentityStore::assign_in_console;
+	let assign = IdentityStore::assign_in_profile;
 	reconcile_with(manual, sources, overrides, identity, assign, title_icon, now_ms)
 }
 

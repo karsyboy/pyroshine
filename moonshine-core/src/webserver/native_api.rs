@@ -323,9 +323,9 @@ impl Webserver {
 		let played_in = session.and_then(|session| session.application.profile);
 		// Reads the time and size of every cover.
 		let library = tokio::task::spawn_blocking(move || {
-			// A console's Steam only runs in a session of that console.
-			let updates = list.updates(|console| match console {
-				Some(console) => played_in.as_deref() == Some(console),
+			// A profile's Steam only runs in a session of that profile.
+			let updates = list.updates(|profile| match profile {
+				Some(profile) => played_in.as_deref() == Some(profile),
 				None => steam_runs(),
 			});
 			library(&list.catalog, &list.play_records(), &updates, running)

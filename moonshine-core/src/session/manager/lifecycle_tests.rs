@@ -39,7 +39,7 @@ enum Op {
 	Resume,
 	ChangeMode,
 	StopApplication,
-	/// The start of the application after the choice of its console.
+	/// The start of the application after the choice of its profile.
 	LaunchChosen,
 }
 
@@ -138,7 +138,7 @@ struct PlanRecord {
 }
 
 struct FakeSession {
-	/// The player is to choose the console.
+	/// The player is to choose the profile.
 	chooses: bool,
 	_resources: Vec<Resource>,
 	stop: ShutdownManager<SessionShutdownReason>,
@@ -3114,17 +3114,17 @@ async fn conditional_stop_preserves_an_unrelated_application() {
 	assert!(!h.core.stop_session_if_application(1, &SessionScope::Any).await.unwrap());
 }
 
-/// Sessions whose player chooses the console first.
+/// Sessions whose player chooses the profile first.
 mod choosing {
 	use super::*;
 	use crate::session::application::ApplicationConfig;
-	use crate::session::console_choice::tests::selection;
-	use crate::session::console_choice::{ConsoleSelection, Stage};
+	use crate::session::profile_choice::tests::selection;
+	use crate::session::profile_choice::{ProfileSelection, Stage};
 	use crate::session::status::{ClientPresence, LifecycleStatus};
 
 	impl Harness {
 		/// A session in which `selection` is made, streaming.
-		async fn choosing(&self) -> Arc<ConsoleSelection> {
+		async fn choosing(&self) -> Arc<ProfileSelection> {
 			let selection = selection(&["Alex", "Sam"]);
 			let mut launch = context();
 			launch.launch_metadata.selection = Some(selection.clone());
@@ -3137,19 +3137,19 @@ mod choosing {
 			selection
 		}
 
-		/// Whether the player still chooses, and the session's console.
-		async fn console(&self) -> (bool, Option<String>) {
+		/// Whether the player still chooses, and the session's profile.
+		async fn profile(&self) -> (bool, Option<String>) {
 			let view = self.core.session_view().await.unwrap();
 			let status = self.core.subscribe_status().borrow().clone();
 			let LifecycleStatus::Live(live) = status.lifecycle else {
 				panic!()
 			};
 			assert_eq!(
-				(live.choosing, &live.console),
-				(view.choosing, &view.console),
+				(live.choosing, &live.profile),
+				(view.choosing, &view.profile),
 				"followers hear of it"
 			);
-			(view.choosing, view.console)
+			(view.choosing, view.profile)
 		}
 	}
 
@@ -3167,13 +3167,13 @@ mod choosing {
 		let selection = h.choosing().await;
 		assert_eq!(h.calls(Op::LaunchChosen), 0);
 		assert!(!h.counters().unit_created.load(Ordering::SeqCst), "nothing runs");
-		assert_eq!(h.console().await, (true, None));
+		assert_eq!(h.profile().await, (true, None));
 		let steam = h.core.subscribe_steam_game().await.unwrap();
 		assert_eq!(*steam.borrow(), None);
 
 		h.core.launch_chosen(selection.clone(), in_alex()).await.unwrap();
 		assert!(matches!(*selection.stage().borrow(), Stage::Starting(_)));
-		assert_eq!(h.console().await, (false, Some("alex".into())));
+		assert_eq!(h.profile().await, (false, Some("alex".into())));
 		assert!(steam.borrow().is_some(), "its game is followed from now on");
 		assert_eq!(h.phase().await, "active");
 		let again = h.core.launch_chosen(selection.clone(), in_alex()).await;
@@ -3191,15 +3191,15 @@ mod choosing {
 		h.fail(Op::LaunchChosen);
 		let failure = h.core.launch_chosen(selection.clone(), in_alex()).await.unwrap_err();
 		assert_eq!(failure.code, "test_failure");
-		assert_eq!(h.console().await, (true, None));
+		assert_eq!(h.profile().await, (true, None));
 		h.clear_failure(Op::LaunchChosen);
 		h.core.launch_chosen(selection, in_alex()).await.unwrap();
-		assert_eq!(h.console().await, (false, Some("alex".into())));
+		assert_eq!(h.profile().await, (false, Some("alex".into())));
 		h.core.stop_session().await.unwrap();
 		h.assert_released().await;
 	}
 
-	/// The console is the session's from the moment on in which it is chosen, so that nobody empties it.
+	/// The profile is the session's from the moment on in which it is chosen, so that nobody empties it.
 	#[tokio::test]
 	async fn a_stop_ends_a_start_that_is_under_way() {
 		let h = Harness::new();
@@ -3209,7 +3209,7 @@ mod choosing {
 		let chosen = selection.clone();
 		let starting = tokio::spawn(async move { core.launch_chosen(chosen, in_alex()).await });
 		h.entered(Op::LaunchChosen, 1).await;
-		assert_eq!(h.console().await, (true, Some("alex".into())));
+		assert_eq!(h.profile().await, (true, Some("alex".into())));
 		let busy = h.core.launch_chosen(selection.clone(), in_alex()).await.unwrap_err();
 		assert_eq!(busy.code, "session_busy");
 		h.core.end_selection(&selection, Some("Nobody chose.")).await;
@@ -3266,7 +3266,7 @@ mod choosing {
 		assert!(!answer.is_finished(), "it came back");
 		sender.send_replace(presence(false));
 		let answer = tokio::time::timeout(Duration::from_secs(30), answer).await;
-		use crate::session::console_choice::Answer;
+		use crate::session::profile_choice::Answer;
 		assert_eq!(answer.unwrap().unwrap(), Some(Answer::Nobody));
 
 		h.core.stop_session().await.unwrap();

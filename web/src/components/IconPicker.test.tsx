@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { ConsoleBadge } from "./ConsoleParts";
+import { ProfileBadge } from "./ProfileParts";
 import { fileProblem, IconChoices, MAX_PICTURE } from "./IconPicker";
 
 const builtin = [
@@ -16,22 +16,22 @@ const choices = (icon: string | undefined, more: Partial<Parameters<typeof IconC
 const radios = (html: string) =>
   (html.match(/<input[^>]*type="radio"[^>]*>/g) ?? []).map((input) => (input.includes("checked") ? "*" : "") + input.match(/aria-label="([^"]*)"/)![1]);
 
-describe("a console's badge", () => {
+describe("a profile's badge", () => {
   it("is the server's picture, or the letter", () => {
-    const badge = (icon?: string) => renderToStaticMarkup(<ConsoleBadge console={{ name: "Alex", color: "#3f7fd0", icon }} />);
-    expect(badge("star")).toContain('src="/api/v1/consoles/icon?icon=star&amp;color=%233f7fd0"');
+    const badge = (icon?: string) => renderToStaticMarkup(<ProfileBadge profile={{ name: "Alex", color: "#3f7fd0", icon }} />);
+    expect(badge("star")).toContain('src="/api/v1/profiles/icon?icon=star&amp;color=%233f7fd0"');
     expect(badge()).not.toContain("<img");
     expect(text(badge())).toBe("A");
   });
 });
 
-describe("the icon of a console", () => {
+describe("the icon of a profile", () => {
   it("is the letter, one of the server's, or a picture, each with a name", () => {
     expect(radios(choices(undefined))).toEqual(["*Letter", "Star", "TV"]);
     expect(radios(choices("tv"))).toEqual(["Letter", "Star", "*TV"]);
     expect(radios(choices("picture:ab", { picture: "picture:ab" }))).toEqual(["Letter", "Star", "TV", "*Your own picture"]);
     // One group for the arrow keys.
-    expect(new Set(choices("tv").match(/name="console-icon"/g)).size).toBe(1);
+    expect(new Set(choices("tv").match(/name="profile-icon"/g)).size).toBe(1);
   });
 
   it("keeps an uploaded picture while another icon is tried, and can remove it", () => {

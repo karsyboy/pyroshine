@@ -366,7 +366,7 @@ impl ShortView {
 			};
 			if configured.iter().any(|hidden| shown.starts_with(hidden.path())) {
 				tracing::warn!(
-					"The application does not see the folder {}, because it is in what the sandbox hides: the paths of its hide setting, and the files of the consoles.",
+					"The application does not see the folder {}, because it is in what the sandbox hides: the paths of its hide setting, and the files of the profiles.",
 					folder.path.display()
 				);
 				return false;
@@ -416,7 +416,7 @@ impl Sight {
 			View::Whole => None,
 			View::Short { extra } => Some(ShortView::new(extra, home)),
 		};
-		if spec.console || short.is_some() {
+		if spec.kept_apart || short.is_some() {
 			view::keep_run_entries(&mut run_entries, short.is_none());
 		}
 		let covers = short.as_mut().map_or_else(Vec::new, |short| {
@@ -723,7 +723,7 @@ mod tests {
 		}
 	}
 
-	/// The arguments of an application outside a console, written out: any change to what it sees
+	/// The arguments of an application outside a profile, written out: any change to what it sees
 	/// has to change this test.
 	#[test]
 	fn the_whole_view_has_exactly_these_arguments() {
@@ -784,7 +784,7 @@ mod tests {
 
 	/// Over the PC's `/etc`, in both views.
 	#[test]
-	fn a_console_gets_a_list_of_users_of_its_own() {
+	fn a_profile_gets_a_list_of_users_of_its_own() {
 		let mut plan = full_plan(true);
 		let list = "--perms 0444 --ro-bind-data 9 /etc/passwd";
 		assert!(!words(&plan).contains(list));
@@ -839,7 +839,7 @@ mod tests {
 
 	/// The kernel lets the user freeze and kill the processes of all control groups below Pyroshine's.
 	#[test]
-	fn a_console_can_change_its_own_control_group_only() {
+	fn a_profile_can_change_its_own_control_group_only() {
 		let mut plan = full_plan(true);
 		plan.control_groups = Some(Some("/sys/fs/cgroup/pyroshine/sandbox".into()));
 		let own = "--bind / / --ro-bind /sys/fs/cgroup /sys/fs/cgroup \

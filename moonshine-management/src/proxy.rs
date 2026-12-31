@@ -46,40 +46,40 @@ pub trait Management {
 	/// [`crate::dto::ClientSettings`] as JSON.
 	fn set_client_settings(&self, fingerprint: &str, settings: &str) -> zbus::Result<()>;
 
-	/// Whether a paired client is offered Desktop Mode, if it has the Main console:
+	/// Whether a paired client is offered Desktop Mode, if it has the Main profile:
 	/// [`crate::dto::ClientSettings::desktop_mode`], without its other settings.
 	fn allow_desktop_mode(&self, fingerprint: &str, allowed: bool) -> zbus::Result<()>;
 
-	/// [`crate::dto::ConsolesSnapshot`].
-	fn get_consoles(&self) -> zbus::Result<String>;
-	/// Add the console that `console`, a [`crate::dto::NewConsole`] as JSON, describes; returns
-	/// its [`crate::dto::Console`]. Fails with `Conflict` if its name is taken.
-	fn create_console(&self, console: &str) -> zbus::Result<String>;
-	/// Set a console's [`crate::dto::ConsoleSettings`], as JSON, for its next session; returns
-	/// its [`crate::dto::Console`].
-	fn change_console(&self, id: &str, settings: &str) -> zbus::Result<String>;
-	/// Assign the paired clients with the fingerprints `clients` to the console `id`, or with
-	/// [`crate::dto::HOST_CONSOLE`] to the Main console, and take it from all others. A client's first
-	/// console takes the place of the Main console, which it had because it was assigned to none; one
-	/// that has no console left has the Main console again. Changes nothing if it fails: with
-	/// `NotFound` for an unknown console or a client that is not paired, with `Invalid` for a client
-	/// with too many consoles.
-	fn set_console_clients(&self, id: &str, clients: &[String]) -> zbus::Result<()>;
-	/// Delete the settings, sign-ins and saves in a console, and with `remove_games` also the
+	/// [`crate::dto::ProfilesSnapshot`].
+	fn get_profiles(&self) -> zbus::Result<String>;
+	/// Add the profile that `profile`, a [`crate::dto::NewProfile`] as JSON, describes; returns
+	/// its [`crate::dto::Profile`]. Fails with `Conflict` if its name is taken.
+	fn create_profile(&self, profile: &str) -> zbus::Result<String>;
+	/// Set a profile's [`crate::dto::ProfileSettings`], as JSON, for its next session; returns
+	/// its [`crate::dto::Profile`].
+	fn change_profile(&self, id: &str, settings: &str) -> zbus::Result<String>;
+	/// Assign the paired clients with the fingerprints `clients` to the profile `id`, or with
+	/// [`crate::dto::HOST_PROFILE`] to the Main profile, and take it from all others. A client's first
+	/// profile takes the place of the Main profile, which it had because it was assigned to none; one
+	/// that has no profile left has the Main profile again. Changes nothing if it fails: with
+	/// `NotFound` for an unknown profile or a client that is not paired, with `Invalid` for a client
+	/// with too many profiles.
+	fn set_profile_clients(&self, id: &str, clients: &[String]) -> zbus::Result<()>;
+	/// Delete the settings, sign-ins and saves in a profile, and with `remove_games` also the
 	/// games that it installed and its changes to shared ones. Fails with `Conflict` while a
 	/// session runs in it.
-	fn reset_console(&self, id: &str, remove_games: bool) -> zbus::Result<()>;
-	/// Delete a console with its files. Fails with `Conflict` while a session runs in it, while
+	fn reset_profile(&self, id: &str, remove_games: bool) -> zbus::Result<()>;
+	/// Delete a profile with its files. Fails with `Conflict` while a session runs in it, while
 	/// the configuration names it and, unless `clear_clients` takes it from them, while clients are
-	/// assigned to it. One that has no console left has the Main console then.
-	fn delete_console(&self, id: &str, clear_clients: bool) -> zbus::Result<()>;
-	/// Begin to copy a console to a new one, with its files and settings but no client, as `copy`, a
-	/// [`crate::dto::NewConsoleCopy`] as JSON, says. How it goes is in
-	/// [`crate::dto::ConsolesSnapshot::copy`]. Fails with `Conflict` while a session runs in the
-	/// console, while another copy runs and if the name is taken.
-	fn copy_console(&self, id: &str, copy: &str) -> zbus::Result<()>;
+	/// assigned to it. One that has no profile left has the Main profile then.
+	fn delete_profile(&self, id: &str, clear_clients: bool) -> zbus::Result<()>;
+	/// Begin to copy a profile to a new one, with its files and settings but no client, as `copy`, a
+	/// [`crate::dto::NewProfileCopy`] as JSON, says. How it goes is in
+	/// [`crate::dto::ProfilesSnapshot::copy`]. Fails with `Conflict` while a session runs in the
+	/// profile, while another copy runs and if the name is taken.
+	fn copy_profile(&self, id: &str, copy: &str) -> zbus::Result<()>;
 	/// Stop the copy that runs, of which nothing stays. Without one, forget how the last one ended.
-	fn cancel_console_copy(&self) -> zbus::Result<()>;
+	fn cancel_profile_copy(&self) -> zbus::Result<()>;
 	/// [`crate::dto::SharedGamesSnapshot`].
 	fn get_shared_games(&self) -> zbus::Result<String>;
 
@@ -138,10 +138,10 @@ pub trait Management {
 	fn pairing_resolved(&self, resolution: String) -> zbus::Result<()>;
 	#[zbus(signal)]
 	fn clients_changed(&self, snapshot: String) -> zbus::Result<()>;
-	/// A new [`crate::dto::ConsolesSnapshot`]: a console, its clients, its sizes or whether a
+	/// A new [`crate::dto::ProfilesSnapshot`]: a profile, its clients, its sizes or whether a
 	/// session runs in it changed.
 	#[zbus(signal)]
-	fn consoles_changed(&self, snapshot: String) -> zbus::Result<()>;
+	fn profiles_changed(&self, snapshot: String) -> zbus::Result<()>;
 	#[zbus(signal)]
 	fn config_saved(&self, saved: String) -> zbus::Result<()>;
 	#[zbus(signal)]

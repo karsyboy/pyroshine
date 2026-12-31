@@ -19,10 +19,10 @@ use self::ownership::FeedbackRoute;
 use self::touch::PointerEventKind;
 use self::touchpad::TouchpadMouse;
 use crate::session::capture::input::CaptureInputEvent;
-use crate::session::console_choice::ConsoleSelection;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::profile_choice::ProfileSelection;
 use crate::session::stream::control::FeedbackCommand;
 
 mod error;
@@ -59,7 +59,7 @@ pub(super) fn parse_input_event(buffer: &[u8]) -> Result<(), impl std::error::Er
 
 pub(crate) struct InputHandler {
 	/// Controllers steer it as long as it is there.
-	pub(super) selection: Option<Arc<ConsoleSelection>>,
+	pub(super) selection: Option<Arc<ProfileSelection>>,
 	keys: BTreeSet<u32>,
 	mouse: MouseButtons,
 	touchpad: Option<Box<TouchpadMouse>>,

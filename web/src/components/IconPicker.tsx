@@ -1,4 +1,4 @@
-// The icon of a console: its letter, one of the server's icons, or a picture of one's own.
+// The icon of a profile: its letter, one of the server's icons, or a picture of one's own.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Alert from "@mui/material/Alert";
@@ -15,9 +15,9 @@ import AddPhotoAlternateOutlined from "@mui/icons-material/AddPhotoAlternateOutl
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import { api, errorMessage } from "../api/client";
 import type { BuiltinIcon } from "../api/types";
-import { isPicture, MAIN_CONSOLE } from "../state/consoles";
+import { isPicture, MAIN_PROFILE } from "../state/profiles";
 import { useDaemon } from "../state/daemon";
-import { ConsoleBadge } from "./ConsoleParts";
+import { ProfileBadge } from "./ProfileParts";
 
 /// The longest file that the server reads, in bytes.
 export const MAX_PICTURE = 8 * 2 ** 20;
@@ -47,7 +47,7 @@ function Choice({ label, checked, disabled, onChoose, children }: { label: strin
       <Box
         component="input"
         type="radio"
-        name="console-icon"
+        name="profile-icon"
         aria-label={label}
         checked={checked}
         disabled={disabled}
@@ -83,24 +83,24 @@ export function IconChoices({
   return (
     <Stack sx={{ gap: 1.5, alignItems: "flex-start" }}>
       <Stack direction="row" sx={{ gap: 2, alignItems: "center" }}>
-        <ConsoleBadge console={{ name, color, icon }} size={72} />
+        <ProfileBadge profile={{ name, color, icon }} size={72} />
         <Typography variant="body2" color="text.secondary">
           {isPicture(icon) ? "Your own picture" : icon === undefined ? "The first letter of the name" : unknown ? "An icon of a newer version. This one shows the letter." : builtin?.find((one) => one.name === icon)?.label}
         </Typography>
       </Stack>
       <Box role="radiogroup" aria-label="Icon" sx={{ display: "flex", flexWrap: "wrap", gap: 1.25 }}>
         <Choice label="Letter" checked={icon === undefined} disabled={busy} onChoose={() => onChange(undefined)}>
-          <ConsoleBadge console={{ name, color }} />
+          <ProfileBadge profile={{ name, color }} />
         </Choice>
         {builtin === null && <CircularProgress size={24} aria-label="Loading the icons" />}
         {builtin?.map((one) => (
           <Choice key={one.name} label={one.label} checked={icon === one.name} disabled={busy} onChoose={() => onChange(one.name)}>
-            <ConsoleBadge console={{ name, color, icon: one.name }} />
+            <ProfileBadge profile={{ name, color, icon: one.name }} />
           </Choice>
         ))}
         {picture && (
           <Choice label="Your own picture" checked={icon === picture} disabled={busy} onChoose={() => onChange(picture)}>
-            <ConsoleBadge console={{ name, color, icon: picture }} />
+            <ProfileBadge profile={{ name, color, icon: picture }} />
           </Choice>
         )}
       </Box>
@@ -130,7 +130,7 @@ export function IconPicker({ name, color, icon, onChange }: { name: string; colo
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     let current = true;
-    api.consoleIcons().then(
+    api.profileIcons().then(
       (icons) => current && setBuiltin(icons),
       (e) => {
         if (!current) return;
@@ -148,7 +148,7 @@ export function IconPicker({ name, color, icon, onChange }: { name: string; colo
     if (wrong) return;
     setBusy(true);
     try {
-      const added = await api.addConsoleIcon(file);
+      const added = await api.addProfileIcon(file);
       setPicture(added);
       onChange(added);
     } catch (e) {
@@ -182,7 +182,7 @@ export function IconPicker({ name, color, icon, onChange }: { name: string; colo
   );
 }
 
-/// The Main console has no other settings.
+/// The Main profile has no other settings.
 export function MainIconDialog({ current, onClose }: { current: string | undefined; onClose: () => void }) {
   const daemon = useDaemon();
   const [icon, setIcon] = useState(current);
@@ -190,7 +190,7 @@ export function MainIconDialog({ current, onClose }: { current: string | undefin
   const save = async () => {
     setBusy(true);
     try {
-      await api.setMainConsoleIcon(icon ?? null);
+      await api.setMainProfileIcon(icon ?? null);
       onClose();
     } catch (e) {
       daemon.notify("error", errorMessage(e));
@@ -199,9 +199,9 @@ export function MainIconDialog({ current, onClose }: { current: string | undefin
   };
   return (
     <Dialog open onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Icon of the {MAIN_CONSOLE}</DialogTitle>
+      <DialogTitle>Icon of the {MAIN_PROFILE}</DialogTitle>
       <DialogContent dividers>
-        <IconPicker name={MAIN_CONSOLE} color={null} icon={icon} onChange={setIcon} />
+        <IconPicker name={MAIN_PROFILE} color={null} icon={icon} onChange={setIcon} />
       </DialogContent>
       <DialogActions sx={{ px: 3, py: 2 }}>
         <Button onClick={onClose} disabled={busy}>

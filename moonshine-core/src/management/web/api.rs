@@ -18,14 +18,14 @@
 //! | `GET pairing`, `POST pairing/approve`, `POST pairing/reject` | Exact request token required |
 //! | `GET clients`, `POST clients/rename`, `POST clients/revoke` | |
 //! | `POST clients/permissions`, `POST clients/settings` | What a client may do; how its streams differ |
-//! | `GET consoles`, `POST consoles`, `POST consoles/change` | The consoles; add one; change its settings |
-//! | `POST consoles/reset`, `POST consoles/delete` | Empty or delete a console no session runs in |
-//! | `POST consoles/copy`, `POST consoles/copy/cancel` | Copy a console; stop that, or forget how it ended |
-//! | `GET consoles/icons`, `POST consoles/icons` | The built-in icons; make one of an uploaded picture |
-//! | `GET consoles/icon?icon=&color=` | What a console with that icon and color shows, as a PNG |
-//! | `POST consoles/main-icon` | The icon of the Main console |
-//! | `GET consoles/games` | The games that consoles can share |
-//! | `GET consoles/played` | How long each console was played, and its most played games |
+//! | `GET profiles`, `POST profiles`, `POST profiles/change` | The profiles; add one; change its settings |
+//! | `POST profiles/reset`, `POST profiles/delete` | Empty or delete a profile no session runs in |
+//! | `POST profiles/copy`, `POST profiles/copy/cancel` | Copy a profile; stop that, or forget how it ended |
+//! | `GET profiles/icons`, `POST profiles/icons` | The built-in icons; make one of an uploaded picture |
+//! | `GET profiles/icon?icon=&color=` | What a profile with that icon and color shows, as a PNG |
+//! | `POST profiles/main-icon` | The icon of the Main profile |
+//! | `GET profiles/games` | The games that profiles can share |
+//! | `GET profiles/played` | How long each profile was played, and its most played games |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
 //! | `GET backup`, `POST backup/check`, `POST backup/restore` | The settings in one file; a restore needs the revision that the check named |
 //! | `GET library`, `GET library/artwork?key=`, `POST library/rescan`, `POST library/hidden` | |
@@ -40,7 +40,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, ConsoleSettings, NewConsole, NewConsoleCopy};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, NewProfile, NewProfileCopy, ProfileSettings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -109,27 +109,27 @@ struct DesktopModeRequest {
 }
 
 #[derive(Deserialize)]
-struct ConsoleClientsRequest {
+struct ProfileClientsRequest {
 	id: String,
 	/// By fingerprint.
 	clients: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct ConsoleRequest {
+struct ProfileRequest {
 	id: String,
-	settings: ConsoleSettings,
+	settings: ProfileSettings,
 }
 
 #[derive(Deserialize)]
-struct ResetConsoleRequest {
+struct ResetProfileRequest {
 	id: String,
 	#[serde(default)]
 	remove_games: bool,
 }
 
 #[derive(Deserialize)]
-struct DeleteConsoleRequest {
+struct DeleteProfileRequest {
 	id: String,
 	#[serde(default)]
 	clear_clients: bool,
@@ -141,10 +141,10 @@ struct MainIconRequest {
 }
 
 #[derive(Deserialize)]
-struct CopyConsoleRequest {
+struct CopyProfileRequest {
 	id: String,
 	#[serde(flatten)]
-	copy: NewConsoleCopy,
+	copy: NewProfileCopy,
 }
 
 #[derive(Deserialize)]
@@ -410,22 +410,22 @@ impl SignedIn<'_> {
 			(&Method::POST, "clients/desktop-mode") => self.allow_desktop_mode(request).await,
 			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
 
-			(&Method::GET, "consoles") => Ok(json(&management.op_consoles()?)),
-			(&Method::GET, "consoles/games") => Ok(json(&management.op_shared_games().await)),
-			(&Method::GET, "consoles/played") => Ok(json(&management.op_play_times().await?)),
-			(&Method::GET, "consoles/icons") => Ok(json(&json!({ "icons": management.op_builtin_icons() }))),
-			(&Method::POST, "consoles/icons") => self.add_console_icon(request).await,
-			(&Method::GET, "consoles/icon") => self.console_icon(request.uri().query()).await,
-			(&Method::POST, "consoles/main-icon") => self.set_main_console_icon(request).await,
-			(&Method::POST, "consoles") => self.create_console(request).await,
-			(&Method::POST, "consoles/change") => self.change_console(request).await,
-			(&Method::POST, "consoles/clients") => self.set_console_clients(request).await,
-			(&Method::POST, "consoles/reset") => self.reset_console(request).await,
-			(&Method::POST, "consoles/delete") => self.delete_console(request).await,
-			(&Method::POST, "consoles/copy") => self.copy_console(request).await,
-			(&Method::POST, "consoles/copy/cancel") => {
-				audit!(self, "cancel_console_copy");
-				management.op_cancel_console_copy(&self.actor);
+			(&Method::GET, "profiles") => Ok(json(&management.op_profiles()?)),
+			(&Method::GET, "profiles/games") => Ok(json(&management.op_shared_games().await)),
+			(&Method::GET, "profiles/played") => Ok(json(&management.op_play_times().await?)),
+			(&Method::GET, "profiles/icons") => Ok(json(&json!({ "icons": management.op_builtin_icons() }))),
+			(&Method::POST, "profiles/icons") => self.add_profile_icon(request).await,
+			(&Method::GET, "profiles/icon") => self.profile_icon(request.uri().query()).await,
+			(&Method::POST, "profiles/main-icon") => self.set_main_profile_icon(request).await,
+			(&Method::POST, "profiles") => self.create_profile(request).await,
+			(&Method::POST, "profiles/change") => self.change_profile(request).await,
+			(&Method::POST, "profiles/clients") => self.set_profile_clients(request).await,
+			(&Method::POST, "profiles/reset") => self.reset_profile(request).await,
+			(&Method::POST, "profiles/delete") => self.delete_profile(request).await,
+			(&Method::POST, "profiles/copy") => self.copy_profile(request).await,
+			(&Method::POST, "profiles/copy/cancel") => {
+				audit!(self, "cancel_profile_copy");
+				management.op_cancel_profile_copy(&self.actor);
 				Ok(no_content())
 			},
 
@@ -546,7 +546,7 @@ impl SignedIn<'_> {
 			"session": management.op_session(),
 			"pairing": management.op_pairing(),
 			"clients": management.op_clients().ok(),
-			"consoles": management.consoles_snapshot().ok(),
+			"profiles": management.profiles_snapshot().ok(),
 			"stats": management.op_stats(),
 			"web": {
 				"url": management.web_url(),
@@ -633,86 +633,86 @@ impl SignedIn<'_> {
 		Ok(no_content())
 	}
 
-	async fn create_console(&self, request: Request<Incoming>) -> Answer {
-		let new: NewConsole = read_json(request, SMALL_BODY).await?;
-		audit!(self, "create_console");
-		Ok(json(&self.management.op_create_console(new, &self.actor)?))
+	async fn create_profile(&self, request: Request<Incoming>) -> Answer {
+		let new: NewProfile = read_json(request, SMALL_BODY).await?;
+		audit!(self, "create_profile");
+		Ok(json(&self.management.op_create_profile(new, &self.actor)?))
 	}
 
-	async fn change_console(&self, request: Request<Incoming>) -> Answer {
+	async fn change_profile(&self, request: Request<Incoming>) -> Answer {
 		// Its list of games can be long.
-		let change: ConsoleRequest = read_json(request, MAX_BODY).await?;
-		audit!(self, "change_console", console = change.id);
+		let change: ProfileRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "change_profile", profile = change.id);
 		let changed = self
 			.management
-			.op_change_console(&change.id, change.settings, &self.actor)?;
+			.op_change_profile(&change.id, change.settings, &self.actor)?;
 		Ok(json(&changed))
 	}
 
-	async fn set_console_clients(&self, request: Request<Incoming>) -> Answer {
+	async fn set_profile_clients(&self, request: Request<Incoming>) -> Answer {
 		// A fingerprint for each paired client.
-		let change: ConsoleClientsRequest = read_json(request, MAX_BODY).await?;
-		audit!(self, "set_console_clients", console = change.id);
+		let change: ProfileClientsRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "set_profile_clients", profile = change.id);
 		self.management
-			.op_set_console_clients(&change.id, &change.clients, &self.actor)?;
+			.op_set_profile_clients(&change.id, &change.clients, &self.actor)?;
 		Ok(no_content())
 	}
 
-	/// `POST consoles/icons`: the body is the picture's file.
-	async fn add_console_icon(&self, request: Request<Incoming>) -> Answer {
+	/// `POST profiles/icons`: the body is the picture's file.
+	async fn add_profile_icon(&self, request: Request<Incoming>) -> Answer {
 		const TOO_LARGE: &str = "This file is too large. A picture for an icon can have 8 MB.";
-		let upload = read_file(request, crate::consoles::MAX_UPLOAD, TOO_LARGE).await?;
-		audit!(self, "add_console_icon", bytes = upload.len());
-		let icon = self.management.op_add_console_icon(upload, &self.actor).await?;
+		let upload = read_file(request, crate::profiles::MAX_UPLOAD, TOO_LARGE).await?;
+		audit!(self, "add_profile_icon", bytes = upload.len());
+		let icon = self.management.op_add_profile_icon(upload, &self.actor).await?;
 		Ok(json(&json!({ "icon": icon })))
 	}
 
-	/// `GET consoles/icon?icon=&color=`. An address never gets another picture, but for a version with other
+	/// `GET profiles/icon?icon=&color=`. An address never gets another picture, but for a version with other
 	/// built-in ones.
-	async fn console_icon(&self, query: Option<&str>) -> Answer {
+	async fn profile_icon(&self, query: Option<&str>) -> Answer {
 		let find = |wanted: &str| {
 			url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
 				.find(|(name, _)| name == wanted)
 				.map(|(_, value)| value.into_owned())
 		};
 		let icon = find("icon").unwrap_or_default();
-		Ok(png(self.management.op_console_icon(icon, find("color")).await?))
+		Ok(png(self.management.op_profile_icon(icon, find("color")).await?))
 	}
 
-	async fn set_main_console_icon(&self, request: Request<Incoming>) -> Answer {
+	async fn set_main_profile_icon(&self, request: Request<Incoming>) -> Answer {
 		let change: MainIconRequest = read_json(request, SMALL_BODY).await?;
-		audit!(self, "set_main_console_icon");
-		self.management.op_set_main_console_icon(change.icon, &self.actor)?;
+		audit!(self, "set_main_profile_icon");
+		self.management.op_set_main_profile_icon(change.icon, &self.actor)?;
 		Ok(no_content())
 	}
 
-	async fn reset_console(&self, request: Request<Incoming>) -> Answer {
-		let reset: ResetConsoleRequest = read_json(request, SMALL_BODY).await?;
+	async fn reset_profile(&self, request: Request<Incoming>) -> Answer {
+		let reset: ResetProfileRequest = read_json(request, SMALL_BODY).await?;
 		audit!(
 			self,
-			"reset_console",
-			console = reset.id,
+			"reset_profile",
+			profile = reset.id,
 			remove_games = reset.remove_games
 		);
 		self.management
-			.op_reset_console(&reset.id, reset.remove_games, &self.actor)
+			.op_reset_profile(&reset.id, reset.remove_games, &self.actor)
 			.await?;
 		Ok(no_content())
 	}
 
-	async fn delete_console(&self, request: Request<Incoming>) -> Answer {
-		let delete: DeleteConsoleRequest = read_json(request, SMALL_BODY).await?;
-		audit!(self, "delete_console", console = delete.id);
+	async fn delete_profile(&self, request: Request<Incoming>) -> Answer {
+		let delete: DeleteProfileRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "delete_profile", profile = delete.id);
 		self.management
-			.op_delete_console(&delete.id, delete.clear_clients, &self.actor)
+			.op_delete_profile(&delete.id, delete.clear_clients, &self.actor)
 			.await?;
 		Ok(no_content())
 	}
 
-	async fn copy_console(&self, request: Request<Incoming>) -> Answer {
-		let CopyConsoleRequest { id, copy } = read_json(request, SMALL_BODY).await?;
-		audit!(self, "copy_console", console = id, reset = copy.reset);
-		self.management.op_copy_console(&id, copy, &self.actor).await?;
+	async fn copy_profile(&self, request: Request<Incoming>) -> Answer {
+		let CopyProfileRequest { id, copy } = read_json(request, SMALL_BODY).await?;
+		audit!(self, "copy_profile", profile = id, reset = copy.reset);
+		self.management.op_copy_profile(&id, copy, &self.actor).await?;
 		Ok(no_content())
 	}
 
@@ -804,18 +804,18 @@ fn is_known(route: &str) -> bool {
 		"backup",
 		"backup/check",
 		"backup/restore",
-		"consoles",
-		"consoles/change",
-		"consoles/clients",
-		"consoles/copy",
-		"consoles/copy/cancel",
-		"consoles/delete",
-		"consoles/games",
-		"consoles/icon",
-		"consoles/icons",
-		"consoles/main-icon",
-		"consoles/played",
-		"consoles/reset",
+		"profiles",
+		"profiles/change",
+		"profiles/clients",
+		"profiles/copy",
+		"profiles/copy/cancel",
+		"profiles/delete",
+		"profiles/games",
+		"profiles/icon",
+		"profiles/icons",
+		"profiles/main-icon",
+		"profiles/played",
+		"profiles/reset",
 		"config",
 		"config/validate",
 		"library",

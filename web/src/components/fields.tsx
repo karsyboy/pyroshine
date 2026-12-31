@@ -20,7 +20,7 @@ import FolderOutlined from "@mui/icons-material/FolderOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { useEffect, useState, type ReactNode } from "react";
 import type { FieldSpec } from "../api/types";
-import { ConsoleField } from "./ConsoleField";
+import { ProfileField } from "./ProfileField";
 
 export interface ControlProps {
   spec: FieldSpec;
@@ -456,8 +456,8 @@ export function FieldControl(props: ControlProps) {
     case "text": {
       const set = (text: string) => onChange(kind.optional && text === "" ? null : text);
       const text = value == null ? "" : String(value);
-      if (spec.path === "console") {
-        return <ConsoleField label={spec.label} value={text || null} optional={kind.optional} onChange={onChange} error={error} disabled={disabled} />;
+      if (spec.path === "profile") {
+        return <ProfileField label={spec.label} value={text || null} optional={kind.optional} onChange={onChange} error={error} disabled={disabled} />;
       }
       if (kind.suggestions.length > 0) {
         return (

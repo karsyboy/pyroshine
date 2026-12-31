@@ -20,12 +20,12 @@ import CheckCircleOutlined from "@mui/icons-material/CheckCircleOutlined";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
-import type { AudioDetails, CapturePathStats, CaptureStats, Console, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
+import type { AudioDetails, CapturePathStats, CaptureStats, Profile, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
 import { fecPolicy, pacingDescription } from "../util/transport";
-import { ConsoleBadge } from "../components/ConsoleParts";
-import { CHOOSING, consoleLabel, faceOf } from "../state/consoles";
+import { ProfileBadge } from "../components/ProfileParts";
+import { CHOOSING, profileLabel, faceOf } from "../state/profiles";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
 import { DesktopRecoveryNotice } from "./DesktopMode";
@@ -178,14 +178,14 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
     : session
       ? `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz`
       : null;
-  const choosing = session?.choosing_console ?? false;
+  const choosing = session?.choosing_profile ?? false;
   const title = choosing ? CHOOSING : session ? (session.foreground_application?.title ?? session.application.title) : headlines[phase];
   const launchedFrom = choosing
     ? `For ${session!.application.title}`
     : session && session.foreground_application && session.foreground_application.title !== session.application.title
       ? `Started from ${session.application.title}`
       : null;
-  const console = !choosing && session?.console && consoleLabel(session.console, daemon.consoles?.consoles);
+  const profile = !choosing && session?.profile && profileLabel(session.profile, daemon.profiles?.profiles);
   const chips = session ? formatChips(session, daemon.stats).filter((chip) => chip === "Encrypted" || chip === "VRR capture") : [];
 
   return (
@@ -224,10 +224,10 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
               {session
                 ? [
                     launchedFrom,
-                    console && (
+                    profile && (
                       <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.75, verticalAlign: "bottom" }}>
-                        <ConsoleBadge console={faceOf(session.console!.id, daemon.consoles)} size={20} />
-                        <span>In the console {console}</span>
+                        <ProfileBadge profile={faceOf(session.profile!.id, daemon.profiles)} size={20} />
+                        <span>In the profile {profile}</span>
                       </Box>
                     ),
                     `Streaming to ${session.client_address}`,
@@ -651,7 +651,7 @@ function captureRows(capture: SessionDetails["capture"]): [string, string][] {
   return rows;
 }
 
-function StreamDetails({ session, consoles }: { session: SessionDetails; consoles?: Console[] }) {
+function StreamDetails({ session, profiles }: { session: SessionDetails; profiles?: Profile[] }) {
   const video = session.video;
   // Always a wrapping row: in a column the cards' 300px flex basis becomes
   // their height, and Card's overflow: hidden clipped the facts on phones.
@@ -701,9 +701,9 @@ function StreamDetails({ session, consoles }: { session: SessionDetails; console
                 : []),
               ["Moonlight application", session.application.title],
               ["Application ID", String(session.application.id)],
-              ...(session.choosing_console
-                ? [["Console", CHOOSING] as [string, string]]
-                : session.console ? [["Console", consoleLabel(session.console, consoles)] as [string, string]] : []),
+              ...(session.choosing_profile
+                ? [["Profile", CHOOSING] as [string, string]]
+                : session.profile ? [["Profile", profileLabel(session.profile, profiles)] as [string, string]] : []),
               ["Client", session.client_address],
               ["Requested mode", `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz${session.requested.hdr ? " · HDR" : ""}`],
               ["Started", new Date(session.started_at_ms).toLocaleTimeString()],
@@ -847,7 +847,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
           Collecting performance statistics…
         </Typography>
       )}
-      {session && <StreamDetails session={session} consoles={daemon.consoles?.consoles} />}
+      {session && <StreamDetails session={session} profiles={daemon.profiles?.profiles} />}
       {!session && <Overview navigate={navigate} />}
       <ConfirmDialog
         open={confirm}
@@ -858,7 +858,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         onConfirm={() => void end()}
         onClose={() => setConfirm(false)}
       >
-        {session?.choosing_console ? "This disconnects the client. No game runs yet." : session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
+        {session?.choosing_profile ? "This disconnects the client. No game runs yet." : session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
       </ConfirmDialog>
     </>
   );

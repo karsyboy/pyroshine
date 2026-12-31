@@ -69,10 +69,10 @@ pub struct DesktopApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
-	/// The console of the scanned applications (see `ApplicationConfig::profile`). The scanner
-	/// reads the launcher's data in the console's home folder: a path in the home folder means
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
-	#[serde(rename = "console", alias = "profile")]
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -82,15 +82,15 @@ const SKIPPED_EXEC_FIELD_CODES: [char; 10] = ['f', 'F', 'u', 'U', 'd', 'D', 'n',
 /// Subdirectories watched per configured directory; deeper or wider trees
 /// are still covered by the periodic check.
 const MAX_WATCHED_DIRECTORIES: usize = 256;
-/// The most files and folders that are looked at in a directory of a console, where a link can lead
+/// The most files and folders that are looked at in a directory of a profile, where a link can lead
 /// to the whole disk.
-const MOST_ENTRIES_IN_CONSOLE: usize = 20_000;
-/// The longest desktop entry of a console, in bytes.
-const LONGEST_IN_CONSOLE: u64 = 256 << 10;
+const MOST_ENTRIES_IN_PROFILE: usize = 20_000;
+/// The longest desktop entry of a profile, in bytes.
+const LONGEST_IN_PROFILE: u64 = 256 << 10;
 
 fn most_entries(config: &DesktopApplicationScannerConfig) -> usize {
 	match config.profile {
-		Some(_) => MOST_ENTRIES_IN_CONSOLE,
+		Some(_) => MOST_ENTRIES_IN_PROFILE,
 		None => usize::MAX,
 	}
 }
@@ -161,7 +161,7 @@ pub(crate) fn scan(config: &DesktopApplicationScannerConfig, icons: &mut IconInd
 		files.sort();
 
 		let longest = if config.profile.is_some() {
-			LONGEST_IN_CONSOLE
+			LONGEST_IN_PROFILE
 		} else {
 			LAUNCHER_FILE
 		};

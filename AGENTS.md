@@ -56,7 +56,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `clients/`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, permissions and stream settings (`settings.rs`), pairing links (`invitation.rs`), approval by other clients (`approval.rs`) and pairing over SPAKE2 (`pake.rs`), durable `state.toml`, atomic private writes, TLS identity, AES helpers |
-| `consoles.rs`, `consoles/` | Consoles, a home folder of its own per person: records, files, `[consoles]` settings (`config.rs`), copies of them (`copy.rs`), their icons (`icons.rs`), and the PC's Steam games in them (`libraries.rs`, `sync.rs`, `layer.rs`, `steam_files.rs`), kept in step by `upkeep.rs` |
+| `profiles.rs`, `profiles/` | Profiles, a home folder of its own per person: records, files, `[profiles]` settings (`config.rs`), copies of them (`copy.rs`), their icons (`icons.rs`), and the PC's Steam games in them (`libraries.rs`, `sync.rs`, `layer.rs`, `steam_files.rs`), kept in step by `upkeep.rs` |
 | `untrusted.rs` | Reading and changing files that a program in the sandbox may have written, for code outside of it |
 | `webserver/`, `power.rs` | GameStream HTTP/HTTPS API, what each client is offered (`client_list.rs`), Rubylight's native API (`native_api.rs`), sleep and shutdown through logind (`power.rs` in both), approval of new clients (`device_approval.rs`), operator pairing, PyroWave bandwidth probe, network test (`path_test.rs`) |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
@@ -64,7 +64,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
 | `session/x11_display.rs`, `session/runtime_folder.rs` | What keeps a session's sockets its own: the X display name that it holds, and its runtime folder |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
-| `session/console_choice.rs`, `session/console_choice/` | The selection of a console in the stream, before the application starts: its window (a Wayland client of the session's compositor), picture, text, icons and input; the start after it is in `session/manager/choosing.rs`, and what may start in `webserver/choosing.rs` |
+| `session/profile_choice.rs`, `session/profile_choice/` | The selection of a profile in the stream, before the application starts: its window (a Wayland client of the session's compositor), picture, text, icons and input; the start after it is in `session/manager/choosing.rs`, and what may start in `webserver/choosing.rs` |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/application/`, `session/inhibit.rs` | Application launch in its sandbox, its configuration, environment and exit reports; sleep inhibition |
 | `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, pausing (`freezer.rs`), host pre/post commands, profiles, how much of the disk an application sees (`view.rs`), layered folders (`layers.rs`) |
@@ -107,7 +107,7 @@ Other areas:
 | Components, data flow, invariants | `docs/ARCHITECTURE.md` |
 | Session states, negotiation, authorization, teardown | `docs/SESSION_LIFECYCLE.md`; reconnects: `docs/reconnect-validation.md` |
 | Application discovery and IDs | `docs/APPLICATION_CATALOG.md` |
-| Consoles, their files and which one an application runs in | `docs/CONSOLES.md` |
+| Profiles, their files and which one an application runs in | `docs/PROFILES.md` |
 | Web interface, management API, tray | `docs/MANAGEMENT_ARCHITECTURE.md`, `docs/MANAGEMENT.md`, `web/README.md`; security: `docs/SECURITY_ADMINISTRATION.md` |
 | Client-facing protocol extensions | `docs/CLIENT_INTEGRATION.md` |
 | Configuration fields and defaults | `docs/CONFIGURATION.md` and the owning Rust config types |

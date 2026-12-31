@@ -73,10 +73,10 @@ pub(crate) struct LiveStatus {
 	pub generation: Option<AuthorizationGeneration>,
 	/// Generation created by the session's `/launch`.
 	pub first_generation: Option<AuthorizationGeneration>,
-	/// The player still chooses the console that the application is to run in.
+	/// The player still chooses the profile that the application is to run in.
 	pub choosing: bool,
-	/// The console it runs in, which is known only after such a choice.
-	pub console: Option<String>,
+	/// The profile it runs in, which is known only after such a choice.
+	pub profile: Option<String>,
 	/// Last protocol progress (launch, resume, ANNOUNCE, PLAY). A session
 	/// that waits longer than the client's patience for its client is
 	/// reported as disconnected rather than starting or reconnecting forever.
@@ -299,7 +299,7 @@ mod tests {
 			generation: Some(AuthorizationGeneration::new(1)),
 			first_generation: Some(AuthorizationGeneration::new(1)),
 			choosing: false,
-			console: None,
+			profile: None,
 			awaiting_since: Instant::now(),
 		};
 		f(&mut live);

@@ -18,7 +18,7 @@ import type { Item } from "../state/applications";
 import { FieldControl, FieldRow } from "./fields";
 
 const CLEARABLE = new Set([
-  "working_directory", "boxart", "output_scale", "stdout", "stderr", "console",
+  "working_directory", "boxart", "output_scale", "stdout", "stderr", "profile",
   "frame_limit_mode", "frame_limit_fps", "frame_limit_method",
 ]);
 const HOOKS = new Set(["pre_command", "post_command", "prep_command"]);
@@ -56,7 +56,7 @@ export function withHookMode(item: Item, path: string, mode: string): Item {
 /// An override that sets a choice cannot leave it open: that is what Inherit and Clear are for.
 function withoutUnset(field: FieldSpec): FieldSpec {
   if (field.kind.type === "choice") return { ...field, kind: { ...field.kind, unset_label: null } };
-  if (field.path === "console" && field.kind.type === "text") return { ...field, kind: { ...field.kind, optional: false } };
+  if (field.path === "profile" && field.kind.type === "text") return { ...field, kind: { ...field.kind, optional: false } };
   return field;
 }
 

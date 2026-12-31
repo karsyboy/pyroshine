@@ -14,8 +14,8 @@ export function RestartButton({ variant = "outlined", label = "Restart Pyroshine
   const [busy, setBusy] = useState(false);
   const phase = daemon.session?.phase ?? "idle";
   const session = daemon.session?.session;
-  // While the player still chooses a console, nothing runs that could close.
-  const application = session?.choosing_console ? undefined : session?.application.title;
+  // While the player still chooses a profile, nothing runs that could close.
+  const application = session?.choosing_profile ? undefined : session?.application.title;
 
   const restart = async () => {
     setBusy(true);

@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, MOST_IN_CONSOLE, SourceScan, Unit, UnitError, expand_path_for};
+use super::{ArtworkOrigin, Discovered, MOST_IN_PROFILE, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,10 +52,10 @@ pub struct LutrisApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
-	/// The console of the scanned applications (see `ApplicationConfig::profile`). The scanner
-	/// reads the launcher's data in the console's home folder: a path in the home folder means
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
-	#[serde(rename = "console", alias = "profile")]
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -173,9 +173,9 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 
 /// Open Lutris's database to read it. `patience` is how long Lutris may keep it locked.
 ///
-/// `in_console`: a program in a console may have written it.
-pub(super) fn open(database: &Path, in_console: bool, patience: Duration) -> rusqlite::Result<Connection> {
-	if in_console {
+/// `in_profile`: a program in a profile may have written it.
+pub(super) fn open(database: &Path, in_profile: bool, patience: Duration) -> rusqlite::Result<Connection> {
+	if in_profile {
 		return open_copy(database);
 	}
 	// SQLite would wait for the other end of a pipe.
@@ -196,7 +196,7 @@ pub(super) fn open(database: &Path, in_console: bool, patience: Duration) -> rus
 	Ok(connection)
 }
 
-/// Open a copy of the database in memory. SQLite then looks at no file of the console, neither the
+/// Open a copy of the database in memory. SQLite then looks at no file of the profile, neither the
 /// database nor a journal, which can name further files. What Lutris is just writing is missing
 /// until it is done. A query ends soon, whatever the database makes of it.
 fn open_copy(database: &Path) -> rusqlite::Result<Connection> {
@@ -222,18 +222,18 @@ fn open_copy(database: &Path) -> rusqlite::Result<Connection> {
 	Ok(connection)
 }
 
-/// What to select the games from. In a console it can be a view that makes up any number of them.
-pub(super) fn games_table(in_console: bool) -> String {
-	if in_console {
-		format!("(SELECT * FROM games WHERE installed = 1 LIMIT {MOST_IN_CONSOLE})")
+/// What to select the games from. In a profile it can be a view that makes up any number of them.
+pub(super) fn games_table(in_profile: bool) -> String {
+	if in_profile {
+		format!("(SELECT * FROM games WHERE installed = 1 LIMIT {MOST_IN_PROFILE})")
 	} else {
 		"games".into()
 	}
 }
 
-fn read_games(db_path: &Path, in_console: bool) -> rusqlite::Result<Vec<(i64, String, String)>> {
-	let conn = open(db_path, in_console, Duration::from_secs(5))?;
-	let games = games_table(in_console);
+fn read_games(db_path: &Path, in_profile: bool) -> rusqlite::Result<Vec<(i64, String, String)>> {
+	let conn = open(db_path, in_profile, Duration::from_secs(5))?;
+	let games = games_table(in_profile);
 	let mut stmt = conn.prepare(&format!(
 		"SELECT id, name, slug FROM {games} WHERE installed = 1 ORDER BY name, id"
 	))?;
@@ -339,8 +339,8 @@ mod tests {
 			.map(|games| games.into_iter().map(|game| game.application.title).collect())
 	}
 
-	/// The scanner of a console. The folder is outside the home folder, so it is read where it is.
-	fn in_console(pga_db: PathBuf) -> LutrisApplicationScannerConfig {
+	/// The scanner of a profile. The folder is outside the home folder, so it is read where it is.
+	fn in_profile(pga_db: PathBuf) -> LutrisApplicationScannerConfig {
 		LutrisApplicationScannerConfig {
 			profile: Some("alex".into()),
 			..config(pga_db)
@@ -356,7 +356,7 @@ mod tests {
 			let pipe = directory.path().join(format!("pga.db{suffix}"));
 			let mode = rustix::fs::Mode::from_raw_mode(0o600);
 			rustix::fs::mknodat(rustix::fs::CWD, &pipe, rustix::fs::FileType::Fifo, mode, 0).unwrap();
-			assert_eq!(titles(&in_console(db.clone())).unwrap(), ["Lantern"], "{suffix}");
+			assert_eq!(titles(&in_profile(db.clone())).unwrap(), ["Lantern"], "{suffix}");
 			assert!(
 				titles(&config(db.clone())).is_err(),
 				"{suffix}: refused, not waited for"
@@ -367,7 +367,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_consoles_database_is_read_without_its_journals() {
+	fn a_profiles_database_is_read_without_its_journals() {
 		let directory = super::super::tests::outside_home();
 		let db = directory.path().join("pga.db");
 		let writer = Connection::open(&db).unwrap();
@@ -377,7 +377,7 @@ mod tests {
 			.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
 			.unwrap();
 		assert_eq!(
-			titles(&in_console(db.clone())).unwrap(),
+			titles(&in_profile(db.clone())).unwrap(),
 			["Lantern"],
 			"a database with a log"
 		);
@@ -385,10 +385,10 @@ mod tests {
 
 		let empty = directory.path().join("empty.db");
 		std::fs::write(&empty, "").unwrap();
-		assert!(matches!(titles(&in_console(empty)), Err(UnitError::Corrupt(_))));
+		assert!(matches!(titles(&in_profile(empty)), Err(UnitError::Corrupt(_))));
 		let corrupt = directory.path().join("corrupt.db");
 		std::fs::write(&corrupt, "this is not a database, just a partial write").unwrap();
-		assert!(matches!(titles(&in_console(corrupt)), Err(UnitError::Corrupt(_))));
+		assert!(matches!(titles(&in_profile(corrupt)), Err(UnitError::Corrupt(_))));
 	}
 
 	#[test]
@@ -402,9 +402,9 @@ mod tests {
 				 SELECT id, 'Lantern ' || id AS name, 'lantern-' || id AS slug, 1 AS installed FROM n WHERE {which}",
 			);
 			Connection::open(&db).unwrap().execute_batch(&sql).unwrap();
-			in_console(db)
+			in_profile(db)
 		};
-		assert_eq!(titles(&view("many.db", "1")).unwrap().len(), MOST_IN_CONSOLE);
+		assert_eq!(titles(&view("many.db", "1")).unwrap().len(), MOST_IN_PROFILE);
 		assert!(matches!(titles(&view("none.db", "id < 0")), Err(UnitError::Corrupt(_))));
 	}
 

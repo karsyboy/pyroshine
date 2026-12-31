@@ -14,15 +14,15 @@ import type {
   ConfigSchema,
   ConfigValues,
   BuiltinIcon,
-  Console,
-  ConsoleSettings,
-  ConsolesSnapshot,
+  Profile,
+  ProfileSettings,
+  ProfilesSnapshot,
   HealthReport,
   HistoryEntry,
   HistoryPage,
   LibrarySnapshot,
-  NewConsole,
-  NewConsoleCopy,
+  NewProfile,
+  NewProfileCopy,
   PlayTimesSnapshot,
   SharedGamesSnapshot,
   StreamToken,
@@ -48,7 +48,7 @@ export interface StreamEvents {
   "pairing-requested": unknown;
   "pairing-resolved": PairingResolution;
   clients: ClientsSnapshot;
-  consoles: ConsolesSnapshot;
+  profiles: ProfilesSnapshot;
   "config-saved": { revision: string; restart_required: boolean };
   stats: StreamStats;
   "server-event": ServerEvent;
@@ -92,7 +92,7 @@ export interface Backend {
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
   setClientSettings(fingerprint: string, settings: ClientSettings): Promise<void>;
-  /** Whether a device that has the Main console is offered Desktop Mode. */
+  /** Whether a device that has the Main profile is offered Desktop Mode. */
   allowDesktopMode(fingerprint: string, allowed: boolean): Promise<void>;
 
   backup(): Promise<SettingsBackup>;
@@ -101,33 +101,33 @@ export interface Backend {
   restoreBackup(backup: unknown, revision: string): Promise<Restored>;
   revokeClient(fingerprint: string): Promise<void>;
 
-  /** The consoles. Sizes that are missing or old follow with a `consoles` event. */
-  consoles(): Promise<ConsolesSnapshot>;
-  createConsole(console: NewConsole): Promise<Console>;
-  /** Applies from the console's next session. */
-  changeConsole(id: string, settings: ConsoleSettings): Promise<Console>;
+  /** The profiles. Sizes that are missing or old follow with a `profiles` event. */
+  profiles(): Promise<ProfilesSnapshot>;
+  createProfile(profile: NewProfile): Promise<Profile>;
+  /** Applies from the profile's next session. */
+  changeProfile(id: string, settings: ProfileSettings): Promise<Profile>;
   /** Delete its settings, sign-ins and saves, and with `removeGames` its games too. */
-  resetConsole(id: string, removeGames: boolean): Promise<void>;
+  resetProfile(id: string, removeGames: boolean): Promise<void>;
   /** Delete it with its files. Fails while devices name it, unless `clearClients`. */
-  deleteConsole(id: string, clearClients: boolean): Promise<void>;
+  deleteProfile(id: string, clearClients: boolean): Promise<void>;
   /**
-   * Assign the devices with these fingerprints to the console, or with `HOST_CONSOLE` to the Main console, and
-   * take it from all others. One that is left without any has the Main console.
+   * Assign the devices with these fingerprints to the profile, or with `HOST_PROFILE` to the Main profile, and
+   * take it from all others. One that is left without any has the Main profile.
    */
-  setConsoleClients(id: string, clients: string[]): Promise<void>;
+  setProfileClients(id: string, clients: string[]): Promise<void>;
   /** The icons to choose from. */
-  consoleIcons(): Promise<BuiltinIcon[]>;
-  /** Make an icon of a picture. Returns it for `ConsoleSettings.icon`; until a console gets it, the server keeps it for an hour. */
-  addConsoleIcon(picture: Blob): Promise<string>;
+  profileIcons(): Promise<BuiltinIcon[]>;
+  /** Make an icon of a picture. Returns it for `ProfileSettings.icon`; until a profile gets it, the server keeps it for an hour. */
+  addProfileIcon(picture: Blob): Promise<string>;
   /** `null` is the letter. */
-  setMainConsoleIcon(icon: string | null): Promise<void>;
-  /** Begin to copy it. `consoles.copy` tells how it goes. */
-  copyConsole(id: string, copy: NewConsoleCopy): Promise<void>;
+  setMainProfileIcon(icon: string | null): Promise<void>;
+  /** Begin to copy it. `profiles.copy` tells how it goes. */
+  copyProfile(id: string, copy: NewProfileCopy): Promise<void>;
   /** Stop the copy that runs. Without one, forget how the last one ended. */
-  cancelConsoleCopy(): Promise<void>;
-  /** The games that consoles can share. */
+  cancelProfileCopy(): Promise<void>;
+  /** The games that profiles can share. */
   sharedGames(): Promise<SharedGamesSnapshot>;
-  /** How long each console was played, up to now, and its most played games. */
+  /** How long each profile was played, up to now, and its most played games. */
   playTimes(): Promise<PlayTimesSnapshot>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;

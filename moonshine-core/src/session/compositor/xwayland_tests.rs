@@ -2850,15 +2850,15 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 	shut_down(stop);
 }
 
-/// The window in which the player chooses a console (`session::console_choice`): what it shows, that the
+/// The window in which the player chooses a profile (`session::profile_choice`): what it shows, that the
 /// client's input reaches it, that it follows the stream's size, and that every other window is in
 /// front of it.
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
-fn the_selection_of_a_console_is_seen_steered_and_gives_way() {
+fn the_selection_of_a_profile_is_seen_steered_and_gives_way() {
 	use crate::session::capture::input::CaptureInputEvent;
-	use crate::session::console_choice::tests::selection;
-	use crate::session::console_choice::{Answer, open};
+	use crate::session::profile_choice::tests::selection;
+	use crate::session::profile_choice::{Answer, open};
 	const SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
 	const OTHER: [u8; 3] = [0x22, 0x29, 0x38];
 	let (stop, handles, mut launched, foreground) = launch_with_foreground(WIDTH.into(), HEIGHT.into());
@@ -2888,7 +2888,7 @@ fn the_selection_of_a_console_is_seen_steered_and_gives_way() {
 		send(CaptureInputEvent::KeyDown { keycode });
 		send(CaptureInputEvent::KeyUp { keycode });
 	}
-	assert_eq!(answer(), Answer::Console(1));
+	assert_eq!(answer(), Answer::Profile(1));
 	selection.failed(&crate::session::failure::SessionFailure::new(
 		"test",
 		"It did not start.",
@@ -2937,7 +2937,7 @@ fn the_selection_of_a_console_is_seen_steered_and_gives_way() {
 		y: 0.6,
 	});
 	send(CaptureInputEvent::TouchUp { slot: 0 });
-	assert_eq!(answer(), Answer::Console(0));
+	assert_eq!(answer(), Answer::Profile(0));
 	selection.starting();
 	let steam = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 769)]);
 	assert!(
@@ -2952,9 +2952,9 @@ fn the_selection_of_a_console_is_seen_steered_and_gives_way() {
 /// In an HDR stream the selection looks as any other window without HDR does.
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
-fn the_selection_of_a_console_is_sdr_in_an_hdr_stream() {
-	use crate::session::console_choice::open;
-	use crate::session::console_choice::tests::selection;
+fn the_selection_of_a_profile_is_sdr_in_an_hdr_stream() {
+	use crate::session::profile_choice::open;
+	use crate::session::profile_choice::tests::selection;
 	const SELECTED: [u8; 3] = [0x33, 0x3d, 0x54];
 	let config = CompositorConfig {
 		steam_mode: true,

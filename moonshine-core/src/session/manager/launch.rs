@@ -220,7 +220,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			}
 			// Before the application starts, so Steam's first log lines (an
 			// update right after start) are not mistaken for earlier history.
-			// With a choice of consoles, that is only then.
+			// With a choice of profiles, that is only then.
 			if live.record.context.launch_metadata.selection.is_none() {
 				live.record.steam_game =
 					crate::session::steam_game::observe(&live.record.context.application, live.record.stop.clone());

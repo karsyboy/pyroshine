@@ -447,7 +447,7 @@ impl ClientManager {
 		self.change_settings(fingerprint, |current| current.clone_from(settings))
 	}
 
-	/// Change some of them, for example its console, and leave the others as they are.
+	/// Change some of them, for example its profile, and leave the others as they are.
 	pub(crate) fn change_settings(
 		&self,
 		fingerprint: &str,

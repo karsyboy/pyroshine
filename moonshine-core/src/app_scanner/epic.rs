@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_CONSOLE, SourceScan, Unit, UnitError, expand_path_for, is_full};
+use super::{ArtworkOrigin, Discovered, MOST_FILES_IN_PROFILE, SourceScan, Unit, UnitError, expand_path_for, is_full};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::{LAUNCHER_FILE, read_text};
 
@@ -66,10 +66,10 @@ pub struct EpicApplicationScannerConfig {
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
 
-	/// The console of the scanned applications (see `ApplicationConfig::profile`). The scanner
-	/// reads the launcher's data and cache in the console's home folder: a path in the home
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data and cache in the profile's home folder: a path in the home
 	/// folder means the same path there.
-	#[serde(rename = "console", alias = "profile")]
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -246,7 +246,7 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 
 	let mut catalogs = catalog_paths(&data_dir);
 	if config.profile.is_some() {
-		catalogs.truncate(MOST_FILES_IN_CONSOLE);
+		catalogs.truncate(MOST_FILES_IN_PROFILE);
 	}
 	let catalog = read_catalogs(&catalogs);
 	let images = cache_images_dir(config)

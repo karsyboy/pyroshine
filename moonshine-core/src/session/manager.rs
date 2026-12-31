@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::ShutdownReason;
 use crate::config::{Config, DesktopConfig, FrameLimitConfig, RuntimeConfig, SandboxConfig};
-use crate::consoles::ConsoleUpkeep;
+use crate::profiles::ProfileUpkeep;
 use crate::session::FrameStats;
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
@@ -163,9 +163,9 @@ pub struct SessionManagerConfig {
 	/// The encoder backend the startup probe chose for each profile. Empty
 	/// when nothing was probed: the pipeline then probes at stream start.
 	pub encoder_table: EncoderTable,
-	/// What applications in consoles see and the shared games they have. `None`: consoles are
+	/// What applications in profiles see and the shared games they have. `None`: profiles are
 	/// home folders and nothing else.
-	pub consoles: Option<ConsoleUpkeep>,
+	pub profiles: Option<ProfileUpkeep>,
 }
 
 impl SessionManagerConfig {
@@ -187,7 +187,7 @@ impl SessionManagerConfig {
 			frame_limit: settings.frame_limit.clone(),
 			sandbox: settings.sandbox.clone(),
 			encoder_table,
-			consoles: None,
+			profiles: None,
 		}
 	}
 }
@@ -221,7 +221,7 @@ pub struct SessionManager {
 	adaptive_bitrate: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
-	consoles: Option<ConsoleUpkeep>,
+	profiles: Option<ProfileUpkeep>,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
 }
 
@@ -238,7 +238,7 @@ impl SessionManager {
 		let close_after = config.close_after_disconnect;
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
-		let consoles = config.consoles.clone();
+		let profiles = config.profiles.clone();
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -259,14 +259,14 @@ impl SessionManager {
 			client_keyboard,
 			adaptive_bitrate,
 			client_patience: attach,
-			consoles,
+			profiles,
 			doctor: Default::default(),
 		})
 	}
 
-	/// What keeps the consoles' shared games in step, if this server does.
-	pub(crate) fn consoles(&self) -> Option<&ConsoleUpkeep> {
-		self.consoles.as_ref()
+	/// What keeps the profiles' shared games in step, if this server does.
+	pub(crate) fn profiles(&self) -> Option<&ProfileUpkeep> {
+		self.profiles.as_ref()
 	}
 
 	pub(crate) async fn finish_desktop_recovery(&self) {

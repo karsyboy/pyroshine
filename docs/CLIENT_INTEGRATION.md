@@ -245,29 +245,29 @@ of the games it starts, choose how it starts to listen, and give it a Steam acco
 DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
 first, except above its highest bitrate, which also bounds `GET /bitrate`.
 
-That account is in a [console](CONSOLES.md), which applies when the client launches Steam or a
-Steam game. The reply to a `/resume` of one that runs in another console than it would for this
+That account is in a [profile](PROFILES.md), which applies when the client launches Steam or a
+Steam game. The reply to a `/resume` of one that runs in another profile than it would for this
 client carries
 `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which Nightjar
-shows once the stream runs. A `/resume` of a session in a console whose
-[shared games](CONSOLES.md#when-a-shared-game-changes-while-a-console-is-on) changed on the PC in
+shows once the stream runs. A `/resume` of a session in a profile whose
+[shared games](PROFILES.md#when-a-shared-game-changes-while-a-profile-is-on) changed on the PC in
 the meantime carries the code `shared_game_changed` with their names. No other reply has these
 elements.
 
-The operator assigns a client to one or more consoles. This uses only the application list,
+The operator assigns a client to one or more profiles. This uses only the application list,
 so it works with every client:
 
 - `/applist` and the native library differ from client to client. They have the games of all its
-  consoles, each once. A game has the same ID in every console, so a client's saved settings stay valid.
+  profiles, each once. A game has the same ID in every profile, so a client's saved settings stay valid.
 - `/launch` and `/appasset` know only the entries of the client's own list. `currentgame` can be
   an application that is not in it, when another client started it. For a client that is not assigned to the
-  console of a session, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
+  profile of a session, `/resume` and `/cancel` answer with the status 400, as `/launch` answers
   an unknown application. The same goes for Desktop Mode, which the operator can take from single clients.
-- `/launch` of something that several of its consoles have answers as always, and the stream then begins with
-  [the selection of a console](CONSOLES.md#the-selection-in-the-stream). A client needs nothing for that but to send its
+- `/launch` of something that several of its profiles have answers as always, and the stream then begins with
+  [the selection of a profile](PROFILES.md#the-selection-in-the-stream). A client needs nothing for that but to send its
   input. `currentgame` is the launched application meanwhile, and the stream ends like any other
   if the player leaves. `/resume` by another client is refused with the status 403.
-- See [what a client is offered](CONSOLES.md#what-a-client-is-offered).
+- See [what a client is offered](PROFILES.md#what-a-client-is-offered).
 
 ## Sound on the PC too
 
@@ -764,8 +764,8 @@ whether this client may (`SleepAllowed`).
 
 - One permission covers all of them; both `sleep` and `restart_shutdown` report it.
 - logind has the last word (`power.rs`). The polkit rule for it is not active by
-  default: applications outside of consoles share the service's groups and the system
-  bus, so they get what the rule allows. Consoles do not get the PC's system bus.
+  default: applications outside of profiles share the service's groups and the system
+  bus, so they get what the rule allows. Profiles do not get the PC's system bus.
 - Any session, an inhibitor of another program and, through logind, another user's
   login keep the PC on. All but the last are checked again right before it acts.
 - `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from
@@ -853,9 +853,9 @@ screen**.
 | Starting | Nothing else applies. Repeated every 2 s: a client lifts the curtain when it hears nothing for 10 s. |
 | Attention needed, "update" | Steam's logs say that it updates the game. |
 | Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
-| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front, and while the player [chooses a console](CONSOLES.md#the-selection-in-the-stream). |
+| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front, and while the player [chooses a profile](PROFILES.md#the-selection-in-the-stream). |
 | Dismissed | The player lifted the screen through the native API. |
-| Timed out | 45 s after the stream started, or after the choice of a console. |
+| Timed out | 45 s after the stream started, or after the choice of a profile. |
 
 Steam's own window counts as the application when Steam itself was launched, or
 once the game has ended. Nothing more is sent after ready, dismissed or timed out.

@@ -20,12 +20,12 @@ use smithay::wayland::xdg_activation::{
 use super::app_id::{get_appid_from_pid, pid_in_own_namespace};
 use super::limits;
 
-/// Whether the window has the name of the one in which the player chooses a console.
-fn is_console_choice(surface: &WlSurface) -> bool {
+/// Whether the window has the name of the one in which the player chooses a profile.
+fn is_profile_choice(surface: &WlSurface) -> bool {
 	with_states(surface, |states| {
 		let attributes = states.data_map.get::<XdgToplevelSurfaceData>();
 		attributes.is_some_and(|attributes| {
-			attributes.lock().unwrap().app_id.as_deref() == Some(crate::session::console_choice::APP_ID)
+			attributes.lock().unwrap().app_id.as_deref() == Some(crate::session::profile_choice::APP_ID)
 		})
 	})
 }
@@ -173,7 +173,7 @@ impl XdgShellHandler for MoonshineCompositor {
 			&& let Ok(creds) = client.get_credentials(&self.display_handle)
 		{
 			meta.app_id = get_appid_from_pid(creds.pid as u32);
-			meta.gives_way = creds.pid as u32 == std::process::id() && is_console_choice(target);
+			meta.gives_way = creds.pid as u32 == std::process::id() && is_profile_choice(target);
 			// It was reported when it came.
 			self.refresh_foreground_application();
 		}

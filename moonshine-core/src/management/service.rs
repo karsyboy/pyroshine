@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::observers::{follow, json};
-use super::{Management, ServerFacts, auth, consoles, dbus, local_bus, web};
+use super::{Management, ServerFacts, auth, dbus, local_bus, profiles, web};
 
 /// Running management service. Dropping it closes the web listener,
 /// releases the bus name and stops its tasks; it never affects sessions.
@@ -73,7 +73,7 @@ impl ManagementService {
 		let tray_requests = management.tray_requests.clone();
 		let mut tasks = vec![tokio::spawn({
 			let management = management.clone();
-			async move { consoles::delete_leftovers(&management).await }
+			async move { profiles::delete_leftovers(&management).await }
 		})];
 		tasks.push(tokio::spawn({
 			let management = management.clone();

@@ -30,10 +30,10 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, ClientSettings, Console, ConsolesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientPermissions, ClientSettings, Profile, ProfilesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
-import { ConsoleBadge } from "../components/ConsoleParts";
-import { comesWithMain, consolesOf, faceOf, hasMainConsole, hasNothing, list, MAIN_CONSOLE, namedConsolesOf } from "../state/consoles";
+import { ProfileBadge } from "../components/ProfileParts";
+import { comesWithMain, profilesOf, faceOf, hasMainProfile, hasNothing, list, MAIN_PROFILE, namedProfilesOf } from "../state/profiles";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
 
@@ -381,44 +381,44 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   );
 }
 
-/// Which consoles a device has, with the way to the page that changes that. Nothing on a PC without consoles.
-export function ClientConsoles({ client, snapshot }: { client: PairedClient; snapshot: ConsolesSnapshot | null }) {
+/// Which profiles a device has, with the way to the page that changes that. Nothing on a PC without profiles.
+export function ClientProfiles({ client, snapshot }: { client: PairedClient; snapshot: ProfilesSnapshot | null }) {
   const nothing = hasNothing(client);
-  const consoles = snapshot?.consoles ?? [];
-  if (consoles.length === 0 && !nothing) return null;
-  const named = namedConsolesOf(client, consoles);
+  const profiles = snapshot?.profiles ?? [];
+  if (profiles.length === 0 && !nothing) return null;
+  const named = namedProfilesOf(client, profiles);
   return (
     <Typography variant="body2" sx={{ mt: 0.75, overflowWrap: "anywhere" }}>
-      {nothing ? "No console: it is offered nothing" : named.length === 1 ? "Console: " : "Consoles: "}
+      {nothing ? "No profile: it is offered nothing" : named.length === 1 ? "Profile: " : "Profiles: "}
       {named.map(({ id, label }, index) => (
         <Fragment key={id}>
           {index > 0 && (index === named.length - 1 ? " and " : ", ")}
           <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.5, verticalAlign: "bottom" }}>
-            <ConsoleBadge console={faceOf(id, snapshot)} size={18} />
+            <ProfileBadge profile={faceOf(id, snapshot)} size={18} />
             <span>{label}</span>
           </Box>
         </Fragment>
       ))}{" "}
       ·{" "}
-      <Link href="#/consoles" aria-label="Change on the Consoles page">
+      <Link href="#/profiles" aria-label="Change on the Profiles page">
         Change
       </Link>
     </Typography>
   );
 }
 
-/// What revoking a device does with its consoles. Nothing for one that has only the Main console anyway.
-export function RevokedConsoles({ client, consoles }: { client: PairedClient; consoles: Console[] }) {
-  const own = consolesOf(client, consoles).filter((name) => name !== MAIN_CONSOLE);
+/// What revoking a device does with its profiles. Nothing for one that has only the Main profile anyway.
+export function RevokedProfiles({ client, profiles }: { client: PairedClient; profiles: Profile[] }) {
+  const own = profilesOf(client, profiles).filter((name) => name !== MAIN_PROFILE);
   if (own.length === 0 && !hasNothing(client)) return null;
   // Its other settings are forgotten too, so Desktop Mode is on again.
-  const main = hasMainConsole(client) ? "only the Main console" : `the Main console, with ${comesWithMain([])}, and Desktop Mode`;
+  const main = hasMainProfile(client) ? "only the Main profile" : `the Main profile, with ${comesWithMain([])}, and Desktop Mode`;
   const again = `if it pairs again, it has ${main}, until you choose others.`;
   return (
     <Box sx={{ mt: 1.5, overflowWrap: "anywhere" }}>
       {own.length === 0
         ? `I${again.slice(1)}`
-        : `It also loses the ${own.length === 1 ? "console" : "consoles"} that you gave it (${list(own)}): ${again} What is in ${own.length === 1 ? "that console" : "those consoles"} stays on this PC.`}
+        : `It also loses the ${own.length === 1 ? "profile" : "profiles"} that you gave it (${list(own)}): ${again} What is in ${own.length === 1 ? "that profile" : "those profiles"} stays on this PC.`}
     </Box>
   );
 }
@@ -439,10 +439,10 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
     row.current?.scrollIntoView({ block: "start" });
   }, [opened]);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const { console: _last, console_choices: _consoles, desktop_mode: _desktop, ...streams } = client.settings;
+  const { profile: _last, profile_choices: _profiles, desktop_mode: _desktop, ...streams } = client.settings;
   const changed = Object.values(streams).filter((value) => value !== null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
-  const consoles = daemon.consoles?.consoles ?? [];
+  const profiles = daemon.profiles?.profiles ?? [];
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
   const rename = async () => {
@@ -518,7 +518,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               ? `Last seen ${relative(client.last_seen_ms, now)} from ${client.last_address}`
               : "Not seen since Pyroshine started"}
           </Typography>
-          <ClientConsoles client={client} snapshot={daemon.consoles} />
+          <ClientProfiles client={client} snapshot={daemon.profiles} />
         </Box>
         <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>
           <Button
@@ -561,7 +561,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
         {streaming && " If it owns the running session, that ends too."}
-        <RevokedConsoles client={client} consoles={consoles} />
+        <RevokedProfiles client={client} profiles={profiles} />
       </ConfirmDialog>
     </Box>
   );

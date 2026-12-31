@@ -7,7 +7,7 @@ use steamlocate::{Library, SteamDir};
 use super::updates::GameUpdate;
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for, path_for};
-use crate::consoles::steam_files::{self, Manifest};
+use crate::profiles::steam_files::{self, Manifest};
 use crate::session::application::{ApplicationConfig, PrepCommand};
 use crate::untrusted::Folder;
 
@@ -51,10 +51,10 @@ pub struct SteamApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
-	/// The console of the scanned applications (see `ApplicationConfig::profile`). The scanner
-	/// reads the launcher's data in the console's home folder: a path in the home folder means
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
 	/// the same path there.
-	#[serde(rename = "console", alias = "profile")]
+	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
@@ -81,9 +81,9 @@ const LIBRARY_CACHE_ART: [(&str, bool); 4] = [
 pub(super) enum Reader<'a> {
 	/// The host's, which only the host's programs write.
 	Host,
-	/// The ones of a console or profile, where a game can put anything: with limits, and with a
-	/// function that opens the folders which are the console's.
-	Console(&'a dyn Fn(&Path) -> Option<Folder>),
+	/// The ones of a profile, where a game can put anything: with limits, and with a
+	/// function that opens the folders which are the profile's.
+	Profile(&'a dyn Fn(&Path) -> Option<Folder>),
 }
 
 /// What a scan needs of a manifest.
@@ -101,7 +101,7 @@ type ReadManifest = Result<Installed, (u32, String)>;
 impl Reader<'_> {
 	/// The apps in the library at `path`.
 	fn apps(self, path: &Path) -> Result<Vec<ReadManifest>, String> {
-		let Self::Console(open) = self else {
+		let Self::Profile(open) = self else {
 			let library = Library::from_dir(path).map_err(|error| error.to_string())?;
 			let apps = library.app_ids().iter().filter_map(|&id| {
 				Some(match library.app(id)? {
@@ -155,7 +155,7 @@ impl Reader<'_> {
 
 	/// The library folders that the Steam at `root` knows.
 	pub(super) fn library_paths(self, root: &Path) -> Result<Vec<PathBuf>, String> {
-		let Self::Console(open) = self else {
+		let Self::Profile(open) = self else {
 			let listed = SteamDir::from_dir(root).and_then(|steam| steam.library_paths());
 			return listed.map_err(|error| error.to_string());
 		};
@@ -170,7 +170,7 @@ impl Reader<'_> {
 
 	/// The non-Steam games of every account of the Steam at `root`: their IDs and names.
 	fn shortcuts(self, root: &Path) -> Result<Vec<(u32, String)>, String> {
-		let Self::Console(open) = self else {
+		let Self::Profile(open) = self else {
 			let shortcuts =
 				SteamDir::from_dir(root).and_then(|steam| steam.shortcuts()?.collect::<Result<Vec<_>, _>>());
 			let shortcuts = shortcuts.map_err(|error| error.to_string())?;
@@ -218,7 +218,7 @@ pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 	// A profile sees the whole disk, so its links may lead anywhere.
 	let open = |path: &Path| Folder::open(path).ok();
 	let reader = match config.profile {
-		Some(_) => Reader::Console(&open),
+		Some(_) => Reader::Profile(&open),
 		None => Reader::Host,
 	};
 	let library_paths = match reader.library_paths(&root) {
@@ -270,7 +270,7 @@ pub(super) fn scan_libraries(
 				let app = match app {
 					Ok(app) => app,
 					Err((app_id, error)) => {
-						// One is enough in a console, where a game can leave any number.
+						// One is enough in a profile, where a game can leave any number.
 						if unit.retain.is_empty() || matches!(reader, Reader::Host) {
 							tracing::warn!("Failed to read the manifest of Steam app {app_id}: {error}");
 						}
@@ -396,7 +396,7 @@ pub(crate) fn watch_targets(config: &SteamApplicationScannerConfig) -> Vec<Watch
 	};
 	let open = |path: &Path| Folder::open(path).ok();
 	let reader = match config.profile {
-		Some(_) => Reader::Console(&open),
+		Some(_) => Reader::Profile(&open),
 		None => Reader::Host,
 	};
 	let library_paths = reader.library_paths(&root).unwrap_or_default();

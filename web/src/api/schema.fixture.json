@@ -43,11 +43,6 @@
       "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
     },
-    "consoles": {
-      "extra_folders": [],
-      "layers_dir": "",
-      "shared_libraries": "auto"
-    },
     "desktop": {
       "audio": true,
       "disconnect_grace_secs": 30,
@@ -83,6 +78,11 @@
       "tray": true
     },
     "name": "Pyroshine",
+    "profiles": {
+      "extra_folders": [],
+      "layers_dir": "",
+      "shared_libraries": "auto"
+    },
     "sandbox": {
       "devices": [],
       "hide": [],
@@ -1773,38 +1773,38 @@
         "applies_when": [],
         "caution": null,
         "heading": null,
-        "help": "Steam library folders whose games every console can play without installing them again. Automatic: the Steam libraries of the Main console. An empty list shares no games.",
+        "help": "Steam library folders whose games every profile can play without installing them again. Automatic: the Steam libraries of the Main profile. An empty list shares no games.",
         "kind": {
           "automatic": true,
           "expands": true,
           "type": "path_list"
         },
         "label": "Shared games",
-        "path": "consoles.shared_libraries",
+        "path": "profiles.shared_libraries",
         "required": false,
-        "section": "consoles"
+        "section": "profiles"
       },
       {
         "advanced": true,
         "applies_when": [],
         "caution": null,
         "heading": null,
-        "help": "More folders that consoles with the short folder list see, for example /srv/mods. They can only read them; end the path with :rw to let them write too.",
+        "help": "More folders that profiles with the short folder list see, for example /srv/mods. They can only read them; end the path with :rw to let them write too.",
         "kind": {
           "placeholder": "/srv/mods:rw",
           "type": "text_list"
         },
         "label": "Extra folders",
-        "path": "consoles.extra_folders",
+        "path": "profiles.extra_folders",
         "required": false,
-        "section": "consoles"
+        "section": "profiles"
       },
       {
         "advanced": true,
         "applies_when": [],
-        "caution": "What consoles keep in the former folder is not moved.",
+        "caution": "What profiles keep in the former folder is not moved.",
         "heading": null,
-        "help": "Where consoles keep their updates and additions to shared games outside the home folder, for example on the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
+        "help": "Where profiles keep their updates and additions to shared games outside the home folder, for example on the disk with the games. It must be on a Linux file system. Empty: beside Pyroshine's own data.",
         "kind": {
           "directory": true,
           "expands": true,
@@ -1812,9 +1812,9 @@
           "type": "path"
         },
         "label": "Folder for changed games",
-        "path": "consoles.layers_dir",
+        "path": "profiles.layers_dir",
         "required": false,
-        "section": "consoles"
+        "section": "profiles"
       },
       {
         "advanced": false,
@@ -2914,15 +2914,15 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Always run the application in this console, for example for a second Steam account.",
+              "help": "Always run the application in this profile, for example for a second Steam account.",
               "kind": {
                 "optional": true,
                 "placeholder": "none",
                 "suggestions": [],
                 "type": "text"
               },
-              "label": "Console",
-              "path": "console",
+              "label": "Profile",
+              "path": "profile",
               "required": false,
               "section": "applications"
             },
@@ -3811,15 +3811,15 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Override the console without changing discovery. Clear it to use the normal home.",
+              "help": "Override the profile without changing discovery. Clear it to use the normal home.",
               "kind": {
                 "optional": true,
                 "placeholder": "none",
                 "suggestions": [],
                 "type": "text"
               },
-              "label": "Console",
-              "path": "console",
+              "label": "Profile",
+              "path": "profile",
               "required": false,
               "section": "applications"
             },
@@ -4272,7 +4272,7 @@
               "heading": null,
               "help": "Explicitly remove inherited optional values. A field cannot be set and cleared together.",
               "kind": {
-                "placeholder": "console",
+                "placeholder": "profile",
                 "type": "text_list"
               },
               "label": "Clear optional settings",
@@ -4551,15 +4551,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -4806,15 +4806,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5062,15 +5062,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5340,15 +5340,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5615,15 +5615,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -5884,15 +5884,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -6148,15 +6148,15 @@
                   "applies_when": [],
                   "caution": null,
                   "heading": null,
-                  "help": "Find the applications of this console, and always run them in it, for example the games of a second Steam account.",
+                  "help": "Find the applications of this profile, and always run them in it, for example the games of a second Steam account.",
                   "kind": {
                     "optional": true,
                     "placeholder": "none",
                     "suggestions": [],
                     "type": "text"
                   },
-                  "label": "Console",
-                  "path": "console",
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -6236,10 +6236,10 @@
         "title": "Game Mode"
       },
       {
-        "description": "What consoles, each with a home folder and a Steam of its own, share with this PC.",
+        "description": "What profiles, each with a home folder and a Steam of its own, share with this PC.",
         "group": "Games & desktop",
-        "id": "consoles",
-        "title": "Consoles"
+        "id": "profiles",
+        "title": "Profiles"
       },
       {
         "description": "Stream your logged-in desktop as its own entry.",

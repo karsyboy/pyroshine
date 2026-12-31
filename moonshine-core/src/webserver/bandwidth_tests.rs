@@ -164,7 +164,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 			..Default::default()
 		},
 		library: crate::app_scanner::Library::fixed(&[]),
-		consoles: client_list::ClientConsoles::new(client_manager.persistent_state(), &Default::default()),
+		profiles: client_list::ClientProfiles::new(client_manager.persistent_state(), &Default::default()),
 		unique_id: "test".into(),
 		client_manager,
 		session_manager,

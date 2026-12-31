@@ -16,7 +16,7 @@ use crate::session::stream::video::{
 use crate::state::StateError;
 use moonshine_management::dto::{
 	self, ApplicationSummary, AudioDetails, ClientsSnapshot, EncoderDetails, LastStop, PairedClient, PairingSnapshot,
-	PendingPairing, RequestedMode, SessionConsole, SessionDetails, SessionPhase, SessionSnapshot, TransportDetails,
+	PendingPairing, RequestedMode, SessionDetails, SessionPhase, SessionProfile, SessionSnapshot, TransportDetails,
 	VideoDetails,
 };
 use std::net::IpAddr;
@@ -32,10 +32,10 @@ impl Management {
 			_ => {
 				let gpu = self.server.lock().unwrap().capabilities.gpu.clone();
 				self.sessions.session_view().await.map(|view| {
-					let console = view.console.clone().map(|id| self.session_console(id));
+					let profile = view.profile.clone().map(|id| self.session_profile(id));
 					let video = &self.running_config.stream.video;
 					SessionDetails {
-						console,
+						profile,
 						..session_details(view, &gpu, video, &self.host.encoder_table)
 					}
 				})
@@ -60,9 +60,9 @@ impl Management {
 		}
 	}
 
-	fn session_console(&self, id: String) -> SessionConsole {
-		let record = self.consoles.registry.record(&id);
-		SessionConsole {
+	fn session_profile(&self, id: String) -> SessionProfile {
+		let record = self.profiles.registry.record(&id);
+		SessionProfile {
 			name: record.map_or_else(|_| id.clone(), |record| record.settings.name),
 			id,
 		}
@@ -215,8 +215,8 @@ fn session_details(
 				title: application.title,
 			}),
 		steam_game: view.steam_game.map(steam_game_details),
-		console: None,
-		choosing_console: view.choosing,
+		profile: None,
+		choosing_profile: view.choosing,
 		capture: view.capture.map(capture_details),
 		client_address: display_address(view.client_ip),
 		started_at_ms: unix_millis(view.started_at),

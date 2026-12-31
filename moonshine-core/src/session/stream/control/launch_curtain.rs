@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 use super::overlay::Message;
-use crate::session::console_choice::Stage;
+use crate::session::profile_choice::Stage;
 use crate::session::status::ForegroundApplication;
 use crate::session::steam_game::{SteamGame, SteamGameState};
 
@@ -122,7 +122,7 @@ const DISMISSIBLE: u8 = 0x08;
 /// What a session knows about the start of its application.
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchProgress {
-	/// The player chooses a console first; the application starts after that.
+	/// The player chooses a profile first; the application starts after that.
 	pub selection: Option<watch::Receiver<Stage>>,
 	pub started: Instant,
 	pub foreground: watch::Receiver<Option<ForegroundApplication>>,
@@ -436,7 +436,7 @@ mod tests {
 	/// Clients lift their screen for good, so it goes as soon as there is something to choose. A client
 	/// that comes after the choice waits for the application, from the choice on.
 	#[test]
-	fn a_selection_of_a_console_is_seen_at_once() {
+	fn a_selection_of_a_profile_is_seen_at_once() {
 		let mut start = Start::new(true);
 		let selection = watch::Sender::new(Stage::Choosing);
 		start.curtain.progress.selection = Some(selection.subscribe());

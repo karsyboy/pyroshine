@@ -187,7 +187,7 @@ Steam, since its hook runs first. Put the same `pre_command` on the
 See [upstream issue #134](https://github.com/hgaiser/moonshine/issues/134).
 
 To keep the desktop's Steam running instead, give the streamed Steam
-[a console](#use-another-steam-account-in-the-stream).
+[a profile](#use-another-steam-account-in-the-stream).
 
 ### Read why a launch or stream failed
 
@@ -415,7 +415,7 @@ GPU details, the configuration, the service status and recent log, and
 `vulkaninfo --summary`.
 
 Identifying values are replaced: the home directory, user and host names, the
-server name, client names and IDs, the IDs and names of consoles, certificate
+server name, client names and IDs, the IDs and names of profiles, certificate
 fingerprints, UUIDs and IP addresses (`<lan-ip-1>`, `<ip-1>`, numbered
 consistently). Review the files before sharing.
 
@@ -433,75 +433,75 @@ field.
 
 ### Use another Steam account in the stream
 
-Give the application a console: a home folder of its own
-(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`. (Earlier versions called
-this a profile, and `profile` is still read.)
+Give the application a profile: a home folder of its own
+(`~/.local/share/moonshine/profiles/<ID>`) with its own `/tmp`. (The prereleases of
+0.27 called this a console, and `console` is still read.)
 
 ```toml
 [[application]]
 title = "Steam (Alex)"
 command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
-console = "alex"
+profile = "alex"
 ```
 
 The first stream starts a new Steam: it downloads its files (about 3 GB) and
 asks you to sign in. Sign in within the stream; Steam keeps the login in the
-console. The console's Steam and the desktop's Steam do not see each other, so
-the desktop's Steam can keep running (an application in a console is not
+profile. The profile's Steam and the desktop's Steam do not see each other, so
+the desktop's Steam can keep running (an application in a profile is not
 checked for it).
 
-To list the console's own games, add a Steam scanner with the same console:
+To list the profile's own games, add a Steam scanner with the same profile:
 
 ```toml
 [[application_scanner]]
 type = "steam"
 library = "~/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
-console = "alex"
+profile = "alex"
 ```
 
-The other scanners take a `console` too (see
-[configuration](CONFIGURATION.md#application_scanner)). A console that you
+The other scanners take a `profile` too (see
+[configuration](CONFIGURATION.md#application_scanner)). A profile that you
 only name here has no games at first and downloads its own. To let it play the PC's
-installed games, set its **Shared games** on the web interface's **Consoles** page
+installed games, set its **Shared games** on the web interface's **Profiles** page
 (see [share this PC's games with
-consoles](MANAGEMENT.md#share-this-pcs-games-with-consoles)). Steam lets one account play
+profiles](MANAGEMENT.md#share-this-pcs-games-with-profiles)). Steam lets one account play
 one game at a time.
 
 #### Give a device its own Steam account
 
-1. In the web interface, open **Consoles** and [create a console](MANAGEMENT.md#create-a-console),
+1. In the web interface, open **Profiles** and [create a profile](MANAGEMENT.md#create-a-profile),
    for example `Alex`.
 2. Select **Choose devices** on its card, tick the device and select **Save**.
-   Devices with the same console share one Steam.
+   Devices with the same profile share one Steam.
 3. Start Steam or a Steam game from the device, and sign in within the stream, as above.
 
 Good to know:
 
-- The console takes the place of the **Main console**, which is the PC's own Steam with the PC's
-  other applications and Desktop Mode. To let the device have both, tick **Keep the Main console, too**. See
-  [what a device sees](MANAGEMENT.md#choose-the-devices-of-a-console).
-- Only Steam and its games run in the device's console. An application with a `console` in
+- The profile takes the place of the **Main profile**, which is the PC's own Steam with the PC's
+  other applications and Desktop Mode. To let the device have both, tick **Keep the Main profile, too**. See
+  [what a device sees](MANAGEMENT.md#choose-the-devices-of-a-profile).
+- Only Steam and its games run in the device's profile. An application with a `profile` in
   the configuration keeps that one, and the web interface's **Play** page always uses the
-  Main console.
-- A console that does not use the PC's installed games has none at first, so start **Steam** in it
+  Main profile.
+- A profile that does not use the PC's installed games has none at first, so start **Steam** in it
   first.
-- A device with several consoles [asks which one to use](MANAGEMENT.md#choose-a-console-when-a-game-starts)
+- A device with several profiles [asks which one to use](MANAGEMENT.md#choose-a-profile-when-a-game-starts)
   when a game starts that more than one of them has.
-- Non-Steam games added to the PC's Steam are not in the console.
-- A running game keeps its account. When a device that does not have the game's console
+- Non-Steam games added to the PC's Steam are not in the profile.
+- A running game keeps its account. When a device that does not have the game's profile
   continues it, Nightjar says so. Quit the game and start it again to change the account.
 - A `pre_command` that closes the desktop's Steam still runs. You do not need it for a
-  console.
+  profile.
 - Steam must be installed for the whole PC, as packages do. A Flatpak installed with
-  `--user` is in your home folder, where the console cannot see it.
+  `--user` is in your home folder, where the profile cannot see it.
 
-#### Delete a console
+#### Delete a profile
 
-When you take a console from a device or revoke the device, the console stays on
+When you take a profile from a device or revoke the device, the profile stays on
 this PC with its sign-in and saves; choose the device again to go on using it. To delete it with
-everything in it, use **Delete** on its card under **Consoles**. See [change, reset or
-delete a console](MANAGEMENT.md#change-copy-reset-or-delete-a-console).
+everything in it, use **Delete** on its card under **Profiles**. See [change, reset or
+delete a profile](MANAGEMENT.md#change-copy-reset-or-delete-a-profile).
 
 ### Leave a Steam stream from Steam's power menu
 

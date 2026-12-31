@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::{broadcast, watch};
 
-use super::{Management, consoles, findings, library, telemetry};
+use super::{Management, findings, library, profiles, telemetry};
 
 /// Follow the daemon's state and publish every change to the hub.
 pub(super) async fn follow(management: &Management) {
@@ -22,9 +22,9 @@ pub(super) async fn follow(management: &Management) {
 		follow_stats(management),
 		follow_problems(management),
 		library::follow_library(management),
-		consoles::follow_consoles(management),
-		consoles::follow_copies(management),
-		consoles::follow_emptied(management),
+		profiles::follow_profiles(management),
+		profiles::follow_copies(management),
+		profiles::follow_emptied(management),
 	);
 }
 
@@ -63,13 +63,13 @@ async fn follow_sessions(management: &Management) {
 			management
 				.history
 				.observe(&snapshot, |address| management.client_label(address));
-			management.publish_consoles();
+			management.publish_profiles();
 		}
 		// A window can become a game's without another title, which changes no snapshot.
 		if snapshot
 			.session
 			.as_ref()
-			.is_some_and(|session| session.console.is_some())
+			.is_some_and(|session| session.profile.is_some())
 			&& let Some(session) = management.sessions.session_view().await
 		{
 			management.history.set_game(session.epoch.get(), Game::of(&session));
@@ -198,7 +198,7 @@ async fn follow_pairing(management: &Management) {
 		}
 		if clients_changed && let Ok(clients) = management.clients_snapshot() {
 			management.hub.publish(EventKind::Clients, json(&clients));
-			management.publish_consoles();
+			management.publish_profiles();
 		}
 	}
 }

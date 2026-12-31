@@ -1,7 +1,7 @@
 //! Files that a program in the sandbox may have written, for code outside of it.
 //!
-//! A game in a console can put anything into the console's folders: links to files of this PC or
-//! of another console, pipes that nobody writes to, files without an end, folders in folders
+//! A game in a profile can put anything into the profile's folders: links to files of this PC or
+//! of another profile, pipes that nobody writes to, files without an end, folders in folders
 //! without an end. So whoever reads or changes these files goes by three rules:
 //!
 //! - From a folder that the program cannot replace, every step goes from one opened folder to a
@@ -719,27 +719,27 @@ mod tests {
 	fn a_path_never_leaves_its_folder() {
 		let folder = tempfile::tempdir().unwrap();
 		let root = folder.path();
-		std::fs::create_dir_all(root.join("console/a/b")).unwrap();
+		std::fs::create_dir_all(root.join("profile/a/b")).unwrap();
 		std::fs::create_dir_all(root.join("outside/b")).unwrap();
 		std::fs::write(root.join("outside/b/file"), "x").unwrap();
-		symlink(root.join("outside"), root.join("console/link")).unwrap();
-		symlink(root.join("outside/b/file"), root.join("console/file")).unwrap();
-		let console = Folder::open(&root.join("console")).unwrap();
-		assert!(console.walk(Path::new("a/b")).unwrap().is_some());
-		assert!(console.walk(Path::new("link")).unwrap().is_none());
-		assert!(console.walk(Path::new("link/b")).unwrap().is_none());
-		assert!(console.make(Path::new("link/new")).is_err());
+		symlink(root.join("outside"), root.join("profile/link")).unwrap();
+		symlink(root.join("outside/b/file"), root.join("profile/file")).unwrap();
+		let profile = Folder::open(&root.join("profile")).unwrap();
+		assert!(profile.walk(Path::new("a/b")).unwrap().is_some());
+		assert!(profile.walk(Path::new("link")).unwrap().is_none());
+		assert!(profile.walk(Path::new("link/b")).unwrap().is_none());
+		assert!(profile.make(Path::new("link/new")).is_err());
 		for path in ["..", "a/../../outside", "/"] {
-			assert!(console.walk(Path::new(path)).is_err() && console.make(Path::new(path)).is_err());
+			assert!(profile.walk(Path::new(path)).is_err() && profile.make(Path::new(path)).is_err());
 		}
-		assert!(console.read(name("file"), 100).is_err());
-		assert!(console.find(name("file")).unwrap().unwrap().is_link());
-		console.write(name("file"), b"new", 0o600, true).unwrap();
-		assert_eq!(console.read(name("file"), 100).unwrap().unwrap(), b"new");
-		console.remove_all(name("link")).unwrap();
+		assert!(profile.read(name("file"), 100).is_err());
+		assert!(profile.find(name("file")).unwrap().unwrap().is_link());
+		profile.write(name("file"), b"new", 0o600, true).unwrap();
+		assert_eq!(profile.read(name("file"), 100).unwrap().unwrap(), b"new");
+		profile.remove_all(name("link")).unwrap();
 		assert_eq!(std::fs::read(root.join("outside/b/file")).unwrap(), b"x");
 		assert_eq!(
-			std::fs::read_dir(root.join("console")).unwrap().count(),
+			std::fs::read_dir(root.join("profile")).unwrap().count(),
 			2,
 			"nothing is left over"
 		);
