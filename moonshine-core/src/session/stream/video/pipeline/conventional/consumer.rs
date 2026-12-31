@@ -25,8 +25,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::latency::LatencySummary;
-
 /// Per-submitted-frame context handed to the packet consumer thread, in
 /// submission order. It travels alongside that frame's [`PacketFuture`] in a
 /// single [`ConsumerMessage::Frame`], so the packet is paired with its context by
@@ -122,7 +120,6 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	});
 	PacketConsumer {
 		diagnostics: PipelineWindow::new(config.log_stats),
-		latency: LatencySummary::new(config.log_stats),
 		frame_interval: Duration::from_micros(1_000_000 / u64::from(outputs.context.fps)),
 		outputs,
 		packetizer,
@@ -173,7 +170,6 @@ struct PacketConsumer {
 	rtp_clock: RtpClock,
 	frame_interval: Duration,
 	logged_padding: bool,
-	latency: LatencySummary,
 	diagnostics: PipelineWindow,
 }
 
@@ -406,7 +402,6 @@ impl PacketConsumer {
 		};
 		self.failures.record_success();
 		let packetized_at = Instant::now();
-		let wire_bytes = shards.as_bytes().len();
 		let packet_count = shards.shard_count();
 		let stats = FrameStats {
 			packetize: packetized_at - started,
@@ -441,8 +436,6 @@ impl PacketConsumer {
 				enqueue,
 				send: enqueue,
 				total: queued_at.duration_since(context.created_at),
-				wire_bytes,
-				packet_count,
 				..stats
 			},
 			context.buffer_index,
@@ -502,7 +495,6 @@ impl PacketConsumer {
 				self.frame_interval.as_micros()
 			);
 		}
-		self.latency.record(stats);
 		self.diagnostics
 			.record(stats, self.encoder.credits.outstanding(), self.outputs.queued(), None);
 	}

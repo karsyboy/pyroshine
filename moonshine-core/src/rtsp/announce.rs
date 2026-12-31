@@ -639,7 +639,6 @@ pub(super) fn negotiated_pyrowave_dialect(
 	PyroWaveDialect::negotiate(
 		unique_sdp_attribute(session, "x-ss-pyrowave.bitstream")?,
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveFeatures")?,
-		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveAdaptiveFec")?,
 	)
 	.map(Some)
 }

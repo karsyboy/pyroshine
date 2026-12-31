@@ -25,9 +25,10 @@ bitstream ID names a verified block-format family, independently of C API ABI
 or repository revision.
 
 A record client's ANNOUNCE declares feature bit 1
-(`x-ss-video[0].pyrowaveFeatures:1`, Nightjar) or Nonary's documented
-`pyrowaveAdaptiveFec:0/1` capability. Nightjar also sends its wired link speed
-unasked as `x-ss-video[0].pyrowaveLinkMbps`, and
+(`x-ss-video[0].pyrowaveFeatures:1`). Nonary's `pyrowaveAdaptiveFec` attribute
+does not stand in for it; it only selects the
+[colors of SDR frames](#color-capability-translation). Nightjar also sends its
+wired link speed unasked as `x-ss-video[0].pyrowaveLinkMbps`, and
 `x-rl-video[0].clientWireless:1` on a wireless route, which keeps bitrate
 pacing (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)).
 An invalid or repeated link speed is ignored. User-agent strings are
