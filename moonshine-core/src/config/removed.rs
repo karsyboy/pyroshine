@@ -31,6 +31,12 @@ const REMOVED: &[Removed] = &[
 		since: "0.27.0",
 		now: "the summaries of stream.video.log_stats have the times of the frames",
 	},
+	Removed {
+		setting: "management.web_root",
+		default: None,
+		since: "0.27.0",
+		now: "the environment variable MOONSHINE_WEB_ROOT sets the directory of the web interface's files",
+	},
 ];
 
 /// A removed setting that a file names.
@@ -130,6 +136,7 @@ pub(crate) mod tests {
 		let chosen = [
 			("compositor.virtual_connector_strategy", "\"per_window\""),
 			("stream.video.log_frame_spikes", "true"),
+			("management.web_root", "\"/srv/web\""),
 		];
 		assert_eq!(
 			chosen.map(|(setting, _)| setting).as_slice(),

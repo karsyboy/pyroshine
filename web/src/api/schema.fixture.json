@@ -2358,23 +2358,6 @@
         "section": "web"
       },
       {
-        "advanced": true,
-        "applies_when": [],
-        "caution": null,
-        "heading": "Interface",
-        "help": "Directory holding this interface's files. Empty uses the packaged location.",
-        "kind": {
-          "directory": true,
-          "expands": true,
-          "optional": true,
-          "type": "path"
-        },
-        "label": "Interface files",
-        "path": "management.web_root",
-        "required": false,
-        "section": "web"
-      },
-      {
         "advanced": false,
         "applies_when": [],
         "caution": null,

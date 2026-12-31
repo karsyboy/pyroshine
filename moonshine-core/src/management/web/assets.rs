@@ -61,16 +61,12 @@ fn content_type(path: &str) -> Option<&'static str> {
 	})
 }
 
-/// Where packages install the files, relative to the executable first so a
-/// portable installation finds its own copy.
+/// Only `configured` if it is set. Otherwise where packages install the files,
+/// relative to the executable first so a portable installation finds its own copy.
 fn candidates(configured: Option<&Path>) -> Vec<PathBuf> {
 	let mut candidates = Vec::new();
 	if let Some(path) = configured {
 		candidates.push(path.to_path_buf());
-		return candidates;
-	}
-	if let Some(path) = std::env::var_os("MOONSHINE_WEB_ROOT") {
-		candidates.push(PathBuf::from(path));
 		return candidates;
 	}
 	if let Ok(executable) = std::env::current_exe()
@@ -91,7 +87,7 @@ impl Assets {
 		let Some(root) = root else {
 			tracing::warn!(
 				"The web management UI's files were not found (install them to share/pyroshine/web, or set \
-				 [management] web_root); the API is available but the page only explains this"
+				 MOONSHINE_WEB_ROOT); the API is available but the page only explains this"
 			);
 			return Self {
 				files: HashMap::new(),
@@ -228,8 +224,8 @@ fn missing_page(root: Option<&Path>) -> Response<Body> {
 		<body style=\"font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em\">\
 		<h1>Pyroshine is running</h1><p>The web management interface's files are not installed, so this \
 		page cannot show it. Install the <code>pyroshine</code> package (it includes them), or set \
-		<code>web_root</code> in the <code>[management]</code> section of the configuration to the \
-		directory that contains <code>index.html</code>, then restart Pyroshine.</p>\
+		<code>MOONSHINE_WEB_ROOT</code> in the environment of Pyroshine to the directory that contains \
+		<code>index.html</code>, then restart it.</p>\
 		<p>Pairing remains available with <code>pyroshine pair</code> in a terminal.</p></body></html>";
 	let mut response = Response::new(body(html));
 	*response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;

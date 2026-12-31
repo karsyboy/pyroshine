@@ -973,7 +973,6 @@ pub(crate) mod tests {
 		config["desktop"]["gpu"] = json!("/dev/dri/renderD129");
 		config["management"]["certificate"] = json!("/tmp/web.pem");
 		config["management"]["private_key"] = json!("/tmp/web.key");
-		config["management"]["web_root"] = json!("/usr/share/pyroshine/web");
 		config["management"]["allowed_hosts"] = json!(["streambox.lan"]);
 		config["compositor"]["keyboard"]["options"] = json!("caps:escape");
 		config["stream"]["control"]["gamepad"]["home_button"]["trigger"] = json!("back_start");

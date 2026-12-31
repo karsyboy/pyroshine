@@ -896,22 +896,13 @@ fn web() -> Section {
 	)
 	.part(
 		"Interface",
-		vec![
-			setting(
-				"management.browser_streaming",
-				"Stream to the browser",
-				"Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. \
+		vec![setting(
+			"management.browser_streaming",
+			"Stream to the browser",
+			"Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. \
 				 Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
-				FieldKind::Bool,
-			),
-			setting(
-				"management.web_root",
-				"Interface files",
-				"Directory holding this interface's files. Empty uses the packaged location.",
-				path(true, true, true),
-			)
-			.advanced(),
-		],
+			FieldKind::Bool,
+		)],
 	)
 }
 
