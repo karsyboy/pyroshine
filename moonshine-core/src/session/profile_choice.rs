@@ -88,7 +88,9 @@ pub(crate) struct ProfileSelection {
 	pub choices: Vec<Choice>,
 	icons: IconSource,
 	stage: watch::Sender<Stage>,
-	messages: Mutex<Vec<Message>>,
+	/// For the window, as long as there is one: `None` once it is gone. The control stream has
+	/// the selection, and gives it every controller's presses, until the session ends.
+	messages: Mutex<Option<Vec<Message>>>,
 	/// Readable while there are messages.
 	wake: OwnedFd,
 	pads: Mutex<HashMap<u16, Held>>,
@@ -123,7 +125,7 @@ impl ProfileSelection {
 			choices,
 			icons,
 			stage: watch::Sender::new(Stage::Choosing),
-			messages: Default::default(),
+			messages: Mutex::new(Some(Vec::new())),
 			wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
 			pads: Default::default(),
 			answers: (sender, tokio::sync::Mutex::new(answers)),
@@ -176,16 +178,23 @@ impl ProfileSelection {
 	}
 
 	fn tell(&self, message: Message) {
-		self.messages
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.push(message);
+		let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+		let Some(messages) = messages.as_mut() else {
+			return;
+		};
+		messages.push(message);
 		let _ = rustix::io::write(&self.wake, &1_u64.to_ne_bytes());
 	}
 
 	fn messages(&self) -> Vec<Message> {
 		let _ = rustix::io::read(&self.wake, &mut [0_u8; 8]);
-		std::mem::take(&mut *self.messages.lock().unwrap_or_else(PoisonError::into_inner))
+		let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+		messages.as_mut().map(std::mem::take).unwrap_or_default()
+	}
+
+	/// The window is gone, so nobody takes a message any more: none is kept from now on.
+	fn window_closed(&self) {
+		*self.messages.lock().unwrap_or_else(PoisonError::into_inner) = None;
 	}
 
 	fn wake(&self) -> BorrowedFd<'_> {
@@ -300,6 +309,22 @@ pub(crate) mod tests {
 
 		selection.forget_controllers();
 		selection.controller(&pad(1, 0x1000, (0, 0)));
+		assert_eq!(actions(&selection), []);
+	}
+
+	/// The application runs for hours after the selection, with the same controllers.
+	#[test]
+	fn nothing_is_kept_for_a_window_that_is_gone() {
+		let selection = selection(&["Alex", "Sam"]);
+		selection.controller(&pad(0, 0, (0, 0)));
+		selection.controller(&pad(0, 0x1000, (0, 0)));
+		selection.window_closed();
+		for _ in 0..100 {
+			selection.controller(&pad(0, 0, (0, 0)));
+			selection.controller(&pad(0, 0x2008, (0, 0)));
+		}
+		selection.starting();
+		assert!(selection.messages.lock().unwrap().is_none());
 		assert_eq!(actions(&selection), []);
 	}
 

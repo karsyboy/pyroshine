@@ -898,6 +898,28 @@ async fn a_profile_cannot_freeze_or_kill_another_session() {
 	assert!(other.remove());
 }
 
+/// bwrap's `--die-with-parent` is about the thread that started it. Here that is the worker with
+/// the sandbox's task, which then writes to the disk as a state change does, and so ends.
+#[test]
+#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+fn an_application_outlives_the_thread_that_started_its_sandbox() {
+	use crate::parent_thread::tests::{THREADS_ENDED, short_lived_threads};
+	require_sandbox();
+	let dir = tempfile::tempdir().unwrap();
+	let mut spec = hook_spec(dir.path());
+	spec.command = vec!["sleep".into(), "60".into()];
+	let name = spec.registry_name.clone();
+	short_lived_threads().block_on(async {
+		let application = SandboxedApplication::spawn(spec).await.unwrap();
+		tokio::spawn(async { tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(20))) })
+			.await
+			.unwrap();
+		tokio::time::sleep(THREADS_ENDED).await;
+		assert!(application.exited().borrow().is_none(), "the thread's end killed it");
+		stop_named(&name).await.unwrap();
+	});
+}
+
 /// Looks for the sockets only: a test must not talk to the real system bus.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]

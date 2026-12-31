@@ -14,6 +14,7 @@ pub mod healthcheck;
 pub(crate) mod ingress;
 pub mod kept;
 pub mod management;
+pub(crate) mod parent_thread;
 pub(crate) mod power;
 pub mod profiles;
 pub mod rtsp;

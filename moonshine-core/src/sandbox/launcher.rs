@@ -688,9 +688,11 @@ async fn start_sandbox(
 	);
 	tracing::debug!(?args, "bwrap arguments");
 	// Store bwrap immediately: partial setup is also stopped and reaped by the owner.
-	let started = command.kill_on_drop(true).spawn();
-	// Its `pre_exec` holds this side's copy of the layers.
-	drop(command);
+	command.kill_on_drop(true);
+	// `--die-with-parent` means the thread that starts bwrap, and this one may end while the
+	// application runs. The command, whose `pre_exec` holds this side's copy of the layers, is
+	// dropped there.
+	let started = crate::parent_thread::spawn(command);
 	process.child = Some(started.map_err(|e| {
 		layer_report.and_then(LayerReport::failure).map_or_else(
 			|| LaunchError::Setup(format!("Failed to start bwrap: {e}")),

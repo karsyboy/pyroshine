@@ -135,7 +135,9 @@ fn start_bus(
 			Ok(())
 		});
 	}
-	let child = command.spawn()?;
+	// The signal is for the death of the thread that starts the bus, and this one may end while
+	// the server runs.
+	let child = crate::parent_thread::spawn(command)?;
 	Ok((config, child))
 }
 
@@ -185,6 +187,25 @@ mod tests {
 			assert!(child.try_wait().unwrap().is_some());
 			assert!(!socket.exists());
 		}
+	}
+
+	/// The bus asks for a signal when its parent dies, and its parent is the thread that started it.
+	#[test]
+	fn the_bus_outlives_the_thread_that_started_it() {
+		use crate::parent_thread::tests::{THREADS_ENDED, short_lived_threads};
+		let dir = tempfile::tempdir().unwrap();
+		let socket = runtime::management_socket(dir.path());
+		let address = runtime::unix_address(&socket);
+		short_lived_threads().block_on(async {
+			let start = {
+				let (dir, socket) = (dir.path().to_path_buf(), socket.clone());
+				move || start_bus(&dir, &socket, &address)
+			};
+			let (_config, mut child) = tokio::task::spawn_blocking(start).await.unwrap().unwrap();
+			tokio::time::sleep(THREADS_ENDED).await;
+			assert!(child.try_wait().unwrap().is_none(), "the thread's end stopped the bus");
+			stop_bus(&mut child, &socket).await.unwrap();
+		});
 	}
 
 	#[test]
