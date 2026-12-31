@@ -33,7 +33,7 @@ use rustix::fs::{IFlags, SeekFrom};
 use rustix::io::Errno;
 use tokio::sync::watch;
 
-use super::files::{self, Fate, Fates, Removed, is_set_aside};
+use super::files::{self, Fate, Fates, Removed, Spot, is_set_aside};
 use super::layer::named;
 use super::sync::{ProfileFolders, WORK, WORK_IN_HOME};
 use super::{LAYERS, ProfileError, ProfileSettings, Profiles, SYNC_RECORD, is_to_empty, now, validate_id};
@@ -46,6 +46,13 @@ const UNFINISHED: &str = ".pyroshine-copying-";
 const COPIED_HOME: &str = ".pyroshine-copied-";
 /// How much of a file is copied at a time.
 const CHUNK: usize = 1 << 20;
+/// After how many new files and folders, and after how many bytes in them, they are synced. Nothing
+/// interrupts that, and a launch in the profile waits for it.
+const SYNC_FILES: usize = 64;
+const SYNC_BYTES: u64 = 64 << 20;
+/// How many of them are synced at once. The file system writes its journal once for all that wait for it, and
+/// one after the other thousands of small files would take many times as long.
+const SYNC_THREADS: usize = 16;
 /// The deepest folder and the longest path in a profile that are copied, as in
 /// [`crate::untrusted::is_inside`].
 const DEEPEST_FOLDER: usize = 2 * DEEPEST;
@@ -153,7 +160,7 @@ impl Copying {
 	}
 
 	/// Take the files of the source back, for a launch. Returns once nothing reads them, which takes no
-	/// longer than a [`CHUNK`].
+	/// longer than a [`CHUNK`], or than to sync [`SYNC_FILES`] or [`SYNC_BYTES`].
 	pub(super) async fn give_way(&self) {
 		if *self.released.borrow() {
 			return;
@@ -332,17 +339,41 @@ impl Profiles {
 
 	/// The new profile `id` cannot become one.
 	fn take_back(&self, id: &str, removed: &mut Removed) {
-		let home = removed.set_aside_as(UNFINISHED, &self.copied_home(id)).map(drop);
+		let home = Spot::at(&self.copied_home(id)).and_then(|home| match home {
+			Some(home) => removed.set_aside_as(UNFINISHED, &home).map(drop),
+			None => Ok(()),
+		});
 		if super::exists(&self.home(id)) {
 			// Somebody else made it.
 			return;
 		}
-		// All of it is the copy's. Whatever is in its place is renamed itself, and not what it leads to.
-		let layers = removed.set_aside_as(UNFINISHED, &self.files.join(id)).map(drop);
+		let path = self.files.join(id);
+		let layers = self.take_back_files(id, removed).map_err(failed("move", &path));
 		let record = self.state.remove_profile(id).map(drop).map_err(ProfileError::from);
 		for error in [home, layers, record].into_iter().filter_map(Result::err) {
 			tracing::error!(profile = id, "Cannot take back the copy of a profile: {error}");
 		}
+	}
+
+	/// The same for its other files. Only these are the copy's: `layers_dir` may be another folder than when
+	/// the copy was interrupted, and have somebody's folder with that name.
+	fn take_back_files(&self, id: &str, removed: &mut Removed) -> io::Result<()> {
+		let Some(files) = super::opened(&self.files)?.map(Arc::new) else {
+			return Ok(());
+		};
+		let Some(own) = files.folder(OsStr::new(id))? else {
+			return Ok(());
+		};
+		for name in [LAYERS, SYNC_RECORD] {
+			let name = OsStr::new(name);
+			if own.find(name)?.is_some() {
+				// Beside the folder, where the next start finds it.
+				let new = format!("{UNFINISHED}{}", uuid::Uuid::new_v4().simple());
+				own.rename_to(name, &files, OsStr::new(&new))?;
+				removed.also(Spot::new(&files, self.files.join(new)));
+			}
+		}
+		files.remove_empty(OsStr::new(id)).map(drop)
 	}
 
 	/// Make a profile of the complete parts. Returns its id.
@@ -614,7 +645,7 @@ impl Copy {
 
 		let mut left_out = LeftOut {
 			entries: 0,
-			games: kept.as_ref().is_some_and(|kept| kept.is_incomplete),
+			games: kept.as_ref().is_some_and(|kept| !kept.unread.is_empty()),
 		};
 		left_out.entries += u64::from(left_out.games);
 		let home = self.part(
@@ -626,7 +657,11 @@ impl Copy {
 				match own_folder(homes, source)? {
 					Some(home) => copier.top(&home, new, NEW, WORK_IN_HOME),
 					// It never started.
-					None => Ok(new.make_new(OsStr::new(NEW))?),
+					None => {
+						let home = new.make_new(OsStr::new(NEW))?;
+						copier.sync_later(home.for_sync()?, source)?;
+						Ok(home)
+					},
 				}
 			},
 		)?;
@@ -645,23 +680,14 @@ impl Copy {
 						}
 						copier.record(&own, &new, OsStr::new(SYNC_RECORD))?;
 					}
+					copier.sync_later(new.for_sync()?, source)?;
 					Ok(new)
 				},
 			)?;
-
 			files = Some(copied);
 		}
 		self.state.released.send_replace(true);
 
-		// A profile in the list has its files, also after a power failure. The kernel cannot be interrupted in
-		// this, by a session or the server's stop. It writes what it would write by itself, and never more than
-		// the part of the memory that it keeps for that; the rest is on the disk already.
-		for part in std::iter::once(&home).chain(&files) {
-			if stop() {
-				return Err(self.why_stopped());
-			}
-			part.holder.write_out().map_err(failed("write", &part.path))?;
-		}
 		if stop() {
 			return Err(self.why_stopped());
 		}
@@ -683,9 +709,9 @@ impl Copy {
 		let path = parent.join(&name);
 		let run = || {
 			std::fs::create_dir_all(parent)?;
-			let folder = Folder::open(parent)?;
+			let folder = Arc::new(Folder::open(parent)?);
 			let holder = folder.make_new(OsStr::new(&name))?;
-			removed.also(path.clone());
+			removed.also(Spot::new(&folder, path.clone()));
 			let mut copier = Copier {
 				stop,
 				state: &self.state,
@@ -695,8 +721,11 @@ impl Copy {
 				kept: kept.map(Kept::new),
 				left_out,
 				buffer: vec![0; CHUNK],
+				unsynced: Vec::new(),
+				unsynced_bytes: 0,
 			};
 			let new = copy(&mut copier, &folder, &holder)?;
+			copier.sync()?;
 			let path = path.join(NEW);
 			Ok(Complete { holder, new, path })
 		};
@@ -750,6 +779,9 @@ struct Copier<'a> {
 	left_out: &'a mut LeftOut,
 	/// As long as a [`CHUNK`], and longer than any attribute.
 	buffer: Vec<u8>,
+	/// The new files and folders that are complete and may not be on the disk yet, with their names.
+	unsynced: Vec<(File, OsString)>,
+	unsynced_bytes: u64,
 }
 
 const _: () = assert!(CHUNK >= LONGEST_ATTRIBUTE);
@@ -796,6 +828,40 @@ impl Copier<'_> {
 	fn leave_out_forbidden(&mut self) {
 		self.left_out.entries += 1;
 		self.left_out.games |= self.kept.is_some();
+	}
+
+	/// Have `new`, a complete file or folder, on the disk before the part is complete, with everything about
+	/// it: a profile in the list has its files, also after a power failure. For a folder that includes the names
+	/// in it, and so its links and whiteouts. A file that shares its space needs it too: only its metadata says so.
+	///
+	/// Not with `syncfs`, which waits for whatever else is written to that file system.
+	fn sync_later(&mut self, new: File, name: &OsStr) -> io::Result<()> {
+		self.unsynced.push((new, name.into()));
+		if self.unsynced.len() < SYNC_FILES {
+			return Ok(());
+		}
+		self.sync()
+	}
+
+	fn sync(&mut self) -> io::Result<()> {
+		let files = std::mem::take(&mut self.unsynced);
+		self.unsynced_bytes = 0;
+		#[cfg(test)]
+		files.iter().try_for_each(|(file, _)| tests::synced(file))?;
+		let sync = |files: &[(File, OsString)]| {
+			let mut files = files.iter();
+			files.try_for_each(|(file, name)| file.sync_all().map_err(named(name)))
+		};
+		std::thread::scope(|scope| {
+			let each = files.len().div_ceil(SYNC_THREADS).max(1);
+			let threads: Vec<_> = files
+				.chunks(each)
+				.map(|files| scope.spawn(move || sync(files)))
+				.collect();
+			let failed = |_| Err(io::Error::other("a thread that writes to the disk ended"));
+			let results = threads.into_iter().map(|thread| thread.join().unwrap_or_else(failed));
+			results.fold(Ok(()), io::Result::and)
+		})
 	}
 
 	fn copied(&self, bytes: u64) {
@@ -876,6 +942,8 @@ impl Copier<'_> {
 			},
 			Err(error) => return Err(named(new)(error).into()),
 		}
+		// Before it gets the old one's permissions, with which it may not be opened.
+		let to_sync = copy.for_sync().map_err(named(new))?;
 		// One that is only on the way to something kept is a new one, as after a reset: with what a program did
 		// to the old one, such as taking all permissions away, nothing might start.
 		if place.stays {
@@ -888,6 +956,7 @@ impl Copier<'_> {
 				self.left_out.entries = before;
 			}
 		}
+		self.sync_later(to_sync, new)?;
 		Ok(copy)
 	}
 
@@ -981,6 +1050,7 @@ impl Copier<'_> {
 				_ => {},
 			}
 		}
+		self.sync_later(copy, name)?;
 		self.copied(found.space() - told);
 		Ok(())
 	}
@@ -1021,6 +1091,11 @@ impl Copier<'_> {
 				copy.write_all_at(&self.buffer[..read], at).map_err(failed)?;
 				self.disk.written.set(self.disk.written.get() + read as u64);
 				at += read as u64;
+				self.unsynced_bytes += read as u64;
+				if self.unsynced_bytes >= SYNC_BYTES {
+					copy.sync_data().map_err(failed)?;
+					self.sync()?;
+				}
 				let new = (read as u64).min(space - *told);
 				self.copied(new);
 				*told += new;

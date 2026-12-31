@@ -10,6 +10,8 @@ const plan: RestorePlan = {
   changed_paths: ["name", "stream.port"],
   clients: ["TV"],
   profiles: ["Alex"],
+  emptied_profiles: [],
+  reassigned_clients: [],
   unknown_clients: 1,
   applications: 1,
 };
@@ -20,6 +22,13 @@ describe("restore summary", () => {
     for (const text of ["2 settings change", "stream.port", "change for: TV", "profiles are added or change: Alex", "One application is", "One device in the backup is not paired"]) {
       expect(html).toContain(text);
     }
+  });
+
+  it("warns of files that go and of devices that get to something else", () => {
+    expect(renderToStaticMarkup(<RestoreSummary plan={plan} />)).not.toContain("MuiAlert");
+    const html = renderToStaticMarkup(<RestoreSummary plan={{ ...plan, emptied_profiles: ["Guest"], reassigned_clients: ["Tablet"] }} />);
+    expect(html).toContain("empty themselves after each use again: Guest");
+    expect(html).toContain("these devices may use changes: Tablet");
   });
 
   it("says when nothing changes", () => {

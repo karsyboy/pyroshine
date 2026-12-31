@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use moonshine_management::ManagementError;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, ProfileSettings, SaveOutcome};
+use moonshine_management::dto::{
+	ClientPermissions, ClientSettings, HOST_PROFILE, NO_PROFILE, ProfileSettings, SaveOutcome,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -91,6 +93,11 @@ pub(crate) struct RestorePlan {
 	clients: Vec<String>,
 	/// The profiles that are added or change, by name.
 	profiles: Vec<String>,
+	/// Of these, by the names that they have now, the ones that begin to empty themselves although they have
+	/// files, or may have some. The next use deletes these.
+	emptied_profiles: Vec<String>,
+	/// Of the clients, the ones that get other profiles, or get or lose Desktop Mode.
+	reassigned_clients: Vec<String>,
 	/// Clients in the backup that are not paired here.
 	unknown_clients: usize,
 	/// Applications that become hidden or visible.
@@ -143,6 +150,22 @@ impl ClientBackup {
 			settings: self.settings.clone(),
 		})
 	}
+}
+
+/// What decides which applications and files of this PC a client gets to: its profiles, and whether it is
+/// offered Desktop Mode. Not the profile that it used last.
+fn access(settings: &ClientSettings) -> (BTreeSet<&str>, bool) {
+	let mut profiles: BTreeSet<_> = settings.profile_choices.iter().map(String::as_str).collect();
+	profiles.remove(NO_PROFILE);
+	let has_main_profile = settings.has_main_profile();
+	if has_main_profile {
+		profiles.insert(HOST_PROFILE);
+	}
+	(profiles, has_main_profile && settings.desktop_mode)
+}
+
+fn client_name(client: &PairedCredential) -> String {
+	client.label.clone().unwrap_or_else(|| client.fingerprint.clone())
 }
 
 fn invalid(reason: impl std::fmt::Display) -> ManagementError {
@@ -309,7 +332,7 @@ impl Management {
 					let saved = backup.clients.get(&client.fingerprint);
 					saved.is_some_and(|saved| *saved != ClientBackup::of(client))
 				})
-				.map(|client| client.label.clone().unwrap_or_else(|| client.fingerprint.clone()))
+				.map(client_name)
 				.collect(),
 			profiles: backup
 				.profiles
@@ -318,6 +341,15 @@ impl Management {
 				.map(|(_, saved)| saved.settings.name.clone())
 				.chain(main_profile_changes.then(|| profiles::MAIN_PROFILE.into()))
 				.collect(),
+			emptied_profiles: self.emptied_by(backup)?,
+			reassigned_clients: paired
+				.iter()
+				.filter(|client| {
+					let saved = backup.clients.get(&client.fingerprint);
+					saved.is_some_and(|saved| access(&saved.settings) != access(&client.settings))
+				})
+				.map(client_name)
+				.collect(),
 			unknown_clients: backup
 				.clients
 				.keys()
@@ -325,6 +357,26 @@ impl Management {
 				.count(),
 			applications: hidden.symmetric_difference(&keys(&backup.hidden_applications)).count(),
 		})
+	}
+
+	/// The profiles for [`RestorePlan::emptied_profiles`].
+	fn emptied_by(&self, backup: &Backup) -> Result<Vec<String>, ManagementError> {
+		let mut names = Vec::new();
+		for (id, saved) in &backup.profiles {
+			if !saved.settings.empties_itself {
+				continue;
+			}
+			// Also one that has only a home folder, and no record.
+			let current = self.profiles.registry.get(id);
+			let current = current.map_err(|error| failed("The profiles could not be read", error))?;
+			if let Some(current) = current
+				&& !current.settings.empties_itself
+				&& self.profiles.may_have_files(id)
+			{
+				names.push(current.settings.name);
+			}
+		}
+		Ok(names)
 	}
 
 	/// Restore `backup`, as planned for the configuration `revision`. The

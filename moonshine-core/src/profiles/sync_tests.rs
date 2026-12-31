@@ -35,6 +35,10 @@ fn tick() {
 	std::thread::sleep(std::time::Duration::from_millis(20));
 }
 
+fn at(path: &Path) -> files::Spot {
+	files::Spot::at(path).unwrap().unwrap()
+}
+
 fn write(path: &Path, content: &str) {
 	std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 	std::fs::write(path, content).unwrap();
@@ -1242,8 +1246,8 @@ fn a_reset_leaves_only_games() {
 
 		let games = pc.profile.games();
 		let mut removed = Removed::default();
-		files::empty(&pc.profile.home, &games.home, &mut removed).unwrap();
-		files::empty(&pc.profile.layers, &games.layers, &mut removed).unwrap();
+		files::empty(&at(&pc.profile.home), &games.home, &mut removed).unwrap();
+		files::empty(&at(&pc.profile.layers), &games.layers, &mut removed).unwrap();
 		removed.delete();
 		let mut left = files(&pc.root.path().join("data"));
 		assert!(left.remove("profile-layers/alex/shared.toml").is_some());
@@ -1312,8 +1316,8 @@ fn a_reset_keeps_games_whatever_their_manifests_say() {
 
 		let games = pc.profile.games();
 		let mut removed = Removed::default();
-		files::empty(&pc.profile.home, &games.home, &mut removed).unwrap();
-		files::empty(&pc.profile.layers, &games.layers, &mut removed).unwrap();
+		files::empty(&at(&pc.profile.home), &games.home, &mut removed).unwrap();
+		files::empty(&at(&pc.profile.layers), &games.layers, &mut removed).unwrap();
 		removed.delete();
 		let left = files(&own.join("common"));
 		let kept = [
@@ -1641,7 +1645,7 @@ mod hostile {
 		let profile = pc.profile.clone();
 		let games = soon(move || profile.games());
 		let mut removed = Removed::default();
-		files::empty(&pc.profile.home, &games.home, &mut removed).unwrap();
+		files::empty(&at(&pc.profile.home), &games.home, &mut removed).unwrap();
 		removed.delete();
 		assert_eq!(outside(&pc), before);
 		assert!(common.join("Star Kitchen/save").exists() && !common.join("link").exists());
@@ -1741,7 +1745,7 @@ mod hostile {
 		pc.sync(&SharedGames::All);
 		assert_eq!(pc.build(KITCHEN), Some(4));
 		let mut removed = Removed::default();
-		assert!(removed.set_aside(&pc.profile.home).unwrap());
+		assert!(removed.set_aside(&at(&pc.profile.home)).unwrap());
 		soon(move || removed.delete());
 		let left = std::fs::read_dir(pc.profile.home.parent().unwrap()).unwrap().count();
 		assert_eq!(left, 0);

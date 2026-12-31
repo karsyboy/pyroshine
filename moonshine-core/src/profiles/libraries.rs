@@ -185,7 +185,8 @@ fn steam_libraries(home: &Path) -> Result<Vec<PathBuf>, steamlocate::Error> {
 	};
 	let mut libraries = vec![steam.clone()];
 	// A Steam that has only its own folder may not have a list yet.
-	if steam.join("steamapps/libraryfolders.vdf").exists() {
+	// When nobody can say, reading it is the error.
+	if steam.join("steamapps/libraryfolders.vdf").try_exists().unwrap_or(true) {
 		libraries.extend(SteamDir::from_dir(&steam)?.library_paths()?);
 	}
 	Ok(libraries)
@@ -334,6 +335,21 @@ mod tests {
 		};
 		let apps = apps_in(&Folder::open(folder.path()).unwrap(), &read, &|_| false).unwrap();
 		assert_eq!((apps.len(), reads.get()), (most + 50, most + 1), "each is still known");
+	}
+
+	/// Otherwise the games in the other libraries would seem to be gone.
+	#[test]
+	fn a_list_that_cannot_be_looked_at_is_an_error() {
+		use std::os::unix::fs::PermissionsExt;
+		let home = tempfile::tempdir().unwrap();
+		let steam = home.path().join(".local/share/Steam");
+		steam_root(&steam, &[&steam, &home.path().join("games")]);
+		let steamapps = steam.join("steamapps");
+		let allow = |mode| std::fs::set_permissions(&steamapps, std::fs::Permissions::from_mode(mode)).unwrap();
+		allow(0o000);
+		let found = shared(&Default::default(), home.path());
+		allow(0o700);
+		assert!(found.is_err(), "{found:?}");
 	}
 
 	#[test]

@@ -665,10 +665,15 @@ client switches, without overwriting another change.
   writing it, or it is damaged. `shared.toml` records which folders are shared games' (`folders`),
   also those of games that left the profile while saves are in them. The sizes on the page follow
   the same rule.
+- Additional Steam libraries in the home are known only from Steam's list, `libraryfolders.vdf`. If that list is damaged,
+  or it or anything else that tells which games to keep cannot be read, a reset without the games is refused with
+  `conflict` before it changes anything, and the error names the file (`Games::unread`). A list that is not there means that there are no others. A
+  reset with the games needs none of this. For the same reason, an old `.pyroshine-emptied-…` folder stays while nobody can say what is in it.
 - Links are never followed. A home folder that is a link itself is refused.
 - A link in the place of `<layers_dir>/<id>/` or its `layers`, which a program that sees the
   whole disk could make, is refused by everything that works on these folders. Deleting the profile removes the link
-  itself, and nothing that it leads to.
+  itself, and nothing that it leads to. Such a program runs while another profile is reset, so a check alone is not enough: a reset or
+  delete opens `<layers_dir>/<id>/` once, and renames and deletes only by names in the opened folder (`files::Spot`).
 - Until everything that a reset keeps is in its new place, the old folder is called
   `.pyroshine-emptied-…`. If something cannot be moved, the others are, and the error names that folder. While a
   game to keep is in it, only a reset with the games, or deleting the profile, takes it away; without one, also the next
@@ -816,13 +821,19 @@ the leftovers wait for the next one. The complete one becomes a profile in four 
 3. Its record is written.
 4. The home folder gets its place.
 
+Before step 1, everything in the copy is synced: each file by itself, with its data and metadata, and each folder with the
+names in it (`Copier::sync_later`). A file that shares its space is synced too, because only its metadata says which space that is.
+`syncfs` would wait for whatever else is written to the same disk, such as a game's download. The files are synced in groups and by several threads at once,
+which the file system answers with one write of its journal. A launch in the original waits for one such group at most.
+
 Another profile that sees the whole disk sees `<layers_dir>`, and its programs run while a copy waits for
 their session. So the copy works with opened folders, never by a path again. Steps 1 and 2 rename a folder only while it
 is the opened one, by device and inode, and look again afterwards. Folders that go are renamed and deleted themselves,
 not what a link in their place leads to.
 
 The next start goes on after an interruption: with a record it does step 4, and without one it deletes
-the files of steps 1 and 2 (`settle_copies`). That happens before anything else works with the profiles, as a sync
+the files of steps 1 and 2 (`settle_copies`). In `<layers_dir>/<id>/` these are only `layers` and `shared.toml`, and the folder if nothing else is
+in it: `layers_dir` may be another folder by then, and have somebody's folder with that name. That happens before anything else works with the profiles, as a sync
 would make a new home in that place; only the deleting is done in the background. Only `profiles/` is asked, which no profile sees.
 
 ## Configuration
@@ -882,7 +893,9 @@ administrator; the log has the technical one. The health check reports the same 
 The running session (`SessionDetails::profile`) and the session history
 (`HistoryEntry::profile`) name the profile by id and by the name it had then. While the player
 [chooses](#the-selection-in-the-stream), and until the application runs, `SessionDetails::choosing_profile` is true. A settings backup
-holds the records but no profile's files.
+holds the records but no profile's files. Before a restore, its plan names the profiles that begin to empty themselves although they
+have files, or may have some (`emptied_profiles`), and the clients that get other profiles, or get or lose Desktop Mode (`reassigned_clients`). The page
+shows both as warnings.
 
 `GET profiles/played` adds up the [play times](MANAGEMENT_ARCHITECTURE.md#play-times) of the
 profiles that exist, up to now. Like the rest of the history it is not on D-Bus. A profile that is made
@@ -895,7 +908,7 @@ A support bundle shows ids and names as
 ## Validation
 
 - `profiles/tests.rs` and `profiles/files.rs`: ids, records, unknown names, every refusal, what a
-  reset keeps, links, sizes, and that an install without profiles has and writes nothing.
+  reset keeps, damaged lists of libraries, links, also ones that appear at every step of a reset or delete, sizes, and that an install without profiles has and writes nothing.
 - `state.rs` and `clients/settings.rs`: a state file from before profiles keeps its meaning and
   its bytes; both names of the profile are read.
 - `profiles/tests.rs`, `profiles/upkeep.rs`: a profile that empties itself is emptied after an ended
@@ -936,7 +949,7 @@ A support bundle shows ids and names as
 - `profiles/upkeep.rs`: a profile from before 0.27 starts as it always did, and nothing is written
   for it; a new id is recorded with `created_at`.
 - `profiles/copy_tests.rs`: that a copy is the same and never leaves its folder, with and without
-  shared space; stopped at every moment and interrupted between the four steps; its folders replaced by links at
+  shared space; stopped at every moment and interrupted between the four steps; that everything in it was synced, though not what a real power cut leaves; its folders replaced by links at
   every moment; the free space; who comes first. The ignored
   test does it with a played shared game on real layers, and that both go on alike through an update,
   a reset and a delete. `TMPDIR` chooses the file system.

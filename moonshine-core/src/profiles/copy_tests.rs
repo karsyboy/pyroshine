@@ -31,6 +31,10 @@ thread_local! {
 	pub(super) static TWO_DISKS: Cell<bool> = const { Cell::new(false) };
 	/// As on a file system without shared space.
 	pub(super) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
+	/// What was synced, by its identity, and when it had last changed.
+	static SYNCED: std::cell::RefCell<BTreeMap<String, (i64, i64)>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+	/// The sync that fails, counted down.
+	static FAIL_SYNC: Cell<usize> = const { Cell::new(0) };
 	/// Before which step of [`Profiles::settle_as`] something goes wrong, counted from 1.
 	static INTERRUPT: Cell<usize> = const { Cell::new(0) };
 }
@@ -54,6 +58,18 @@ pub(super) fn interrupt() -> io::Result<()> {
 		return Err(ErrorKind::Other.into());
 	}
 	Ok(())
+}
+
+pub(super) fn synced(new: &File) -> io::Result<()> {
+	let about = new.metadata()?;
+	let identity = format!("{:x}:{:x}", about.dev(), about.ino());
+	SYNCED.with_borrow_mut(|synced| synced.insert(identity, (about.ctime(), about.ctime_nsec())));
+	let left = FAIL_SYNC.get();
+	FAIL_SYNC.set(left.saturating_sub(1));
+	match left {
+		1 => Err(io::Error::from_raw_os_error(libc::EIO)),
+		_ => Ok(()),
+	}
 }
 
 struct Pc {
@@ -275,6 +291,57 @@ fn a_profile_that_never_started_is_copied_too() {
 	assert_eq!(copied.unwrap().id, "alex-copy");
 	assert_eq!(pc.ids(), ["alex", "alex-copy"]);
 	assert_eq!(pc.others(), ["alex-copy"]);
+}
+
+/// After a power cut, a profile in the list has all of its files, whole.
+#[test]
+fn everything_in_a_copy_is_on_the_disk_before_it_is_a_profile() {
+	for sharing in [true, false] {
+		NO_SHARING.set(!sharing);
+		let pc = Pc::with_files();
+		write(&pc.home().join("locked/file"), "x");
+		std::fs::hard_link(pc.home().join("locked/file"), pc.home().join("again")).unwrap();
+		std::fs::create_dir(pc.home().join("closed")).unwrap();
+		for (path, mode) in [("again", 0o400), ("locked", 0o555), ("closed", 0o000)] {
+			std::fs::set_permissions(pc.home().join(path), std::fs::Permissions::from_mode(mode)).unwrap();
+		}
+		SYNCED.take();
+		let (copied, removed) = pc.copy();
+		removed.delete();
+		assert_eq!(copied.unwrap().id, "alex-copy");
+		let synced = SYNCED.take();
+		let (home, files) = (pc.profiles.home("alex-copy"), pc.profiles.files.join("alex-copy"));
+		let mut seen = 0;
+		for root in [&home, &files] {
+			for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+				let about = entry.metadata().unwrap();
+				let when = synced.get(&format!("{:x}:{:x}", about.dev(), about.ino()));
+				let when = when.unwrap_or_else(|| panic!("{} was not synced", entry.path().display()));
+				// The two folders were renamed since, and a file with two names got the second one.
+				if entry.depth() > 0 && (about.is_dir() || about.nlink() == 1) {
+					let changed = (about.ctime(), about.ctime_nsec());
+					assert_eq!(*when, changed, "{} changed again", entry.path().display());
+				}
+				seen += 1;
+			}
+		}
+		assert!(seen > 15, "{seen}");
+
+		// If the disk fails, there is no copy.
+		for fails in 1..=synced.len() {
+			FAIL_SYNC.set(fails);
+			let copy = pc.profiles.begin_copy("alex", called("Sam")).unwrap();
+			let (copied, removed) = copy.run(&|| false);
+			removed.delete();
+			assert!(matches!(copied, Err(NotCopied::Failed(_))), "{fails} {copied:?}");
+			assert_eq!(pc.ids(), ["alex", "alex-copy"]);
+			assert_eq!(pc.others(), ["alex-copy", "alex-copy"]);
+		}
+		for home in [pc.home(), home] {
+			std::fs::set_permissions(home.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+		}
+	}
+	NO_SHARING.set(false);
 }
 
 /// Whatever a program made in the profile, the copy is in its own folder, and is the same.
@@ -526,6 +593,22 @@ fn a_crash_leaves_a_whole_profile_or_none() {
 			}
 		}
 	}
+}
+
+/// The folder may be somebody else's: the setting may name another one since the interruption.
+#[test]
+fn taking_back_a_copy_leaves_the_files_of_others() {
+	let pc = Pc::with_files();
+	write(&pc.root.join("data/profiles/.pyroshine-copied-music/save"), "gold: 7");
+	let music = pc.profiles.files.join("music");
+	for file in ["album/song", "layers/changes.toml", "shared.toml"] {
+		write(&music.join(file), "x");
+	}
+	pc.profiles.settle_copies();
+	pc.profiles.leftovers().into_iter().for_each(Removed::delete);
+	assert_eq!(std::fs::read_to_string(music.join("album/song")).unwrap(), "x");
+	assert_eq!(std::fs::read_dir(&music).unwrap().count(), 1, "the copy's are gone");
+	assert_eq!(pc.others(), ["music"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

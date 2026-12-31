@@ -9,7 +9,7 @@
 //! read and changed only through [`Folder`]s opened from the profile's home or layers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -213,66 +213,97 @@ pub(super) type Given = BTreeMap<(PathBuf, u32), Version>;
 pub(super) struct Games {
 	pub home: Fates,
 	pub layers: Fates,
-	/// A folder in the way could not be read, so there may be games that are not in these.
-	pub is_incomplete: bool,
+	/// What could not be read, and why. There may be games that are not in the others then, so nobody may
+	/// delete by them.
+	pub unread: Unread,
+}
+
+type Unread = Vec<(PathBuf, io::Error)>;
+
+/// What was `found` at `path`. When nobody can say, that is `unread`.
+fn look<T>(found: io::Result<Option<T>>, path: impl FnOnce() -> PathBuf, unread: &mut Unread) -> Option<T> {
+	match found {
+		Ok(found) => found,
+		Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => None,
+		Err(error) => {
+			unread.push((path(), error));
+			None
+		},
+	}
+}
+
+/// The first `most` names in `folder`.
+fn names_in(folder: &Folder, most: usize) -> io::Result<Option<Vec<OsString>>> {
+	folder.names()?.take(most).collect::<io::Result<_>>().map(Some)
 }
 
 /// How to get to a folder below another one: [`Folder::walk`] or [`Folder::walk_unlocked`].
 type Walk = fn(&Folder, &Path) -> io::Result<Option<Folder>>;
 
-/// Whether something that stays by `fates` is in `base`.
-fn holds(base: &Path, fates: &Fates) -> bool {
-	let holds = |(path, fate): (&PathBuf, &Fate)| {
-		let (parent, name) = Folder::open(base).ok()?.parent_of(path).ok()??;
-		if *fate == Fate::Goes || parent.find(name).ok()?.is_none() {
-			return None;
+/// Whether something that stays by `fates` is in `base`, also if nobody can say.
+fn holds(base: &Folder, fates: &Fates) -> bool {
+	let holds = |path: &Path| -> io::Result<bool> {
+		let Some((parent, name)) = base.parent_of(path)? else {
+			return Ok(false);
+		};
+		if parent.find(name)?.is_none() {
+			return Ok(false);
 		}
 		// The folder of all games may have only shared ones.
-		match parent.folder(name).ok()? {
+		match parent.folder(name)? {
 			Some(common) if path.ends_with(COMMON) => {
-				let mut names = common.names().ok()?.flatten();
-				names
-					.find(|name| fates.get(&path.join(name)) != Some(&Fate::Goes))
-					.map(drop)
+				for name in common.names()? {
+					if fates.get(&path.join(name?)) != Some(&Fate::Goes) {
+						return Ok(true);
+					}
+				}
+				Ok(false)
 			},
-			_ => Some(()),
+			_ => Ok(true),
 		}
 	};
-	fates.iter().any(|fate| holds(fate).is_some())
+	let mut stays = fates.iter().filter(|(_, fate)| **fate == Fate::Stays);
+	stays.any(|(path, _)| holds(path).unwrap_or(true))
 }
 
-/// Add what stays of the library at `inside` in `base`: all of its games, whether a manifest names
-/// them or not, but for the folders that hold only changes to shared games. `given` says which
-/// apps the profile has as they were given. Returns whether everything on the way could be read.
+/// Add what stays of the library at `inside` in `base`, the folder at `at`: all of its games, whether a
+/// manifest names them or not, but for the folders that hold only changes to shared games. `given` says which
+/// apps the profile has as they were given.
 fn keep_games(
-	base: &Path,
+	(base, at): (&Folder, &Path),
 	inside: &Path,
 	given: &BTreeMap<String, Version>,
 	known: &KnownFolders,
 	walk: Walk,
 	fates: &mut Fates,
-) -> bool {
+	unread: &mut Unread,
+) {
 	let inside = inside.join(STEAMAPPS);
-	let open = || walk(&Folder::open(base)?, &inside);
-	let readable = |error: &io::Error| error.kind() != io::ErrorKind::PermissionDenied;
-	let steamapps = match open() {
-		Ok(Some(steamapps)) => steamapps,
-		Ok(None) => return true,
-		Err(error) => return readable(&error),
+	let here = || at.join(&inside);
+	let Some(steamapps) = look(walk(base, &inside), here, unread) else {
+		return;
 	};
-	if let Ok(names) = steamapps.names() {
-		let manifests = names.flatten().filter(|name| {
-			name.to_str().is_some_and(|name| steam_files::app_of(name).is_some())
-				&& matches!(steamapps.find(name), Ok(Some(found)) if found.is_file())
-		});
-		// Each is moved by itself.
-		let manifests = manifests.take(steam_files::MOST_APPS);
-		fates.extend(manifests.map(|name| (inside.join(name), Fate::Stays)));
-	}
-	let common = match walk(&steamapps, Path::new("common")) {
-		Ok(Some(common)) => common,
-		Ok(None) => return true,
-		Err(error) => return readable(&error),
+	// Each manifest is moved by itself.
+	let manifests = || -> io::Result<Option<Vec<OsString>>> {
+		let mut manifests = Vec::new();
+		for name in steamapps.names()? {
+			let name = name?;
+			if name.to_str().is_some_and(|name| steam_files::app_of(name).is_some())
+				&& steamapps.find(&name)?.is_some_and(|found| found.is_file())
+			{
+				manifests.push(name);
+				if manifests.len() == steam_files::MOST_APPS {
+					break;
+				}
+			}
+		}
+		Ok(Some(manifests))
+	};
+	let manifests = look(manifests(), here, unread).unwrap_or_default();
+	fates.extend(manifests.into_iter().map(|name| (inside.join(name), Fate::Stays)));
+	let common = walk(&steamapps, Path::new("common"));
+	let Some(common) = look(common, || here().join("common"), unread) else {
+		return;
 	};
 	let inside = inside.join("common");
 	fates.insert(inside.clone(), Fate::Stays);
@@ -321,12 +352,21 @@ fn keep_games(
 			false if above(true) => Fate::Stays,
 			_ => continue,
 		};
-		let found = || walk(&common, folder.parent()?).ok()??.find(folder.file_name()?).ok()?;
-		if found().is_some() {
+		let find = || {
+			let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else {
+				return Ok(None);
+			};
+			walk(&common, parent)?.map_or(Ok(None), |parent| parent.find(name))
+		};
+		let found = match fate {
+			Fate::Stays => look(find(), || at.join(&inside).join(folder), unread),
+			// It stays with the others then.
+			Fate::Goes => find().ok().flatten(),
+		};
+		if found.is_some() {
 			fates.insert(inside.join(folder), fate);
 		}
 	}
-	true
 }
 
 /// How a profile uses the shared games from now on.
@@ -607,51 +647,76 @@ impl ProfileFolders {
 	/// these say. For a shared game that it has as it was given, or had, its own files are only what
 	/// was changed over the shared ones, a person's saves among them, and so they go.
 	pub fn games(&self) -> Games {
-		self.games_through(Folder::walk)
+		self.games_through(Folder::walk, self.open_layers())
 	}
 
 	/// The same to change the profile's files by: a program may have locked the folders on the way,
-	/// so that what is in them seems not to be there.
-	pub fn games_unlocked(&self) -> Games {
+	/// so that what is in them seems not to be there. `layers` is the opened folder of the layers.
+	pub fn games_unlocked(&self, layers: io::Result<Option<Folder>>) -> Games {
 		let home = Folder::open(&self.home);
 		for steam in &libraries::STEAM_FOLDERS[..2] {
 			let _ = home.as_ref().map(|home| home.walk_unlocked(Path::new(steam)));
 		}
-		self.games_through(Folder::walk_unlocked)
+		self.games_through(Folder::walk_unlocked, layers)
 	}
 
-	/// Whether a game that a reset keeps is in the home.
+	/// The folder of the layers. `None` when a link is in its place, or in that of the one that it is in.
+	fn open_layers(&self) -> io::Result<Option<Folder>> {
+		let all = crate::durable::directory(crate::durable::directory(&self.layers));
+		match (Folder::open(all), self.layers.strip_prefix(all)) {
+			(Ok(all), Ok(inside)) => all.walk(inside),
+			(Err(error), _) if error.kind() != io::ErrorKind::NotFound => Err(error),
+			_ => Ok(None),
+		}
+	}
+
+	/// Whether a game that a reset keeps is in the home, or may be.
 	pub fn has_games_in_home(&self) -> bool {
-		holds(&self.home, &self.games_unlocked().home)
+		let games = self.games_unlocked(self.open_layers());
+		games.unread.iter().any(|(path, _)| path.starts_with(&self.home))
+			|| Folder::open(&self.home).is_ok_and(|home| holds(&home, &games.home))
 	}
 
 	/// The same for the layers.
 	pub fn has_games_in_layers(&self) -> bool {
-		holds(&self.layers, &self.games_unlocked().layers)
+		let games = self.games_unlocked(self.open_layers());
+		games.unread.iter().any(|(path, _)| path.starts_with(&self.layers))
+			|| matches!(self.open_layers(), Ok(Some(layers)) if holds(&layers, &games.layers))
 	}
 
-	fn games_through(&self, walk: Walk) -> Games {
+	fn games_through(&self, walk: Walk, layers: io::Result<Option<Folder>>) -> Games {
 		let record = self.read_record();
 		let steam = self.steam();
 		let mut games = Games::default();
+		let unread = &mut games.unread;
+		let home = look(Folder::open(&self.home).map(Some), || self.home.clone(), unread);
 		// With what the record knows them by.
 		let mut in_home: BTreeMap<PathBuf, Option<&String>> = BTreeMap::from([(steam.to_path_buf(), None)]);
-		let listed = self.open_steam(STEAMAPPS).ok().flatten().and_then(|folder| {
-			let list = folder
-				.read(OsStr::new(LIBRARY_LIST), steam_files::LONGEST_LIST)
-				.ok()??;
-			steam_files::library_paths(std::str::from_utf8(&list).ok()?)
-		});
+		let listed = || -> io::Result<Option<Vec<PathBuf>>> {
+			let steamapps = home.as_ref().map(|home| walk(home, &steam.join(STEAMAPPS)));
+			let Some(steamapps) = steamapps.transpose()?.flatten() else {
+				return Ok(None);
+			};
+			let Some(list) = steamapps.read(OsStr::new(LIBRARY_LIST), steam_files::LONGEST_LIST)? else {
+				return Ok(None);
+			};
+			let paths = std::str::from_utf8(&list).ok().and_then(steam_files::library_paths);
+			let damaged = || io::Error::new(io::ErrorKind::InvalidData, "Steam's list of libraries is damaged");
+			paths.map(Some).ok_or_else(damaged)
+		};
+		let list = || self.home.join(steam).join(STEAMAPPS).join(LIBRARY_LIST);
+		let listed = look(listed(), list, unread);
 		for path in listed.unwrap_or_default() {
 			if let Ok(inside) = path.strip_prefix(&self.host_home) {
 				in_home.insert(inside.to_path_buf(), None);
 			}
 		}
 		let mut in_layers: BTreeMap<PathBuf, Option<&String>> = BTreeMap::new();
-		let linked = self.check().is_err();
-		if !linked && let Ok(names) = Folder::open(&self.layers).and_then(|layers| layers.names()) {
-			let names = names.flatten().take(steam_files::MOST_APPS);
-			in_layers.extend(names.map(|name| (name.into(), None)));
+		let layers = look(layers, || self.layers.clone(), unread);
+		if let Some(layers) = &layers {
+			let names = walk(layers, Path::new("")).and_then(|_| names_in(layers, steam_files::MOST_APPS));
+			let names = look(names, || self.layers.clone(), unread).unwrap_or_default();
+			in_layers.extend(names.into_iter().map(|name| (name.into(), None)));
 		}
 		let given: BTreeMap<String, &BTreeMap<String, Version>> = record
 			.library
@@ -667,31 +732,35 @@ impl ProfileFolders {
 			libraries.insert(place.inside, Some(name));
 		}
 		let (nothing, unknown) = (BTreeMap::new(), KnownFolders::new());
-		let mut is_incomplete = false;
-		let mut keep = |base: &Path, libraries: BTreeMap<PathBuf, Option<&String>>, fates: &mut Fates| {
+		let mut keep = |base, libraries: BTreeMap<PathBuf, Option<&String>>, fates: &mut Fates| {
 			for (inside, name) in libraries {
 				let given = name.and_then(|name| given.get(name)).copied().unwrap_or(&nothing);
 				let known = name.and_then(|name| record.folders.get(name)).unwrap_or(&unknown);
-				is_incomplete |= !keep_games(base, &inside, given, known, walk, fates);
+				keep_games(base, &inside, given, known, walk, fates, unread);
 			}
 		};
-		keep(&self.home, in_home, &mut games.home);
-		if !linked {
-			keep(&self.layers, in_layers, &mut games.layers);
+		if let Some(home) = &home {
+			keep((home, &self.home), in_home, &mut games.home);
 		}
-		games.is_incomplete = is_incomplete;
+		if let Some(layers) = &layers {
+			keep((layers, &self.layers), in_layers, &mut games.layers);
+		}
 		// The Proton versions that Steam did not install.
-		if let Ok(Some(tools)) = Folder::open(&self.home).and_then(|home| walk(&home, &steam.join(TOOLS))) {
+		let tools_at = || self.home.join(steam).join(TOOLS);
+		let tools = home.as_ref().map(|home| walk(home, &steam.join(TOOLS)));
+		if let Some(tools) = look(tools.transpose().map(Option::flatten), tools_at, unread) {
 			let given = |name: &OsStr| {
 				let mut libraries = record.library.iter();
 				libraries.any(|library| name.to_str().is_some_and(|name| library.tools.contains_key(name)))
 			};
-			if let Ok(names) = tools.names() {
-				let own = names.flatten().filter(|name| !given(name)).take(steam_files::MOST_APPS);
-				games
-					.home
-					.extend(own.map(|name| (steam.join(TOOLS).join(name), Fate::Stays)));
-			}
+			let names = look(names_in(&tools, usize::MAX), tools_at, unread).unwrap_or_default();
+			let own = names
+				.into_iter()
+				.filter(|name| !given(name))
+				.take(steam_files::MOST_APPS);
+			games
+				.home
+				.extend(own.map(|name| (steam.join(TOOLS).join(name), Fate::Stays)));
 		}
 		games
 	}
