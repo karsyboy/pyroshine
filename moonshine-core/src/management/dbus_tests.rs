@@ -701,10 +701,12 @@ async fn profiles_are_managed_and_announced() {
 		.copy_profile("alex", "{\"name\":\"Alex\",\"reset\":true}")
 		.await
 		.unwrap();
-	// Until the copy is a profile. When no word of it comes, say where it stands instead of only that.
+	// Until the copy is a profile. A copy ends with a sync of the whole file system, which takes as
+	// long as everything else that is being written to the disk, so this waits longer than for a
+	// signal. When no word of it comes, say where the copy stands instead of only that.
 	let started = std::time::Instant::now();
 	loop {
-		let word = tokio::time::timeout(Duration::from_secs(5), changed.next()).await;
+		let word = tokio::time::timeout(Duration::from_secs(60), changed.next()).await;
 		let Ok(Some(word)) = word else {
 			panic!("no word of the copy after {:?}: {:?}", started.elapsed(), list().await);
 		};
