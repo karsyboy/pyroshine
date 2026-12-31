@@ -740,13 +740,15 @@ impl PersistentState {
 		})
 	}
 
-	/// Forget the profile `id`, also in the settings of the clients that are assigned to it.
-	pub(crate) fn remove_profile(&self, id: &str) -> Result<bool, StateError> {
+	/// Forget the profile `id`, also in the settings of the clients that are assigned to it, and with the
+	/// `last` one the PIN of the Main profile. Which one that is, the caller knows: there may be
+	/// profiles without a record.
+	pub(crate) fn remove_profile(&self, id: &str, last: bool) -> Result<bool, StateError> {
 		self.transaction(|data| {
 			let mut changed = data.profiles.remove(id).is_some();
 			// It counts only while there are other profiles, and nobody would remember it when
 			// there is one again.
-			if data.profiles.is_empty() {
+			if last {
 				changed |= data.main_profile_pin.take().is_some();
 			}
 			let naming: Vec<_> = data

@@ -271,6 +271,11 @@ The [profiles of a client](MANAGEMENT.md#choose-the-devices-of-a-profile) limit 
 **Main profile** it cannot see, start or continue the PC's own Steam, its other applications or Desktop Mode. A client
 that was given no profile has the Main profile, and so has one that was revoked and pairs again.
 
+A session in a profile with a [PIN](MANAGEMENT.md#protect-a-profile-with-a-pin) can be continued, taken over or
+paused only by the devices of that profile and by the device that started it. The Main profile is not enough for that,
+and neither is **Use other devices' sessions**. A device with both can still end the session, so that the PC stays usable
+when somebody left a game running. Turn the permission off for a device that must not do that either.
+
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no
 paired client, so a client without `other_sessions` cannot touch it. The host

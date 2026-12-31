@@ -349,7 +349,12 @@ impl Profiles {
 		}
 		let path = self.files.join(id);
 		let layers = self.take_back_files(id, removed).map_err(failed("move", &path));
-		let record = self.state.remove_profile(id).map(drop).map_err(ProfileError::from);
+		// It never was a profile, so it is not the last one either.
+		let record = self
+			.state
+			.remove_profile(id, false)
+			.map(drop)
+			.map_err(ProfileError::from);
 		for error in [home, layers, record].into_iter().filter_map(Result::err) {
 			tracing::error!(profile = id, "Cannot take back the copy of a profile: {error}");
 		}

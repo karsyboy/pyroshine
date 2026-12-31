@@ -649,7 +649,8 @@ impl Profiles {
 		self.take_leftovers(id, true, &mut removed);
 		removed.sync()?;
 		let _changes = self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		self.state.remove_profile(id)?;
+		let last = self.known()?.iter().all(|known| known == id);
+		self.state.remove_profile(id, last)?;
 		self.drop_pictures(profile.settings.icon.as_deref());
 		Ok(removed)
 	}

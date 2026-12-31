@@ -475,6 +475,11 @@ impl ProfileUpkeep {
 			.unwrap_or_default()
 	}
 
+	/// [`Profiles::has_pin`] of the profile `id`.
+	pub(crate) fn has_pin(&self, id: &str) -> bool {
+		self.0.profiles.has_pin(Some(id))
+	}
+
 	/// Look at the profiles again: one was added, changed or reset.
 	pub(crate) fn profiles_changed(&self) {
 		self.0.changed.notify_one();

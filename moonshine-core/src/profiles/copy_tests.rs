@@ -283,6 +283,29 @@ fn a_copy_is_a_profile_of_its_own() {
 	NO_SHARING.set(false);
 }
 
+/// The original may be a profile without a record, and then there is none left when its copy is taken back.
+#[test]
+fn a_copy_that_is_taken_back_leaves_the_main_profiles_pin() {
+	let pc = Pc::with_files();
+	pc.profiles.state.remove_profile("alex", false).unwrap();
+	let stored = pin::stored(pin::Pin::parse("1234").unwrap()).unwrap();
+	pc.profiles.set_pin(None, Some(stored)).unwrap();
+
+	// By the copy itself, in its last steps, and by the next start.
+	INTERRUPT.set(1);
+	let (copied, removed) = pc.copy();
+	INTERRUPT.set(0);
+	assert!(copied.is_err());
+	removed.delete();
+	assert!(pc.profiles.has_pin(None));
+	write(&pc.profiles.copied_home("sam").join("save"), "gold: 7");
+	let profiles = open(&pc.root);
+	profiles.settle_copies();
+	assert!(!profiles.copied_home("sam").exists());
+	assert_eq!(pc.ids(), ["alex"]);
+	assert!(profiles.has_pin(None));
+}
+
 #[test]
 fn a_profile_that_never_started_is_copied_too() {
 	let pc = Pc::new();

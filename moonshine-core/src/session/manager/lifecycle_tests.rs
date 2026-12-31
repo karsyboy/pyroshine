@@ -537,7 +537,7 @@ fn keys_with_id(id: u32) -> SessionKeyData {
 	SessionKeyData::new(RemoteInputKey::from_bytes([id as u8; 16]), RemoteInputKeyId::new(id))
 }
 
-fn context() -> SessionContext {
+pub(super) fn context() -> SessionContext {
 	SessionContext {
 		application: Default::default(),
 		application_id: 1,

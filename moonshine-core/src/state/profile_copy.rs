@@ -433,7 +433,7 @@ mod tests {
 		drop(state);
 		// Today's mark is there now, and counts whatever the prerelease left.
 		assert!(folder.join("consoles.toml").exists());
-		fixture.load().remove_profile("robin").unwrap();
+		fixture.load().remove_profile("robin", false).unwrap();
 		assert_eq!(fixture.load().profiles().unwrap().len(), 2);
 	}
 
@@ -515,7 +515,7 @@ mod tests {
 		// Here.
 		let fixture = Fixture::new();
 		let state = fixture.load();
-		state.remove_profile("alex").unwrap();
+		state.remove_profile("alex", false).unwrap();
 		state.revoke(None, Some("phone")).unwrap();
 		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
 		assert!(!copy.contains("alex") && !copy.contains("phone"), "{copy}");
@@ -544,8 +544,8 @@ mod tests {
 		let state = fixture.load();
 		let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
 		state.set_client_settings("other", &nothing).unwrap();
-		state.remove_profile("alex").unwrap();
-		state.remove_profile("sam").unwrap();
+		state.remove_profile("alex", false).unwrap();
+		state.remove_profile("sam", false).unwrap();
 		assert!(fixture.copy().exists(), "a client has no profile at all");
 		state
 			.change_client_settings("other", |settings| *settings = ClientSettings::default())
@@ -574,7 +574,7 @@ mod tests {
 		let nothing: ClientSettings = toml::from_str("profile_only = true").unwrap();
 		fixture.load().set_client_settings("other", &nothing).unwrap();
 		let old = std::fs::read_to_string(fixture.copy()).unwrap();
-		fixture.load().remove_profile("alex").unwrap();
+		fixture.load().remove_profile("alex", false).unwrap();
 		let new = std::fs::read_to_string(fixture.copy()).unwrap();
 		std::fs::write(fixture.copy(), old).unwrap();
 		assert!(fixture.load().profile("alex").unwrap().is_none());
@@ -583,7 +583,7 @@ mod tests {
 		// The copy is written first, so a failure there leaves the state as it can be.
 		let state = fixture.load();
 		crate::durable::fail_next("rename", libc::ENOSPC);
-		assert!(state.remove_profile("sam").unwrap());
+		assert!(state.remove_profile("sam", false).unwrap());
 		assert!(!fixture.copy().exists(), "it still had the profile");
 		assert!(fixture.load().profiles().unwrap().is_empty());
 		assert!(
@@ -662,7 +662,7 @@ mod tests {
 			let state = fixture.load();
 			let before = std::fs::read(fixture.copy()).unwrap();
 			fail();
-			let removed = state.remove_profile("alex");
+			let removed = state.remove_profile("alex", false);
 			crate::durable::set_disk_full(false);
 			assert!(removed.is_err(), "{index}");
 			assert_eq!(std::fs::read(fixture.copy()).unwrap(), before, "{index}");
@@ -677,10 +677,10 @@ mod tests {
 		let before = std::fs::read(super::path(&path)).unwrap();
 		for operation in ["write", "file_sync", "rename"] {
 			crate::durable::fail_next(operation, libc::EIO);
-			assert!(state.remove_profile("alex").is_err(), "{operation}");
+			assert!(state.remove_profile("alex", false).is_err(), "{operation}");
 			assert_eq!(std::fs::read(super::path(&path)).unwrap(), before, "{operation}");
 		}
-		assert!(state.remove_profile("alex").unwrap());
+		assert!(state.remove_profile("alex", false).unwrap());
 		assert!(!super::path(&path).exists());
 	}
 
@@ -688,12 +688,12 @@ mod tests {
 	fn a_copy_that_cannot_be_deleted_is_not_used() {
 		let fixture = Fixture::new();
 		let state = fixture.load();
-		state.remove_profile("alex").unwrap();
+		state.remove_profile("alex", false).unwrap();
 		state
 			.change_client_settings("tv", |settings| *settings = ClientSettings::default())
 			.unwrap();
 		crate::durable::fail_next("remove", libc::EPERM);
-		state.remove_profile("sam").unwrap();
+		state.remove_profile("sam", false).unwrap();
 		assert!(fixture.copy().exists() && stale_mark(&fixture.copy()).exists());
 		assert!(profiles_in(&fixture.path()).is_empty());
 		// Also after an older version, which drops the mark in the state file.

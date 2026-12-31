@@ -565,7 +565,11 @@ async fn a_client_without_the_main_profile_joins_only_sessions_of_its_profiles()
 		host.server.sessions_of("tv").await.unwrap(),
 		SessionScope::Session(SessionEpoch::new(1))
 	);
-	assert_eq!(scope, SessionScope::Any, "a client with the Main profile");
+	assert_eq!(
+		scope,
+		SessionScope::Session(SessionEpoch::new(1)),
+		"a client with the Main profile"
+	);
 	sessions.stop_session().await.unwrap();
 
 	// With nothing to protect, the answers are the usual ones.
@@ -637,6 +641,103 @@ async fn a_client_without_the_main_profile_joins_only_sessions_of_its_profiles()
 	assert!(host.resume().await.contains("find application with ID"));
 	assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"));
 	assert!(!host.runs().await);
+}
+
+/// The PIN of a profile keeps other people out of what runs in it, also those whose device has the Main
+/// profile. They can only end it, so that a session that somebody left does not keep them from playing.
+#[tokio::test]
+async fn a_session_behind_a_pin_is_for_the_profiles_devices_and_the_one_that_started_it() {
+	use crate::profiles::pin::{Pin, stored};
+
+	let (host, _folder) = host_with_profiles().await;
+	let server = &host.server;
+	let sessions = &server.session_manager;
+	let steam = host.id("Steam").await;
+	let no_desktop = ClientSettings {
+		desktop_mode: false,
+		..assigned(&[])
+	};
+	let trust = server.client_manager.persistent_state();
+	trust.add_paired_cert("phone".into()).unwrap();
+	let stored = stored(Pin::parse("1234").unwrap()).unwrap();
+	server.profiles.registry.set_pin(Some("alex"), Some(stored)).unwrap();
+
+	for (profile, starts, has, tv, continues) in [
+		("alex", "phone", "phone", assigned(&[]), false),
+		("alex", "phone", "phone", no_desktop.clone(), false),
+		("alex", "phone", "phone", assigned(&["@host", "sam"]), false),
+		// It went on with the session before there was a PIN.
+		("alex", "phone", "tv", assigned(&[]), false),
+		("alex", "phone", "phone", assigned(&["alex"]), true),
+		("alex", "phone", "phone", assigned(&["@host", "alex"]), true),
+		// Its player typed the PIN, whoever went on since.
+		("alex", "tv", "tv", assigned(&[]), true),
+		("alex", "tv", "phone", assigned(&[]), true),
+		("alex", "tv", "phone", no_desktop.clone(), true),
+		// No PIN.
+		("sam", "phone", "phone", assigned(&[]), true),
+		("sam", "phone", "phone", no_desktop, true),
+		("sam", "phone", "phone", assigned(&["alex"]), false),
+	] {
+		let case = format!("in {profile}, started by {starts}, now of {has}, for {tv:?}");
+		let mine = has == "tv";
+		let ends = mine || tv.has_main_profile() || continues;
+		host.set(tv);
+		let run = async || {
+			let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+			context.application_id = steam as i32;
+			context.client_identity = Some(starts.into());
+			context.application = ApplicationConfig {
+				profile: Some(profile.into()),
+				..application("Steam", &["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"])
+			};
+			let foreground = sessions.reporting_session_for_test(context).await;
+			sessions.taken_over_for_test(has).await;
+			foreground
+		};
+		let _foreground = run().await;
+
+		let resumed = host.resume().await;
+		let refusal = format!("find application with ID {steam}.");
+		assert_eq!(resumed.contains(&refusal), !continues, "{case}: {resumed}");
+		// A launch of what runs is no way in.
+		let launched = host.launch(steam).await;
+		assert!(!launched.contains("status_code=\"200\""), "{case}: {launched}");
+
+		// A client's own session is shown to it whatever happens to its profiles.
+		let shown = continues || mine;
+		let view = host.get("tv", "session").await;
+		let owner = match (mine, shown) {
+			(true, _) => "you",
+			(_, true) => "unknown",
+			_ => "other_device",
+		};
+		assert_eq!(view["owner"], owner, "{case}");
+		assert_eq!(view["app"] != Value::Null, shown, "{case}: {view}");
+		for route in ["session/suspend", "session/resume"] {
+			let pause = host.native(Some("tv"), "POST", route, "", "").await.body;
+			assert_eq!(pause["reason"] == "not_owner", !shown, "{case}: {pause}");
+		}
+		let moved = host.native(Some("tv"), "POST", "session/continue-here", "", "").await;
+		assert_eq!(moved.status, if shown { 200 } else { 403 }, "{case}");
+		assert_eq!(
+			host.get("phone", "session").await.get("moved_to").is_some(),
+			shown && !mine,
+			"{case}"
+		);
+		assert!(host.runs().await, "{case}");
+
+		let closed = host.native(Some("tv"), "POST", "session/close-game", "", "").await;
+		assert_eq!(closed.status, if ends { 200 } else { 409 }, "{case}");
+		assert_eq!(host.runs().await, !ends, "{case}");
+		if ends {
+			let _foreground = run().await;
+			assert!(host.read("/cancel").await.1.contains("<cancel>1</cancel>"), "{case}");
+			assert!(!host.runs().await, "{case}");
+		} else {
+			sessions.stop_session().await.unwrap();
+		}
+	}
 }
 
 /// The selection that a client with these profiles gets for Steam: the names in their order.

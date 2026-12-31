@@ -200,7 +200,8 @@ nothing matches, so a damaged state file opens no profile; the operator sets the
 `ProfileSettings`: a change of the profile and a reset keep it, a copy of the profile has none, and a backup has
 none. Deleting the profile deletes it. The Main profile's PIN counts only while there are other profiles, and
 cannot be set without one: alone it would stand before everything on this PC, with no profile that shows there is
-one to take away. It is deleted with the last other profile. Both are in
+one to take away. It is deleted with the last other profile, where one without a record counts too: a folder from
+an earlier version, or an id that only the configuration or a client names. Both are in
 [the copy for older versions](#running-an-older-version), which brings them back after a stable version ran. A
 prerelease of 0.27 from before the PINs keeps that copy itself and does not know the Main profile's PIN, so that one
 is gone after it ran; the PINs of the other profiles stay.
@@ -215,9 +216,9 @@ window opens the pad.
 
 | Not asked | Why |
 | --- | --- |
-| A session that runs, when its client comes back or another client of the profile continues it | Nothing starts, and no window of ours is on the screen |
+| A session that runs, when the client that started it comes back or another client of the profile continues it | Nothing starts, and no window of ours is on the screen. [All other clients are refused](#who-may-go-on-with-a-session) |
 | Desktop Mode | There is no compositor of ours to show a window in. The operator chooses per device who has Desktop Mode |
-| The Play page of the web interface | Whoever is signed in there can set and remove every PIN |
+| A start on the Play page of the web interface | Whoever is signed in there can set and remove every PIN |
 
 **Wrong tries** are counted for each profile, for all clients together, in memory. After the fifth wrong PIN in a
 row, every further try needs a wait of 60 seconds first, during which nothing is compared, the right PIN neither.
@@ -231,7 +232,9 @@ from 160 of 255 and release below 96. Typed digits are shown as dots, and the fo
 button is left out, because clients keep it for themselves; paddles, the touchpad and the other extra buttons are
 left out because not every controller has them. After a wrong PIN the pad starts anew, and a press of A only takes
 the words away, so that it does not type a digit that nobody sees. What the web server says of a PIN names the choice
-that it was sent for, and the pad takes it only while it waits for that answer.
+that it was sent for, and the pad takes it only while it waits for that answer. Until then there is no way back to
+the choices: if the PIN is right, the application starts, and a second choice could not. A selection with a single
+profile can be left all the time, which ends the start.
 
 | Digit | Xbox | PlayStation |
 | --- | --- | --- |
@@ -389,20 +392,6 @@ its two lists have the same entries with the same IDs.
   as the shortcuts that two people added to their Steam, the profile's name is added. The native API shows the
   play times and downloads of a game from the profile used last, if that has any.
 
-A client without the Main profile also touches no session outside of its profiles (`Webserver::sessions_of`). It may
-resume or end a session, take it over, pause it, or see what it plays only if it could start that
-application in that profile, from its list as it is at that moment. The same game in a profile that it is not
-assigned to is not that application, and neither is one of the host. `/resume` and `/cancel` refuse it like
-a launch of an application that is not in the list; the native API as if another client had the session and this
-one no permission for it. For a client with the Main profile the same holds only for a session of Desktop
-Mode, if it may not have that.
-
-A client's own session stays its own when the game is no longer in the list, for example because it
-was uninstalled, as long as the client is assigned to the session's profile. It can end any session
-that it started itself. The permission to use other clients' sessions is needed as before. A launch may
-still replace any session that this permission covers, so that a client without the Main profile can play at
-all when something else was left running.
-
 The games are read when a client asks for its list or launches (`app_scanner/profile.rs`,
 `app_scanner/service/profile.rs`): the manifests, shortcuts and art in the profile's home folder,
 and the manifests in `layers/<library>/steamapps/`. Without a change in the files, that costs a few
@@ -439,6 +428,34 @@ have go first when there are too many.
 A Steam scanner that the configuration runs in a profile with shared games or the short view
 reads the same folders (`ProfileFiles`), so it finds the games that the profile has. In a profile
 without either it reads the home folder as it always did, like that of the host.
+
+### Who may go on with a session
+
+A client without the Main profile also touches no session outside of its profiles (`Webserver::sessions_of`). It may
+resume or end a session, take it over, pause it, or see what it plays only if it could start that
+application in that profile, from its list as it is at that moment. The same game in a profile that it is not
+assigned to is not that application, and neither is one of the host. `/resume` and `/cancel` refuse it like
+a launch of an application that is not in the list; the native API as if another client had the session and this
+one no permission for it. For a client with the Main profile the same holds only for a session of Desktop
+Mode, if it may not have that, and for one behind a PIN.
+
+**Behind a PIN.** While a profile has a PIN, a session in it is only for the clients that are assigned to the
+profile, and for the one that launched it, whose player typed the PIN, also after another client went on with it.
+The Main profile is not enough, although it is for a session in a profile without a PIN. What counts is whether
+there is a PIN when the client asks, so a new PIN also holds for a session that runs. The Play page is treated like
+a client with the Main profile alone: it goes on with such a session only if it was started there
+(`SessionManager::stream_to_browser`). A `/launch` of the application that runs joins no session, whoever asks.
+
+Ending is not going on: a client with the Main profile may still end such a session, with `/cancel`,
+`session/close-game` or a launch of something else (`Webserver::sessions_to_end`). The Main profile is the owner's, and
+a session that somebody left would otherwise keep the owner from playing. The permission to use other clients'
+sessions is needed for that as always.
+
+A client's own session stays its own when the game is no longer in the list, for example because it
+was uninstalled, as long as the client is assigned to the session's profile. It can end any session
+that it started itself. The permission to use other clients' sessions is needed as before. A launch may
+still replace any session that this permission covers, so that a client without the Main profile can play at
+all when something else was left running.
 
 ## Shared games
 
@@ -930,7 +947,9 @@ A support bundle shows ids and names as
   wrong tries and what forgets it, the Main profile's PIN with and without other profiles.
   `profile_choice.rs` and `screen.rs`: every digit's button, the triggers, the pad at every size with every input,
   the wait. `webserver/client_list_tests.rs`: when a launch asks, and that nothing starts without the PIN whatever the
-  window sends. `management/web/tests.rs`: the operation, and that no answer, state file line or backup has the PIN.
+  window sends; who may go on with a session behind a PIN and who may end it, through every request.
+  `session/manager/tests.rs`: the same for a browser. `management/web/tests.rs`: the operation, and that no answer,
+  state file line or backup has the PIN.
 - By hand or in the end-to-end harness: the selection with a real client and a controller, with and without a PIN.
 - `app_scanner/profile_tests.rs`, `app_scanner/service_tests.rs`: which games a profile has, links and
   paths in its home, IDs across profiles and restarts.
