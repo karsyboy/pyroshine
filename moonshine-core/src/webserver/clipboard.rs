@@ -25,13 +25,9 @@ impl Webserver {
 		params: Params,
 		caller: &Caller,
 	) -> Response<Full<Bytes>> {
-		if self
-			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
-		{
+		let Ok(client) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) else {
 			return status(StatusCode::UNAUTHORIZED);
-		}
-		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		};
 		if !self.client_manager.permissions(client).clipboard {
 			return status(StatusCode::FORBIDDEN);
 		}

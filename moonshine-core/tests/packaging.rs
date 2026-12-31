@@ -110,7 +110,8 @@ fn the_guide_for_own_builds_installs_what_the_packages_install() {
 		let source = lines.next().unwrap().trim_start_matches("./");
 		let target = lines.find_map(|line| line.trim().strip_prefix("dst: ")).unwrap();
 		// The guide builds PyroWave elsewhere, and copies folders as a whole. Licenses have another path on Debian.
-		let expected = if source.starts_with("dist/icons/") {
+		// The largest icon is a link to the web interface's copy in the packages; the guide copies the file.
+		let expected = if source.starts_with("dist/icons/") || target.starts_with("/usr/share/icons/hicolor/") {
 			"dist/icons/hicolor"
 		} else if source.starts_with("target/") || source.starts_with("/usr/") {
 			target

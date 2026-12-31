@@ -14,7 +14,7 @@ use super::responses::{bad_request, escape_xml, not_found_because};
 
 impl Webserver {
 	pub(super) async fn app_list(&self, client: &str) -> Response<Full<Bytes>> {
-		let list = self.client_list(Some(client), Read::Now).await;
+		let list = self.client_list(client, Read::Now).await;
 		let response = app_list_xml(&list.catalog, self.hdr_supported);
 		let mut response = Response::new(Full::new(Bytes::from(response)));
 		response
@@ -42,7 +42,7 @@ impl Webserver {
 		};
 
 		// Clients ask for the art of many entries at once, after they read the list.
-		let catalog = self.client_list(Some(client), Read::Last).await.catalog;
+		let catalog = self.client_list(client, Read::Last).await.catalog;
 		let entry = match catalog.find(application_id) {
 			Some(entry) => entry,
 			None => {

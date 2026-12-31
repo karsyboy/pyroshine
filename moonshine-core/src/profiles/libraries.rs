@@ -194,7 +194,7 @@ fn steam_libraries(home: &Path) -> Result<Vec<PathBuf>, steamlocate::Error> {
 
 /// Steam's own folder in a profile's `home`, relative to it: where it is, or for a home without
 /// Steam where the host's is.
-pub(super) fn steam_folder(home: &Path, host_home: Option<&Path>) -> &'static Path {
+pub(super) fn steam_folder(home: &Path, host_home: &Path) -> &'static Path {
 	let installed = |home: &Path| {
 		STEAM_FOLDERS[..2]
 			.iter()
@@ -202,7 +202,7 @@ pub(super) fn steam_folder(home: &Path, host_home: Option<&Path>) -> &'static Pa
 	};
 	Path::new(
 		installed(home)
-			.or_else(|| host_home.and_then(installed))
+			.or_else(|| installed(host_home))
 			.unwrap_or(&STEAM_FOLDERS[0]),
 	)
 }
@@ -385,14 +385,11 @@ mod tests {
 	fn a_profile_has_steam_where_it_is_installed() {
 		let folder = tempfile::tempdir().unwrap();
 		let (host, profile) = (folder.path().join("host"), folder.path().join("profile"));
-		assert_eq!(steam_folder(&profile, Some(&host)), Path::new(".local/share/Steam"));
+		assert_eq!(steam_folder(&profile, &host), Path::new(".local/share/Steam"));
 		std::fs::create_dir_all(host.join(".steam/debian-installation/steamapps")).unwrap();
-		assert_eq!(
-			steam_folder(&profile, Some(&host)),
-			Path::new(".steam/debian-installation")
-		);
+		assert_eq!(steam_folder(&profile, &host), Path::new(".steam/debian-installation"));
 		std::fs::create_dir_all(profile.join(".local/share/Steam/steamapps")).unwrap();
-		assert_eq!(steam_folder(&profile, Some(&host)), Path::new(".local/share/Steam"));
+		assert_eq!(steam_folder(&profile, &host), Path::new(".local/share/Steam"));
 	}
 
 	#[test]

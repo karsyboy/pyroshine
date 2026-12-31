@@ -14,18 +14,6 @@ pub(super) struct CaptureTick {
 	pub released: usize,
 }
 
-#[cfg(test)]
-pub(super) fn prepare_capture<K: Eq + Hash, B>(
-	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
-	indices: &mut HashMap<K, usize>,
-	screen_dirty: bool,
-	capture_age: Duration,
-	flush_releases: impl FnOnce(),
-) -> CaptureTick {
-	let mut unused = Vec::new();
-	prepare_capture_recycling(held, indices, &mut unused, 0, screen_dirty, capture_age, flush_releases)
-}
-
 /// Release completed scanout holds and flush client events before the static
 /// screen gate, recycling released `Arc<AtomicBool>` flags whose encoder
 /// reference has already been dropped so direct scanout avoids per-frame
@@ -219,10 +207,6 @@ impl SceneExtras {
 		.into_iter()
 		.find_map(|(yes, reason)| yes.then_some(reason))
 	}
-	#[cfg(test)]
-	pub fn requires_composition(&self, mode: CaptureMode) -> bool {
-		self.rejection(mode).is_some()
-	}
 }
 
 pub(super) fn surface_view_rejection(
@@ -364,22 +348,38 @@ pub(super) fn direct_layer_rejection(
 }
 
 #[cfg(test)]
-fn surface_view_is_direct(
-	view: smithay::backend::renderer::utils::SurfaceView,
-	buffer_scale: i32,
-	transform: smithay::utils::Transform,
-	output: smithay::utils::Size<i32, smithay::utils::Logical>,
-) -> bool {
-	surface_view_rejection(view, buffer_scale, transform, output).is_none()
-}
-
-#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::session::compositor::cursor::CursorState;
 	use smithay::input::pointer::CursorImageStatus;
 	use std::cell::Cell;
 	use std::rc::Rc;
+
+	fn prepare_capture<K: Eq + Hash, B>(
+		held: &mut Vec<(Arc<AtomicBool>, K, B)>,
+		indices: &mut HashMap<K, usize>,
+		screen_dirty: bool,
+		capture_age: Duration,
+		flush_releases: impl FnOnce(),
+	) -> CaptureTick {
+		let mut unused = Vec::new();
+		prepare_capture_recycling(held, indices, &mut unused, 0, screen_dirty, capture_age, flush_releases)
+	}
+
+	impl SceneExtras {
+		fn requires_composition(&self, mode: CaptureMode) -> bool {
+			self.rejection(mode).is_some()
+		}
+	}
+
+	fn surface_view_is_direct(
+		view: smithay::backend::renderer::utils::SurfaceView,
+		buffer_scale: i32,
+		transform: smithay::utils::Transform,
+		output: smithay::utils::Size<i32, smithay::utils::Logical>,
+	) -> bool {
+		surface_view_rejection(view, buffer_scale, transform, output).is_none()
+	}
 
 	struct BufferHold(Rc<Cell<usize>>);
 	impl Drop for BufferHold {

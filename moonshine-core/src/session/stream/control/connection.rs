@@ -116,8 +116,7 @@ struct ControlLoop {
 	launch_curtain: LaunchCurtain,
 	commands: PcCommands,
 	clipboard: Option<ClipboardSync>,
-	/// `None` unless the host adapts the bitrate to the network.
-	network: Option<NetworkAdaptation>,
+	network: NetworkAdaptation,
 	mode_requests: watch::Sender<NewestRequest>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
@@ -209,10 +208,7 @@ pub(super) async fn run_control_loop(
 	presence_tx.send_replace(presence);
 	let (feedback_tx, feedback_rx) = feedback_channel();
 	let cipher = ControlCipher::from_keys(&keys_rx.borrow());
-	let network = media
-		.video
-		.adaptation()
-		.map(|source| NetworkAdaptation::new(source.clone(), media.video.rate_control.clone()));
+	let network = NetworkAdaptation::new(media.video.adaptation().clone(), media.video.rate_control.clone());
 	let display = authorization_rx.borrow().options().display_luminance;
 	let mut control = ControlLoop {
 		host,
@@ -563,9 +559,7 @@ impl ControlLoop {
 		if let Some(clipboard) = &mut self.clipboard {
 			clipboard.forget_client();
 		}
-		if let Some(network) = &mut self.network {
-			network.forget_client();
-		}
+		self.network.forget_client();
 		if let Some(pause) = &mut self.pause {
 			pause.asked = false;
 			pause.answers = mpsc::channel(4);
@@ -765,10 +759,7 @@ impl ControlLoop {
 		}
 		let generation = self.peers.generation();
 		if self.peers.active().is_some()
-			&& let Some(message) = self
-				.network
-				.as_mut()
-				.and_then(|network| network.notice(generation, now))
+			&& let Some(message) = self.network.notice(generation, now)
 		{
 			self.send_to_client(&message.as_packet(), "link notice");
 			self.host.flush().await;
@@ -1043,17 +1034,15 @@ impl ControlLoop {
 			},
 			ControlMessage::ArrivalReport(Some(report)) => {
 				let generation = self.peers.generation();
-				if let Some(network) = &mut self.network {
-					network.follow(&report, generation, received);
-				}
+				self.network.follow(&report, generation, received);
 			},
 			ControlMessage::ArrivalReport(None) => {
 				tracing::debug!("Ignoring an unreadable arrival report");
 			},
 			ControlMessage::LinkNotices(wanted) => {
 				tracing::debug!(?wanted, "The client asks for link notices");
-				if let (Some(network), Some(wanted)) = (&mut self.network, wanted) {
-					network.request_notices(wanted);
+				if let Some(wanted) = wanted {
+					self.network.request_notices(wanted);
 				}
 			},
 			ControlMessage::PhaseLockReport(Some(message)) => {

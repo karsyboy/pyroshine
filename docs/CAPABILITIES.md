@@ -95,7 +95,7 @@ they occur. The verified hardware is listed in [GPU compatibility](GPU_COMPATIBI
 | Video encryption (AES-GCM, per-generation keys) | Implemented | `transport/packetizer/encryption.rs`, `session/keys.rs` | `packetizer`, `keys::tests` | `bench --encrypt-video` |
 | ChaCha20-Poly1305 for video and control, authenticated audio and microphone | Implemented | `session/stream/cipher.rs` | `cipher::tests`, `packetizer`, `control::tests`, `rtsp::tests`, `encoder`, `microphone` | — (needs a client that asks for it) |
 | Video FEC (off/fixed/auto) | Implemented | `session/stream/video/transport/fec.rs` | `fec` | `bench --fec-mode auto` |
-| GSO batching and send pacing | Implemented | `gso_socket.rs`, `pacing_timer.rs` | `gso_socket` | `bench` (transport summary) |
+| GSO batching and send pacing | Implemented | `gso_socket.rs` | `gso_socket` | `bench` (transport summary) |
 | Endpoint discovery bound to the authorized generation | Implemented | `session/authorization.rs`, `video/transport/delivery.rs` | `authorization::tests`, `video::tests::endpoint_discovery_is_bound_…` | `cycles` |
 | Lossless PCM audio, repeated audio packets | Implemented | `audio/pcm.rs`, `audio/redundancy.rs` | `pcm::tests`, `redundancy::tests`, `encoder`, `rtsp::tests` | — (needs a client) |
 | 7.1.4 audio | Implemented | `audio/config.rs`, `audio/buffer.rs`, `audio/pulse_server/` | `audio::config`, `channel_map_tests`, `encoder` | `hw:real_pulse_clients_play_every_layout_and_may_vanish`; a real 7.1.4 speaker setup not checked |

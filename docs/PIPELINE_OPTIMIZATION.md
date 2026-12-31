@@ -490,7 +490,7 @@ the rate: its work (about 0.6 ms at 4K) takes 4–6 ms on AMD's compute queue
 beside the game, or queues behind the game on the graphics queue for 7–15 ms,
 and the synchronous encode cannot take the next capture before it finishes.
 Overlapping the transport does not change that.
-PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link), or at the [link's own pace](#pace-of-h264-hevc-and-av1-on-a-known-link) between two wired ends. Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
+PyroWave is paced with `clock_nanosleep` on the dedicated `video-tx` OS thread. Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link), or at the [link's own pace](#pace-of-h264-hevc-and-av1-on-a-known-link) between two wired ends. Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a long stall moves the remaining pacing schedule back at the pace the frame had; no overdue later chunks are released together. A chunk holds at most 16 datagrams and no more bytes than 16 ordinary ones (two of the largest jumbo packets), with GSO and without; that is the largest burst within the schedule.
 
 A client behind a slow port or adapter with a small buffer can lose conventional frames to these
 bursts although the port carries the bitrate. `transport/loss_pace.rs` reads the client's FEC reports:
@@ -596,9 +596,9 @@ grid continue, so the first tick after a client returns sends callbacks again.
 
 Each encoder epoch packetizes on its own `video-packetize` thread, so FEC and
 encryption (about 1 ms for a 1 MB encrypted 4K frame) never occupy a Tokio
-worker. Frames are still packetized one at a time in order. On the
-multi-threaded runtime the paced sender has its own `video-tx` thread, which
-sleeps with `clock_nanosleep` until each chunk's deadline.
+worker. Frames are still packetized one at a time in order. The paced sender
+has its own `video-tx` thread, which sleeps with `clock_nanosleep` until each
+chunk's deadline.
 
 As their first call, most of the stream's threads ask the scheduler for what
 they need (`session/scheduling.rs`), without a privilege. With a shorter EEVDF
@@ -825,10 +825,10 @@ sequencing. Each frame's shards live in one contiguous `ShardBatch`
 Reed-Solomon FEC (`fec.rs`) covers plaintext shards, then optional AES-GCM
 encryption is applied per shard. `fec_mode = "auto"` adjusts parity from the
 client's FEC status feedback. `gso_socket.rs` sends with UDP GSO and a
-per-datagram fallback; raw `WouldBlock` retries must go through Tokio readiness. PyroWave frames are paced across a
-bitrate-derived window anchored to capture time (`pacing_timer.rs`); a frame
-whose window elapsed during encode is sent before the next capture slot, and
-the schedule rebases after backpressure rather than bursting. No schedule is
+per-datagram fallback; after `WouldBlock` it waits in `poll(POLLOUT)` on the
+`video-tx` thread. PyroWave frames are paced across a bitrate-derived window
+anchored to capture time; a frame whose window elapsed during encode is sent
+before the next capture slot, and the schedule rebases after backpressure rather than bursting. No schedule is
 faster than the host's Ethernet link to the client (`link_budget.rs`), which
 also bounds the PyroWave bitrate and its automatic FEC. When the client asks for
 QoS, `session/stream/qos.rs` marks video and audio with DSCP CS5 and CS7 (IPv4

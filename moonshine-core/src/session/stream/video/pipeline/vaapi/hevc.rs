@@ -364,15 +364,15 @@ impl Hevc {
 		w.flag(false); // cabac_init_present_flag
 		w.ue(0); // num_ref_idx_l0_default_active_minus1
 		w.ue(0); // num_ref_idx_l1_default_active_minus1
-		w.se(0); // init_qp_minus26
+		w.ue(0); // init_qp_minus26, se(v)
 		w.flag(false); // constrained_intra_pred_flag
 		w.flag(t.transform_skip);
 		w.flag(t.cu_qp_delta);
 		if t.cu_qp_delta {
 			w.ue(t.cu_qp_delta_depth());
 		}
-		w.se(0); // pps_cb_qp_offset
-		w.se(0); // pps_cr_qp_offset
+		w.ue(0); // pps_cb_qp_offset, se(v)
+		w.ue(0); // pps_cr_qp_offset, se(v)
 		w.flag(false); // pps_slice_chroma_qp_offsets_present_flag
 		w.flag(false); // weighted_pred_flag
 		w.flag(false); // weighted_bipred_flag
@@ -434,7 +434,7 @@ impl Hevc {
 			}
 			w.ue(0); // five_minus_max_num_merge_cand
 		}
-		w.se(0); // slice_qp_delta
+		w.ue(0); // slice_qp_delta, se(v)
 		// pps_loop_filter_across_slices_enabled_flag with deblocking enabled.
 		w.flag(true); // slice_loop_filter_across_slices_enabled_flag
 		w.trailing_bits(); // byte_alignment(): a one bit, then zero bits

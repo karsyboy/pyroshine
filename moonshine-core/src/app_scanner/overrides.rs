@@ -51,7 +51,6 @@ pub enum ClearField {
 	OutputScale,
 	Stdout,
 	Stderr,
-	#[serde(alias = "console")]
 	Profile,
 	FrameLimitMode,
 	FrameLimitFps,
@@ -83,7 +82,6 @@ pub struct ApplicationOverride {
 	pub stderr: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub launch_timeout_secs: Option<u64>,
-	#[serde(alias = "console")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

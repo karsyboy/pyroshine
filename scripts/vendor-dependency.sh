@@ -6,6 +6,10 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dependency="${1:?missing dependency}"
 shift
+# Files a tool generates from other files of the tree: "FILE INPUT...". They are
+# kept as committed instead of being patched, and vendor-generated.py checks
+# them against their inputs (vendor/README.md, "Generated files").
+generated=()
 case "${dependency}" in
   pixelforge)
     upstream="https://github.com/hgaiser/pixelforge"
@@ -18,6 +22,12 @@ case "${dependency}" in
     files=(CMakeLists.txt LICENSE README.md bitstream checkout_granite.sh com_ptr.hpp
       encode_desktop.cpp link.T patches pkg-config pyrowave-shared.def pyrowave.h
       'pyrowave_*.cpp' 'pyrowave_*.hpp' shaders slangmosh.sh tests yuv4mpeg.cpp yuv4mpeg.hpp)
+    # The scaler shader is in Granite, so its inputs are Granite's pin and the
+    # patches to it.
+    generated=(
+      'shaders/slangmosh.hpp slangmosh.sh shaders/slangmosh.json'
+      'shaders/slangmosh_scaler.hpp slangmosh.sh checkout_granite.sh patches/*.patch'
+    )
     ;;
   *) echo "error: unknown dependency ${dependency}" >&2; exit 1 ;;
 esac
@@ -29,7 +39,7 @@ ref=""
 source="${upstream}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --check|--test)
+    --check|--test|--update-generated)
       [[ "${mode}" == regenerate && -z "${ref}" ]] || { echo "error: choose one operation" >&2; exit 1; }
       mode="${1#--}"
       ;;
@@ -69,6 +79,18 @@ if [[ "${mode}" == test ]]; then
   exit 0
 fi
 
+if [[ "${mode}" == update-generated ]]; then
+  [[ ${#generated[@]} -gt 0 ]] || { echo "error: ${dependency} has no generated files" >&2; exit 1; }
+  python3 "${root}/scripts/vendor-generated.py" update "${dependency}" "${generated[@]}"
+  exit 0
+fi
+
+for entry in "${generated[@]}"; do
+  [[ -f "${vendor}/${entry%% *}" ]] || {
+    echo "error: vendor/${dependency}/${entry%% *} is missing. It is not in the patches; restore it from Git." >&2
+    exit 1
+  }
+done
 pinned="$(sed -n 's/^commit //p' "${base_file}")"
 [[ "${pinned}" =~ ^[0-9a-f]{40}$ ]] || { echo "error: invalid commit in ${base_file}" >&2; exit 1; }
 [[ -n "${ref}" ]] || ref="${pinned}"
@@ -94,6 +116,14 @@ for patch in "${patches}"/[0-9][0-9][0-9][0-9]-*.patch; do
     echo "Rebase the patch onto the new upstream, or drop it if upstream fixed the issue." >&2
     exit 1
   fi
+  touched="$(git -C "${work}/src" apply --numstat "${patch}" | cut -f3)"
+  for entry in "${generated[@]}"; do
+    if grep -qxF -- "${entry%% *}" <<<"${touched}"; then
+      echo "error: $(basename "${patch}") changes the generated file ${entry%% *}." >&2
+      echo "Write the patch again without it; see \"Generated files\" in vendor/README.md." >&2
+      exit 1
+    fi
+  done
   git -C "${work}/src" apply "${patch}"
   count=$((count + 1))
 done
@@ -104,6 +134,10 @@ for file in "${files[@]}"; do
   matches=("${work}/src/"${file})
   [[ -e "${matches[0]}" ]] || { echo "error: ${file} is missing upstream" >&2; exit 1; }
   cp -a "${matches[@]}" "${work}/out/"
+done
+# Keep the committed content of generated files, with upstream's file mode.
+for entry in "${generated[@]}"; do
+  cat "${vendor}/${entry%% *}" > "${work}/out/${entry%% *}"
 done
 
 if [[ "${mode}" == check ]]; then
@@ -125,6 +159,9 @@ if [[ "${mode}" == check ]]; then
     fi
   fi
   python3 "${root}/scripts/check-vendor-pins.py" "${dependency}"
+  if [[ ${#generated[@]} -gt 0 ]]; then
+    python3 "${root}/scripts/vendor-generated.py" check "${dependency}" "${generated[@]}"
+  fi
   echo "vendor/${dependency} matches ${commit} plus ${count} patch(es); pins agree."
   exit 0
 fi
@@ -135,4 +172,9 @@ find "${vendor}" -mindepth 1 -maxdepth 1 ! -name LOCAL_CHANGES.md -exec rm -rf {
 cp -a "${work}/out/." "${vendor}/"
 printf 'commit %s\ndescribe %s\n' "${commit}" "${describe}" > "${base_file}"
 echo "vendor/${dependency} regenerated from ${describe} (${commit}), ${count} patch(es)."
+if [[ ${#generated[@]} -gt 0 ]]; then
+  # Not a failure: the new inputs must be in place before the file is regenerated.
+  python3 "${root}/scripts/vendor-generated.py" check "${dependency}" "${generated[@]}" \
+    || echo "warning: --check fails until this is resolved." >&2
+fi
 echo "When changing the base, update Cargo pins and LOCAL_CHANGES.md, then run --check and --test."
