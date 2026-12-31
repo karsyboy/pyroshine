@@ -92,6 +92,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Pictures leave the PC a little earlier.** Pyroshine sends a picture in small groups of packets, and Linux ended each short wait between two groups about 0.05 ms late. These waits now end on time more often.
 - **Steadier streams beside a game that uses the whole processor** (Linux 6.12 or later). The parts of Pyroshine that capture, encode and send the picture now wait less for a busy game, and so does your input. The game keeps its share of the processor, and there is nothing to set.
 - **The deb and rpm packages suggest MangoHud**, which the optional [`mangohud` frame limiter](CONFIGURATION.md#frame_limit) needs. Nothing is installed by itself.
+- **Smaller downloads.** The packages are compressed harder: about 15.5 MiB instead of 19.5 MiB for the tarball and the Arch package, and about 17.4 MiB instead of 20.5 to 21 MiB for the deb and rpm packages. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
 
 ### Fixed
 
