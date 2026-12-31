@@ -42,6 +42,7 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) fn open(selection: Arc<ProfileSelection>, socket: PathBuf) -> std::io::Result<()> {
 	let show = move || {
 		let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show(selection.clone(), &socket)));
+		selection.window_closed();
 		match shown {
 			Ok(Ok(())) => return,
 			Ok(Err(error)) => tracing::warn!(%error, "The selection of a profile ended"),
