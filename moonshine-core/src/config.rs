@@ -117,7 +117,7 @@ impl Config {
 			path.display()
 		);
 		let config = Self::default();
-		let text = toml::to_string_pretty(&config)?;
+		let text = created_text(&config)?;
 		let write = || {
 			if let Some(directory) = path.parent() {
 				std::fs::create_dir_all(directory)?;
@@ -417,6 +417,31 @@ impl Default for Config {
 	}
 }
 
+/// The text of a new configuration file: the default settings, without the lists of tables that are
+/// empty. `key = []` would make a `[[key]]` table, which the guides show for these lists, a second
+/// definition of the key, and the file could not be read any more.
+fn created_text(config: &Config) -> Result<String, toml::ser::Error> {
+	let text = toml::to_string_pretty(config)?;
+	let Ok(mut document) = text.parse::<toml_edit::DocumentMut>() else {
+		return Ok(text);
+	};
+	for path in [&["application_override"][..], &["stream", "control", "command"]] {
+		let (key, tables) = path.split_last().expect("a path has a key");
+		let table = tables
+			.iter()
+			.try_fold(document.as_item_mut(), |item, name| item.get_mut(name));
+		if let Some(table) = table.and_then(toml_edit::Item::as_table_like_mut)
+			&& table
+				.get(key)
+				.and_then(toml_edit::Item::as_array)
+				.is_some_and(toml_edit::Array::is_empty)
+		{
+			table.remove(key);
+		}
+	}
+	Ok(document.to_string())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -561,6 +586,32 @@ touchpad_options_switch = "l3_r3"
 		let mut config = Config::default();
 		config.desktop.disconnect_grace_secs = 86401;
 		assert!(config.validate().unwrap_err().contains("desktop.disconnect_grace_secs"));
+	}
+
+	/// The guides show these lists as `[[…]]` tables. The file that Pyroshine creates must take them.
+	#[test]
+	fn the_created_file_takes_lists_of_tables_added_by_hand() {
+		let created = created_text(&Config::default()).unwrap();
+		let added = r#"
+[[stream.control.command]]
+name = "Lock the screen"
+command = ["loginctl", "lock-sessions"]
+
+[[application_override]]
+key = "steam:1"
+"#;
+		let config: Config = toml::from_str(&format!("{created}{added}")).unwrap();
+		assert_eq!(config.stream.control.commands.len(), 1);
+		assert_eq!(config.application_overrides.len(), 1);
+		// Nothing else is left out, and nothing is in another place.
+		let whole = toml::to_string_pretty(&Config::default()).unwrap();
+		let left_out: Vec<_> = whole
+			.lines()
+			.filter(|line| !created.lines().any(|kept| kept == *line))
+			.collect();
+		assert_eq!(left_out, ["application_override = []", "command = []"]);
+		let read: Config = toml::from_str(&created).unwrap();
+		assert_eq!(toml::to_string_pretty(&read).unwrap(), whole);
 	}
 
 	#[test]

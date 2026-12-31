@@ -178,6 +178,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A reset of the graphics card no longer ends Pyroshine itself.** With an AMD card the whole service ended if the reset came while Pyroshine composed the picture. Now only the session ends, and the web interface goes on.
 - **Pyroshine restarts after a session that could not stop.** When a part of Pyroshine hung in the graphics driver, the service gave up on the session after some minutes, as intended, but then waited for that driver again and did not end by itself. Now it ends at once, and systemd starts it again.
 - **Many windows at once no longer freeze a Game Mode session.** When X11 programs, such as Steam or Windows games, opened dozens of windows at once, the picture could stand still for many seconds. Hundreds now take less than a second.
+- **PC commands and application overrides can be added by hand to a new `config.toml`.** The file that Pyroshine creates at its first start had `command = []` and `application_override = []` in it. A `[[stream.control.command]]` or `[[application_override]]` table added as the guides show then defined the list a second time, and Pyroshine could not read the file. A new file no longer has the empty lists. In a file that has them, remove the line before you add a table, or use the web interface.
 
 ### Security
 
