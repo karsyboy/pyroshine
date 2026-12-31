@@ -222,9 +222,9 @@ pub struct VideoDetails {
 	pub max_reference_frames: u32,
 	/// PyroWave transport dialect, for PyroWave streams.
 	pub pyrowave_dialect: Option<String>,
-	/// Encoder backend and GPU. Absent from older daemons.
+	/// Encoder backend and GPU. Absent in Desktop Mode when its encoder check has no result for the format.
 	pub encoder: Option<EncoderDetails>,
-	/// Parity policy and transport pacing. Absent from older daemons.
+	/// Parity policy and transport pacing.
 	pub transport: Option<TransportDetails>,
 }
 
@@ -256,19 +256,14 @@ pub struct AudioDetails {
 	pub opus_bitrate_bps: u32,
 	pub packet_duration_ms: u32,
 	pub encrypted: bool,
-	/// Audio quality level: `standard`, `high` or `maximum`. Absent from older daemons.
+	/// Audio quality level: `standard`, `high` or `maximum`.
 	pub quality: Option<String>,
 	/// Opus streams in the layout, of which `opus_coupled_streams` are stereo pairs.
-	/// Zero from older daemons.
-	#[serde(default)]
 	pub opus_streams: u8,
-	#[serde(default)]
 	pub opus_coupled_streams: u8,
-	/// Capture and encoding sample rate. Zero from older daemons.
-	#[serde(default)]
+	/// Capture and encoding sample rate.
 	pub sample_rate_hz: u32,
 	/// `opus`, or `pcm` for lossless sound, without the Opus fields' meaning.
-	/// Absent from older daemons.
 	pub codec: Option<String>,
 }
 
@@ -286,8 +281,7 @@ pub struct LastStop {
 	pub completed: bool,
 	pub at_ms: u64,
 	/// What ended the session, when the component that ended it said, for
-	/// example "Steam exited with status 1, 4 s after launch." Absent from
-	/// older daemons.
+	/// example "Steam exited with status 1, 4 s after launch."
 	pub detail: Option<String>,
 	/// What the operator can do about it.
 	pub hint: Option<String>,
@@ -329,10 +323,9 @@ pub struct CodecCapability {
 pub struct HealthReport {
 	pub all_fatal_passed: bool,
 	pub checks: Vec<HealthCheck>,
-	/// When the checks ran. Absent from older daemons.
+	/// When the checks ran.
 	pub checked_at_ms: Option<u64>,
 	/// The report comes from `RunHealthCheck` rather than startup.
-	#[serde(default)]
 	pub rechecked: bool,
 }
 
@@ -343,12 +336,11 @@ pub struct HealthCheck {
 	pub outcome: String,
 	pub message: String,
 	pub duration_ms: u64,
-	/// Stable identifier, for example `render_node`. Absent from older daemons.
+	/// Stable identifier, for example `render_node`.
 	pub id: Option<String>,
 	/// What to change when the check did not pass.
 	pub hint: Option<String>,
 	/// A failure keeps Pyroshine from starting.
-	#[serde(default)]
 	pub fatal: bool,
 }
 
@@ -724,7 +716,6 @@ pub struct ProfileCopy {
 	/// How many entries were left out: pipes, sockets, devices and files that nobody may read.
 	pub left_out: u64,
 	/// A copy of only the games may lack some, because a folder could not be read.
-	#[serde(default)]
 	pub games_left_out: bool,
 	/// Why it failed, in sentences for the administrator.
 	pub error: Option<String>,
@@ -765,7 +756,6 @@ pub struct ProfileSizes {
 	pub games_bytes: u64,
 	/// What a copy of the profile takes at most. 0 where the file system lets both share the space: usually
 	/// a copy takes none then, but single files may not be shared.
-	#[serde(default)]
 	pub copy_bytes: u64,
 	pub measured_at_ms: u64,
 }
@@ -1036,21 +1026,20 @@ pub struct StreamStats {
 	pub samples_dropped: u64,
 	pub stages: Vec<StageStats>,
 	/// Frame pacing of the captured content; absent when no frame was
-	/// captured in the window (or from a daemon that does not report it).
+	/// captured in the window.
 	pub capture: Option<CaptureStats>,
 	/// The daemon's reading of this window: bottlenecks and causes worth
 	/// the operator's attention, most important first. Empty when nothing
-	/// stands out (and from older daemons).
-	#[serde(default)]
+	/// stands out.
 	pub findings: Vec<Finding>,
 	/// Activity of the capture GPU over the window; absent when its driver
-	/// exposes no sensors (and from older daemons).
+	/// exposes no sensors.
 	pub gpu: Option<GpuStats>,
 	/// Parity the window's frames carried and the client's loss reports;
-	/// absent without frames (and from older daemons).
+	/// absent when no frame was sampled in the window.
 	pub fec: Option<FecStats>,
 	/// Round-trip time, socket waits, host queue drops, client recovery
-	/// requests and audio underruns; absent from older daemons.
+	/// requests and audio underruns.
 	pub network: Option<NetworkStats>,
 }
 
@@ -1079,11 +1068,9 @@ pub struct FecStats {
 	/// Largest share of one reported block's data the client did not
 	/// receive, in percent: a burst larger than the parity percentage cannot
 	/// be repaired.
-	#[serde(default)]
 	pub client_worst_block_loss_percent: f64,
 	/// Data packets of the reported blocks; with `client_reports`, their
 	/// average size.
-	#[serde(default)]
 	pub client_block_data_packets: u64,
 }
 
@@ -1200,8 +1187,7 @@ pub struct CaptureStats {
 	/// Time from content becoming current to its capture, in microseconds.
 	pub content_age_p50_us: f64,
 	pub content_age_p95_us: f64,
-	/// How the frames were produced (direct export or composition). Absent
-	/// from older daemons.
+	/// How the frames were produced (direct export or composition).
 	pub path: Option<CapturePathStats>,
 }
 
@@ -1254,7 +1240,7 @@ pub struct ServerEvent {
 	pub code: String,
 	pub message: String,
 	pub at_ms: u64,
-	/// What the operator can do about it. Absent from older daemons.
+	/// What the operator can do about it, when something is known.
 	pub hint: Option<String>,
 }
 
@@ -1269,7 +1255,7 @@ pub struct DiagnosticReport {
 	pub stats: Option<StreamStats>,
 	/// Recent events, oldest first.
 	pub events: Vec<ServerEvent>,
-	/// Operating system, kernel, CPU and GPUs. Absent from older daemons.
+	/// Operating system, kernel, CPU and GPUs. Absent when reading them failed.
 	pub host: Option<HostInfo>,
 }
 
@@ -1357,7 +1343,6 @@ pub struct LibrarySource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryApplication {
 	/// Capture mode (`game` or `desktop`), independent of launcher origin.
-	/// Absent when reading a catalog from an older daemon.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub mode: Option<String>,
 	/// Stable identity: `manual:<index>` or `<launcher>:<native id>`
@@ -1572,7 +1557,6 @@ pub struct HistoryEntry {
 	/// Times a client resumed the session.
 	pub reconnects: u32,
 	/// Disconnects, resumes and the stop, oldest first (bounded).
-	#[serde(default)]
 	pub events: Vec<HistoryEvent>,
 	pub stop: Option<HistoryStop>,
 	/// Absent when the session never streamed a full statistics window.
@@ -1617,7 +1601,6 @@ pub struct TimelinePoint {
 	pub failed_packets: u64,
 	pub discarded_packets: u64,
 	/// Frames composited instead of exported directly.
-	#[serde(default)]
 	pub composited_frames: u64,
 	pub fec: Option<FecStats>,
 	pub network: Option<NetworkStats>,
@@ -1730,12 +1713,10 @@ pub struct FecSummary {
 	pub windows_with_loss: u32,
 	pub windows_with_unrecoverable_loss: u32,
 	/// Largest share of one block the client lost, in percent.
-	#[serde(default)]
 	pub worst_block_loss_percent: f64,
 	/// Average data packets per reported block.
 	pub block_data_packets_avg: Option<f64>,
 	/// Streaming time with parity at the configured maximum.
-	#[serde(default)]
 	pub at_max_ms: u64,
 }
 
@@ -1933,34 +1914,16 @@ mod tests {
 		);
 		assert_eq!(session.foreground_application.as_ref().unwrap().title, "Grim Dawn");
 		assert_eq!(serde_json::to_value(snapshot).unwrap(), fixture);
-
-		// Older daemons omit the additive field. New consumers still accept them.
-		let mut legacy = fixture;
-		legacy["session"]
-			.as_object_mut()
-			.unwrap()
-			.remove("foreground_application");
-		let snapshot: SessionSnapshot = serde_json::from_value(legacy).unwrap();
-		assert_eq!(snapshot.session.unwrap().foreground_application, None);
 	}
 
-	/// Statistics windows and history records written before FEC, transport
-	/// and timelines were reported still parse, and a page entry never
+	/// History records written before FEC, transport and timelines were
+	/// reported (before 0.21.0) still parse, and a page entry never
 	/// serializes an absent timeline.
 	#[test]
 	fn records_without_fec_transport_or_timeline_still_parse() {
-		let window: StreamStats = serde_json::from_value(serde_json::json!({
-			"epoch": 1, "at_ms": 0, "window_ms": 1000, "frames": 60, "fps": 60.0, "key_frames": 0,
-			"encoded_bitrate_bps": 1.0, "wire_bitrate_bps": 1.0, "transport_overhead_percent": null,
-			"packets": 0, "failed_packets": 0, "discarded_packets": 0, "stale_frames_dropped": 0,
-			"samples_dropped": 0, "stages": []
-		}))
-		.unwrap();
-		assert_eq!(window.fec, None);
-
 		let entry: HistoryEntry = serde_json::from_value(serde_json::json!({
 			"id": 1, "epoch": 1, "application": "Steam", "started_at_ms": 0,
-			"disconnects": 0, "reconnects": 0,
+			"disconnects": 0, "reconnects": 0, "events": [],
 			"video": {
 				"codec": "pyrowave", "codec_label": "PyroWave", "chroma": "4:4:4", "bit_depth": 8,
 				"hdr": false, "width": 1920, "height": 1080, "fps": 120, "bitrate_bps": 1
@@ -1979,26 +1942,6 @@ mod tests {
 		assert!(json.get("timeline").is_none());
 		let round: HistoryEntry = serde_json::from_value(json).unwrap();
 		assert_eq!(round, entry);
-	}
-
-	/// Audio details from a daemon without audio quality still parse; the
-	/// additive fields take their defaults.
-	#[test]
-	fn audio_details_from_an_older_daemon_parse() {
-		let audio: AudioDetails = serde_json::from_value(serde_json::json!({
-			"channels": 2,
-			"channel_mask": 3,
-			"high_quality": false,
-			"opus_bitrate_bps": 96000,
-			"packet_duration_ms": 5,
-			"encrypted": true,
-		}))
-		.unwrap();
-		assert_eq!((audio.quality, audio.codec), (None, None));
-		assert_eq!(
-			(audio.opus_streams, audio.opus_coupled_streams, audio.sample_rate_hz),
-			(0, 0, 0)
-		);
 	}
 
 	#[test]
