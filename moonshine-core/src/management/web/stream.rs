@@ -113,21 +113,13 @@ pub(crate) struct StreamRequest {
 	/// The codecs that the browser can decode, best first.
 	pub codecs: Vec<BrowserCodec>,
 	/// The codecs that the browser can decode in 10 bits (for HDR), best first.
-	#[serde(default)]
 	pub codecs_10bit: Vec<BrowserCodec>,
 	/// Stream HDR10 (10 bits, BT.2020, PQ) when this computer can.
-	#[serde(default)]
 	pub hdr: bool,
 	/// Keep full chroma (4:4:4) when the stream is PyroWave. The other codecs stream 4:2:0.
-	#[serde(default)]
 	pub yuv444: bool,
 	/// Audio channels: 2, 6 (5.1) or 8 (7.1).
-	#[serde(default = "stereo")]
 	pub audio_channels: u8,
-}
-
-fn stereo() -> u8 {
-	2
 }
 
 /// The stream as the server started it.
@@ -1868,6 +1860,7 @@ mod tests {
 			for codec in [BrowserCodec::H264, BrowserCodec::Pyrowave] {
 				let request = serde_json::from_value(serde_json::json!({
 					"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 125_000, "codecs": [codec],
+					"codecs_10bit": [], "hdr": false, "yuv444": false, "audio_channels": 2,
 				}))
 				.unwrap();
 				let start = negotiate(&management, &request, "127.0.0.1".parse().unwrap()).unwrap();
@@ -2022,18 +2015,12 @@ mod tests {
 	fn pyrowave_and_full_chroma_are_asked_for_by_name() {
 		let request: StreamRequest = serde_json::from_value(serde_json::json!({
 			"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 125_000,
-			"codecs": ["pyrowave"], "codecs_10bit": ["pyrowave"], "yuv444": true,
+			"codecs": ["pyrowave"], "codecs_10bit": ["pyrowave"], "hdr": false, "yuv444": true, "audio_channels": 2,
 		}))
 		.unwrap();
 		assert_eq!(request.codecs, [BrowserCodec::Pyrowave]);
 		assert!(request.yuv444);
 		assert_eq!(VideoCodec::from(BrowserCodec::Pyrowave), VideoCodec::PyroWave);
-		// Older pages send neither.
-		let request: StreamRequest = serde_json::from_value(serde_json::json!({
-			"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 20_000, "codecs": ["hevc"],
-		}))
-		.unwrap();
-		assert!(!request.yuv444);
 		assert_eq!(serde_json::to_value(BrowserCodec::Pyrowave).unwrap(), "pyrowave");
 	}
 
