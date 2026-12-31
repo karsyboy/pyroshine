@@ -516,7 +516,7 @@ mod tests {
 		let fixture = Fixture::new();
 		let state = fixture.load();
 		state.remove_profile("alex", false).unwrap();
-		state.revoke(None, Some("phone")).unwrap();
+		state.revoke("phone").unwrap();
 		let copy = std::fs::read_to_string(fixture.copy()).unwrap();
 		assert!(!copy.contains("alex") && !copy.contains("phone"), "{copy}");
 		fixture.before_client_settings();

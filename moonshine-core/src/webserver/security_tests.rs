@@ -1527,7 +1527,7 @@ async fn launch_client_name_is_bound_to_the_authenticated_certificate() {
 	assert_eq!(server.launch_client_name("cert-B"), "Phone");
 	assert_eq!(server.launch_client_name("cert-C"), "");
 	assert_eq!(server.launch_client_name("same-id"), "");
-	state.revoke(None, Some("cert-A")).unwrap();
+	state.revoke("cert-A").unwrap();
 	assert_eq!(server.launch_client_name("cert-A"), "");
 	assert_eq!(server.launch_client_name("cert-B"), "Phone");
 }

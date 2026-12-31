@@ -1042,7 +1042,7 @@ fn a_use_that_cannot_be_noted_on_a_full_disk_locks_nobody_out() {
 	assert!(noted.is_err());
 	assert!(fixture.state.has_paired_cert("a".into()).unwrap());
 	assert!(fixture.profiles.to_empty().unwrap().is_empty());
-	assert_eq!(fixture.state.revoke(None, Some("b")).unwrap(), ["b"]);
+	assert!(fixture.state.revoke("b").unwrap());
 }
 
 /// After a power cut, files that are back in their place must not belong to a profile that counts as
