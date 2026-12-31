@@ -76,9 +76,8 @@ impl XdgShellHandler for MoonshineCompositor {
 		self.space.map_element(window.clone(), (0, 0), false);
 
 		// Store metadata for focus priority decisions. A native Wayland
-		// toplevel is mapped and opaque by definition; the X11-only
-		// viewable/InputOutput/opacity checks in `build_candidates` must not
-		// exclude it.
+		// toplevel is mapped and opaque by definition; the X11-only opacity
+		// check in `build_candidates` must not exclude it.
 		self.map_sequence_counter += 1;
 		let meta = WindowMetadata {
 			app_id,
@@ -87,8 +86,6 @@ impl XdgShellHandler for MoonshineCompositor {
 			map_sequence: self.map_sequence_counter,
 			geometry: self.output_rect(),
 			fullscreen,
-			map_state_viewable: true,
-			class_input_output: true,
 			opacity: 255,
 			..Default::default()
 		};

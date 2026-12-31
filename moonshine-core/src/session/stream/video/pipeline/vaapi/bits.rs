@@ -32,7 +32,8 @@ impl BitWriter {
 		self.u(1, u32::from(value));
 	}
 
-	/// Unsigned Exp-Golomb `ue(v)`.
+	/// Unsigned Exp-Golomb `ue(v)`. The headers' signed elements, `se(v)`, are
+	/// all 0, which both codes write as a single one bit.
 	pub(super) fn ue(&mut self, value: u32) {
 		let coded = u64::from(value) + 1;
 		let length = 64 - coded.leading_zeros();
@@ -47,16 +48,6 @@ impl BitWriter {
 		} else {
 			self.u(length, coded as u32);
 		}
-	}
-
-	/// Signed Exp-Golomb `se(v)`.
-	pub(super) fn se(&mut self, value: i32) {
-		let mapped = if value > 0 {
-			(value as u32) * 2 - 1
-		} else {
-			value.unsigned_abs() * 2
-		};
-		self.ue(mapped);
 	}
 
 	/// Bits written so far.
@@ -122,14 +113,6 @@ mod tests {
 		// 1 010 011 00100 0001000 + trailing 1 + 000 = 24 bits
 		w.trailing_bits();
 		assert_eq!(w.into_bytes(), [0b1010_0110, 0b0100_0001, 0b0001_0000]);
-
-		// se(v): 0 -> 1, 1 -> 010, -1 -> 011, 2 -> 00100.
-		let mut w = BitWriter::default();
-		for value in [0, 1, -1, 2] {
-			w.se(value);
-		}
-		w.u(4, 0);
-		assert_eq!(w.into_bytes(), [0b1010_0110, 0b0100_0000]);
 	}
 
 	#[test]

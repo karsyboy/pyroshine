@@ -124,26 +124,16 @@ impl SessionBackend for SystemSession {
 		)
 	}
 
-	fn pause(
-		&self,
-		session: &ActiveSession,
-		video: bool,
-		audio: bool,
-	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
-		let video = video.then(|| session.video_handle.clone());
-		let audio = audio.then(|| session.audio_handle.clone());
+	fn pause(&self, session: &ActiveSession) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
+		let video = session.video_handle.clone();
+		let audio = session.audio_handle.clone();
 		async move {
-			if let Some(handle) = video {
-				handle.pause_for_reconfigure().await.inspect_err(
-					|error| tracing::warn!(%error, "Failed to pause the active video epoch for reconnect reconfiguration"),
-				)?;
-			}
-			if let Some(handle) = audio {
-				handle.pause_for_reconfigure().await.inspect_err(
-					|error| tracing::warn!(%error, "Failed to pause the active audio epoch for reconnect reconfiguration"),
-				)?;
-			}
-			Ok(())
+			video.pause_for_reconfigure().await.inspect_err(
+				|error| tracing::warn!(%error, "Failed to pause the active video epoch for reconnect reconfiguration"),
+			)?;
+			audio.pause_for_reconfigure().await.inspect_err(
+				|error| tracing::warn!(%error, "Failed to pause the active audio epoch for reconnect reconfiguration"),
+			)
 		}
 	}
 
