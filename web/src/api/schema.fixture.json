@@ -40,7 +40,6 @@
       },
       "late_frame_callbacks": false,
       "steam_mode": true,
-      "virtual_connector_strategy": "single_application",
       "vrr_capture": "auto"
     },
     "desktop": {
@@ -1524,50 +1523,6 @@
         },
         "label": "Steam mode",
         "path": "compositor.steam_mode",
-        "required": false,
-        "section": "game_mode"
-      },
-      {
-        "advanced": true,
-        "applies_when": [
-          {
-            "path": "compositor.steam_mode",
-            "values": [
-              false
-            ]
-          }
-        ],
-        "caution": null,
-        "heading": "Windows",
-        "help": "Focus policy when Steam mode is off.",
-        "kind": {
-          "options": [
-            {
-              "description": "One focus across the output; the highest-priority window wins.",
-              "label": "Single application",
-              "value": "single_application"
-            },
-            {
-              "description": "Steam chooses the focused windows.",
-              "label": "Steam controlled",
-              "value": "steam_controlled"
-            },
-            {
-              "description": "Separate focus per application ID.",
-              "label": "Per app ID",
-              "value": "per_app_id"
-            },
-            {
-              "description": "Separate focus per window.",
-              "label": "Per window",
-              "value": "per_window"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "Window focus",
-        "path": "compositor.virtual_connector_strategy",
         "required": false,
         "section": "game_mode"
       },

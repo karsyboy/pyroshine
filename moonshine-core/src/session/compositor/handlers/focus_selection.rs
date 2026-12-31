@@ -7,7 +7,6 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::seat::WaylandFocus;
 
-use crate::session::compositor::VirtualConnectorStrategy;
 use crate::session::compositor::focus::{
 	self, WindowFlags, WindowMetadata, focusable_window, get_window_priority_key, is_good_override_candidate,
 };
@@ -76,9 +75,7 @@ impl MoonshineCompositor {
 		// Steam's filtering when a game/UI/client candidate is present, but fall
 		// back to normal compositor focus when the session contains only generic
 		// Wayland or X11 windows.
-		if self.effective_strategy() == VirtualConnectorStrategy::SteamControlled
-			&& focus::should_filter_to_steam(candidates.iter().map(|(_, meta)| *meta))
-		{
+		if self.steam_mode && focus::should_filter_to_steam(candidates.iter().map(|(_, meta)| *meta)) {
 			candidates.retain(|(_, meta)| meta.is_steam_controlled_candidate());
 		}
 
@@ -99,19 +96,12 @@ impl MoonshineCompositor {
 	/// `xdg-activation` is a Wayland concept with no gamescope equivalent: an
 	/// explicit request that names a candidate takes precedence.
 	fn select_focus(&mut self, candidates: &[Window], steam: &SteamFocus) -> Option<Selection> {
-		let strategy = self.effective_strategy();
-		let requested = self.activation_request(candidates, steam, strategy);
+		let requested = self.activation_request(candidates, steam);
 		let mut focus = requested
-			.or_else(|| self.steam_choice(candidates, steam, strategy))
+			.or_else(|| self.steam_choice(candidates, steam))
 			.or_else(|| candidates.first().cloned())?;
-		// Follow transient links from the focus window unless Steam named it or
-		// the strategy treats the window as its own connector.
-		if steam.window.is_none()
-			&& !self
-				.window_metadata
-				.get(&focus)
-				.is_some_and(|m| focus::win_treat_as_per_window(m, strategy))
-		{
+		// Follow transient links from the focus window unless Steam named it.
+		if steam.window.is_none() {
 			focus = self.deepest_transient(candidates, focus);
 		}
 
@@ -120,9 +110,7 @@ impl MoonshineCompositor {
 		{
 			meta.outdated_interactive_focus = true;
 		}
-		let controlled = strategy != VirtualConnectorStrategy::SingleApplication
-			|| steam.window.is_some()
-			|| !steam.app_ids.is_empty();
+		let controlled = self.steam_mode || steam.window.is_some() || !steam.app_ids.is_empty();
 		let override_window = self
 			.override_redirect_popup(candidates, &focus, steam)
 			.or_else(|| self.dropdown(candidates, &focus, controlled.then_some(steam)));
@@ -131,14 +119,9 @@ impl MoonshineCompositor {
 
 	/// The window a Wayland client asked to activate, unless Steam names the base
 	/// layer: a request it overrides is dropped, not deferred.
-	fn activation_request(
-		&mut self,
-		candidates: &[Window],
-		steam: &SteamFocus,
-		strategy: VirtualConnectorStrategy,
-	) -> Option<Window> {
+	fn activation_request(&mut self, candidates: &[Window], steam: &SteamFocus) -> Option<Window> {
 		let requested = self.focus.state.peek_requested_focus_surface()?.clone();
-		if !focus::activation_may_choose_focus(strategy, steam.window, &steam.app_ids) {
+		if !focus::activation_may_choose_focus(self.steam_mode, steam.window, &steam.app_ids) {
 			tracing::debug!(target: "focus", "xdg-activation: Steam controls focus; dropping request");
 			self.focus.state.clear_requested_focus_surface();
 			return None;
@@ -167,13 +150,8 @@ impl MoonshineCompositor {
 	}
 
 	/// The window Steam names, or the first one of the applications it lists.
-	fn steam_choice(
-		&self,
-		candidates: &[Window],
-		steam: &SteamFocus,
-		strategy: VirtualConnectorStrategy,
-	) -> Option<Window> {
-		if strategy != VirtualConnectorStrategy::SteamControlled {
+	fn steam_choice(&self, candidates: &[Window], steam: &SteamFocus) -> Option<Window> {
+		if !self.steam_mode {
 			return None;
 		}
 		let find = |matches: &dyn Fn(&WindowMetadata) -> bool| {
@@ -322,17 +300,6 @@ impl MoonshineCompositor {
 		decorations
 	}
 
-	/// The configured connector strategy; Steam mode promotes
-	/// `SingleApplication` to `SteamControlled`.
-	/// Gamescope: `DetermineAndApplyFocus()` strategy selection + `-e`.
-	fn effective_strategy(&self) -> VirtualConnectorStrategy {
-		if self.steam_mode && self.virtual_connector_strategy == VirtualConnectorStrategy::SingleApplication {
-			VirtualConnectorStrategy::SteamControlled
-		} else {
-			self.virtual_connector_strategy
-		}
-	}
-
 	/// Keep the previous override painted under a nested popup so a dialog does
 	/// not blink out. Gamescope: `carry_override_underlay()`.
 	fn carry_override_underlay(&self, focus: &Window, previous_override: Option<&Window>) -> Option<Window> {
@@ -417,7 +384,7 @@ impl MoonshineCompositor {
 			target: "focus",
 			focus_control_window = ?steam.window,
 			app_ids = ?steam.app_ids,
-			strategy = ?self.effective_strategy(),
+			steam_mode = self.steam_mode,
 			focus = ?selection.as_ref().and_then(|s| x11_id(&s.focus)),
 			override = ?selection.as_ref().and_then(|s| x11_id(s.override_window.as_ref()?)),
 			"Focus selection"

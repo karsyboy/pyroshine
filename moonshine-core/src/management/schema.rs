@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::app_scanner::overrides::HookMode;
 use crate::session::application::SessionMode;
-use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCapture};
+use crate::session::compositor::{CaptureMode, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::control::input::gamepad::{
@@ -377,18 +377,6 @@ fn vrr_capture(mode: VrrCapture) -> (&'static str, &'static str) {
 			"Capture each new frame as it is presented when the client requests VRR presentation.",
 		),
 		VrrCapture::Off => ("Off", "Always capture on the fixed refresh clock."),
-	}
-}
-
-fn connector_strategy(strategy: VirtualConnectorStrategy) -> (&'static str, &'static str) {
-	match strategy {
-		VirtualConnectorStrategy::SingleApplication => (
-			"Single application",
-			"One focus across the output; the highest-priority window wins.",
-		),
-		VirtualConnectorStrategy::SteamControlled => ("Steam controlled", "Steam chooses the focused windows."),
-		VirtualConnectorStrategy::PerAppId => ("Per app ID", "Separate focus per application ID."),
-		VirtualConnectorStrategy::PerWindow => ("Per window", "Separate focus per window."),
 	}
 }
 

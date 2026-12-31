@@ -213,8 +213,6 @@ pub(crate) struct MoonshineCompositor {
 	/// Steam integration mode (gamescope's `-e`). Promotes the connector
 	/// strategy to `SteamControlled` and enables Steam window filtering.
 	pub steam_mode: bool,
-	/// Focus split strategy (gamescope's `backend_virtual_connector_strategy`).
-	pub virtual_connector_strategy: super::VirtualConnectorStrategy,
 	/// Set when a STEAM_OVERLAY property-notify arrives, so the overlay z-order
 	/// is re-evaluated immediately (see update_overlay_z_order).
 	pub overlay_dirty: bool,
@@ -466,7 +464,6 @@ impl MoonshineCompositor {
 			focus: FocusWindows::default(),
 			foreground_tx: outputs.foreground_tx,
 			steam_mode: config.steam_mode,
-			virtual_connector_strategy: config.virtual_connector_strategy,
 			overlay_dirty: true,
 			steam_overlay_input_active: false,
 			damage_sequence_counter: 0,

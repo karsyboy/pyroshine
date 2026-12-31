@@ -45,7 +45,8 @@ you do not need to create application entries before the first stream.
 If the file does not exist, Pyroshine creates it with defaults. It reads the file
 at startup; restart the server after edits. Invalid TOML or missing required
 fields prevents startup. Unknown fields are not rejected by the current parser,
-so check spelling carefully.
+so check spelling carefully. A setting that an earlier version had is ignored too, and the
+log names it.
 
 The [web interface](MANAGEMENT.md#settings) edits every setting below. It validates
 the whole configuration before saving, changes only the settings you edit
@@ -452,7 +453,6 @@ suppress_home = true
 | `late_frame_callbacks` | boolean, `false` | Experimental. Let a game that waits for the display (V-Sync) and finishes its frames early start each one later, so the picture shows newer input. A game whose frames suddenly take longer can miss a frame; Pyroshine then goes back to the normal timing for a while. See [late frame callbacks](PIPELINE_OPTIMIZATION.md#late-frame-callbacks). |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |
-| `virtual_connector_strategy` | string, `"single_application"` | Focus policy when Steam mode is disabled: `single_application` chooses one highest-priority window; `steam_controlled` uses Steam's focus list; `per_app_id` splits focus by app ID; `per_window` splits it by window. |
 | `keyboard` | table | XKB keyboard configuration below. |
 
 See [compositor architecture](COMPOSITOR.md) for scene capture and Steam input behavior.

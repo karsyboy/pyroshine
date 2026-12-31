@@ -513,30 +513,12 @@ fn game_mode() -> Section {
 	)
 	.part(
 		"Windows",
-		vec![
-			setting(
-				"compositor.steam_mode",
-				"Steam mode",
-				"Steam window filtering and Steam-controlled focus, like Gamescope's -e.",
-				FieldKind::Bool,
-			),
-			setting(
-				"compositor.virtual_connector_strategy",
-				"Window focus",
-				"Focus policy when Steam mode is off.",
-				choices(
-					&[
-						VirtualConnectorStrategy::SingleApplication,
-						VirtualConnectorStrategy::SteamControlled,
-						VirtualConnectorStrategy::PerAppId,
-						VirtualConnectorStrategy::PerWindow,
-					],
-					connector_strategy,
-				),
-			)
-			.advanced()
-			.applies_when("compositor.steam_mode", &[json!(false)]),
-		],
+		vec![setting(
+			"compositor.steam_mode",
+			"Steam mode",
+			"Steam window filtering and Steam-controlled focus, like Gamescope's -e.",
+			FieldKind::Bool,
+		)],
 	)
 	.part(
 		"Frame rate",

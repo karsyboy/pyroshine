@@ -1090,6 +1090,27 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 	}
 
 	#[tokio::test]
+	async fn a_file_with_a_removed_setting_can_be_saved() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("config.toml");
+		for (setting, text) in crate::config::removed::tests::files() {
+			std::fs::write(&path, &text).unwrap();
+			let store = ConfigStore::open(path.clone());
+			let document = store.document().unwrap();
+			let mut values = document.values;
+			values["name"] = json!("Saved");
+			// A page or a backup of an older version still sends the setting.
+			let (table, key) = setting.rsplit_once('.').unwrap();
+			values.pointer_mut(&format!("/{}", table.replace('.', "/"))).unwrap()[key] = json!("old");
+			let values = values.to_string();
+			assert!(store.validate(&values).unwrap().valid, "{setting}");
+			let saved = store.save(&values, &document.revision).await.unwrap();
+			assert_eq!(saved.changed_paths, ["name"], "{setting}");
+			assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("Den", "Saved"));
+		}
+	}
+
+	#[tokio::test]
 	async fn read_only_and_symlinked_files() {
 		let directory = tempfile::tempdir().unwrap();
 		let real = directory.path().join("real.toml");
