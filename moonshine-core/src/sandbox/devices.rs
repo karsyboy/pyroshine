@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::inotify;
 
-use super::{device_helper, hostdev};
+use super::device_helper::{self, Device};
+use super::hostdev;
 
 /// Runs on its own thread until it is dropped.
 pub(super) struct DeviceTask {
@@ -144,11 +145,14 @@ impl Task {
 
 	/// Add a node that is new or changed, if the sandbox gets it and it is ready.
 	fn consider(&mut self, node: &str) {
-		if self.present.contains(node) || !device_helper::is_allowed_node(node) || !is_ready(node) || !self.wants(node)
-		{
+		if self.present.contains(node) || !device_helper::is_allowed_node(node) || !is_ready(node) {
 			return;
 		}
-		if request(&self.helper, &format!("add {node}")) {
+		// The helper adds the node only if it is still this device.
+		let Some(device) = Device::at(node).filter(|device| self.wants(node, device)) else {
+			return;
+		};
+		if request(&self.helper, &device_helper::add_request(node, device)) {
 			tracing::debug!(node, "Added a device node to the sandbox.");
 			self.present.insert(node.to_string());
 		}
@@ -160,16 +164,16 @@ impl Task {
 			others.remove(node);
 		}
 		if self.present.remove(node) {
-			request(&self.helper, &format!("remove {node}"));
+			request(&self.helper, &device_helper::remove_request(node));
 			tracing::debug!(node, "Removed a device node from the sandbox.");
 		}
 	}
 
-	/// Whether the sandbox gets a node: the session's pads, the host's nodes directly in `/dev`
+	/// Whether the sandbox gets a node, which is `device`: the session's pads, the host's nodes directly in `/dev`
 	/// that are not hidden, with `host_gamepads` the computer's own controllers, and with the real
 	/// `/dev/uinput` the controllers that programs make there.
-	fn wants(&self, node: &str) -> bool {
-		let Some(sysfs) = sysfs_of(node) else {
+	fn wants(&self, node: &str, device: &Device) -> bool {
+		let Some(sysfs) = sysfs_of(device) else {
 			return false;
 		};
 		let input = node.strip_prefix("/dev/input/");
@@ -203,15 +207,8 @@ pub(super) fn is_ready(node: &str) -> bool {
 		&& access(node, Access::READ_OK | Access::WRITE_OK).is_ok()
 }
 
-/// The sysfs folder of a node's device.
-fn sysfs_of(node: &str) -> Option<PathBuf> {
-	let stat = rustix::fs::stat(node).ok()?;
-	let kind = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
-		rustix::fs::FileType::BlockDevice => "block",
-		_ => "char",
-	};
-	let (major, minor) = (rustix::fs::major(stat.st_rdev), rustix::fs::minor(stat.st_rdev));
-	std::fs::canonicalize(format!("/sys/dev/{kind}/{major}:{minor}")).ok()
+fn sysfs_of(device: &Device) -> Option<PathBuf> {
+	std::fs::canonicalize(device.sysfs_link()).ok()
 }
 
 /// What happened in the watched folders.
@@ -419,7 +416,7 @@ mod tests {
 	#[test]
 	fn finds_the_sysfs_folder_of_a_node() {
 		assert_eq!(
-			sysfs_of("/dev/null"),
+			sysfs_of(&Device::at("/dev/null").unwrap()),
 			Some(PathBuf::from("/sys/devices/virtual/mem/null"))
 		);
 	}

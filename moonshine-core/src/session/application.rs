@@ -152,6 +152,8 @@ impl Application {
 			view,
 			folders,
 			layers,
+			own_roots,
+			emptied,
 			covered,
 		} = launch_folders(&config, context.profiles.as_ref()).await?;
 
@@ -181,6 +183,8 @@ impl Application {
 			covered,
 			folders,
 			layers,
+			own_roots,
+			emptied,
 			seat_input: context.seat_input,
 		})
 		.await

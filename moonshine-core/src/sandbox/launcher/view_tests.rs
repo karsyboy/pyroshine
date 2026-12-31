@@ -1,7 +1,7 @@
 //! Sandboxes with a view and layers of their own, started for real. They need bubblewrap:
 //! `MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core view_tests -- --ignored`.
 
-use super::mounts::{Hidden, Sight, start_directory};
+use super::mounts::{Hidden, Sight, in_own_folders, start_directory};
 use super::tests::hook_spec;
 use super::*;
 use crate::sandbox::TestGamepad;
@@ -57,6 +57,7 @@ impl Profile {
 		spec.envs.push(format!("HOME={}", self.home.display()));
 		spec.profile_home = Some(self.path("home"));
 		spec.kept_apart = true;
+		spec.own_roots = vec![self.root.path().to_path_buf()];
 		if short {
 			spec.view = View::Short { extra: Vec::new() };
 		}
@@ -256,6 +257,96 @@ fn an_application_starts_in_an_extra_folder_by_its_link_but_not_in_a_hidden_one(
 	assert_eq!(Sight::new(&spec, &profile.home).working_directory, None);
 }
 
+/// A program in the profile may put a link in the place of any folder of the profile.
+#[tokio::test]
+async fn a_folder_of_its_own_that_is_a_link_or_below_one_fails_the_launch() {
+	let profile = Profile::new();
+	let other = profile.path("other");
+	std::fs::create_dir_all(other.join("steamapps")).unwrap();
+	std::os::unix::fs::symlink(&other, profile.path("home/link")).unwrap();
+	let folder = |own: &str| OwnFolder {
+		own: profile.path(own),
+		at: "/srv/library".into(),
+	};
+	let layer = |own: &str, work: &str| LayerMount {
+		own: profile.path(own),
+		work: profile.path(work),
+		..profile.layer()
+	};
+	for (folders, layers, refused) in [
+		(vec![folder("home/link")], vec![], "home/link"),
+		(vec![folder("home/link/steamapps")], vec![], "home/link/steamapps"),
+		(vec![folder("home/link/new")], vec![], "home/link/new"),
+		(vec![], vec![layer("home/link/new", "work")], "home/link/new"),
+		(vec![], vec![layer("home/own", "home/link/new")], "home/link/new"),
+	] {
+		let mut spec = profile.spec(false, false, "exit 0");
+		(spec.folders, spec.layers) = (folders, layers);
+		let error = SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), profile.home.clone())
+			.await
+			.err();
+		let reason = match error {
+			Some(LaunchError::Setup(reason)) => reason,
+			Some(LaunchError::Layers(error)) => error.to_string(),
+			error => panic!("{refused}: {error:?}"),
+		};
+		assert!(
+			reason.contains(&format!("{}: ", profile.path(refused).display())) && reason.contains("is a link"),
+			"{reason}"
+		);
+	}
+	assert!(!other.join("new").exists());
+}
+
+/// The files of the profiles are outside of the home folder, where the whole view shows them.
+#[tokio::test]
+async fn nothing_from_the_disk_covers_the_kernels_folders() {
+	let profile = Profile::new();
+	let library = profile.path("disk");
+	std::fs::create_dir_all(library.join("steamapps/common/Meadow Racer")).unwrap();
+	std::fs::write(
+		library.join("steamapps/appmanifest_10.acf"),
+		"\"AppState\" { \"appid\" \"10\" \"name\" \"Racer\" \"installdir\" \"Meadow Racer\" \"StateFlags\" \"4\" }",
+	)
+	.unwrap();
+	std::fs::create_dir(profile.path("data")).unwrap();
+	std::fs::write(
+		profile.path("data/state.toml"),
+		"unique_id = 'u'\n[profiles.alex]\nview = 'whole'\nshared_games = 'all'\n",
+	)
+	.unwrap();
+	// What an earlier version of Pyroshine bound over them.
+	let empty = profile.path("data/profile-layers/alex/layers/empty");
+	std::fs::create_dir_all(empty.parent().unwrap()).unwrap();
+	std::os::unix::fs::symlink(profile.path("shared"), &empty).unwrap();
+
+	let config = format!("[profiles]\nshared_libraries = ['{}']\n", library.display());
+	let state = crate::state::PersistentState::load(profile.path("data/state.toml")).unwrap();
+	let profiles = crate::profiles::ProfileUpkeep::open(&state, &toml::from_str(&config).unwrap());
+	let folders = profiles.prepare("alex").await.unwrap();
+	let work = folders.layers[0].work.clone();
+	assert!(work.starts_with(empty.parent().unwrap()), "{}", work.display());
+	let mut spec = profile.spec(false, false, "");
+	spec.folders = folders.folders;
+	spec.layers = folders.layers;
+	spec.emptied = folders.emptied;
+
+	let sight = Sight::new(&spec, &profile.home);
+	let arguments = bwrap_args(&MountPlan {
+		folders: sight.folders,
+		emptied: spec.emptied.clone(),
+		home: profile.home.clone(),
+		..Default::default()
+	});
+	assert!(!arguments.contains(&empty.into_os_string()), "{arguments:?}");
+	let at = arguments.iter().position(|argument| argument == work.as_os_str());
+	assert_eq!(arguments[at.unwrap() - 1], "--tmpfs");
+
+	// There is nothing in it to start in.
+	assert_eq!(in_own_folders(&spec, &work), Some(true));
+	assert_eq!(in_own_folders(&spec, &work.join("work")), Some(false));
+}
+
 #[tokio::test]
 async fn the_short_view_needs_a_home_of_its_own() {
 	let profile = Profile::new();
@@ -435,6 +526,8 @@ async fn a_profile_does_not_reach_the_files_of_another_through_an_extra_folder()
 	spec.folders = folders.folders;
 	spec.layers = folders.layers;
 	spec.covered = folders.covered;
+	spec.own_roots = folders.own_roots;
+	spec.emptied = folders.emptied;
 	spec.profile_home = Some(disk.join("data/profiles/guest"));
 	let list = |at: &Path| {
 		let at = at.display();
@@ -503,6 +596,8 @@ async fn see_a_library_beside_the_layers(extra: Option<&str>) {
 	let mut spec = profile.spec(true, false, &script);
 	spec.view = folders.view;
 	spec.covered = folders.covered;
+	spec.own_roots = folders.own_roots;
+	spec.emptied = folders.emptied;
 	spec.folders = folders.folders;
 	spec.layers = folders.layers;
 	spec.profile_home = Some(profile.path("data/profiles/guest"));

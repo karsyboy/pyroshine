@@ -34,8 +34,6 @@ use crate::session::failure::{Problem, SessionFailure};
 use crate::session::manager::SessionManager;
 use crate::state::PersistentState;
 
-/// In a profile's layers: a folder with nothing in it.
-pub(super) const EMPTY: &str = "empty";
 /// Steam writes a manifest many times during a download.
 const SETTLE: Duration = Duration::from_secs(10);
 /// For changes that the kernel does not report, such as on a network file system.
@@ -116,6 +114,10 @@ pub(crate) struct LaunchFolders {
 	pub view: View,
 	pub folders: Vec<OwnFolder>,
 	pub layers: Vec<LayerMount>,
+	/// See [`LaunchSpec::own_roots`](crate::sandbox::LaunchSpec::own_roots).
+	pub own_roots: Vec<PathBuf>,
+	/// The folders that the kernel works in, where it would see them. It sees them empty.
+	pub emptied: Vec<PathBuf>,
 	/// What it does not see, wherever another folder would show it.
 	pub covered: Vec<PathBuf>,
 }
@@ -344,12 +346,14 @@ impl ProfileUpkeep {
 			.map(|library| library_folder(library, &view));
 		let mut folders = LaunchFolders {
 			kept_apart,
-			folders: libraries.chain(synced.folders).collect(),
+			folders: libraries.collect(),
 			view,
 			layers: synced.layers,
+			own_roots: vec![self.0.profiles.home(id), self.0.profiles.files.clone()],
+			emptied: synced.emptied,
 			covered,
 		};
-		self.cover_work_folders(id, &mut folders);
+		self.cover_work_folders(&mut folders);
 		Ok(folders)
 	}
 
@@ -446,9 +450,9 @@ impl ProfileUpkeep {
 		folders.into()
 	}
 
-	/// Show an empty folder in the place of each folder that the kernel works in, where an application
-	/// with the whole view would see it because the profiles' files are outside of the home folder.
-	fn cover_work_folders(&self, id: &str, folders: &mut LaunchFolders) {
+	/// Nothing may reach a folder that the kernel works in. Have each shown empty that an application
+	/// with the whole view would see because the profiles' files are outside of the home folder.
+	fn cover_work_folders(&self, folders: &mut LaunchFolders) {
 		let seen = |work: &Path| {
 			folders.view == View::Whole && !self.0.host_home.as_ref().is_some_and(|home| work.starts_with(home))
 		};
@@ -456,12 +460,9 @@ impl ProfileUpkeep {
 			.layers
 			.iter()
 			.filter(|layer| seen(&layer.work))
-			.map(|layer| OwnFolder {
-				own: self.0.profiles.layers(id).join(EMPTY),
-				at: layer.work.clone(),
-			})
+			.map(|layer| layer.work.clone())
 			.collect();
-		folders.folders.extend(covers);
+		folders.emptied.extend(covers);
 	}
 
 	/// The names of the shared games that changed while `profile` was on.
@@ -970,17 +971,14 @@ mod tests {
 		assert!(root.join("profile-layers/alex/shared.toml").exists());
 
 		// The kernel's folders are out of sight, wherever the profiles' files are.
-		assert!(alex.folders.is_empty(), "the short view does not show them");
+		assert!(alex.emptied.is_empty(), "the short view does not show them");
 		let work = alex.layers[0].work.clone();
 		let mut whole = LaunchFolders {
 			view: View::Whole,
 			..alex
 		};
-		upkeep.cover_work_folders("alex", &mut whole);
-		assert_eq!(
-			whole.folders.iter().map(|folder| &folder.at).collect::<Vec<_>>(),
-			[&work]
-		);
+		upkeep.cover_work_folders(&mut whole);
+		assert_eq!(whole.emptied, [work]);
 
 		// Without shared games from now on, it gives them back once, and then nothing is left.
 		let state = &upkeep.0.profiles;

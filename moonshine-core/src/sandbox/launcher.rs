@@ -40,6 +40,7 @@ use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::view::{self, OwnFolder, View};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::application::PrepCommand;
+use crate::untrusted::Folder;
 
 mod mounts;
 mod process_io;
@@ -128,6 +129,11 @@ pub(crate) struct LaunchSpec {
 	pub folders: Vec<OwnFolder>,
 	/// Shared folders with a folder of the application's own on top.
 	pub layers: Vec<LayerMount>,
+	/// The folders that hold what the application has of its own in `folders` and `layers`. It may
+	/// have written anything below them, so no link is followed there.
+	pub own_roots: Vec<PathBuf>,
+	/// Paths where the application sees an empty folder, whatever `folders` and `layers` show there.
+	pub emptied: Vec<PathBuf>,
 	/// Game Mode: the compositor's input channel for the uinput proxy's keyboard and pointer
 	/// relay. `None` keeps devices on the kernel path alone (Desktop Mode, sandbox tests).
 	pub seat_input: Option<super::uinput_seat::InputSender>,
@@ -540,6 +546,22 @@ impl ChildPipes {
 	}
 }
 
+/// Make the folder `own`, unless it is there. An error when it, or a folder between it and the one of
+/// `roots` that holds it, is a link: the application could have put it there, and bwrap would show
+/// what it leads to.
+fn make_own_folder(own: &Path, roots: &[PathBuf]) -> std::io::Result<()> {
+	// The outermost one: another root may be in it, below a link.
+	let root = roots
+		.iter()
+		.filter(|root| own.starts_with(root))
+		.min_by_key(|root| root.components().count());
+	let (Some(root), Some(inside)) = (root, root.and_then(|root| own.strip_prefix(root).ok())) else {
+		return Err(std::io::Error::other("it is in none of the folders for such files"));
+	};
+	std::fs::create_dir_all(root)?;
+	Folder::open(root)?.make(inside).map(|_| ())
+}
+
 async fn start_sandbox(
 	spec: &LaunchSpec,
 	bwrap: &Path,
@@ -554,8 +576,16 @@ async fn start_sandbox(
 		));
 	}
 	for folder in &spec.folders {
-		std::fs::create_dir_all(&folder.own)
+		make_own_folder(&folder.own, &spec.own_roots)
 			.map_err(|e| format!("Cannot create the folder {}: {e}", folder.own.display()))?;
+	}
+	for path in spec.layers.iter().flat_map(|layer| [&layer.own, &layer.work]) {
+		make_own_folder(path, &spec.own_roots).map_err(|error| {
+			LaunchError::Layers(LayerError::Create {
+				path: path.clone(),
+				error,
+			})
+		})?;
 	}
 	let (layers, layer_report) = match spec.layers.as_slice() {
 		[] => (None, None),
@@ -627,6 +657,7 @@ async fn start_sandbox(
 		short: sight.short,
 		covers: sight.covers,
 		folders: sight.folders,
+		emptied: spec.emptied.clone(),
 		devices,
 		uinput: process
 			.resources
@@ -971,6 +1002,8 @@ mod tests {
 			covered: Vec::new(),
 			folders: Vec::new(),
 			layers: Vec::new(),
+			own_roots: Vec::new(),
+			emptied: Vec::new(),
 			seat_input: None,
 		}
 	}

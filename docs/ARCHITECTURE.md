@@ -292,13 +292,25 @@ on its own folder; `bwrap` then binds that folder where the application sees it.
 - files under the mount are out of the application's reach. Do not change the own
   folder or the work folder while the sandbox runs;
 - a refused mount fails the launch (`LaunchError::Layers`). It never starts without
-  the layer.
+  the layer. So does an own folder that is a link or below one (`LaunchSpec::own_roots`).
 
 `rename` of a folder that comes from the shared folder fails with `EXDEV`, a hard
 link to a shared file copies it into the own folder first, and file systems mounted
 inside a shared folder are not part of it. The kernel leaves a folder without
 permissions in the work folder; `layers::remove_work_folder` deletes both.
 `layers::supported` tries a layer once and gives the reason when it cannot be made.
+
+### Controllers that come later
+
+The sandbox's `/dev/input` starts empty. The device task (`sandbox/devices.rs`) sees a node appear in the
+host's `/dev`, and asks the device helper (`sandbox/device_helper.rs`), a process in the sandbox's
+namespaces, to mount it. The application may rename and replace everything in the sandbox's `/dev` and
+`/run`, so the helper uses no path there:
+
+- It opens the host's `/dev`, and the sandbox's `/dev` and `/dev/input`, before the application starts. Later
+  it goes from these descriptors by name, and follows no link.
+- A request has the kind and number of the device that the task saw, such as `c13:80`. The helper mounts the
+  node only if it is that device.
 
 ### What keeps sessions apart
 

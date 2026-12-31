@@ -236,7 +236,7 @@ fn a_profile_gets_the_games_and_what_they_need() {
 		at: pc.library.join("steamapps/common"),
 	};
 	assert_eq!(synced.layers, [expected]);
-	assert!(synced.folders.is_empty() && synced.libraries.is_empty());
+	assert!(synced.emptied.is_empty() && synced.libraries.is_empty());
 	assert!(synced.layers[0].work.starts_with(&pc.profile.layers));
 }
 
@@ -429,7 +429,7 @@ fn a_library_outside_the_home_has_the_profiles_own_files_in_its_layers() {
 	let pc = Pc::with_library("disk/Games");
 	let synced = pc.sync(&SharedGames::All);
 	let own = synced.libraries[0].own.join("steamapps");
-	assert!(own.starts_with(&pc.profile.layers) && synced.folders.is_empty());
+	assert!(own.starts_with(&pc.profile.layers) && synced.emptied.is_empty());
 	assert!(own.join("appmanifest_10.acf").is_file());
 	assert_eq!(synced.libraries[0].at, pc.library);
 	assert_eq!(
@@ -1651,7 +1651,9 @@ mod hostile {
 			pc.install(RACER, "Meadow Racer", 1, &[("game", "v1")]);
 		}
 		pc.profile.layers = shm.path().join("layers");
-		let work = pc.sync(&SharedGames::All).layers[0].work.clone();
+		let synced = pc.sync(&SharedGames::All);
+		assert_eq!(synced.emptied, [pc.profile.host_home.join(".pyroshine-work")]);
+		let work = synced.layers[0].work.clone();
 		let in_home = pc.profile.home.join(".pyroshine-work");
 		assert!(work.starts_with(&in_home), "{}", work.display());
 		assert_eq!(pc.play("cat 'Meadow Racer/game'"), "v1");
