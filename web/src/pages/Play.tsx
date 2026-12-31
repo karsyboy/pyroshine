@@ -486,7 +486,7 @@ export function PlayPage() {
             {ended.message}
           </Alert>
         )}
-        {library.error && <Alert severity="error">{library.error.message}</Alert>}
+        {library.error && <Alert severity="error">{library.error}</Alert>}
 
         <Stage
           application={featured}

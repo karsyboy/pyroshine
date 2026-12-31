@@ -13,20 +13,13 @@ export const tabs = {
 export type SettingsTab = (typeof tabs.settings)[number];
 export type LogsTab = (typeof tabs.logs)[number];
 
-/// Other names a link may use (the tray, notifications, older bookmarks and the pages before 0.20):
-/// the page, and the tab it opens.
-const aliases: Record<string, [Page, string?]> = {
-  home: ["dashboard"],
-  session: ["dashboard"],
-  performance: ["dashboard"],
-  applications: ["library"],
-  pairing: ["clients"],
+/// The pages before 0.20, which the tray, `pyroshine open` and older bookmarks still name: the page
+/// and the tab that each is now.
+const aliases: Record<string, [Page, string]> = {
   history: ["logs", "history"],
-  sessions: ["logs", "history"],
   diagnostics: ["logs", "diagnostics"],
   updates: ["settings", "updates"],
   maintenance: ["settings", "maintenance"],
-  account: ["settings", "maintenance"],
 };
 
 export interface Route {
