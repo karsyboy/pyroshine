@@ -165,6 +165,13 @@ nix develop
 cargo build
 ```
 
+The package does not contain the developer tools. Run one, such as
+[`moonshine-bench`](BENCHMARKING.md), from a checkout:
+
+```sh
+cargo run --release -p moonshine-tools --bin moonshine-bench -- --help
+```
+
 The dev shell supplies build dependencies, clippy and rustfmt. Rust dependencies
 come from `Cargo.lock`; maintainers must also check Git hashes in
 [package.nix](../nix/package.nix) and PyroWave pins in

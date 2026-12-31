@@ -25,8 +25,9 @@ let
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
 
   # Only what the build actually consumes, so touching flake.nix, the README,
-  # or CI config doesn't rebuild the world. The web interface is its own
-  # derivation (web.nix).
+  # or CI config doesn't rebuild the world. The web interface and PyroWave are
+  # derivations of their own (web.nix, pyrowave.nix). Cargo reads the manifest
+  # of every workspace member, so moonshine-tools is here without being built.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -38,7 +39,8 @@ let
       ../moonshine-management
       ../moonshine-tools
       ../dist
-      ../vendor
+      ../vendor/pixelforge
+      ../vendor/tokio-enet
     ];
   };
 in
@@ -55,7 +57,11 @@ rustPlatform.buildRustPackage {
     allowBuiltinFetchGit = true;
   };
 
-  cargoBuildFlags = [ "--workspace" ];
+  # Only the server, as in the other packages; moonshine-tools is for developers.
+  cargoBuildFlags = [
+    "-p"
+    "moonshine"
+  ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
