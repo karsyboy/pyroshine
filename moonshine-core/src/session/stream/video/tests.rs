@@ -45,7 +45,7 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits() {
 	use std::sync::{
 		Arc,
@@ -64,13 +64,14 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 		let (pause_tx, pause_rx) = watch::channel(0u64);
 		handle.pause_tx = pause_tx;
 		let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
+		let demand = MediaDemand::new();
 		PacketSender {
 			packets: rx,
 			pauses: pause_rx,
 			socket,
 			authorization: authorization_rx,
 			generation: AuthorizationGeneration::new(1),
-			demand: MediaDemand::new(),
+			demand: demand.clone(),
 			stop: stop.clone(),
 			pacing: None,
 			measured_pace_bps: 0,
@@ -83,7 +84,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 		handle.trigger();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		client.send_to(b"PING", server).await.unwrap();
-		tokio::time::sleep(Duration::from_millis(10)).await;
+		eventually(|| demand.wanted()).await;
 		let credits = Arc::new(AtomicUsize::new(3));
 		let mut completions = Vec::new();
 		for _ in 0..3 {
@@ -442,7 +443,7 @@ async fn pyrowave_credits_bound_a_stalled_link_and_pause_returns_them() {
 		.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::time::Duration;
@@ -505,20 +506,14 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	};
 
 	// Before StartB: dropped, not queued.
+	let all_released = || credits.load(Ordering::Acquire) == 0;
 	tx.send(VideoPacketMessage::Encoded(frame(1))).await.unwrap();
-	tokio::time::sleep(Duration::from_millis(20)).await;
+	eventually(all_released).await;
 	nothing_arrives(&mut link);
 
 	start.open();
 	// The handler wants frames once it has seen StartB for the browser's generation.
-	let deadline = std::time::Instant::now() + Duration::from_secs(1);
-	while !demand.wanted() {
-		assert!(
-			std::time::Instant::now() < deadline,
-			"a started browser generation wants frames"
-		);
-		tokio::time::sleep(Duration::from_millis(1)).await;
-	}
+	eventually(|| demand.wanted()).await;
 	tx.send(VideoPacketMessage::Encoded(frame(2))).await.unwrap();
 	let delivered = tokio::time::timeout(Duration::from_secs(1), link.video.recv())
 		.await
@@ -530,16 +525,12 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	// A Moonlight /resume replaces the browser's generation: nothing more reaches it.
 	authorization_tx.send_replace(StreamAuthorization::new(AuthorizationGeneration::new(2), ip).unwrap());
 	tx.send(VideoPacketMessage::Encoded(frame(3))).await.unwrap();
-	tokio::time::sleep(Duration::from_millis(20)).await;
+	// Every frame's encoder credit comes back, delivered or dropped.
+	eventually(all_released).await;
 	nothing_arrives(&mut link);
-	assert!(!demand.wanted(), "a replaced browser generation wants no frames");
+	// A replaced browser generation wants no frames.
+	eventually(|| !demand.wanted()).await;
 
-	// Every frame's encoder credit came back, delivered or dropped.
-	let deadline = std::time::Instant::now() + Duration::from_secs(1);
-	while credits.load(Ordering::Acquire) != 0 {
-		assert!(std::time::Instant::now() < deadline, "credits were not released");
-		tokio::time::sleep(Duration::from_millis(5)).await;
-	}
 	// And each was counted once. The browser's sender sent none of them.
 	for number in 1..=3 {
 		let stats = tokio::time::timeout(Duration::from_secs(1), stats.recv())
@@ -553,7 +544,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	stop.wait_shutdown_complete().await;
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 	use std::time::Duration;
 	let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -563,13 +554,14 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 	let (tx, rx) = mpsc::channel(16);
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
+	let demand = MediaDemand::new();
 	PacketSender {
 		packets: rx,
 		pauses: pause_rx,
 		socket,
 		authorization: authorization_rx,
 		generation: AuthorizationGeneration::new(1),
-		demand: MediaDemand::new(),
+		demand: demand.clone(),
 		stop: stop.clone(),
 		pacing: None,
 		measured_pace_bps: 0,
@@ -582,8 +574,8 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	start.open();
 	for _ in 0..32 {
-		// Queue both ordered barriers and the urgent notification before
-		// yielding. Either notification or FIFO reception may win the select.
+		// Queue both ordered barriers and the urgent notification at once.
+		// Either notification or FIFO reception may win the select.
 		let (paused, pause_ack) = tokio::sync::oneshot::channel();
 		let (ready, epoch_ack) = tokio::sync::oneshot::channel();
 		pause_tx.send_modify(|g| *g += 1);
@@ -601,7 +593,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		// disable the newly acknowledged epoch.
 		tokio::time::sleep(Duration::from_millis(1)).await;
 		client.send_to(b"PING", server).await.unwrap();
-		tokio::time::sleep(Duration::from_millis(2)).await;
+		eventually(|| demand.wanted()).await;
 		let mut fresh = shard_batch::ShardBuf::new(1, 64, 0);
 		fresh.shard_mut(0).fill(0x11);
 		tx.send(VideoPacketMessage::Batch(fresh.into_batch())).await.unwrap();
@@ -616,7 +608,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 	stop.wait_shutdown_complete().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 	use std::time::Duration;
 	use tokio::net::UdpSocket;
@@ -627,13 +619,14 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 	let (tx, rx) = mpsc::channel(16);
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
+	let demand = MediaDemand::new();
 	PacketSender {
 		packets: rx,
 		pauses: pause_rx,
 		socket,
 		authorization: authorization_rx,
 		generation: AuthorizationGeneration::new(1),
-		demand: MediaDemand::new(),
+		demand: demand.clone(),
 		stop: stop.clone(),
 		pacing: Some(FramePacing {
 			bitrate_bps: 650_000_000,
@@ -688,6 +681,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		waiting.await.unwrap();
 		// Dropped old PyroWave batches still release their synchronous producer.
 		assert!(completed.try_recv().is_ok());
+		eventually(|| demand.wanted()).await;
 		let mut fresh = shard_batch::ShardBuf::new(1, 64, 0);
 		fresh.shard_mut(0).fill(0x11);
 		tx.send(VideoPacketMessage::Batch(fresh.into_batch())).await.unwrap();
@@ -741,7 +735,7 @@ async fn spawn_unstarted(
 
 /// STAB-001: a stop before `StartB` completes only after the packet
 /// handler released its socket, so the next session can bind the port.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_before_start_releases_the_socket_before_completion() {
 	let stop = ShutdownManager::new();
 	let start = StartLatch::new();
@@ -759,9 +753,9 @@ async fn stop_before_start_releases_the_socket_before_completion() {
 	start.open();
 }
 
-/// STAB-001: the stop can also arrive before the spawned task is first polled.
-#[tokio::test(flavor = "current_thread")]
-async fn stop_before_first_poll_is_still_joined() {
+/// STAB-001: the stop can also arrive before the spawned thread first runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_the_thread_runs_is_still_joined() {
 	let stop = ShutdownManager::new();
 	let start = StartLatch::new();
 	let (_address, socket, _tx) = spawn_unstarted(&stop, &start).await;
@@ -774,7 +768,7 @@ async fn stop_before_first_poll_is_still_joined() {
 
 /// STAB-001: `StartB` before the handler polls its gate, and duplicate
 /// `StartB`, both leave exactly one running handler.
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_and_duplicate_start_signals_start_the_handler() {
 	let stop = ShutdownManager::new();
 	let start = StartLatch::new();
@@ -783,15 +777,7 @@ async fn early_and_duplicate_start_signals_start_the_handler() {
 	assert!(!start.open());
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	client.send_to(b"PING", address).await.unwrap();
-	let mut delivered = false;
-	for _ in 0..50 {
-		send_frame(&tx, 0x5a).await;
-		if receives(&client, 0x5a).await {
-			delivered = true;
-			break;
-		}
-	}
-	assert!(delivered, "an early StartB must not be lost");
+	assert!(delivers(&tx, &client, 0x5a).await, "an early StartB must not be lost");
 	stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 	tokio::time::timeout(std::time::Duration::from_secs(1), stop.wait_shutdown_complete())
 		.await
@@ -849,7 +835,7 @@ async fn busy_udp_port_fails_stream_construction() {
 /// pipeline (no verified capture device). Over 100 sessions on one fixed
 /// port, the failed start must still be joined by the session's completion
 /// and must release the port for the next session.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_pipeline_construction_releases_the_started_packet_handler() {
 	use crate::session::stream::test_support::{
 		construct_on_fixed_port, fixed_udp_port, udp_port_can_be_taken, udp_port_open_here,
@@ -938,17 +924,49 @@ async fn send_frame(tx: &mpsc::Sender<VideoPacketMessage>, byte: u8) {
 	tx.send(VideoPacketMessage::Batch(shard.into_batch())).await.unwrap();
 }
 
+/// Whether a frame of this byte arrives, perhaps after others.
 async fn receives(socket: &tokio::net::UdpSocket, byte: u8) -> bool {
 	let mut buf = [0u8; 128];
-	match tokio::time::timeout(std::time::Duration::from_millis(200), socket.recv_from(&mut buf)).await {
-		Ok(Ok((len, _))) => buf[..len] == [byte; 64],
-		_ => false,
+	let arrives = async {
+		loop {
+			let (len, _) = socket.recv_from(&mut buf).await.unwrap();
+			if buf[..len] == [byte; 64] {
+				break;
+			}
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_millis(200), arrives)
+		.await
+		.is_ok()
+}
+
+/// Send frames of this byte until one arrives. The sender has a thread of its own, which may
+/// take a frame before the PING that names the client's endpoint, and then drops it.
+async fn delivers(tx: &mpsc::Sender<VideoPacketMessage>, client: &tokio::net::UdpSocket, byte: u8) -> bool {
+	for _ in 0..50 {
+		send_frame(tx, byte).await;
+		if receives(client, byte).await {
+			return true;
+		}
 	}
+	false
+}
+
+/// Wait until the sender's thread has done what makes `condition` true.
+async fn eventually(condition: impl Fn() -> bool) {
+	let waiting = async {
+		while !condition() {
+			tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+		.await
+		.expect("the sender's thread gets there");
 }
 
 /// Unauthorized hosts, forged/stale payloads and legacy PINGs from session-ID
 /// clients cannot redirect video; the authorized client may change ports.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	use tokio::net::UdpSocket;
 	let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -993,20 +1011,17 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 
 	// The authorized client discovers the endpoint, then moves to a new port.
 	client.send_to(&session_ping(&current, 2), server).await.unwrap();
-	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-	send_frame(&tx, 0x22).await;
-	assert!(receives(&client, 0x22).await);
+	assert!(delivers(&tx, &client, 0x22).await);
 	let rebound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	rebound.send_to(&session_ping(&current, 3), server).await.unwrap();
-	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-	send_frame(&tx, 0x33).await;
-	assert!(receives(&rebound, 0x33).await);
-	assert!(!receives(&client, 0x33).await);
+	assert!(delivers(&tx, &rebound, 0x33).await);
+	// Of the frames before, the old port may have had some.
+	assert!(delivers(&tx, &rebound, 0x34).await);
+	assert!(!receives(&client, 0x34).await);
 	// An attacker cannot steal it back.
 	attacker.send_to(&session_ping(&current, 4), server).await.unwrap();
 	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-	send_frame(&tx, 0x44).await;
-	assert!(receives(&rebound, 0x44).await);
+	assert!(delivers(&tx, &rebound, 0x44).await);
 	assert!(!receives(&attacker, 0x44).await);
 
 	// A client that proved another address gets nothing at the old one from then
@@ -1024,9 +1039,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	let moved = UdpSocket::bind("127.0.0.3:0").await.unwrap();
 	moved.send_to(&session_ping(&current, 5), server).await.unwrap();
 	rebound.send_to(&session_ping(&current, 6), server).await.unwrap();
-	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-	send_frame(&tx, 0x46).await;
-	assert!(receives(&moved, 0x46).await);
+	assert!(delivers(&tx, &moved, 0x46).await);
 	assert!(!receives(&rebound, 0x46).await);
 
 	// After a resume, the previous generation's payload is stale, and
@@ -1055,8 +1068,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	.await
 	.unwrap();
 	activated.await.unwrap();
-	send_frame(&tx, 0x66).await;
-	assert!(receives(&client, 0x66).await);
+	assert!(delivers(&tx, &client, 0x66).await);
 	stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 }
 
@@ -1065,7 +1077,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 /// before any ANNOUNCE pause), batches admitted afterwards must not reach
 /// the old generation's endpoint, and a PING of the new generation alone
 /// must not resume delivery before an ordered epoch activation.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authorization_replacement_stops_old_endpoint_delivery() {
 	use tokio::net::UdpSocket;
 	let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -1095,10 +1107,8 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 	let old = authorization_tx.borrow().clone();
 	let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	client.send_to(&session_ping(&old, 1), server).await.unwrap();
-	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-	send_frame(&tx, 0x11).await;
 	assert!(
-		receives(&client, 0x11).await,
+		delivers(&tx, &client, 0x11).await,
 		"fixture: the current generation receives video"
 	);
 
@@ -1136,9 +1146,8 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 	.await
 	.unwrap();
 	activated.await.unwrap();
-	send_frame(&tx, 0x44).await;
 	assert!(
-		receives(&resumed, 0x44).await,
+		delivers(&tx, &resumed, 0x44).await,
 		"the activated current generation receives video"
 	);
 	assert!(!receives(&client, 0x44).await);
@@ -1148,7 +1157,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 
 /// Jumbo packets passed their test on the way to the client's old address. The key frame
 /// for the new one must not need them; only a new connection may ask for them again.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 	use crate::session::authorization::ClientMover;
 	use crate::session::stream::encryption::EncryptionMode;
@@ -1183,10 +1192,9 @@ async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let ping = session_ping(&authorization_tx.borrow(), 1);
-	let settle = || tokio::time::sleep(std::time::Duration::from_millis(20));
 	let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	client.send_to(&ping, ("127.0.0.1", port)).await.unwrap();
-	settle().await;
+	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	assert_eq!(packet_size(), 8192);
 
 	let moved = "127.0.0.2".parse().unwrap();
@@ -1197,8 +1205,7 @@ async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 	));
 	let client = UdpSocket::bind("127.0.0.2:0").await.unwrap();
 	client.send_to(&ping, ("127.0.0.1", port)).await.unwrap();
-	settle().await;
-	assert!(packet_size() < 1400);
+	eventually(|| packet_size() < 1400).await;
 
 	// A change of mode goes on with the same connection, a resume does not.
 	for (generation, jumbo) in [(1, false), (2, true)] {
@@ -1298,7 +1305,7 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 /// Review 2026-10-05 PERF-001: every pause (urgent notification or the
 /// ordered barrier) clears media demand. Activation alone must not consume
 /// the first recovery frame before the client discovers its video endpoint.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resumed_media_waits_for_the_current_video_endpoint() {
 	let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 	let server = socket.local_addr().unwrap();
@@ -1326,18 +1333,8 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	let wait_for_demand = |wanted| {
-		let demand = demand.clone();
-		async move {
-			tokio::time::timeout(std::time::Duration::from_secs(1), async {
-				while demand.wanted() != wanted {
-					tokio::task::yield_now().await;
-				}
-			})
-			.await
-			.unwrap();
-		}
-	};
+	let demand = &demand;
+	let wait_for_demand = |wanted| eventually(move || demand.wanted() == wanted);
 	client.send_to(b"PING", server).await.unwrap();
 	wait_for_demand(true).await;
 	let activate = || async {
@@ -1365,13 +1362,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 	wait_for_demand(true).await;
 	// Urgent notification alone.
 	pause_tx.send_modify(|g| *g += 1);
-	tokio::time::timeout(std::time::Duration::from_secs(1), async {
-		while demand.wanted() {
-			tokio::task::yield_now().await;
-		}
-	})
-	.await
-	.unwrap();
+	wait_for_demand(false).await;
 	// The other ordering is valid too: discovery during pause cannot
 	// resume capture, but must be usable as soon as PLAY activates it.
 	client.send_to(b"PING", server).await.unwrap();
@@ -1387,7 +1378,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 /// lifecycle commands. A client that completes PLAY and disappears before
 /// `StartB` leaves workers that a reconnect ANNOUNCE must still be able to
 /// pause; acknowledging must not open delivery or the latch.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_is_acknowledged_before_start() {
 	use std::time::Duration;
 	let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();

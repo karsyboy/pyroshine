@@ -58,10 +58,6 @@ impl PortSocket {
 		})
 	}
 
-	pub(crate) fn readable(&self) -> &ReadableUdpSocket {
-		&self.socket
-	}
-
 	pub(crate) fn as_std(&self) -> &UdpSocket {
 		self.socket.as_std()
 	}

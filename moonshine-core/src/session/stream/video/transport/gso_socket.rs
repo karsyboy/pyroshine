@@ -10,10 +10,8 @@ use quinn_udp::{UdpSockRef, UdpSocketState};
 use tokio::net::UdpSocket;
 
 use super::link_budget;
-use super::pacing_timer::PacingTimer;
 use super::packet_size::JumboPath;
 use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
-use crate::session::stream::ReadableUdpSocket;
 use crate::session::stream::addressed::{self, Source};
 use crate::session::stream::port_socket::PortSocket;
 
@@ -30,16 +28,14 @@ const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
 /// 48 of headers) hold.
 const MAX_GSO_BYTES_PER_SEND: usize = MAX_GSO_SEGMENTS_PER_SEND * 1448;
 
-/// Keep the uncontended raw-send path without keeping `EPOLLOUT` registered on
-/// Tokio's reactor. On the rare `WouldBlock`, dedicated `video-tx` threads wait
-/// directly in `poll(POLLOUT)` (checking `should_stop` every millisecond), while
-/// async callers register a temporary `WRITABLE` interest for the stall only.
+/// Send at once where the socket has room, and wait for it in `poll(POLLOUT)` on the rare
+/// `WouldBlock`, checking `should_stop` every millisecond. Nothing waits on Tokio's reactor,
+/// which has no `EPOLLOUT` registered for the socket. Blocks the calling thread.
 /// Time spent waiting for room in the send buffer is added to `waited`; the
 /// uncontended path reads no clock. Returns `None` if `should_stop` interrupts
-/// a direct wait.
-async fn send_with_readiness(
-	socket: &ReadableUdpSocket,
-	direct_pacing: bool,
+/// a wait.
+fn send_with_readiness(
+	socket: &impl AsRawFd,
 	should_stop: &mut impl FnMut() -> bool,
 	would_block_events: &mut u32,
 	waited: &mut Duration,
@@ -55,56 +51,50 @@ async fn send_with_readiness(
 	match send() {
 		Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
 			let started = Instant::now();
-			if direct_pacing {
-				let fd = socket.as_raw_fd();
-				let result = loop {
-					if should_stop() {
-						*waited += started.elapsed();
-						return None;
-					}
-					let mut pfd = libc::pollfd {
-						fd,
-						events: libc::POLLOUT,
-						revents: 0,
-					};
-					// SAFETY: `pfd` points to a valid single-element pollfd for
-					// our open socket descriptor.
-					let ready = unsafe { libc::poll(&mut pfd, 1, 1) };
-					if should_stop() {
-						*waited += started.elapsed();
-						return None;
-					}
-					if ready > 0 {
-						match send() {
-							Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-								// Kernel reported POLLOUT but a multi-segment GSO chunk
-								// may still exceed available wmem; pause briefly to avoid
-								// spinning on POLLOUT.
-								let pause = libc::timespec {
-									tv_sec: 0,
-									tv_nsec: 100_000,
-								};
-								// SAFETY: valid relative timespec with null remainder.
-								unsafe {
-									libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &pause, std::ptr::null_mut());
-								}
-							},
-							other => break other,
-						}
-					} else if ready < 0 {
-						let err = std::io::Error::last_os_error();
-						if err.kind() != std::io::ErrorKind::Interrupted {
-							break Err(err);
-						}
-					}
+			let fd = socket.as_raw_fd();
+			let result = loop {
+				if should_stop() {
+					*waited += started.elapsed();
+					return None;
+				}
+				let mut pfd = libc::pollfd {
+					fd,
+					events: libc::POLLOUT,
+					revents: 0,
 				};
-				*waited += started.elapsed();
-				Some(result)
-			} else {
-				let result = socket.async_write_io(send).await;
-				*waited += started.elapsed();
-				Some(result)
-			}
+				// SAFETY: `pfd` points to a valid single-element pollfd for
+				// our open socket descriptor.
+				let ready = unsafe { libc::poll(&mut pfd, 1, 1) };
+				if should_stop() {
+					*waited += started.elapsed();
+					return None;
+				}
+				if ready > 0 {
+					match send() {
+						Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+							// Kernel reported POLLOUT but a multi-segment GSO chunk
+							// may still exceed available wmem; pause briefly to avoid
+							// spinning on POLLOUT.
+							let pause = libc::timespec {
+								tv_sec: 0,
+								tv_nsec: 100_000,
+							};
+							// SAFETY: valid relative timespec with null remainder.
+							unsafe {
+								libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &pause, std::ptr::null_mut());
+							}
+						},
+						other => break other,
+					}
+				} else if ready < 0 {
+					let err = std::io::Error::last_os_error();
+					if err.kind() != std::io::ErrorKind::Interrupted {
+						break Err(err);
+					}
+				}
+			};
+			*waited += started.elapsed();
+			Some(result)
 		},
 		result => Some(result),
 	}
@@ -455,23 +445,22 @@ pub(in crate::session::stream::video) struct SendFaults {
 	/// The same for those that do not.
 	pub refuse_route: std::sync::Mutex<Vec<i32>>,
 	pub fail_after: Option<usize>,
+	/// The socket has no room once this many datagrams of a frame were sent.
 	pub stall_after: Option<usize>,
+	/// How long it has none; `None` for ever.
 	pub stall_duration: Option<Duration>,
 }
 
-/// Direct `clock_nanosleep` for the dedicated `video-tx` OS thread: avoids
-/// `timerfd_settime`, `epoll_wait`, and Tokio worker wakeups (~2,000/s at 4K60)
-/// while bounding each sleep slice so mid-frame pause/reauth checks remain
-/// sub-millisecond. Returns `None` if `should_stop` fires before `deadline`.
+/// Wait for `deadline` with `clock_nanosleep` on the calling thread, `video-tx` for a
+/// stream: exact to microseconds, where Tokio's timer rounds to milliseconds, and without
+/// waking a Tokio worker (~2,000/s at 4K60). Each sleep is bounded so mid-frame
+/// pause/reauth checks remain sub-millisecond. Returns `None` if `should_stop` fires
+/// before `deadline`.
 ///
 /// The caller checks `should_stop()` immediately before entering and supplies
 /// the `now` already read for the deadline comparison, avoiding an extra
 /// `clock_gettime` and `should_stop()` call on the common single-slice sleep.
-fn sleep_until_direct(
-	mut current: Instant,
-	deadline: Instant,
-	mut should_stop: impl FnMut() -> bool,
-) -> Option<Instant> {
+fn sleep_until(mut current: Instant, deadline: Instant, mut should_stop: impl FnMut() -> bool) -> Option<Instant> {
 	const MAX_SLICE: Duration = Duration::from_millis(1);
 	while current < deadline {
 		let remaining = deadline.saturating_duration_since(current).min(MAX_SLICE);
@@ -512,9 +501,6 @@ pub(crate) struct UdpGsoSocket {
 	disable_gso: bool,
 	/// The most datagrams of one send ([`Self::limit_segments`]).
 	max_segments: usize,
-	direct_pacing: bool,
-	pacing_timer: Option<PacingTimer>,
-	pacing_timer_initialized: bool,
 }
 
 /// Notes when each datagram was sent, for the client's arrival reports.
@@ -584,9 +570,6 @@ impl UdpGsoSocket {
 			gso_segments,
 			disable_gso,
 			max_segments: MAX_GSO_SEGMENTS_PER_SEND,
-			direct_pacing: false,
-			pacing_timer: None,
-			pacing_timer_initialized: false,
 		})
 	}
 
@@ -594,12 +577,6 @@ impl UdpGsoSocket {
 	/// send may hold.
 	fn prepare(socket: &PortSocket) -> std::io::Result<usize> {
 		UdpSocketState::new(UdpSockRef::from(socket.as_std())).map(|state| state.max_gso_segments())
-	}
-
-	/// Enable direct `clock_nanosleep` pacing when this socket is driven by a
-	/// dedicated OS thread (`video-tx`) rather than a shared Tokio worker.
-	pub(crate) fn set_direct_pacing(&mut self, enabled: bool) {
-		self.direct_pacing = enabled;
 	}
 
 	/// Whether jumbo packets reach the client, for the packetizers.
@@ -679,22 +656,17 @@ impl UdpGsoSocket {
 		self.socket.forget_source_for(client);
 	}
 
-	/// Send a packetized video frame, pacing GSO chunks when `pacing` is set.
+	/// [`Self::send_batch_interruptible`] without interruptions.
 	#[cfg(test)]
-	pub async fn send_batch(
-		&mut self,
-		batch: &mut ShardBatch,
-		addr: SocketAddr,
-		pacing: Option<FramePacing>,
-	) -> SendStats {
+	pub fn send_batch(&mut self, batch: &mut ShardBatch, addr: SocketAddr, pacing: Option<FramePacing>) -> SendStats {
 		self.send_batch_interruptible(batch, addr, pacing, || false)
-			.await
 			.expect("uninterruptible send_batch cannot be interrupted")
 	}
 
-	/// Like [`Self::send_batch`], returning `None` if `should_stop` triggers
-	/// mid-frame while pacing on the dedicated `video-tx` thread.
-	pub async fn send_batch_interruptible(
+	/// Send a packetized video frame, pacing its chunks when `pacing` is set; `None` if
+	/// `should_stop` triggers mid-frame. Blocks the calling thread until then, so it needs
+	/// one of its own.
+	pub fn send_batch_interruptible(
 		&mut self,
 		batch: &mut ShardBatch,
 		addr: SocketAddr,
@@ -744,11 +716,10 @@ impl UdpGsoSocket {
 					pacer.deadline_for(preceding_wire_bytes),
 					last_now,
 					preceding_wire_bytes == 0,
-				)
-				.await?;
+				)?;
 			}
 			let would_block_before = send.stats.would_block_events;
-			send.chunk(chunk).await?;
+			send.chunk(chunk)?;
 			if let Some(log) = &send.socket.send_log {
 				log.record(chunk, shard_size);
 			}
@@ -776,7 +747,7 @@ impl UdpGsoSocket {
 	/// Plan when each chunk of a frame leaves. Without `pacing` the windows are
 	/// zero, and chunks are sent back to back.
 	fn schedule(
-		&mut self,
+		&self,
 		batch: &ShardBatch,
 		pacing: Option<FramePacing>,
 		started: Instant,
@@ -799,13 +770,6 @@ impl UdpGsoSocket {
 			},
 			None => Default::default(),
 		};
-		if !self.direct_pacing && !window.is_zero() && !self.pacing_timer_initialized {
-			self.pacing_timer_initialized = true;
-			match PacingTimer::new() {
-				Ok(timer) => self.pacing_timer = Some(timer),
-				Err(error) => tracing::warn!(%error, "High-resolution video pacing unavailable; using Tokio timer"),
-			}
-		}
 		// A frame whose pacing window elapsed during encode, or while it waited
 		// behind the previous frame, is already late. Rebase it instead of
 		// releasing every overdue GSO chunk as one catch-up burst. The
@@ -818,29 +782,6 @@ impl UdpGsoSocket {
 		stats.initial_pacing_lateness = lateness;
 		stats.scheduled_pacing_duration = scheduled;
 		ChunkPacer::new(origin, scheduled, window, link_floor, stats.planned_wire_bytes)
-	}
-
-	/// Sleep from `now` until `deadline`; `None` if `should_stop` ended it.
-	async fn sleep_until(
-		&mut self,
-		now: Instant,
-		deadline: Instant,
-		should_stop: &mut impl FnMut() -> bool,
-	) -> Option<Instant> {
-		if self.direct_pacing {
-			return sleep_until_direct(now, deadline, should_stop);
-		}
-		if let Some(timer) = &mut self.pacing_timer {
-			match timer.sleep_until(deadline).await {
-				Ok(woken) => return Some(woken),
-				Err(error) => {
-					tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
-					self.pacing_timer = None;
-				},
-			}
-		}
-		tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-		Some(Instant::now())
 	}
 }
 
@@ -860,9 +801,9 @@ struct ShardSend<'a, S> {
 
 impl<S: FnMut() -> bool> ShardSend<'_, S> {
 	/// Wait for a chunk's deadline; `None` if the wait was interrupted.
-	async fn pace(&mut self, deadline: Instant, now: Instant, first: bool) -> Option<()> {
+	fn pace(&mut self, deadline: Instant, now: Instant, first: bool) -> Option<()> {
 		let woken = if now < deadline {
-			self.socket.sleep_until(now, deadline, self.should_stop).await?
+			sleep_until(now, deadline, &mut *self.should_stop)?
 		} else {
 			if first && !self.stats.pacing_rebased {
 				self.stats.initial_pacing_lateness = now.saturating_duration_since(deadline);
@@ -876,7 +817,7 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 	}
 
 	/// Send one chunk, as a single GSO send where possible.
-	async fn chunk(&mut self, chunk: &[u8]) -> Option<()> {
+	fn chunk(&mut self, chunk: &[u8]) -> Option<()> {
 		#[cfg(test)]
 		self.socket.chunk_starts.push(Instant::now());
 		let segments = chunk.len().div_ceil(self.shard_size);
@@ -885,9 +826,9 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 		self.outcome.attempted_datagrams += segments;
 		self.outcome.attempted_payload_bytes += chunk.len();
 		if self.gso {
-			let mut sent = self.super_packet(chunk).await?;
+			let mut sent = self.super_packet(chunk)?;
 			if self.source.is_some() && sent.as_ref().is_err_and(addressed::is_worth_another_try) {
-				sent = self.super_packet(chunk).await?;
+				sent = self.super_packet(chunk)?;
 			}
 			if let Err(error) = &sent
 				&& addressed::source_may_be_why(error)
@@ -896,7 +837,7 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 				let is_gone = addressed::source_is_gone(error);
 				// Its error counts: the one before may be about the source, and look like that of an adapter
 				// without offload.
-				sent = self.super_packet(chunk).await?;
+				sent = self.super_packet(chunk)?;
 				if sent.is_ok() && is_gone {
 					self.socket.leave_lost_address(self.addr);
 				} else {
@@ -923,17 +864,16 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 			}
 		}
 		for shard in chunk.chunks(self.shard_size) {
-			self.shard(shard).await?;
+			self.shard(shard)?;
 		}
 		Some(())
 	}
 
-	async fn super_packet(&mut self, chunk: &[u8]) -> Option<std::io::Result<()>> {
+	fn super_packet(&mut self, chunk: &[u8]) -> Option<std::io::Result<()>> {
 		let socket = &*self.socket;
 		let source = self.source;
 		send_with_readiness(
-			socket.socket.readable(),
-			socket.direct_pacing,
+			&socket.socket,
 			self.should_stop,
 			&mut self.stats.would_block_events,
 			&mut self.stats.writable_wait,
@@ -955,20 +895,13 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 				send_segments(&socket.socket, chunk, self.shard_size, self.addr, source)
 			},
 		)
-		.await
 	}
 
 	/// Send one shard. Uses the same readiness and stall observation as GSO sends.
-	async fn shard(&mut self, shard: &[u8]) -> Option<()> {
+	fn shard(&mut self, shard: &[u8]) -> Option<()> {
 		let socket = &*self.socket;
 		#[cfg(test)]
-		if socket.faults.stall_after == Some(self.outcome.submitted_datagrams) {
-			self.stats.would_block_events += 1;
-			match socket.faults.stall_duration {
-				Some(delay) => tokio::time::sleep(delay).await,
-				None => std::future::pending::<()>().await,
-			}
-		}
+		let stalled = (socket.faults.stall_after == Some(self.outcome.submitted_datagrams)).then(Instant::now);
 		#[cfg(test)]
 		let fail = socket
 			.faults
@@ -976,12 +909,16 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 			.is_some_and(|n| self.outcome.submitted_datagrams >= n);
 		let source = self.source;
 		let result = send_with_readiness(
-			socket.socket.readable(),
-			socket.direct_pacing,
+			&socket.socket,
 			self.should_stop,
 			&mut self.stats.would_block_events,
 			&mut self.stats.writable_wait,
 			|| {
+				#[cfg(test)]
+				if stalled.is_some_and(|since| socket.faults.stall_duration.is_none_or(|stall| since.elapsed() < stall))
+				{
+					return Err(std::io::ErrorKind::WouldBlock.into());
+				}
 				#[cfg(test)]
 				if fail {
 					return Err(std::io::ErrorKind::NetworkUnreachable.into());
@@ -992,8 +929,7 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 				}
 				Ok(())
 			},
-		)
-		.await?;
+		)?;
 		match result {
 			Ok(()) => {
 				self.stats.per_shard_sends = self.stats.per_shard_sends.saturating_add(1);
@@ -1020,8 +956,7 @@ mod tests {
 	async fn loopback_socket(disable_gso: bool) -> (UdpGsoSocket, UdpSocket, SocketAddr) {
 		let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
 		let destination = receiver.local_addr().unwrap();
-		let raw_socket = ReadableUdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-		let socket = PortSocket::new(raw_socket).unwrap();
+		let socket = PortSocket::bind(("127.0.0.1", 0)).await.unwrap();
 		let gso_segments = UdpGsoSocket::prepare(&socket).unwrap();
 		(
 			UdpGsoSocket {
@@ -1033,9 +968,6 @@ mod tests {
 				gso_segments,
 				disable_gso,
 				max_segments: MAX_GSO_SEGMENTS_PER_SEND,
-				direct_pacing: false,
-				pacing_timer: None,
-				pacing_timer_initialized: false,
 			},
 			receiver,
 			destination,
@@ -1085,9 +1017,7 @@ mod tests {
 			let source = socket.socket.source_for(address);
 			assert_eq!(source.map(Source::ip), Some(second.into()));
 			*socket.faults.refuse_source.get_mut().unwrap() = vec![error; times];
-			let stats = socket
-				.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
-				.await;
+			let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), address, None);
 			assert_eq!((stats.outcome.submitted_datagrams, stats.fallback_chunks), (40, 0));
 			let expected = source.filter(|_| !is_gone);
 			assert_eq!(socket.socket.source_for(address), expected, "error {error}");
@@ -1116,23 +1046,17 @@ mod tests {
 		// What the kernel answers for an IPv6 address that is gone, and then for its route.
 		*socket.faults.refuse_source.get_mut().unwrap() = vec![libc::EINVAL];
 		*socket.faults.refuse_route.get_mut().unwrap() = vec![libc::ENETUNREACH];
-		let stats = socket
-			.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
-			.await;
+		let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), address, None);
 		assert_eq!(stats.outcome.last_error, Some(std::io::ErrorKind::NetworkUnreachable));
 		assert_eq!((stats.gso_sends, socket.gso_enabled()), (0, true));
 		assert_eq!(socket.socket.source_for(address), source);
-		let stats = socket
-			.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
-			.await;
+		let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), address, None);
 		assert_eq!((stats.gso_sends > 0, stats.fallback_chunks), (true, 0));
 
 		// An adapter without offload refuses each of them.
 		*socket.faults.refuse_source.get_mut().unwrap() = vec![libc::EIO; 2];
 		*socket.faults.refuse_route.get_mut().unwrap() = vec![libc::EIO];
-		socket
-			.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
-			.await;
+		socket.send_batch(&mut test_batch(40, 1000, 40_000), address, None);
 		assert!(!socket.gso_enabled());
 	}
 
@@ -1150,9 +1074,7 @@ mod tests {
 			let (_, address) = socket.recv_from(&mut [0; 16]).await.unwrap();
 			socket.settle(address);
 			let gso = socket.gso_enabled();
-			let stats = socket
-				.send_batch(&mut test_batch(40, 1000, 40_000), address, None)
-				.await;
+			let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), address, None);
 			assert_eq!((stats.outcome.submitted_datagrams, stats.gso_sends > 0), (40, gso));
 			for _ in 0..40 {
 				let received = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut [0; 2000])).await;
@@ -1166,7 +1088,7 @@ mod tests {
 			let any = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 			let to_any = SocketAddr::new(address.ip(), any.local_addr().unwrap().port());
 			socket.socket.pretend_wrote_to(to_any, gone);
-			let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), to_any, None).await;
+			let stats = socket.send_batch(&mut test_batch(40, 1000, 40_000), to_any, None);
 			assert_eq!(stats.outcome.submitted_datagrams, 40);
 			assert_eq!((stats.outcome.failed_datagrams, socket.gso_enabled()), (0, gso));
 			assert_eq!((stats.gso_sends > 0, stats.fallback_chunks), (gso, 0));
@@ -1237,7 +1159,7 @@ mod tests {
 			let (mut socket, _receiver, destination) = loopback_socket(true).await;
 			socket.faults.fail_after = Some(after);
 			let mut batch = test_batch(7, 64, 448);
-			let stats = socket.send_batch(&mut batch, destination, None).await;
+			let stats = socket.send_batch(&mut batch, destination, None);
 			assert_eq!(stats.outcome.attempted_datagrams, 7);
 			assert_eq!(stats.outcome.attempted_payload_bytes, 448);
 			assert_eq!(stats.outcome.submitted_datagrams, after);
@@ -1262,7 +1184,7 @@ mod tests {
 		}
 		socket.faults.reject_gso = true;
 		let mut batch = test_batch(47, 1408, 47 * 1376);
-		let stats = socket.send_batch(&mut batch, destination, None).await;
+		let stats = socket.send_batch(&mut batch, destination, None);
 		assert_eq!(stats.fallback_chunks, 1);
 		assert_eq!(stats.outcome.attempted_datagrams, 47);
 		assert_eq!(stats.outcome.submitted_datagrams, 47);
@@ -1287,7 +1209,7 @@ mod tests {
 				frame_interval: Duration::ZERO,
 				..test_pacing(100_000_000)
 			};
-			socket.send_batch(&mut batch, destination, Some(pacing)).await
+			socket.send_batch(&mut batch, destination, Some(pacing))
 		};
 		let bitrate = send(0).await;
 		assert_eq!(bitrate.pacing_duration, Duration::from_micros(11_008));
@@ -1314,9 +1236,7 @@ mod tests {
 				socket.faults.stall_after = Some(10);
 				socket.faults.stall_duration = Some(Duration::from_millis(stall));
 				let mut batch = test_batch(100, 1408, 100 * 1376);
-				let stats = socket
-					.send_batch(&mut batch, destination, Some(test_pacing(100_000_000)))
-					.await;
+				let stats = socket.send_batch(&mut batch, destination, Some(test_pacing(100_000_000)));
 				assert_eq!(stats.outcome.submitted_datagrams, 100);
 				assert!(stats.backpressure_rebases >= 1);
 				assert_eq!(socket.chunk_starts.len(), 7);
@@ -1331,122 +1251,73 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn raw_would_block_clears_stale_readiness_and_waits_until_success() {
-		use std::cell::Cell;
-		use std::future::Future;
-		use std::os::fd::OwnedFd;
+	#[test]
+	fn a_blocked_send_waits_for_room_and_is_retried() {
 		use std::os::unix::net::UnixDatagram;
-		use std::task::{Context, Poll, Waker};
 
 		// UDP loopback normally drops packets instead of filling the send queue.
-		// A Unix datagram pair supplies deterministic kernel backpressure; Tokio's
-		// fd readiness tracking is the same. Use only raw I/O on this test fd.
+		// A Unix datagram pair supplies deterministic kernel backpressure.
 		let (sender, receiver) = UnixDatagram::pair().unwrap();
 		sender.set_nonblocking(true).unwrap();
 		receiver.set_nonblocking(true).unwrap();
-		let socket = ReadableUdpSocket::from_tokio(
-			UdpSocket::from_std(std::net::UdpSocket::from(OwnedFd::from(sender.try_clone().unwrap()))).unwrap(),
-		)
-		.unwrap();
-		// SAFETY: `watcher` owns the duplicate until the end of the test.
-		let watcher = unsafe {
-			tokio::io::unix::AsyncFd::register_with_interest(sender.try_clone().unwrap(), tokio::io::Interest::WRITABLE)
-		}
-		.unwrap();
-		let fill = || loop {
-			match sender.send(&[0; 1024]) {
+		let until_it_blocks = |io: &dyn Fn() -> std::io::Result<usize>| loop {
+			match io() {
 				Ok(_) => {},
 				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-				Err(e) => panic!("filling datagram queue: {e}"),
+				Err(e) => panic!("datagram queue: {e}"),
 			}
 		};
-		let drain = || loop {
-			match receiver.recv(&mut [0; 1024]) {
-				Ok(_) => {},
-				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-				Err(e) => panic!("draining datagram queue: {e}"),
+		until_it_blocks(&|| sender.send(&[0; 1024]));
+		// The queue has room again only after a few checks during the wait.
+		let mut checks = 0;
+		let mut make_room = || {
+			checks += 1;
+			if checks == 5 {
+				until_it_blocks(&|| receiver.recv(&mut [0; 1024]));
 			}
+			false
 		};
-		fill();
-		let attempts = Cell::new(0);
-		let mut would_block = 0;
-		let mut waited = Duration::default();
-		let mut never_stop = || false;
-		let mut send = Box::pin(send_with_readiness(
-			&socket,
-			false,
-			&mut never_stop,
-			&mut would_block,
-			&mut waited,
-			|| {
-				attempts.set(attempts.get() + 1);
-				// Fail promptly if a regression starts spinning inside a single poll.
-				assert!(attempts.get() <= 16, "raw send spun on stale readiness");
-				sender.send(&[1]).map(|_| ())
-			},
-		));
-		let mut cx = Context::from_waker(Waker::noop());
-		for expected_attempts in 1..=3 {
-			assert!(send.as_mut().poll(&mut cx).is_pending());
-			assert_eq!(attempts.get(), expected_attempts);
-			for _ in 0..1000 {
-				assert!(send.as_mut().poll(&mut cx).is_pending());
-			}
-			assert_eq!(
-				attempts.get(),
-				expected_attempts,
-				"retry must await a new readiness event"
-			);
-			drain();
-			// Let the reactor process the kernel writable event on our dup fd.
-			let mut guard = watcher.writable().await.unwrap();
-			guard.clear_ready();
-			tokio::task::yield_now().await;
-			if expected_attempts < 3 {
-				fill();
-			}
-		}
-		assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(())))));
-		drop(send);
-		assert_eq!(attempts.get(), 4);
-		assert_eq!(would_block, 3);
+		let (mut attempts, mut would_block, mut waited) = (0, 0, Duration::ZERO);
+		send_with_readiness(&sender, &mut make_room, &mut would_block, &mut waited, || {
+			attempts += 1;
+			sender.send(&[1]).map(|_| ())
+		})
+		.unwrap()
+		.unwrap();
+		assert_eq!((attempts, would_block), (2, 1), "no attempt while the queue is full");
+		assert!(waited > Duration::ZERO);
+		let mut received = [0; 1];
+		assert_eq!((receiver.recv(&mut received).unwrap(), received), (1, [1]));
 	}
 
+	/// A GSO send may need more room than makes the socket writable.
 	#[tokio::test]
-	async fn cancelling_a_blocked_raw_send_leaves_the_socket_usable() {
-		use std::future::Future;
-		use std::task::{Context, Waker};
-
-		let (mut socket, receiver, destination) = loopback_socket(false).await;
-		let mut would_block = 0;
-		let mut waited = Duration::default();
-		let mut never_stop = || false;
-		let mut send = Box::pin(send_with_readiness(
-			socket.socket.readable(),
-			false,
-			&mut never_stop,
-			&mut would_block,
-			&mut waited,
-			|| {
-				// Inject a false-positive writable event without depending on UDP
-				// buffer sizes. The kernel-backpressure test above covers real I/O.
-				Err(std::io::ErrorKind::WouldBlock.into())
-			},
-		));
-		assert!(send.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-		drop(send);
-		assert_eq!(would_block, 1);
-		let stats = socket.send_batch(&mut test_batch(1, 64, 64), destination, None).await;
-		assert_eq!(stats.gso_sends + stats.per_shard_sends, 1);
-		let mut buf = [1; 64];
-		receiver.recv_from(&mut buf).await.unwrap();
-		assert_eq!(buf, [0; 64]);
-	}
-
-	#[tokio::test]
-	async fn direct_would_block_wait_respects_should_stop() {
+	async fn a_writable_socket_that_still_blocks_is_tried_again() {
 		let (socket, _, _) = loopback_socket(false).await;
+		for last_error in [None, Some(std::io::ErrorKind::NetworkUnreachable)] {
+			let (mut attempts, mut would_block) = (0, 0);
+			let result = send_with_readiness(
+				&socket.socket,
+				&mut || false,
+				&mut would_block,
+				&mut Duration::default(),
+				|| {
+					attempts += 1;
+					match last_error {
+						_ if attempts <= 3 => Err(std::io::ErrorKind::WouldBlock.into()),
+						Some(error) => Err(error.into()),
+						None => Ok(()),
+					}
+				},
+			);
+			assert_eq!(result.unwrap().map_err(|error| error.kind()).err(), last_error);
+			assert_eq!((attempts, would_block), (4, 3));
+		}
+	}
+
+	#[tokio::test]
+	async fn a_stop_ends_the_wait_for_room_and_leaves_the_socket_usable() {
+		let (mut socket, receiver, destination) = loopback_socket(false).await;
 		let mut would_block = 0;
 		let mut waited = Duration::default();
 		let mut checks = 0usize;
@@ -1455,50 +1326,39 @@ mod tests {
 			checks >= 2
 		};
 		let result = send_with_readiness(
-			socket.socket.readable(),
-			true,
+			&socket.socket,
 			&mut stop_on_second_check,
 			&mut would_block,
 			&mut waited,
 			|| Err(std::io::ErrorKind::WouldBlock.into()),
-		)
-		.await;
-		assert!(
-			result.is_none(),
-			"direct WouldBlock wait must stop when should_stop fires"
 		);
+		assert!(result.is_none(), "the wait must stop when should_stop fires");
 		assert_eq!(would_block, 1);
+		let stats = socket.send_batch(&mut test_batch(1, 64, 64), destination, None);
+		assert_eq!(stats.gso_sends + stats.per_shard_sends, 1);
+		let mut buf = [1; 64];
+		receiver.recv_from(&mut buf).await.unwrap();
+		assert_eq!(buf, [0; 64]);
 	}
 
 	#[tokio::test]
 	async fn raw_send_fast_path_and_errors_do_not_wait_for_readiness() {
 		let (socket, _, _) = loopback_socket(false).await;
 		let mut would_block = 0;
-		let mut never_stop = || false;
-		send_with_readiness(
-			socket.socket.readable(),
-			false,
-			&mut never_stop,
-			&mut would_block,
-			&mut Duration::default(),
-			|| Ok(()),
-		)
-		.await
+		let mut waited = Duration::default();
+		let mut never_waits = || panic!("only a wait asks whether to stop");
+		send_with_readiness(&socket.socket, &mut never_waits, &mut would_block, &mut waited, || {
+			Ok(())
+		})
 		.unwrap()
 		.unwrap();
-		let error = send_with_readiness(
-			socket.socket.readable(),
-			false,
-			&mut never_stop,
-			&mut would_block,
-			&mut Duration::default(),
-			|| Err(std::io::ErrorKind::InvalidInput.into()),
-		)
-		.await
+		let error = send_with_readiness(&socket.socket, &mut never_waits, &mut would_block, &mut waited, || {
+			Err(std::io::ErrorKind::InvalidInput.into())
+		})
 		.unwrap()
 		.unwrap_err();
 		assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-		assert_eq!(would_block, 0);
+		assert_eq!((would_block, waited), (0, Duration::ZERO));
 	}
 
 	#[test]
@@ -1735,7 +1595,7 @@ mod tests {
 			}
 			let mut batch = shards.into_batch();
 			batch.set_frame_metadata(1, 20 * 1200, 20, 0, 1);
-			socket.send_batch(&mut batch, address, None).await;
+			socket.send_batch(&mut batch, address, None);
 			for id in frame * 100..frame * 100 + 20 {
 				let sent = source.log.sent(id);
 				assert_eq!((sent.size, sent.frame), (1200, frame), "{id}");
@@ -1809,9 +1669,7 @@ mod tests {
 				qos::apply(&socket, qos::MediaClass::Video, enabled);
 				// Two full groups and a single datagram.
 				let shards = 2 * MAX_GSO_SEGMENTS_PER_SEND + 1;
-				let stats = socket
-					.send_batch(&mut test_batch(shards, 1200, 1200), destination, None)
-					.await;
+				let stats = socket.send_batch(&mut test_batch(shards, 1200, 1200), destination, None);
 				assert_eq!(stats.outcome.submitted_datagrams, shards);
 				assert_eq!(stats.gso_sends, if socket.gso_enabled() { 3 } else { 0 });
 				for datagram in 0..shards {
@@ -1841,7 +1699,7 @@ mod tests {
 				let (mut socket, _receiver, destination) = loopback_socket(disable_gso).await;
 				socket.limit_segments(limit);
 				let mut batch = test_batch(shards, shard_size, shards * (shard_size - 32));
-				let stats = socket.send_batch(&mut batch, destination, None).await;
+				let stats = socket.send_batch(&mut batch, destination, None);
 				assert_eq!(stats.outcome.submitted_datagrams, shards);
 				assert_eq!(
 					socket.chunk_starts.len(),
@@ -1856,7 +1714,7 @@ mod tests {
 	async fn gso_bypass_sends_every_shard_individually() {
 		let (mut socket, receiver, destination) = loopback_socket(true).await;
 		let mut batch = test_batch(47, 1408, 47 * 1376 - 8);
-		let stats = socket.send_batch(&mut batch, destination, None).await;
+		let stats = socket.send_batch(&mut batch, destination, None);
 		assert_eq!(stats.gso_sends, 0);
 		assert_eq!(stats.per_shard_sends, 47);
 		assert_eq!(stats.gso_segments_per_send, 0);
@@ -1877,7 +1735,7 @@ mod tests {
 		let (mut socket, receiver, destination) = loopback_socket(false).await;
 		let gso_available = socket.gso_segments > 1;
 		let mut batch = test_batch(47, 1408, 47 * 1376 - 8);
-		let stats = socket.send_batch(&mut batch, destination, None).await;
+		let stats = socket.send_batch(&mut batch, destination, None);
 		if gso_available {
 			assert_eq!(
 				stats.gso_sends + stats.fallback_chunks,
@@ -1904,7 +1762,7 @@ mod tests {
 		// Drain each frame so UDP receive-buffer overflow cannot make the test
 		// depend on scheduling speed. Exercise repeated use of one GSO socket.
 		for _ in 0..1024 {
-			let stats = socket.send_batch(&mut batch, destination, None).await;
+			let stats = socket.send_batch(&mut batch, destination, None);
 			assert!(stats.gso_sends > 0 || stats.per_shard_sends > 0);
 			for _ in 0..47 {
 				let (size, _) = tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buffer))
@@ -1926,25 +1784,29 @@ mod tests {
 		// EMSGSIZE. The fallback also fails visibly, but the important invariant
 		// here is that rejection enters the per-shard fallback path once.
 		let mut batch = test_batch(1, MAX_UDP_PAYLOAD + 1, 1024);
-		let stats = socket.send_batch(&mut batch, destination, None).await;
+		let stats = socket.send_batch(&mut batch, destination, None);
 		assert_eq!(stats.gso_sends, 0);
 		assert_eq!(stats.fallback_chunks, 1);
 	}
 
 	#[tokio::test]
-	async fn paced_send_is_cancellation_safe() {
-		let (mut socket, _receiver, destination) = loopback_socket(true).await;
+	async fn a_stopped_paced_send_leaves_the_socket_usable() {
+		let (mut socket, receiver, destination) = loopback_socket(true).await;
+		// Three chunks over 250 ms, a quarter of the frame's time at its bitrate.
 		let mut batch = test_batch(47, 1408, 125_000_000);
-		batch.set_pacing_origin(Instant::now());
-		let result = tokio::time::timeout(
-			Duration::from_millis(10),
-			socket.send_batch(&mut batch, destination, Some(test_pacing(1_000_000_000))),
-		)
-		.await;
-		assert!(result.is_err(), "the send should be cancelled between pacing quanta");
-		// Dropping the paced future leaves the socket usable for shutdown or a
-		// subsequent frame; no lock or partially-owned buffer survives it.
-		socket.socket.send_to(&[1], destination).await.unwrap();
+		let started = Instant::now();
+		let result = socket.send_batch_interruptible(&mut batch, destination, Some(test_pacing(1_000_000_000)), || {
+			started.elapsed() > Duration::from_millis(10)
+		});
+		assert!(result.is_none(), "the send should be stopped between pacing quanta");
+		let sent = batch.transport_parts().1.submitted_datagrams;
+		assert!(sent <= MAX_GSO_SEGMENTS_PER_SEND, "{sent}");
+		for _ in 0..sent {
+			assert_eq!(receiver.recv_from(&mut [0; 2048]).await.unwrap().0, 1408);
+		}
+		let stats = socket.send_batch(&mut test_batch(1, 64, 64), destination, None);
+		assert_eq!(stats.per_shard_sends, 1);
+		assert_eq!(receiver.recv_from(&mut [0; 2048]).await.unwrap().0, 64);
 	}
 
 	#[test]
@@ -1999,9 +1861,8 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn direct_pacing_spreads_chunks_and_stops_on_interrupt() {
+	async fn pacing_spreads_chunks_and_stops_on_interrupt() {
 		let (mut sender, _receiver, destination) = loopback_socket(false).await;
-		sender.set_direct_pacing(true);
 		// Size the batch from the socket's actual chunk capacity so it always
 		// spans multiple paced chunks even on hosts without UDP GSO.
 		let chunk_shards = sender.segments_per_send(1200).max(1);
@@ -2013,8 +1874,7 @@ mod tests {
 		let pacing = test_pacing(bitrate_bps);
 		let stats = sender
 			.send_batch_interruptible(&mut batch, destination, Some(pacing), || false)
-			.await
-			.expect("uninterrupted direct-paced batch must complete");
+			.expect("uninterrupted paced batch must complete");
 		assert_eq!(stats.outcome.submitted_datagrams, total_shards);
 		assert!(stats.elapsed >= Duration::from_millis(5), "elapsed={:?}", stats.elapsed);
 
@@ -2022,13 +1882,11 @@ mod tests {
 		let interrupted_shards = chunk_shards * 4;
 		let mut interrupted_batch = test_batch(interrupted_shards, 1200, interrupted_shards * 1200);
 		let mut checks = 0usize;
-		let result = sender
-			.send_batch_interruptible(&mut interrupted_batch, destination, Some(pacing), || {
-				checks += 1;
-				checks > 2
-			})
-			.await;
-		assert!(result.is_none(), "interrupt signal must stop direct-paced batch");
+		let result = sender.send_batch_interruptible(&mut interrupted_batch, destination, Some(pacing), || {
+			checks += 1;
+			checks > 2
+		});
+		assert!(result.is_none(), "interrupt signal must stop the paced batch");
 		assert!(interrupted_batch.transport_parts().1.submitted_datagrams < interrupted_shards);
 	}
 

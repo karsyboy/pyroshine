@@ -51,7 +51,7 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 	},
 }
 
-/// Sends a stream's frames to its client, on a task or thread of its own.
+/// Sends a stream's frames to its client, on a thread of its own.
 ///
 /// Delivery is bound to one authorization generation: the epoch the last
 /// `BeginEpoch` (or the initial start) activated. A batch is sent only after
@@ -84,25 +84,17 @@ pub(in crate::session::stream::video) struct PacketSender {
 impl PacketSender {
 	/// `worker` was registered by the caller, so a stop before `StartB` still
 	/// waits for the sender to drop its socket.
-	pub(in crate::session::stream::video) fn spawn(mut self, start: StartWaiter, worker: WorkerGuard) {
+	pub(in crate::session::stream::video) fn spawn(self, start: StartWaiter, worker: WorkerGuard) {
 		// An activated epoch is not yet deliverable until StartB and the current
 		// client's PING. In particular, do not discard the only recovery frame of
 		// an idle desktop while its endpoint is still being discovered.
 		self.demand.set(false);
 		let runtime = tokio::runtime::Handle::current();
-		let dedicated_thread = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-		if dedicated_thread {
-			self.socket.set_direct_pacing(true);
-		}
 		let run = async move {
 			// Released after the sender dropped its socket and channel.
 			let _worker = worker;
 			Delivery::new(self).run(start).await;
 		};
-		if !dedicated_thread {
-			tokio::spawn(run);
-			return;
-		}
 		// A dedicated thread paces with `clock_nanosleep`, so ~2,000 Hz GSO
 		// pacing never churns Tokio's reactor or occupies a worker. Its worker
 		// guard tracks its lifetime; if the thread cannot start, dropping the
@@ -284,7 +276,7 @@ impl Delivery {
 
 	async fn handle(&mut self, message: VideoPacketMessage) -> ControlFlow<()> {
 		match message {
-			VideoPacketMessage::Batch(batch) => return self.send(batch).await,
+			VideoPacketMessage::Batch(batch) => return self.send(batch),
 			VideoPacketMessage::Encoded(frame) => return self.send_to_browser(frame).await,
 			VideoPacketMessage::Pause(ready) => {
 				// The FIFO barrier can win before changed(). Consume
@@ -345,14 +337,14 @@ impl Delivery {
 		ControlFlow::Continue(())
 	}
 
-	async fn send(&mut self, mut batch: ShardBatch) -> ControlFlow<()> {
+	fn send(&mut self, mut batch: ShardBatch) -> ControlFlow<()> {
 		let mut sent = None;
 		if let Some(address) = self.deliverable() {
 			if batch.shard_count() == 0 {
 				return ControlFlow::Continue(());
 			}
 			batch.mark_send_started();
-			let Some(stats) = self.transmit(&mut batch, address).await else {
+			let Some(stats) = self.transmit(&mut batch, address) else {
 				if self.sender.stop.is_shutdown_triggered() {
 					self.release(batch, CompletionDisposition::Cancelled);
 					return ControlFlow::Break(());
@@ -394,11 +386,12 @@ impl Delivery {
 	/// Send a batch, or `None` if a pause, a replaced authorization or the
 	/// session's end stopped its remaining shards. A socket that stops draining
 	/// cannot block any of them.
-	async fn transmit(&mut self, batch: &mut ShardBatch, address: SocketAddr) -> Option<SendStats> {
+	fn transmit(&mut self, batch: &mut ShardBatch, address: SocketAddr) -> Option<SendStats> {
 		let sender = &mut self.sender;
 		let generation = sender.generation;
 		let stop = &sender.stop;
-		// Checked between paced chunks, where the sender does not await.
+		// Checked between chunks and while waiting for a deadline or the socket, which blocks
+		// this thread.
 		let pauses = sender.pauses.clone();
 		let mut authorization = sender.authorization.clone();
 		let (mut authorized, moves, roamed) = {
@@ -447,27 +440,20 @@ impl Delivery {
 			}
 			!authorized || stop.is_shutdown_triggered() || pauses.has_changed().unwrap_or(false)
 		};
-		let send = stop.wrap_cancel(
-			sender
-				.socket
-				.send_batch_interruptible(batch, address, pacing, should_stop),
-		);
-		let sent = while_authorized(&mut sender.pauses, &mut sender.authorization, generation, send).await;
-		match sent {
-			Ok(Ok(Some(stats))) => {
-				if learns_pace {
-					self.sender
-						.loss_pace
-						.sent(stats.wire_pace_bps(batch.shard_count() as u64));
-				}
-				return Some(stats);
-			},
-			Err(Interruption::Paused) => self.pause(),
-			Ok(Ok(None)) if self.sender.pauses.has_changed().unwrap_or(false) => {
-				self.sender.pauses.borrow_and_update();
-				self.pause();
-			},
-			Ok(Ok(None) | Err(_)) | Err(Interruption::Replaced) => {},
+		let sent = sender
+			.socket
+			.send_batch_interruptible(batch, address, pacing, should_stop);
+		if let Some(stats) = sent {
+			if learns_pace {
+				self.sender
+					.loss_pace
+					.sent(stats.wire_pace_bps(batch.shard_count() as u64));
+			}
+			return Some(stats);
+		}
+		if self.sender.pauses.has_changed().unwrap_or(false) {
+			self.sender.pauses.borrow_and_update();
+			self.pause();
 		}
 		None
 	}
@@ -656,7 +642,7 @@ mod tests {
 		let mut batch = ShardBuf::new(3, 64, 0).into_batch();
 		let (sent, completed) = std::sync::mpsc::sync_channel(1);
 		batch.set_send_completion(sent);
-		assert!(delivery.send(batch).await.is_continue());
+		assert!(delivery.send(batch).is_continue());
 
 		let completion = completed.try_recv().unwrap();
 		assert_eq!(completion.disposition, CompletionDisposition::Submitted);
@@ -678,7 +664,7 @@ mod tests {
 		let mut batch = ShardBuf::new(1, super::super::gso_socket::MAX_UDP_PAYLOAD + 1, 0).into_batch();
 		let (released, in_use) = std::sync::mpsc::sync_channel(1);
 		batch.observe_completion(move |_| released.send(jumbo.in_use()).unwrap());
-		assert!(delivery.send(batch).await.is_continue());
+		assert!(delivery.send(batch).is_continue());
 		assert!(!in_use.try_recv().unwrap());
 	}
 
@@ -711,7 +697,6 @@ mod tests {
 			let pacing = at_measured_pace(pacing(0), PACE, &batch);
 			let stats = socket
 				.send_batch_interruptible(&mut batch, own, Some(pacing), || false)
-				.await
 				.unwrap();
 			let window = link_budget::serialization_floor(PACE, stats.planned_wire_bytes, 365);
 			assert_eq!(stats.scheduled_pacing_duration, window, "{late} ms late");
@@ -748,7 +733,7 @@ mod tests {
 			for number in 1..=4 {
 				let mut batch = frame(Instant::now());
 				batch.set_frame_metadata(number, 416_000, 303, 62, 2);
-				let stats = delivery.transmit(&mut batch, address).await.unwrap();
+				let stats = delivery.transmit(&mut batch, address).unwrap();
 				windows.push(stats.scheduled_pacing_duration);
 				delivery.sender.loss_pace.report(&half_lost(number), Instant::now());
 			}
@@ -780,7 +765,7 @@ mod tests {
 			delivery.sender.pacing = paced(link);
 			let mut batch = frame(Instant::now());
 			batch.set_frame_metadata(number, 416_000, 303, 62, 2);
-			let stats = delivery.transmit(&mut batch, address).await.unwrap();
+			let stats = delivery.transmit(&mut batch, address).unwrap();
 			windows.push(stats.scheduled_pacing_duration);
 			delivery.sender.loss_pace.report(&half_lost(number), Instant::now());
 		}
