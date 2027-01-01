@@ -634,7 +634,7 @@ Desktop sessions have [session and login-screen limitations](TIPS.md#run-a-deskt
 ### Auto HDR for a Game Mode application
 
 Set Game Mode defaults under `[compositor.auto_hdr]` or **Settings → Video →
-Auto HDR**. In a manual `[[application]]` or a discovered game's
+Picture**. In a manual `[[application]]` or a discovered game's
 `[[application_override]]`, omitted fields inherit those defaults. An
 explicit `"off"` disables expansion for the application. Save and restart
 Pyroshine before launching it. For example, to set a global peak for recognized SDR games:

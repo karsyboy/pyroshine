@@ -192,7 +192,7 @@ describe("a client's profile", () => {
   it("is named in the list, and not mentioned on a PC without profiles", () => {
     expect(text(page("alex"))).toContain("Profile: AAlex");
     expect(page("alex")).toContain('href="#/profiles"');
-    expect(page(null).toLowerCase()).not.toContain("Profile:");
+    expect(text(page(null))).not.toContain("Profile:");
   });
 
   it("is all of them, or the Main profile, or none at all", () => {

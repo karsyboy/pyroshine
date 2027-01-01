@@ -24,7 +24,7 @@ the [Nix development shell](NIXOS.md#package-only-builds-and-development)
 provides the Rust build environment.
 
 For Foundation and Rubylight AC-3 and E-AC-3, add `libavcodec-dev libavutil-dev`
-(FFmpeg 5 or later) before building. The server loads the matching major
+(FFmpeg 5.1 or later) before building. The server loads the matching major
 versions of both shared libraries when checking codec availability. The Nix build includes those
 libraries in its runtime search path.
 

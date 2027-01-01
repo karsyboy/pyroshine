@@ -46,7 +46,7 @@ rule. Documents are sanitized views: no session keys, PINs, pairing secrets or
 private keys cross either transport.
 
 `GetClients`, `GET /api/v1/clients` and client change events include the
-saved `settings.profile` and optional `authorized_profile`. The profile keeps an optional
+saved `settings.stream_profile` and optional `authorized_profile`. The profile keeps an optional
 device type and a family (`auto`, `mac_enhanced`, `qt_v_plus`, `moonlight_apple`,
 `void_link` or `nightjar`) and a compatibility mode (`auto`,
 `standard` or `foundation`). A profile save serializes with the native

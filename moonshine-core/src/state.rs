@@ -708,7 +708,7 @@ impl PersistentState {
 			let mut changed = false;
 			for client in data.paired_certs.clone() {
 				let assigned = clients.contains(&client);
-				let mut settings = settings::read(data.client_settings.get(&client));
+				let mut settings = data.settings_for(&client);
 				if settings.is_assigned_to(id) == assigned {
 					continue;
 				}

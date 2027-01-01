@@ -10,7 +10,8 @@ fn main() {
 			.atleast_version(minimum)
 			.probe(library)
 	};
-	if let (Ok(codec), Ok(util)) = (headers("libavcodec", "59"), headers("libavutil", "57")) {
+	// `AVChannelLayout` came with FFmpeg 5.1 (libavcodec 59.24, libavutil 57.24).
+	if let (Ok(codec), Ok(util)) = (headers("libavcodec", "59.24"), headers("libavutil", "57.24")) {
 		cc::Build::new()
 			.file(source)
 			.includes(codec.include_paths)
