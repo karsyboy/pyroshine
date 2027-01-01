@@ -4,6 +4,7 @@
 use super::{RateControl, RateState, RateUpdate, State};
 use crate::session::ids::AuthorizationGeneration;
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -13,6 +14,9 @@ const MAX_GAP: Duration = Duration::from_secs(7);
 const CUT_INTERVAL: Duration = Duration::from_secs(2);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(6);
 const GROWTH_INTERVAL: Duration = Duration::from_secs(4);
+/// How long a round trip counts as the path's own. Long enough for the cuts to
+/// drain the queue of a much slower link, which shows the path's time again.
+const RTT_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,7 +99,35 @@ pub(super) struct Controller {
 	last_change: Instant,
 	last_cut: Option<Instant>,
 	clean_since: Option<Instant>,
-	base_rtt_ms: Option<f64>,
+	path_rtt: PathRtt,
+}
+
+/// The shortest round trip of the last [`RTT_WINDOW`]. Congestion ends when the
+/// bitrate falls, so a rise that outlasts the window is the path's: the client
+/// changed networks, or its route did.
+#[derive(Default)]
+struct PathRtt {
+	/// Samples that may still become the shortest, oldest and shortest first.
+	/// [`MIN_INTERVAL`] bounds their number.
+	samples: VecDeque<(Instant, f64)>,
+}
+
+impl PathRtt {
+	fn shortest(&mut self, now: Instant) -> Option<f64> {
+		while let Some((at, _)) = self.samples.front()
+			&& now.saturating_duration_since(*at) > RTT_WINDOW
+		{
+			self.samples.pop_front();
+		}
+		self.samples.front().map(|(_, rtt)| *rtt)
+	}
+
+	fn add(&mut self, rtt: f64, now: Instant) {
+		while self.samples.back().is_some_and(|(_, other)| *other >= rtt) {
+			self.samples.pop_back();
+		}
+		self.samples.push_back((now, rtt));
+	}
 }
 
 impl Controller {
@@ -107,7 +139,7 @@ impl Controller {
 			last_change: now,
 			last_cut: None,
 			clean_since: None,
-			base_rtt_ms: None,
+			path_rtt: PathRtt::default(),
 		}
 	}
 
@@ -128,9 +160,12 @@ impl Controller {
 		// while decode FPS and dropped frames have different meanings in Qt
 		// and Enhanced and are useful only as diagnostics.
 		let rtt = sample.rtt_ms;
-		let queued = self.base_rtt_ms.is_some_and(|base| rtt > (base + 30.0).max(base * 1.5));
-		if rtt > 0.0 && sample.packet_loss < 1.0 {
-			self.base_rtt_ms = Some(self.base_rtt_ms.map_or(rtt, |base| base.min(rtt)));
+		let queued = self
+			.path_rtt
+			.shortest(now)
+			.is_some_and(|base| rtt > (base + 30.0).max(base * 1.5));
+		if rtt > 0.0 {
+			self.path_rtt.add(rtt, now);
 		}
 		if sample.packet_loss >= 5.0 || queued {
 			self.clean_since = None;
@@ -433,6 +468,75 @@ mod tests {
 			assert!(rate >= 11_000, "interval={interval}: recovered to {rate}");
 			println!(
 				"{interval}s feedback: {low}–{high} kbps on the 9 Mbps link, {cuts} cuts in 45s, recovery to {rate} kbps"
+			);
+		}
+	}
+
+	/// Feed `controller` from `from` to `to` seconds; returns the rate after each report.
+	fn drive(
+		controller: &mut Controller,
+		start: Instant,
+		seconds: std::ops::Range<u64>,
+		interval: u64,
+		mut rate: u32,
+		mut rtt: impl FnMut(u64, u32) -> f64,
+	) -> Vec<u32> {
+		seconds
+			.step_by(interval as usize)
+			.map(|second| {
+				let report = sample(rate, 0.0, rtt(second, rate));
+				rate = controller.follow(rate, report, start + Duration::from_secs(second)).0;
+				rate
+			})
+			.collect()
+	}
+
+	/// The client moves to another network or its VPN to a relay: no queue, only a longer way.
+	#[test]
+	fn the_bitrate_recovers_from_a_lasting_rise_of_the_round_trip() {
+		for interval in [1, 3] {
+			let start = Instant::now();
+			let mut controller = Controller::new(1000, 20_000, start);
+			let rates = drive(&mut controller, start, 0..600, interval, 20_000, |second, _| {
+				if second < 60 { 5.0 } else { 45.0 }
+			});
+			let at = |second: u64| rates[(second / interval) as usize];
+			assert_eq!(at(57), 20_000);
+			assert!(at(66) < 20_000, "interval={interval}: a rise is congestion at first");
+			assert!(*rates.iter().min().unwrap() > 1000, "interval={interval}: {rates:?}");
+			let lowest = at(93);
+			assert!(
+				at(120) > lowest,
+				"interval={interval}: still at {} after a minute",
+				at(120)
+			);
+			assert_eq!(*rates.last().unwrap(), 20_000, "interval={interval}");
+			// The new way is the measure from then on.
+			let (rate, reason) = controller.follow(20_000, sample(20_000, 0.0, 90.0), start + Duration::from_secs(600));
+			assert_eq!((rate, reason), (17_000, "rtt_increase"), "interval={interval}");
+		}
+	}
+
+	/// A client that reports no loss shows a slow link only by its queue. The
+	/// queue must not pass for the path while the bitrate is still above the link's.
+	#[test]
+	fn a_queue_without_reported_loss_keeps_the_bitrate_near_the_link() {
+		const LINK_KBPS: f64 = 6000.0;
+		for interval in [1, 3] {
+			let start = Instant::now();
+			let mut controller = Controller::new(1000, 20_000, start);
+			let mut queue_ms: f64 = 0.0;
+			let rates = drive(&mut controller, start, 0..300, interval, 20_000, |second, rate| {
+				if second >= 30 {
+					let surplus = (f64::from(rate) - LINK_KBPS) / LINK_KBPS * interval as f64 * 1000.0;
+					queue_ms = (queue_ms + surplus).clamp(0.0, 250.0);
+				}
+				20.0 + queue_ms
+			});
+			let settled = &rates[(70 / interval) as usize..];
+			assert!(
+				settled.iter().all(|rate| (4000..=7000).contains(rate)),
+				"interval={interval}: {settled:?}"
 			);
 		}
 	}
