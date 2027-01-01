@@ -688,7 +688,8 @@ auto_hdr_peak_nits = 750
 **Backend.** `"vulkan_itm"` is Pyroshine's own conversion and works on every supported graphics card.
 `"true_hdr"` is [NVIDIA TrueHDR](NATIVE_PRESENTATION.md#optional-nvidia-truehdr), which needs a runtime
 that you install yourself; a stream fails if it cannot be used. `"auto"` uses TrueHDR if you configured
-its runtime and the values are in its range, and Pyroshine's own conversion otherwise.
+its runtime and the values are in its range, and Pyroshine's own conversion otherwise. If TrueHDR
+stops working during a stream, `"auto"` goes on with Pyroshine's own conversion.
 
 ## `[desktop]`
 
