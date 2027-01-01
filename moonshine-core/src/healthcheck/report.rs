@@ -45,6 +45,8 @@ pub struct GpuDetails {
 	pub profiles: Vec<ProfileProbe>,
 	#[serde(default)]
 	pub(super) packed_chroma: crate::session::stream::video::packed_chroma::ProbedModes,
+	#[serde(default)]
+	pub(super) packed_hdr10_plus: bool,
 }
 
 /// The probe result of one codec profile (a [`CODEC_PROFILES`](super::codecs::CODEC_PROFILES) bit).
@@ -70,6 +72,7 @@ impl GpuDetails {
 			}
 		}
 		table.set_packed_chroma(self.packed_chroma);
+		table.packed_hdr10_plus = self.packed_hdr10_plus;
 		table
 	}
 }

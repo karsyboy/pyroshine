@@ -231,7 +231,7 @@ impl VideoStreamContext {
 			&& (super::packed_chroma::mode_index(self.format.codec, self.format.bit_depth).is_none()
 				|| self.format.chroma != ChromaFormat::Yuv420
 				|| self.format.transfer == TransferFunction::Hlg
-				|| self.hdr10_plus
+				|| (self.hdr10_plus && !super::packed_chroma::hdr10_plus_base(self.format))
 				|| self.dolby_vision.is_some()
 				|| self.encoder_extent().is_none())
 		{

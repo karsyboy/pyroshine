@@ -547,6 +547,12 @@ pub(super) fn check_packed_chroma(
 		}
 	}
 	let modes = report.gpu.packed_chroma.mask(report.supported_codecs);
+	if report.gpu.packed_chroma.offers_hevc_main10(report.supported_codecs) {
+		match convert::check_packed_luminance(context, queue) {
+			Ok(()) => report.gpu.packed_hdr10_plus = true,
+			Err(error) => tracing::debug!(%error, "Packed HDR10+ unavailable"),
+		}
+	}
 	if modes != 0 {
 		report.add_passed(
 			"Packed full chroma",

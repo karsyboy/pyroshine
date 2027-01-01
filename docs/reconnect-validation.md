@@ -18,6 +18,7 @@ and reconnect to the still-running session.
 | 1920x1080 SDR H.264 | 3840x2160 SDR H.264 |
 | 3840x2160 SDR HEVC | 3840x2160 HDR HEVC |
 | HEVC 4:4:4 10-bit PQ | HEVC 4:2:0 10-bit PQ |
+| Nightjar HEVC Main10 PQ packed 4:4:4 with HDR10+ | Same packed mode with HDR10 static, then HDR10+ again |
 | 3840x2160 HDR HEVC | 3840x2160 HDR AV1 |
 | PyroWave 4:2:0 8-bit SDR | PyroWave 4:4:4 10-bit HDR |
 | Qt V+ Foundation PyroWave 4:2:0 full-range SDR | Qt V+ Foundation PyroWave full-range PQ or HLG |

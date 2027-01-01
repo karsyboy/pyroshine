@@ -128,10 +128,18 @@ impl ConvertPipeline {
 		Self::new(context, &shader, blocks).map_err(|error| format!("converter {error}"))
 	}
 
-	pub(super) fn to_packed_chroma(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
+	pub(super) fn to_packed_chroma(
+		context: &VideoContext,
+		blocks: (u32, u32),
+		luminance: bool,
+	) -> Result<Self, String> {
 		let shader = Shader {
-			spirv: include_bytes!("../shaders/convert_packed_chroma.spv"),
-			luminance: false,
+			spirv: if luminance {
+				include_bytes!("../shaders/convert_packed_chroma_luminance.spv")
+			} else {
+				include_bytes!("../shaders/convert_packed_chroma.spv")
+			},
+			luminance,
 			subsampled: None,
 			output: vk::DescriptorType::STORAGE_BUFFER,
 			output_bindings: &[OUTPUT],

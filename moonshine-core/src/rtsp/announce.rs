@@ -348,7 +348,7 @@ impl RtspServer {
 			selection: offer.select(format.into(), self.dynamic_hdr_caps(format)),
 		});
 		let dynamic_format = candidate.map_or(DynamicHdrFormat::Base, |candidate| candidate.selection.format);
-		video.hdr10_plus = dynamic_format == DynamicHdrFormat::Hdr10Plus;
+		video.hdr10_plus |= dynamic_format == DynamicHdrFormat::Hdr10Plus;
 		video.dolby_vision = match dynamic_format {
 			DynamicHdrFormat::DolbyVision81 => Some(DolbyVisionProfile::Pq),
 			DynamicHdrFormat::DolbyVision84 => Some(DolbyVisionProfile::Hlg),
@@ -582,10 +582,20 @@ impl RtspServer {
 			}
 		}
 
+		let hdr10_plus = packed_chroma
+			&& self.packed_hdr10_plus
+			&& packed_chroma::hdr10_plus_base(format)
+			&& matches!(
+				unique_sdp_attribute(sdp, packed_chroma::HDR10_PLUS_ANNOUNCE_ATTRIBUTE),
+				Ok(Some("1"))
+			)
+			&& self.session_manager.allows_dynamic_hdr(grant).await;
+
 		tracing::info!(
 			codec = %format.codec,
 			chroma = %format.chroma,
 			packed_chroma,
+			hdr10_plus,
 			bit_depth = format.bit_depth.bits(),
 			primaries = ?format.primaries,
 			transfer = ?format.transfer,
@@ -605,7 +615,7 @@ impl RtspServer {
 		let route = (self.route_to)(grant.client_ip());
 		let mut video = VideoStreamContext {
 			packed_chroma,
-			hdr10_plus: false,
+			hdr10_plus,
 			dolby_vision: None,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
 			pyrowave_dialect: pyrowave.dialect,

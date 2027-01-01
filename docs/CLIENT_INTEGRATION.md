@@ -64,10 +64,18 @@ carrier codec and bit depth as an ordinary stream.
 The source uses the requested sample range and the usual SDR or PQ transfer.
 Packed HEVC or AV1 PQ uses the carrier’s 10-bit 4:2:0 profile for
 [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
-Packed HDR streams use static PQ metadata. A packed request outside the
-probed modes or coded size limits receives RTSP 400 with a packed-chroma
-reason phrase so Nightjar can retry with a conventional carrier. A resume
-that changes packing creates a new encoder epoch and starts with an IDR.
+For HDR10+ on packed HEVC Main10 PQ, check
+`a=x-rl-video.packed444Hdr10Plus:1` in DESCRIBE and send
+`a=x-rl-video[0].packed444Hdr10Plus:1` with the packed ANNOUNCE.
+The offer requires NVENC carrier and luminance-conversion probes in Game Mode.
+The decoder can read the HEVC T.35 prefix SEI and use it to tone map the
+unpacked picture. Packed PQ uses static HDR10 if the client omits the opt-in
+or the selected carrier does not support packed HDR10+.
+
+A packed request outside the probed modes or coded size limits receives
+RTSP 400 with a packed-chroma reason phrase so Nightjar can retry with a
+conventional carrier. Changing packing or HDR10+ at resume creates a new
+encoder epoch that starts with an IDR.
 
 ## Confirmed frames
 

@@ -45,6 +45,14 @@ impl RtspServer {
 			crate::clients::settings::qt_foundation(&grant.options().settings) && grant.browser().is_none();
 		let peer = grant.client_ip();
 		let mut description = self.description_for_codecs(peer, supported_codecs, surround_params, offers);
+		if offers.game_mode
+			&& self.packed_hdr10_plus
+			&& self.packed_chroma.offers_hevc_main10(supported_codecs)
+			&& self.session_manager.allows_dynamic_hdr(grant).await
+		{
+			let attribute = crate::session::stream::video::packed_chroma::HDR10_PLUS_DESCRIBE_ATTRIBUTE;
+			description += &format!("a={attribute}:1\r\n");
+		}
 		if let Some(size) = packet_size::offer(peer, self.video_config.max_packet_size) {
 			description += &format!("a=x-rl-max-packet-size:{size}\r\n");
 		}

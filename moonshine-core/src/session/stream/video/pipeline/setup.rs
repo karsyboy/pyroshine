@@ -114,6 +114,7 @@ impl VideoPipelineInner {
 				.resolve(crate::gpu::device_uuid(&self.capture_context), self.config.encoder, bit)?;
 		if self.context.packed_chroma {
 			if verified.is_some()
+				&& (!self.context.hdr10_plus || self.encoder_table.packed_hdr10_plus)
 				&& !self.capture_sdr_only
 				&& self.config.encoder.candidates().contains(&EncoderBackend::Nvenc)
 				&& self.encoder_table.packed_chroma().permits(

@@ -70,6 +70,7 @@ pub struct RtspServer {
 	supported_codecs: u32,
 	dynamic_hdr_profiles: u32,
 	dolby_vision: bool,
+	packed_hdr10_plus: bool,
 	packed_chroma: crate::session::stream::video::packed_chroma::ProbedModes,
 	limits: RtspLimits,
 	/// Looks up the route to a client; replaced in tests.
@@ -105,6 +106,7 @@ impl RtspServer {
 			supported_codecs: runtime.host.supported_codecs,
 			dynamic_hdr_profiles: dynamic_hdr_profiles(&runtime.host.encoder_table),
 			dolby_vision: settings.compositor.hdr && settings.compositor.dolby_vision,
+			packed_hdr10_plus: runtime.host.encoder_table.packed_hdr10_plus,
 			packed_chroma: runtime.host.encoder_table.packed_chroma(),
 			limits: RtspLimits::default(),
 			route_to: HostRoute::to,
@@ -146,6 +148,7 @@ impl RtspServer {
 			supported_codecs: 0,
 			dynamic_hdr_profiles: 0,
 			dolby_vision: false,
+			packed_hdr10_plus: false,
 			packed_chroma: Default::default(),
 			limits,
 			route_to: HostRoute::to,

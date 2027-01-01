@@ -104,7 +104,7 @@ void end_luminance() {
         atomicMax(luminance_output.red_peak, red_peak);
         atomicMax(luminance_output.green_peak, green_peak);
         atomicMax(luminance_output.blue_peak, blue_peak);
-        // Each workgroup adds at most 256 * 100000. Count 32-bit wraps
+        // Each workgroup adds at most 512 * 100000. Count 32-bit wraps
         // separately so this path needs no shaderInt64 or 64-bit atomics.
         if (maxrgb_sum != 0u) {
             uint previous = atomicAdd(luminance_output.maxrgb_sum_low, maxrgb_sum);

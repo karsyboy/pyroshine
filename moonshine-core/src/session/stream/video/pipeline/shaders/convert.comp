@@ -314,7 +314,7 @@ uint pack_y410(vec3 p) {
 // Each invocation owns eight source pixels. The top half of coded luma
 // carries Y, the bottom carries odd-column Cb and Cr in its left and right
 // halves, and coded UV carries the even columns. Every write is a whole word.
-void main() {
+void convert_block() {
     uint bx = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
     if (bx >= params.blocks_x || y >= params.blocks_y) return;
@@ -324,14 +324,14 @@ void main() {
     int row = int(min(y, params.height - 1u));
     bool hit0 = layer_hits_block(params.layer_rect[0], first_x, last_x, row, row);
     bool hit1 = layer_hits_block(params.layer_rect[1], first_x, last_x, row, row);
-    vec3 p0 = pixel(x, y, hit0, hit1);
-    vec3 p1 = pixel(x + 1u, y, hit0, hit1);
-    vec3 p2 = pixel(x + 2u, y, hit0, hit1);
-    vec3 p3 = pixel(x + 3u, y, hit0, hit1);
-    vec3 p4 = pixel(x + 4u, y, hit0, hit1);
-    vec3 p5 = pixel(x + 5u, y, hit0, hit1);
-    vec3 p6 = pixel(x + 6u, y, hit0, hit1);
-    vec3 p7 = pixel(x + 7u, y, hit0, hit1);
+    vec3 p0 = frame_pixel(x, y, hit0, hit1);
+    vec3 p1 = frame_pixel(x + 1u, y, hit0, hit1);
+    vec3 p2 = frame_pixel(x + 2u, y, hit0, hit1);
+    vec3 p3 = frame_pixel(x + 3u, y, hit0, hit1);
+    vec3 p4 = frame_pixel(x + 4u, y, hit0, hit1);
+    vec3 p5 = frame_pixel(x + 5u, y, hit0, hit1);
+    vec3 p6 = frame_pixel(x + 6u, y, hit0, hit1);
+    vec3 p7 = frame_pixel(x + 7u, y, hit0, hit1);
     uint top = y * params.luma_pitch;
     uint bottom = (y + params.blocks_y) * params.luma_pitch;
     uint uv = params.chroma_offset + y * params.chroma_pitch;
@@ -487,11 +487,12 @@ void convert_block() {
     }
 }
 
+#endif
+
 #ifdef HDR_LUMINANCE
 void main() {
     begin_luminance();
     convert_block();
     end_luminance();
 }
-#endif
 #endif

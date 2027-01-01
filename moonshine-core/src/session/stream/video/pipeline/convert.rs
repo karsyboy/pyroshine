@@ -65,7 +65,7 @@ use self::pipeline::{ConvertPipeline, PlaneViews, PushConstants, SampledView, di
 use self::self_check::self_check_external_planes;
 #[cfg(test)]
 pub(super) use self::self_check::self_check_sources_destroyed;
-pub(crate) use self::self_check::{SelfCheckFailure, self_check};
+pub(crate) use self::self_check::{SelfCheckFailure, check_packed_luminance, self_check};
 pub(crate) use self::stats::ConvertWindow;
 use super::super::format::TransferFunction;
 use super::dmabuf::DmaBufImport;
@@ -317,6 +317,7 @@ pub(crate) struct InputConverter {
 	width: u32,
 	height: u32,
 	layout: Layout,
+	packed: bool,
 	color_space: ColorSpace,
 	full_range: bool,
 	sdr_white_nits: f32,
@@ -462,6 +463,7 @@ impl InputConverter {
 			width,
 			height,
 			layout,
+			packed,
 			color_space: config.color_space,
 			full_range: config.full_range,
 			sdr_white_nits: 203.0,
@@ -470,7 +472,7 @@ impl InputConverter {
 			pipeline: if rgb {
 				ConvertPipeline::to_rgb(&context, blocks)?
 			} else if packed {
-				ConvertPipeline::to_packed_chroma(&context, blocks)?
+				ConvertPipeline::to_packed_chroma(&context, blocks, false)?
 			} else {
 				ConvertPipeline::to_buffer(&context, blocks, false)?
 			},
@@ -554,7 +556,13 @@ impl InputConverter {
 		}
 		let mut slot = LuminanceSlot::new(&self.context)?;
 		let device = self.context.device();
-		let mut buffer = match ConvertPipeline::to_buffer(&self.context, self.layout.blocks, true) {
+		let blocks = self.pipeline.blocks;
+		let pipeline = if self.packed {
+			ConvertPipeline::to_packed_chroma(&self.context, blocks, true)
+		} else {
+			ConvertPipeline::to_buffer(&self.context, blocks, true)
+		};
+		let mut buffer = match pipeline {
 			Ok(buffer) => buffer,
 			Err(error) => {
 				// SAFETY: the new slot has never been submitted.

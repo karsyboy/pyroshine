@@ -58,6 +58,14 @@ impl std::fmt::Display for SelfCheckFailure {
 	}
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+	Buffer,
+	ExternalPlanes,
+	Packed,
+	PackedLuminance,
+}
+
 /// Convert the self-check pattern on `mode`'s queue and compare with
 /// [`reference`] for each requested color space and sample range. Stream
 /// setup checks its configured output; the health check covers the modes
@@ -78,7 +86,22 @@ pub(in crate::session::stream::video) fn check(
 	colors: &[(ColorSpace, bool)],
 	packed: bool,
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format, false, colors, packed).map_err(|detail| SelfCheckFailure { format, detail })
+	let target = if packed { Target::Packed } else { Target::Buffer };
+	self_check_inner(context, mode, format, colors, target).map_err(|detail| SelfCheckFailure { format, detail })
+}
+
+pub(crate) fn check_packed_luminance(context: &VideoContext, mode: ConversionQueueMode) -> Result<(), String> {
+	self_check_inner(
+		context,
+		mode,
+		ConvertFormat::P010,
+		&[
+			(ColorSpace::Bt2020, false),
+			(ColorSpace::Bt709, false),
+			(ColorSpace::Bt2020, true),
+		],
+		Target::PackedLuminance,
+	)
 }
 
 /// [`self_check`] of the shader that writes the planes of a VA-API surface, into
@@ -88,18 +111,24 @@ pub(super) fn self_check_external_planes(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), String> {
-	self_check_inner(context, mode, format, true, &[(ColorSpace::Bt709, false)], false)
-		.map_err(|detail| format!("{format:?} planes: {detail}"))
+	self_check_inner(
+		context,
+		mode,
+		format,
+		&[(ColorSpace::Bt709, false)],
+		Target::ExternalPlanes,
+	)
+	.map_err(|detail| format!("{format:?} planes: {detail}"))
 }
 
 fn self_check_inner(
 	context: &VideoContext,
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
-	external_planes: bool,
 	colors: &[(ColorSpace, bool)],
-	packed: bool,
+	target: Target,
 ) -> Result<(), String> {
+	let packed = matches!(target, Target::Packed | Target::PackedLuminance);
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
 	let extent = if packed {
@@ -124,11 +153,14 @@ fn self_check_inner(
 		packed,
 		false,
 	)?;
+	if matches!(target, Target::PackedLuminance) {
+		converter.enable_luminance()?;
+	}
 	let pixels: Vec<u8> = (0..frame.1)
 		.flat_map(|y| (0..frame.0).flat_map(move |x| self_check_pixel(x, y)))
 		.collect();
 	let source = SelfCheckSource::new(context, frame, &pixels)?;
-	let planes = if external_planes {
+	let planes = if matches!(target, Target::ExternalPlanes) {
 		converter.external = Some(converter.create_external_pipeline()?);
 		Some(SelfCheckPlanes::new(context, converter.layout())?)
 	} else {
@@ -186,6 +218,14 @@ fn check_conversion(
 			Some(planes) => planes.convert_to_host(converter, &source),
 		}
 		.map_err(|e| format!("conversion failed: {e}"))?;
+		if converter.luminance.is_some() {
+			let sample = converter.completed_luminance(converter.pending_luminance);
+			if space == ColorSpace::Bt2020 {
+				check_pq_luminance(frame, &rgb, sample)?;
+			} else if sample.is_some() {
+				return Err("packed SDR returned a luminance sample".into());
+			}
+		}
 		let actual = converter.layout().read_planes(converter.readback())?;
 		let color = reference::Color {
 			space,
@@ -206,6 +246,41 @@ fn check_conversion(
 		};
 		reference::compare(&expected, &actual, 1, &|_| true)
 			.map_err(|detail| format!("{space:?}, full range={full_range}, {siting:?} chroma: {detail}"))?;
+	}
+	Ok(())
+}
+
+fn check_pq_luminance(
+	(width, height): (u32, u32),
+	rgb: &impl Fn(u32, u32) -> [f32; 3],
+	sample: Option<super::LuminanceSample>,
+) -> Result<(), String> {
+	// Reading a sample also verifies both histogram totals against the visible extent.
+	let sample = sample.ok_or("invalid packed PQ luminance sample")?;
+	let mut peaks = [0.0_f64; 3];
+	let mut sum = 0.0;
+	for y in 0..height {
+		for x in 0..width {
+			let nits = rgb(x, y).map(|code| reference::pq_decode_nits(f64::from(code)));
+			for (peak, component) in peaks.iter_mut().zip(nits) {
+				*peak = peak.max(component);
+			}
+			let max_rgb = nits.into_iter().fold(0.0, f64::max);
+			sum += (max_rgb * 10.0).round() / 10.0;
+		}
+	}
+	let average = sum / (f64::from(width) * f64::from(height));
+	let close = |expected: f64, actual: f32| (expected - f64::from(actual)).abs() <= 0.11 + expected * 0.001;
+	if !peaks
+		.into_iter()
+		.zip(sample.channel_peaks)
+		.all(|(expected, actual)| close(expected, actual))
+		|| !close(average, sample.average_maxrgb_nits)
+	{
+		return Err(format!(
+			"packed PQ luminance: expected peaks {peaks:?} and mean MaxRGB {average}, got {:?} and {}",
+			sample.channel_peaks, sample.average_maxrgb_nits
+		));
 	}
 	Ok(())
 }

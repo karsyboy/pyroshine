@@ -59,6 +59,11 @@ fn pq(linear: f64) -> f64 {
 	((C1 + C2 * lm1) / (1.0 + C3 * lm1)).powf(M2)
 }
 
+pub(super) fn pq_decode_nits(code: f64) -> f64 {
+	let root = code.clamp(0.0, 1.0).powf(1.0 / 78.84375);
+	10_000.0 * ((root - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * root)).powf(1.0 / 0.1593017578125)
+}
+
 fn srgb_to_linear(value: f64) -> f64 {
 	let value = value.clamp(0.0, 1.0);
 	if value <= 0.04045 {

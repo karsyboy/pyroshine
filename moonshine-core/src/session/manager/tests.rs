@@ -127,6 +127,18 @@ fn hdr10_plus_changes_require_a_new_video_epoch() {
 		reconnect_decision(&plus, &plus, &audio(), &audio()),
 		ReconnectDecision::FastResume
 	);
+	let mut packed = plus.clone();
+	packed.packed_chroma = true;
+	assert!(packed.validate().is_ok());
+	let mut packed_static = packed.clone();
+	packed_static.hdr10_plus = false;
+	assert_video_reconfigure(&packed_static, &packed);
+	assert_video_reconfigure(&packed, &packed_static);
+	assert_eq!(
+		reconnect_decision(&packed, &packed, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+
 	let mut plus_444 = plus.clone();
 	plus_444.format.chroma = ChromaFormat::Yuv444;
 	assert!(plus_444.validate().is_ok());
@@ -149,6 +161,9 @@ fn hdr10_plus_changes_require_a_new_video_epoch() {
 		reconnect_decision(&av1_plus, &av1_plus, &audio(), &audio()),
 		ReconnectDecision::FastResume
 	);
+	av1_plus.packed_chroma = true;
+	assert!(av1_plus.validate().is_err());
+	av1_plus.packed_chroma = false;
 	av1_plus.format.chroma = ChromaFormat::Yuv444;
 	assert!(av1_plus.validate().is_err());
 

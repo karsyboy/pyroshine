@@ -1,11 +1,20 @@
 //! Nightjar's version 1 full-chroma layout carried in a 4:2:0 picture.
 
-use super::{BitDepth, VideoCodec};
+use super::{BitDepth, ChromaFormat, NegotiatedVideoFormat, VideoCodec, VideoStreamContext};
 
 pub(crate) const VERSION: &str = "1";
 pub(crate) const VERSION_ATTRIBUTE: &str = "x-rl-video.packed444Version";
 pub(crate) const MODES_ATTRIBUTE: &str = "x-rl-video.packed444Modes";
 pub(crate) const REQUEST_ATTRIBUTE: &str = "x-rl-video[0].chromaPacking";
+
+pub(crate) const HDR10_PLUS_DESCRIBE_ATTRIBUTE: &str = "x-rl-video.packed444Hdr10Plus";
+pub(crate) const HDR10_PLUS_ANNOUNCE_ATTRIBUTE: &str = "x-rl-video[0].packed444Hdr10Plus";
+
+pub(crate) fn hdr10_plus_base(format: NegotiatedVideoFormat) -> bool {
+	format.codec == VideoCodec::Hevc
+		&& format.chroma == ChromaFormat::Yuv420
+		&& VideoStreamContext::hdr10_plus_base(format)
+}
 
 /// Standard 4:2:0 carrier profiles and their bit positions in Nightjar's mask.
 pub(crate) const PROFILES: [(VideoCodec, BitDepth, u32); 4] = [
@@ -31,6 +40,11 @@ pub(crate) struct CodedLimits {
 pub(crate) struct ProbedModes(pub(crate) [Option<CodedLimits>; PROFILES.len()]);
 
 impl ProbedModes {
+	pub(crate) fn offers_hevc_main10(self, codecs: u32) -> bool {
+		codecs & crate::healthcheck::CODEC_HEVC_MAIN10 != 0
+			&& mode_index(VideoCodec::Hevc, BitDepth::Ten).is_some_and(|i| self.0[i].is_some())
+	}
+
 	pub(crate) fn mask(self, codecs: u32) -> u8 {
 		PROFILES
 			.iter()

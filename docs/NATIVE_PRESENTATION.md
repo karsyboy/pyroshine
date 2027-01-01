@@ -292,7 +292,13 @@ p50, p95 and p99 at 1080p and 2160p.
 [Game Mode negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode)
 enables analysis for accepted HDR10+ streams on 10-bit NVENC HEVC PQ in
 4:2:0 and 4:4:4, and on AV1 Main10 PQ when the selected Game Mode encoder
-passes that profile's probe. It uses the same
+passes that profile's probe. The
+[packed Nightjar opt-in](CLIENT_INTEGRATION.md#packed-full-chroma-in-game-mode)
+uses a dedicated conversion variant for HEVC Main10 PQ on NVENC. It measures
+the visible RGB after color conversion and composition, before writing the
+carrier. The statistics exclude padded pixels and the carrier's chroma rows.
+
+The encoder path uses the same
 conversion slot to measure the maximum of each RGB component, mean MaxRGB
 with 0.1 cd/m² input steps, and the MaxRGB distribution. The distribution
 uses the luminance histogram's bin boundaries and clamps percentile estimates

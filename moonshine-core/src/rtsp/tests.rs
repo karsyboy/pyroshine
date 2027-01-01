@@ -263,6 +263,62 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
+	async fn packed_hdr10_plus_requires_pq_main10_probe_and_nightjar_opt_in() {
+		use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10};
+		use crate::session::stream::video::packed_chroma::{CodedLimits, ProbedModes};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		let limit = Some(CodedLimits {
+			min: (128, 128),
+			max: (8192, 8192),
+		});
+		server.packed_chroma = ProbedModes([limit, limit, None, limit]);
+		let describe = rtsp_types::Request::builder(Method::Describe, rtsp_types::Version::V1_0).build(Vec::new());
+		let base = [
+			("x-nv-video[0].clientViewportWd", "1920"),
+			("x-nv-video[0].clientViewportHt", "1080"),
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-rl-video[0].chromaPacking", "1"),
+		];
+		let opt_in = ("x-rl-video[0].packed444Hdr10Plus", "1");
+		let body = sdp(&[base.as_slice(), &[opt_in]].concat());
+		for (codecs, probe, offered) in [
+			(CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10, false, false),
+			(CODEC_AV1_MAIN10, true, false),
+			(CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10, true, true),
+		] {
+			server.supported_codecs = CODEC_HEVC | codecs;
+			server.packed_hdr10_plus = probe;
+			let response = server.handle_describe_request(&describe, 2, &grant).await;
+			let description = std::str::from_utf8(response.body()).unwrap();
+			assert_eq!(description.contains("a=x-rl-video.packed444Hdr10Plus:1\r\n"), offered);
+			if codecs & CODEC_HEVC_MAIN10 != 0 {
+				let video = server.video_for_test(&body, &grant).await;
+				assert!(video.packed_chroma && video.format.hdr);
+				assert_eq!(video.hdr10_plus, offered);
+				assert!(video.validate().is_ok());
+			}
+		}
+
+		for body in [
+			sdp(&base),
+			sdp(&[base.as_slice(), &[("x-ss-video[0].dynamicHdrCaps", "1")]].concat()),
+			sdp(&[base.as_slice(), &[(opt_in.0, "0")]].concat()),
+			sdp(&[base.as_slice(), &[opt_in]].concat()) + "a=x-rl-video[0].packed444Hdr10Plus:1\r\n",
+			sdp(&[&base[..3], &[opt_in]].concat()),
+			sdp(&[base.as_slice(), &[opt_in, ("x-nv-vqos[0].bitStreamFormat", "2")]].concat()),
+			sdp(&[base.as_slice(), &[opt_in, ("x-nv-video[0].dynamicRangeMode", "0")]].concat()),
+		] {
+			assert!(!server.video_for_test(&body, &grant).await.hdr10_plus, "{body}");
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
 	async fn client_observation_deduplicates_retries_and_ignores_stale_grants() {
 		use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
 

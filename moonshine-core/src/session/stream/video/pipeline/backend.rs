@@ -99,6 +99,7 @@ impl EncoderBackend {
 pub struct EncoderTable {
 	profiles: Vec<(u32, EncoderBackend)>,
 	packed_chroma: Option<Arc<ProbedModes>>,
+	pub(crate) packed_hdr10_plus: bool,
 	identity: Option<([u8; 16], EncoderPreference)>,
 }
 

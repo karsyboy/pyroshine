@@ -3029,15 +3029,21 @@ mod gpu {
 		};
 		let mut histogram_cases = 0;
 		let mut direct_cases = 0;
-		for (frame, format, full_range) in [
-			((67u32, 33u32), ConvertFormat::P010, false),
-			((59, 27), ConvertFormat::P010, false),
-			((67, 33), ConvertFormat::Yuv444Planar10, false),
-			((59, 27), ConvertFormat::Yuv444Planar10, true),
+		for (frame, format, full_range, packed) in [
+			((67u32, 33u32), ConvertFormat::P010, false, false),
+			((59, 27), ConvertFormat::P010, false, false),
+			((67, 33), ConvertFormat::Yuv444Planar10, false, false),
+			((59, 27), ConvertFormat::Yuv444Planar10, true, false),
+			((67, 33), ConvertFormat::P010, false, true),
+			((59, 27), ConvertFormat::P010, true, true),
 		] {
 			let pq = Color { full_range, ..pq };
 			let auto_hdr = Color { full_range, ..auto_hdr };
-			let extent = (frame.0.next_multiple_of(16u32), frame.1.next_multiple_of(16u32));
+			let extent = if packed {
+				crate::session::stream::video::packed_chroma::coded_extent(frame.0, frame.1).unwrap()
+			} else {
+				(frame.0.next_multiple_of(16), frame.1.next_multiple_of(16))
+			};
 			let config = ConverterConfig {
 				queue: ConversionQueueMode::Auto,
 				frame,
@@ -3047,11 +3053,11 @@ mod gpu {
 				color_space: pq.space,
 				full_range: pq.full_range,
 			};
-			let make_converter = || InputConverter::create(context.clone(), config, true).unwrap();
+			let make_converter = || InputConverter::create_inner(context.clone(), config, true, packed, false).unwrap();
 			let mut reference = make_converter();
 			let mut analysis = make_converter();
 			analysis.enable_luminance().unwrap();
-			let direct_target = if format == ConvertFormat::P010 {
+			let direct_target = if format == ConvertFormat::P010 && !packed {
 				luminance_target(&context, extent, true)
 			} else {
 				None
@@ -3197,7 +3203,7 @@ mod gpu {
 								let y = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
 								scene.map(|v| v * 1000.0 * y.powf(0.2))
 							} else {
-								signal.map(|v| pq_decode_nits(f64::from(v)))
+								signal.map(|v| reference::pq_decode_nits(f64::from(v)))
 							};
 							let nits = 0.2627 * r + 0.6780 * g + 0.0593 * b;
 							peak = peak.max(nits);
@@ -3342,11 +3348,6 @@ mod gpu {
 				layers,
 			)
 			.unwrap();
-	}
-
-	fn pq_decode_nits(code: f64) -> f64 {
-		let root = code.clamp(0.0, 1.0).powf(1.0 / 78.84375);
-		10_000.0 * ((root - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * root)).powf(1.0 / 0.1593017578125)
 	}
 
 	pub(super) fn auto_hdr() {
@@ -4129,6 +4130,9 @@ mod gpu {
 				.convert_format(ChromaFormat::Yuv420, depth)
 				.unwrap();
 			super::check_packed_chroma(&context, ConversionQueueMode::Auto, output).unwrap();
+			if codec == VideoCodec::Hevc && depth == BitDepth::Ten {
+				super::check_packed_luminance(&context, ConversionQueueMode::Auto).unwrap();
+			}
 			let case = CODEC_CASES
 				.into_iter()
 				.find(|case| {
@@ -4140,9 +4144,13 @@ mod gpu {
 			for range in [ColorRange::Limited, ColorRange::Full] {
 				let sdr = NegotiatedVideoFormat { range, ..base };
 				let pq = NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range);
-				for format in [Some(sdr), (depth == BitDepth::Ten).then_some(pq)]
-					.into_iter()
-					.flatten()
+				for (format, hdr10_plus) in [
+					Some((sdr, false)),
+					(depth == BitDepth::Ten).then_some((pq, false)),
+					(depth == BitDepth::Ten && codec == VideoCodec::Hevc).then_some((pq, true)),
+				]
+				.into_iter()
+				.flatten()
 				{
 					let mut native = NativeFormat::for_probe(format).unwrap();
 					(native.width, native.height) = coded;
@@ -4169,11 +4177,25 @@ mod gpu {
 						true,
 					)
 					.unwrap();
+					if hdr10_plus {
+						converter.enable_luminance().unwrap();
+					}
 					let target = encoder.input_target().unwrap();
-					converter
+					let outcome = converter
 						.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
 						.unwrap();
-					let packet = block_on(encoder.encode(target).unwrap()).unwrap();
+					let mut packet = block_on(encoder.encode(target).unwrap()).unwrap();
+					assert_eq!(outcome.luminance.is_some(), hdr10_plus);
+					if let Some(sample) = outcome.luminance {
+						assert!(crate::session::stream::video::pipeline::hdr_sei::inject_hdr10_plus(
+							&mut packet.data,
+							&sample
+						));
+						assert!(!crate::session::stream::video::pipeline::hdr_sei::inject_hdr10_plus(
+							&mut packet.data,
+							&sample
+						));
+					}
 					assert!(packet.is_key_frame);
 					let (width, height, decoded) = decode(&packet.data, case).unwrap();
 					assert_eq!((width, height), coded);
@@ -4190,7 +4212,7 @@ mod gpu {
 					};
 					let expected = reference::convert(full_chroma, color, frame, (width, height / 2), &rgb, &|_| true);
 					let expected = super::super::self_check::pack_reference(expected);
-					let label = format!("{codec} {depth:?} {range:?} {:?}", format.transfer);
+					let label = format!("{codec} {depth:?} {range:?} {:?} HDR10+={hdr10_plus}", format.transfer);
 					compare_decoded(
 						&label,
 						&expected,
