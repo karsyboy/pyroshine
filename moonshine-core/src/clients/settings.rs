@@ -77,16 +77,17 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	for name in [PROFILE, CHOICES].into_iter().chain(NIGHTLY_NAMES) {
 		current.remove(name);
 	}
-	let stream_profile = current.remove("stream_profile").or_else(|| {
-		stored.get(PROFILE).filter(|value| value.is_table()).cloned()
-	}).and_then(|value| {
-		value
-			.try_into::<ClientProfile>()
-			.map_err(|error| error.to_string())
-			.and_then(|profile| validate_profile(&profile).map(|()| profile))
-			.map_err(|error| tracing::warn!(%error, "Ignoring an unreadable client profile"))
-			.ok()
-	});
+	let stream_profile = current
+		.remove("stream_profile")
+		.or_else(|| stored.get(PROFILE).filter(|value| value.is_table()).cloned())
+		.and_then(|value| {
+			value
+				.try_into::<ClientProfile>()
+				.map_err(|error| error.to_string())
+				.and_then(|profile| validate_profile(&profile).map(|()| profile))
+				.map_err(|error| tracing::warn!(%error, "Ignoring an unreadable client profile"))
+				.ok()
+		});
 	let settings = current
 		.try_into()
 		.map_err(|error: toml::de::Error| error.to_string())
@@ -196,7 +197,7 @@ pub(crate) fn mac_foundation(settings: &ClientSettings) -> bool {
 /// Qt's cursor extension is selected by the paired device's compatibility profile.
 pub(crate) fn qt_foundation(settings: &ClientSettings) -> bool {
 	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference};
-	settings.profile.is_some_and(|profile| {
+	settings.stream_profile.is_some_and(|profile| {
 		profile.family == ClientFamilyPreference::QtVPlus
 			&& profile.effective_compatibility() == ClientCompatibility::Foundation
 	})
@@ -252,6 +253,23 @@ mod tests {
 		stored.insert("future".into(), true.into());
 		write(&mut stored, &ClientSettings::default()).unwrap();
 		assert_eq!(stored.keys().collect::<Vec<_>>(), ["future"]);
+	}
+
+	#[test]
+	fn an_old_stream_profile_does_not_replace_the_game_assignment() {
+		let mut stored = toml::from_str("profile_choices = ['alex']\n[profile]\nauto_hdr_veto = true").unwrap();
+		let settings = read(Some(&stored));
+		assert_eq!(settings.profile.as_deref(), Some("alex"));
+		assert!(settings.stream_profile.unwrap().auto_hdr_veto);
+		write(&mut stored, &settings).unwrap();
+		assert_eq!(stored[PROFILE].as_str(), Some("alex"));
+		assert_eq!(stored["stream_profile"]["auto_hdr_veto"].as_bool(), Some(true));
+		assert_eq!(read(Some(&stored)), settings);
+
+		let unassigned = toml::from_str("[profile]\nauto_hdr_veto = true").unwrap();
+		let unassigned = read(Some(&unassigned));
+		assert!(unassigned.stream_profile.unwrap().auto_hdr_veto);
+		assert!(!unassigned.has_main_profile());
 	}
 
 	#[test]

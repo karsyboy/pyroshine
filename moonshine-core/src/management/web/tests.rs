@@ -441,7 +441,7 @@ async fn client_profile_api_requires_admin_and_validates_each_field() {
 	let mut browser = Browser::new(&server);
 	let path = "/api/v1/clients/settings";
 	let fingerprint = "ab".repeat(32);
-	let request = json!({ "fingerprint": fingerprint, "settings": { "max_bitrate_kbps": 35_000, "profile": { "family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone" } } });
+	let request = json!({ "fingerprint": fingerprint, "settings": { "max_bitrate_kbps": 35_000, "stream_profile": { "family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone" } } });
 	assert_eq!(
 		browser.send("POST", path, &[], Some(&request.to_string())).await.status,
 		401
@@ -465,28 +465,28 @@ async fn client_profile_api_requires_admin_and_validates_each_field() {
 		("auto_hdr_veto", json!("yes")),
 	] {
 		let mut bad = request.clone();
-		bad["settings"]["profile"][field] = invalid;
+		bad["settings"]["stream_profile"][field] = invalid;
 		let reply = browser.post(path, bad).await;
 		assert_eq!((reply.status, reply.kind().as_str()), (400, "invalid"));
 	}
 	let reply = browser.get("/api/v1/clients").await;
-	assert_eq!(reply.json()["clients"][0]["settings"]["profile"], Value::Null);
+	assert_eq!(reply.json()["clients"][0]["settings"]["stream_profile"], Value::Null);
 	assert_eq!(browser.post(path, request).await.status, 204);
 	let reply = browser.get("/api/v1/clients").await;
 	assert_eq!(
-		reply.json()["clients"][0]["settings"]["profile"],
+		reply.json()["clients"][0]["settings"]["stream_profile"],
 		json!({ "family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone" })
 	);
 	assert_eq!(reply.json()["clients"][0]["authorized_profile"], Value::Null);
 	let request = json!({
-		"fingerprint": "ab".repeat(32), "settings": { "max_bitrate_kbps": 35_000, "profile": {
+		"fingerprint": "ab".repeat(32), "settings": { "max_bitrate_kbps": 35_000, "stream_profile": {
 			"family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone", "auto_hdr_veto": true,
 			"luminance": { "min_nits": 0.001234, "max_nits": 650.25, "max_average_nits": 350 }
 		}}
 	});
 	assert_eq!(browser.post(path, request.clone()).await.status, 204);
 	let mut invalid = request.clone();
-	invalid["settings"]["profile"]["luminance"]["max_average_nits"] = json!(1000);
+	invalid["settings"]["stream_profile"]["luminance"]["max_average_nits"] = json!(1000);
 	let reply = browser.post(path, invalid).await;
 	assert_eq!((reply.status, reply.kind().as_str()), (400, "invalid"));
 	assert!(
@@ -497,20 +497,23 @@ async fn client_profile_api_requires_admin_and_validates_each_field() {
 	);
 	let reply = browser.get("/api/v1/clients").await;
 	assert_eq!(
-		reply.json()["clients"][0]["settings"]["profile"]["luminance"]["max_nits"],
+		reply.json()["clients"][0]["settings"]["stream_profile"]["luminance"]["max_nits"],
 		json!(650.25)
 	);
 	let mut clear = request;
-	clear["settings"]["profile"]["luminance"] = Value::Null;
+	clear["settings"]["stream_profile"]["luminance"] = Value::Null;
 
 	assert_eq!(browser.post(path, clear).await.status, 204);
 	let reply = browser.get("/api/v1/clients").await;
 	assert!(
-		reply.json()["clients"][0]["settings"]["profile"]
+		reply.json()["clients"][0]["settings"]["stream_profile"]
 			.get("luminance")
 			.is_none()
 	);
-	assert_eq!(reply.json()["clients"][0]["settings"]["profile"]["auto_hdr_veto"], true);
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]["auto_hdr_veto"],
+		true
+	);
 	assert_eq!(reply.json()["clients"][0]["settings"]["max_bitrate_kbps"], 35_000);
 	assert_eq!(
 		browser
@@ -523,9 +526,12 @@ async fn client_profile_api_requires_admin_and_validates_each_field() {
 		204
 	);
 	let reply = browser.get("/api/v1/clients").await;
-	assert_eq!(reply.json()["clients"][0]["settings"]["profile"]["auto_hdr_veto"], true);
 	assert_eq!(
-		reply.json()["clients"][0]["settings"]["profile"]["device"],
+		reply.json()["clients"][0]["settings"]["stream_profile"]["auto_hdr_veto"],
+		true
+	);
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]["device"],
 		"smartphone"
 	);
 	assert_eq!(reply.json()["clients"][0]["settings"]["max_bitrate_kbps"], 30_000);
@@ -582,7 +588,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 		.set_settings(
 			&fingerprint,
 			&moonshine_management::dto::ClientSettings {
-				profile: Some(Default::default()),
+				stream_profile: Some(Default::default()),
 				..Default::default()
 			},
 		)

@@ -700,7 +700,7 @@ mod negotiation_domains {
 		let manager = SessionManager::for_test(shutdown.clone());
 		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
 		let mut options = grant.options().clone();
-		options.settings.profile = Some(ClientProfile {
+		options.settings.stream_profile = Some(ClientProfile {
 			family: ClientFamilyPreference::MacEnhanced,
 			compatibility: ClientCompatibility::Foundation,
 			..Default::default()
@@ -751,7 +751,7 @@ mod negotiation_domains {
 		let ordinary = grant.clone().with_options(Default::default());
 		assert_eq!(announce(&server, &ordinary, sdp(&[(codec, "pcm")])).await.0, 500);
 		let mut standard = grant.options().clone();
-		standard.settings.profile.as_mut().unwrap().compatibility = ClientCompatibility::Standard;
+		standard.settings.stream_profile.as_mut().unwrap().compatibility = ClientCompatibility::Standard;
 		let standard = grant.clone().with_options(standard);
 		assert_eq!(announce(&server, &standard, sdp(&[(codec, "pcm")])).await.0, 415);
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
@@ -1519,7 +1519,7 @@ fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 			"{codec:?} {attributes}"
 		);
 		assert_eq!(
-			negotiated_pyrowave_sdr_as_sdr(dialect, &session, true),
+			negotiated_pyrowave_sdr_as_sdr(codec, &session, true),
 			codec == VideoCodec::PyroWave,
 		);
 	}

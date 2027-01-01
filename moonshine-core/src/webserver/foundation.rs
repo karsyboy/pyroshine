@@ -57,12 +57,7 @@ fn error(status: StatusCode, code: &str) -> Response<Full<Bytes>> {
 impl Webserver {
 	pub(super) async fn foundation_enabled(&self, client: &str) -> bool {
 		crate::clients::settings::mac_foundation(&self.client_manager.settings(client))
-			&& supports_catalog(
-				&self
-					.client_list(Some(client), super::client_list::Read::Last)
-					.await
-					.catalog,
-			)
+			&& supports_catalog(&self.client_list(client, super::client_list::Read::Last).await.catalog)
 	}
 
 	pub(super) async fn foundation_display(
@@ -71,10 +66,10 @@ impl Webserver {
 		params: Params,
 		caller: &Caller,
 	) -> Response<Full<Bytes>> {
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
-			return refusal;
-		}
-		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		let client = match self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			Ok(client) => client,
+			Err(refusal) => return refusal,
+		};
 		let path = request.uri().path();
 		let list = path == DISPLAYS;
 		let percent = match (request.method(), path) {
@@ -111,7 +106,7 @@ impl Webserver {
 			_ => return error(StatusCode::METHOD_NOT_ALLOWED, "invalid_request"),
 		};
 		let _authorization = self.client_manager.authorization_gate.read().await;
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+		if let Err(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
 			return refusal;
 		}
 		if !self.foundation_enabled(client).await {

@@ -629,7 +629,7 @@ async fn client_observation_follows_game_launch_resume_and_teardown() {
 		.set_settings(
 			"mac-certificate",
 			&moonshine_management::dto::ClientSettings {
-				profile: Some(standard),
+				stream_profile: Some(standard),
 				..Default::default()
 			},
 		)
@@ -649,7 +649,7 @@ async fn client_observation_follows_game_launch_resume_and_teardown() {
 							state
 								.client_settings("mac-certificate")
 								.unwrap()
-								.profile
+								.stream_profile
 								.unwrap_or_default()
 						),
 						server_info_agent: None,
@@ -693,7 +693,7 @@ async fn client_observation_follows_game_launch_resume_and_teardown() {
 						state
 							.client_settings("tv-certificate")
 							.unwrap()
-							.profile
+							.stream_profile
 							.unwrap_or_default(),
 					),
 					server_info_agent: None,
@@ -1392,6 +1392,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 fn video() -> VideoStreamContext {
 	VideoStreamContext {
 		packed_chroma: false,
+		pyrowave_dialect: None,
 		hdr10_plus: false,
 		dolby_vision: None,
 		acknowledged_references: false,

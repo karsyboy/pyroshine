@@ -123,7 +123,7 @@ struct ControlLoop {
 	commands: PcCommands,
 	clipboard: Option<ClipboardSync>,
 	network: NetworkAdaptation,
-	mode_requests: watch::Sender<NewestRequest>,
+	mode_requests: ModeRequests,
 	game_mode: bool,
 	foundation: Option<FoundationControl>,
 	/// Numbers every pointer position of the stream.

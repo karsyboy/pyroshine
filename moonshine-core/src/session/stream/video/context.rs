@@ -3,6 +3,7 @@
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 use super::format::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, TransferFunction, VideoCodec};
+use super::pyrowave_protocol;
 use super::transport::fec::FecChoice;
 use super::transport::gso_socket::FramePacing;
 
@@ -345,6 +346,7 @@ impl VideoStreamContext {
 		// Every field, so that a new one does not compile until it is compared.
 		let Self {
 			packed_chroma,
+			pyrowave_dialect,
 			output_luminance,
 			auto_hdr_permission,
 			pyrowave_sdr_as_sdr,

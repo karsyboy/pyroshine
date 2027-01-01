@@ -154,7 +154,9 @@ impl StateData {
 		let mut settings = self.settings_for(fingerprint);
 		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
 		change(&mut settings);
-		settings.stream_profile = settings.stream_profile.filter(|profile| *profile != ClientProfile::default());
+		settings.stream_profile = settings
+			.stream_profile
+			.filter(|profile| *profile != ClientProfile::default());
 		settings.settle();
 		let mut stored = before.clone();
 		settings::write(&mut stored, &settings)?;
@@ -1259,21 +1261,21 @@ headphone_surround = false
 		let state = PersistentState::load(path.clone()).unwrap();
 		let a = state.client_settings("a").unwrap();
 		assert_eq!(a.max_bitrate_kbps, Some(25000));
-		assert!(a.profile.unwrap().auto_hdr_veto);
+		assert!(a.stream_profile.unwrap().auto_hdr_veto);
 		assert!(state.has_paired_cert("b".into()).unwrap());
 		let b = state.client_settings("b").unwrap();
 		assert_eq!(b.night_mode, Some(true));
-		assert!(b.profile.is_none());
+		assert!(b.stream_profile.is_none());
 		let c = state.client_settings("c").unwrap();
 		assert_eq!(c.headphone_surround, Some(false));
-		assert!(c.profile.is_none());
+		assert!(c.stream_profile.is_none());
 
 		assert!(
 			state
 				.set_client_settings(
 					"a",
 					&ClientSettings {
-						profile: None,
+						stream_profile: None,
 						..a.clone()
 					}
 				)
@@ -1297,7 +1299,7 @@ headphone_surround = false
 				)
 				.unwrap()
 		);
-		assert!(restarted.client_settings("a").unwrap().profile.is_none());
+		assert!(restarted.client_settings("a").unwrap().stream_profile.is_none());
 	}
 
 	#[test]

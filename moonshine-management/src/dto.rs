@@ -192,6 +192,9 @@ pub struct RequestedMode {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VideoDetails {
+	/// The negotiated PyroWave frame envelope.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub pyrowave_dialect: Option<String>,
 	/// `h264`, `hevc`, `av1` or `pyrowave`.
 	pub codec: String,
 	/// Display name, for example `HEVC`.
@@ -525,14 +528,21 @@ pub struct ClientSettings {
 	pub profile_choices: Vec<String>,
 	/// Whether the client is offered Desktop Mode. Only a client that has the Main profile ever is.
 	pub desktop_mode: bool,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub profile: Option<ClientProfile>,
 }
 
 impl Default for ClientSettings {
 	fn default() -> Self {
 		ReadClientSettings::default().into()
 	}
+}
+
+/// Previous builds of the Game Mode branch wrote the stream profile under
+/// the same key that now holds the last game profile ID.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadClientProfile {
+	Id(String),
+	Stream(ClientProfile),
 }
 
 /// [`ClientSettings`] as they are written anywhere.
@@ -544,7 +554,7 @@ struct ReadClientSettings {
 	frame_limit: Option<ClientFrameLimit>,
 	night_mode: Option<bool>,
 	headphone_surround: Option<bool>,
-	profile: Option<String>,
+	profile: Option<ReadClientProfile>,
 	stream_profile: Option<ClientProfile>,
 	profile_choices: Vec<String>,
 	desktop_mode: Option<bool>,
@@ -558,19 +568,24 @@ struct ReadClientSettings {
 
 impl From<ReadClientSettings> for ClientSettings {
 	fn from(read: ReadClientSettings) -> Self {
+		let (profile, legacy_stream_profile) = match read.profile {
+			Some(ReadClientProfile::Id(id)) => (Some(id), None),
+			Some(ReadClientProfile::Stream(stream)) => (None, Some(stream)),
+			None => (None, None),
+		};
+		let unreadable_assignment = legacy_stream_profile.is_some() && read.profile_choices.is_empty();
 		let mut settings = Self {
 			max_bitrate_kbps: read.max_bitrate_kbps,
 			adaptive_bitrate: read.adaptive_bitrate,
 			frame_limit: read.frame_limit,
 			night_mode: read.night_mode,
 			headphone_surround: read.headphone_surround,
-			profile: read.profile,
-			stream_profile: read.stream_profile,
+			profile,
+			stream_profile: read.stream_profile.or(legacy_stream_profile),
 			profile_choices: read.profile_choices,
 			desktop_mode: read.desktop_mode.unwrap_or(true),
-			profile: read.profile,
 		};
-		if read.steam_profile.is_some() || read.profile_only.is_some() {
+		if read.steam_profile.is_some() || read.profile_only.is_some() || unreadable_assignment {
 			settings.profile = None;
 			settings.profile_choices = vec![NO_PROFILE.into()];
 		}

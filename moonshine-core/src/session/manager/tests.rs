@@ -8,6 +8,7 @@ use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, Negotiat
 fn video(codec: VideoCodec) -> VideoStreamContext {
 	VideoStreamContext {
 		packed_chroma: false,
+		pyrowave_dialect: None,
 		hdr10_plus: false,
 		dolby_vision: None,
 		acknowledged_references: false,

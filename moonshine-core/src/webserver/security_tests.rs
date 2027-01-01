@@ -400,7 +400,10 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 	assert!(client.complete(&server).await);
 	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
-	assert_eq!(client_manager.settings(&client.fingerprint()).stream_profile, Some(profile));
+	assert_eq!(
+		client_manager.settings(&client.fingerprint()).stream_profile,
+		Some(profile)
+	);
 }
 
 /// A client with an RSA-4096 identity pairs (its larger signatures pass the pairing secret check)
@@ -1107,7 +1110,12 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	let original = server.session_manager.session_view().await.unwrap();
 	for (corever, code) in [(None, 403), (Some("0"), 403), (Some("bad"), 400)] {
 		let params = launch_params(&[("appid", Some(&next)), ("corever", corever)]);
-		let launch = body_text(server.launch(params.clone(), None, wan, "client", Default::default()).await).await;
+		let launch = body_text(
+			server
+				.launch(params.clone(), None, wan, "client", Default::default())
+				.await,
+		)
+		.await;
 		let resume = body_text(server.resume(params, None, wan, "client", Default::default()).await).await;
 		let status = format!("status_code=\"{code}\"");
 		assert!(launch.contains(&status), "{corever:?}: {launch}");
@@ -1121,14 +1129,24 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 		("rikey", Some(key_hex)),
 		("rikeyid", Some("2")),
 	]);
-	let resume = body_text(server.resume(params.clone(), None, wan, "client", Default::default()).await).await;
+	let resume = body_text(
+		server
+			.resume(params.clone(), None, wan, "client", Default::default())
+			.await,
+	)
+	.await;
 	assert!(
 		resume.contains("status_code=\"400\"") && resume.contains("fresh session key"),
 		"{resume}"
 	);
 	// An initial replacement prompt changes no session state; a confirmed
 	// launch using the old key is rejected before the existing app is stopped.
-	let prompt = body_text(server.launch(params.clone(), None, wan, "client", Default::default()).await).await;
+	let prompt = body_text(
+		server
+			.launch(params.clone(), None, wan, "client", Default::default())
+			.await,
+	)
+	.await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
 	let launch = body_text(server.launch(params, None, wan, "client", Default::default()).await).await;
 	assert!(
@@ -1140,7 +1158,12 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	// A fresh key is not consumed by the first replacement confirmation prompt.
 	let fresh = "08080808080808080808080808080808";
 	let params = launch_params(&[("appid", Some(&next)), ("corever", Some("1")), ("rikey", Some(fresh))]);
-	let prompt = body_text(server.launch(params, None, wan, "other-client", Default::default()).await).await;
+	let prompt = body_text(
+		server
+			.launch(params, None, wan, "other-client", Default::default())
+			.await,
+	)
+	.await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
 	let fresh = SessionKeyData::from_params(fresh, "3")
 		.unwrap()
@@ -1207,7 +1230,13 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 	] {
 		let response = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client", Default::default())
+				.resume(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1305,7 +1334,7 @@ async fn a_request_without_a_certificate_neither_starts_nor_takes_nor_ends_a_ses
 		.await;
 	for path in ["/launch", "/resume", "/cancel"] {
 		let response = server
-			.serve_paired(path, launch_params(&[]), &caller(peer, None, true))
+			.serve_paired(path, launch_params(&[]), &caller(peer, None, true), Default::default())
 			.await;
 		assert_eq!(response.status(), 401, "{path}");
 	}
@@ -1333,7 +1362,12 @@ async fn refused_resume_does_not_tell_whether_a_session_runs() {
 			.await;
 		assert_eq!(response.status(), 401);
 		let unpaired = body_text(response).await;
-		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, "client", Default::default()).await).await;
+		let unencrypted = body_text(
+			server
+				.resume(launch_params(&[]), None, peer, "client", Default::default())
+				.await,
+		)
+		.await;
 		assert!(unencrypted.contains("status_code=\"403\""), "{unencrypted}");
 		(unpaired, unencrypted)
 	};
@@ -1581,7 +1615,13 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	for (name, value) in malformed {
 		let launch = body_text(
 			server
-				.launch(launch_params(&[(name, value)]), None, peer, "client", Default::default())
+				.launch(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1592,7 +1632,13 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		);
 		let resume = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client", Default::default())
+				.resume(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1621,14 +1667,26 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	] {
 		let launch = body_text(
 			server
-				.launch(launch_params(&[(name, value)]), None, peer, "client", Default::default())
+				.launch(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
 		assert!(launch.contains("find application"), "{launch}");
 		let resume = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client", Default::default())
+				.resume(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -2492,7 +2550,13 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 
 	let prompt = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, "a", Default::default())
+			.launch(
+				launch_params(&[("appid", Some(&steam))]),
+				None,
+				peer,
+				"a",
+				Default::default(),
+			)
 			.await,
 	)
 	.await;
@@ -2502,7 +2566,13 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 	// The running application itself keeps the previous answer.
 	let same = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&portal))]), None, peer, "a", Default::default())
+			.launch(
+				launch_params(&[("appid", Some(&portal))]),
+				None,
+				peer,
+				"a",
+				Default::default(),
+			)
 			.await,
 	)
 	.await;
@@ -2766,7 +2836,7 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 		state.pair(client.unique_id.clone(), client.fingerprint()).unwrap();
 	}
 	let settings = |compatibility| ClientSettings {
-		profile: Some(ClientProfile {
+		stream_profile: Some(ClientProfile {
 			family: ClientFamilyPreference::MacEnhanced,
 			compatibility,
 			..Default::default()
@@ -2930,7 +3000,7 @@ async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
 		.set_client_settings(
 			"cert-A",
 			&moonshine_management::dto::ClientSettings {
-				profile: Some(moonshine_management::dto::ClientProfile {
+				stream_profile: Some(moonshine_management::dto::ClientProfile {
 					family: moonshine_management::dto::ClientFamilyPreference::MacEnhanced,
 					compatibility: moonshine_management::dto::ClientCompatibility::Foundation,
 					..Default::default()

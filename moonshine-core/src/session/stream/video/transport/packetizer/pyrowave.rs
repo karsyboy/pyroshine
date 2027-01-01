@@ -22,7 +22,15 @@ pub(crate) fn prepare_pyrowave_mapped(
 	header[7] &= !0x03;
 	let critical_bytes = critical_prefix_bytes(mapped, &header)?;
 	let plan = FramePlan::new(frame, mapped.total_bytes(), Some(critical_bytes), warnings)?;
-	prepare_records(mapped, &header, plan, critical_bytes, encrypt, shard_pool, sequence_number)
+	prepare_records(
+		mapped,
+		&header,
+		plan,
+		critical_bytes,
+		encrypt,
+		shard_pool,
+		sequence_number,
+	)
 }
 
 /// Copy the native blocks straight into Foundation's inner data shards.

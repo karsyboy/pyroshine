@@ -39,7 +39,7 @@ use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::link_budget::fec_ceiling;
 use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::transport::packetizer::{
-	FecWarnings, FrameInfo, FrameType, Packetizer, PyroWaveFraming, prepare_foundation_mapped, prepare_pyrowave_mapped,
+	FecWarnings, FrameInfo, FrameType, Packetizer, prepare_foundation_mapped, prepare_pyrowave_mapped,
 };
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{
@@ -137,16 +137,27 @@ impl FramePreparer<'_> {
 				minimum_fec_packets: fec.minimum_packets(ctx.minimum_fec_packets),
 				asks_acknowledgement: false,
 			};
-			let prepared = prepare_pyrowave_mapped(
-				mapped,
-				ctx.encrypt_video,
-				frame,
-				&self.shard_pool,
-				&mut self.sequence_number,
-				&mut self.fec_warnings,
-			)
-			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?;
-			PyroWavePayload::Packets(prepared)
+			if foundation {
+				prepare_foundation_mapped(
+					mapped,
+					ctx.encrypt_video,
+					frame,
+					&self.shard_pool,
+					&mut self.sequence_number,
+				)
+				.map(PyroWavePayload::Foundation)
+			} else {
+				prepare_pyrowave_mapped(
+					mapped,
+					ctx.encrypt_video,
+					frame,
+					&self.shard_pool,
+					&mut self.sequence_number,
+					&mut self.fec_warnings,
+				)
+				.map(PyroWavePayload::Packets)
+			}
+			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?
 		};
 		let encoded_at = Instant::now();
 		Ok(PyroWaveFrame {
@@ -987,6 +998,9 @@ mod tests {
 					frames: 0,
 					encodes: 0,
 				},
+				capture_context: None,
+				auto_hdr: None,
+				auto_hdr_unavailable: false,
 				encoder: stand_in_encoder(),
 			};
 		};
@@ -1034,6 +1048,7 @@ mod tests {
 
 		let (applied, _applied) = tokio::sync::oneshot::channel();
 		let activation = EpochActivation {
+			gate: None,
 			generation: next,
 			applied,
 		};

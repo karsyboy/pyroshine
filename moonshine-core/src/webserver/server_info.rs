@@ -32,10 +32,6 @@ impl Webserver {
 		// The HTTPS route has already checked trust in the peer certificate.
 		// Plain HTTP discovery always reports an unpaired client.
 		let paired = caller.https;
-		if let Some(fingerprint) = caller.fingerprint.as_deref().filter(|_| paired) {
-			self.client_manager
-				.record_server_info(fingerprint, caller.address.ip(), agent);
-		}
 		let local_ip = caller.local_address.map(|address| address.ip().to_string());
 
 		let mut info = Fields::default();
@@ -98,6 +94,11 @@ impl Webserver {
 			},
 		);
 		let xml = format!("<root status_code=\"200\">{}</root>", info.0);
+		// Start the observation window when discovery can return to the client.
+		if let Some(fingerprint) = caller.fingerprint.as_deref().filter(|_| paired) {
+			self.client_manager
+				.record_server_info(fingerprint, caller.address.ip(), agent);
+		}
 		if mac_foundation {
 			xml_response(xml)
 		} else {

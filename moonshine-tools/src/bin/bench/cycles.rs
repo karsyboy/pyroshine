@@ -148,6 +148,8 @@ impl Settings {
 			output_luminance: None,
 			auto_hdr_permission: Default::default(),
 			pyrowave_sdr_as_sdr: pyrowave,
+			pyrowave_dialect: pyrowave
+				.then_some(moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed),
 			width,
 			height,
 			fps: self.fps(),

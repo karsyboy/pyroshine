@@ -383,7 +383,6 @@ async fn dynamic_metadata_follows_packet_futures(codec: VideoCodec, dolby_vision
 				luminance: peak.map(LuminanceSample::test_sample),
 				inject_hdr10_plus: dolby_vision.is_none(),
 				inject_dolby_vision: dolby_vision.is_some(),
-				buffer_index: 0,
 			},
 			PacketFuture::Native(pending),
 			credit,

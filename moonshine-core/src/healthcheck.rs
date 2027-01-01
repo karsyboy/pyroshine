@@ -13,18 +13,19 @@ mod ports;
 mod report;
 
 #[cfg(test)]
-pub(crate) use self::codecs::CODEC_AV1_MAIN8;
+pub(crate) use self::codecs::CODEC_AV1_HIGH_10444;
 pub(crate) use self::codecs::CODEC_HEVC_MAIN10_HLG;
 #[cfg(test)]
 pub(crate) use self::codecs::CODEC_HEVC_REXT_10444_HLG;
 pub(crate) use self::codecs::CODEC_PYROWAVE_EXTENDED_COLOR;
+#[cfg(test)]
+pub(crate) use self::codecs::{CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_MAIN10_HLG};
+pub(crate) use self::codecs::{CODEC_AV1_MAIN8, CODEC_HEVC_REXT_10444};
 pub use self::codecs::{
 	CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444,
 	CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, codec_profile_labels, profile_bit, server_codec_mode_support,
 	supports_video_format,
 };
-#[cfg(test)]
-pub(crate) use self::codecs::{CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_MAIN10_HLG};
 use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion, check_true_hdr_environment};
 pub(crate) use self::encoders::{probe_vulkan, probe_vulkan_capabilities};
 use self::gpu::{check_dmabuf, check_egl, check_render_node_open, check_render_nodes, check_vulkan};

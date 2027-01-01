@@ -245,7 +245,7 @@ To adjust a device’s Game Mode stream settings:
    and maximum average in nits. The values save together when you leave the
    fields or press Enter, once all three are valid.
 4. For **Auto HDR permission**, choose **Follow application setting** to use
-   the game profile, or **Block SDR expansion** for this client.
+   the Auto HDR mode of the game, or **Block SDR expansion** for this client.
    The tuning fields are enabled when expansion is allowed. The manual
    luminance fields and fixed FPS value are also visible in other modes and
    become editable when you select their corresponding mode.
@@ -262,8 +262,8 @@ profile to select presentation-driven capture.
 The game inherits the global mode and backend unless its profile specifies
 them. The paired client can override peak, SDR white, middle gray, intensity,
 contrast and saturation. Leave a field blank to inherit it. The veto takes
-precedence over the application's mode. Renaming a device retains its profile.
-Revoking it removes the profile along with its pairing.
+precedence over the application's mode. Renaming a device retains its stream
+settings. Revoking the device removes them along with its pairing.
 
 ## Profiles
 

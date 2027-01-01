@@ -41,7 +41,8 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	ClientDevice, ClientFamilyPreference, ClientPermissions, ClientProfile, ClientSettings, NewProfile, NewProfileCopy, ProfileSettings, UpdateStatus,
+	ClientDevice, ClientFamilyPreference, ClientPermissions, ClientProfile, ClientSettings, NewProfile, NewProfileCopy,
+	ProfileSettings, UpdateStatus,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};

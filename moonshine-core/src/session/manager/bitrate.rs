@@ -117,7 +117,7 @@ impl SessionManager {
 		let standard = authorization
 			.options()
 			.settings
-			.profile
+			.stream_profile
 			.as_ref()
 			.is_some_and(|profile| profile.compatibility == moonshine_management::dto::ClientCompatibility::Standard);
 		drop(authorization);

@@ -1257,6 +1257,7 @@ mod tests {
 				audio_channel_mask: 3,
 			},
 			video: video.then(|| VideoDetails {
+				pyrowave_dialect: None,
 				codec: "hevc".into(),
 				codec_label: "HEVC".into(),
 				chroma: "4:2:0".into(),

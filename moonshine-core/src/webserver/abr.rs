@@ -24,10 +24,10 @@ const MAX_BODY: usize = 1024;
 
 impl Webserver {
 	pub(super) async fn foundation_abr(&self, request: Request<Incoming>, caller: &Caller) -> Response<Full<Bytes>> {
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
-			return refusal;
-		}
-		let client = caller.fingerprint.as_deref().expect("paired client");
+		let client = match self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			Ok(client) => client,
+			Err(refusal) => return refusal,
+		};
 		let path = request.uri().path();
 		if path == CAPABILITIES {
 			if request.method() != Method::GET {
@@ -71,7 +71,7 @@ impl Webserver {
 		};
 		let body = body.to_bytes();
 		let authorization = self.client_manager.authorization_gate.read().await;
-		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+		if let Err(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
 			return refusal;
 		}
 		if configure {

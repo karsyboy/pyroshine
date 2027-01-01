@@ -35,7 +35,7 @@ impl Webserver {
 		let error = |status, reason| json_error(status, reason).map(BodyExt::boxed_unsync);
 		if self
 			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
+			.is_err()
 		{
 			return error(StatusCode::FORBIDDEN, "not_paired");
 		}

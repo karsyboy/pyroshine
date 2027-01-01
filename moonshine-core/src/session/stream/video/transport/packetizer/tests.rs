@@ -1419,7 +1419,7 @@ fn capture_times_move_pyrowave_records() {
 		let payload_size = 64;
 		for (capture_time, header) in [(None, 8), (Some(77), 16)] {
 			let mut packetizer = packetizer();
-			packetizer.set_records();
+
 			let (pool, mut sequence, mut warnings) = (packetizer.shard_pool(), 0, FecWarnings::default());
 			let prepared = prepare_pyrowave_mapped(
 				&mapped,

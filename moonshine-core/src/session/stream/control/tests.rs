@@ -912,7 +912,7 @@ mod enet {
 
 		let grant = server.authorization_tx.borrow().clone();
 		let mut options = grant.options().clone();
-		options.settings.profile = Some(ClientProfile {
+		options.settings.stream_profile = Some(ClientProfile {
 			family: ClientFamilyPreference::MacEnhanced,
 			compatibility: ClientCompatibility::Foundation,
 			..Default::default()
@@ -1303,7 +1303,7 @@ mod enet {
 		let opt_in = |server: &Server, hdr| {
 			let grant = server.authorization_tx.borrow().clone();
 			let mut options = grant.options().clone();
-			options.settings.profile = Some(ClientProfile {
+			options.settings.stream_profile = Some(ClientProfile {
 				family: ClientFamilyPreference::QtVPlus,
 				compatibility: ClientCompatibility::Foundation,
 				..Default::default()

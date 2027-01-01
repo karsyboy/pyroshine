@@ -142,13 +142,17 @@ request. A QR invitation carries the selected device type and assigns the
 Nightjar family when redeemed. The state file records these choices in the
 transaction that pairs the certificate.
 
-The `POST /api/v1/clients/settings` documents
-include the optional `stream_profile` object. An omitted profile preserves the saved
-one. To clear a profile, send its default values. An explicit profile replaces
-all of its fields, including display luminance, the Auto HDR veto and tuning.
-These settings are backed up with the device's bitrate, frame limit and audio
-settings. Profiles saved by development builds under client metadata are read
-until the next settings write moves them to the current state layout.
+The `POST /api/v1/clients/settings` document includes optional
+`settings.stream_profile` for compatibility, display luminance and Auto HDR.
+The `settings.profile` field identifies the game profile used last. Omitting
+`stream_profile` preserves it. Send its default values to clear it. Device
+backups include both settings.
+
+Earlier Game Mode development builds stored the stream profile under
+`client_metadata.<fingerprint>.profile` or as a `profile` object in stream
+settings. The server reads these values and writes them as `stream_profile`
+on the next settings change. An old stream profile object alone grants no
+access to the Main profile.
 
 ## Session status
 

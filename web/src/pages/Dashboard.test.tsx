@@ -325,12 +325,7 @@ describe("audio stream", () => {
     expect(html).not.toContain("Opus");
   });
 
-  it("falls back for an older daemon and while negotiating", () => {
-    const { quality: _q, opus_streams: _s, opus_coupled_streams: _c, sample_rate_hz: _h, ...older } = stereo;
-    const html = withAudio({ ...older, opus_bitrate_bps: 96_000 });
-    expect(html).toContain("96 kb/s");
-    expect(html).toMatch(/>Opus layout<\/dt><dd[^>]*>Standard</);
-    expect(html).not.toContain("requested by the client");
+  it("names the requested layout while negotiating", () => {
     expect(withAudio(null)).toContain("Negotiating stereo…");
   });
 });

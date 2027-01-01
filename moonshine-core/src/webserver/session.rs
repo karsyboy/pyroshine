@@ -234,15 +234,10 @@ impl Webserver {
 			Err(rejection) => return rejection.response(),
 		};
 		let encrypted_rtsp = request.encrypted_rtsp;
-		if let Err(rejection) =
-			self.observe_paired_profile(&mut observation, Some(client), peer_address.ip())
-		{
+		if let Err(rejection) = self.observe_paired_profile(&mut observation, client, peer_address.ip()) {
 			return rejection.response();
 		}
-		match self
-			.start_application(request, peer_address, client, observation)
-			.await
-		{
+		match self.start_application(request, peer_address, client, observation).await {
 			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp, None),
 			Err(LaunchError::Rejected(rejection)) => rejection.response(),
 			Err(LaunchError::Failed { title, failure }) => self.launch_failed(&title, &failure),
@@ -263,23 +258,21 @@ impl Webserver {
 	fn observe_paired_profile(
 		&self,
 		observation: &mut HttpObservation,
-		identity: Option<&str>,
+		identity: &str,
 		peer: IpAddr,
 	) -> Result<(), Rejection> {
-		if let Some(identity) = identity {
-			observation.profile = Some(
-				self.client_manager
-					.persistent_state()
-					.client_settings(identity)
-					.map_err(|error| {
-						tracing::warn!(%error, "Cannot read the paired client's profile");
-						Rejection::new(503, "Pairing state is unavailable")
-					})?
-					.stream_profile
-					.unwrap_or_default(),
-			);
-			observation.server_info_agent = self.client_manager.take_server_info(identity, peer);
-		}
+		observation.profile = Some(
+			self.client_manager
+				.persistent_state()
+				.client_settings(identity)
+				.map_err(|error| {
+					tracing::warn!(%error, "Cannot read the paired client's profile");
+					Rejection::new(503, "Pairing state is unavailable")
+				})?
+				.stream_profile
+				.unwrap_or_default(),
+		);
+		observation.server_info_agent = self.client_manager.take_server_info(identity, peer);
 		Ok(())
 	}
 
@@ -519,7 +512,7 @@ impl Webserver {
 			return Err(other_owner());
 		}
 		request.scope = self.sessions_of(client).await?;
-		self.observe_paired_profile(&mut observation, Some(client), peer_address.ip())?;
+		self.observe_paired_profile(&mut observation, client, peer_address.ip())?;
 		request.observation = Some(observation);
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;

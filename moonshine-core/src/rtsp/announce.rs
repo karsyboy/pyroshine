@@ -18,8 +18,8 @@ use crate::session::stream::encryption::{EncryptionMode, on_local_network};
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, RECEIVE_BUFFER_ATTRIBUTE,
-	PyroWaveDialect, check_record_client, foundation, record_client_follows_hdr_mode,
+	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, PyroWaveDialect,
+	RECEIVE_BUFFER_ATTRIBUTE, check_record_client, foundation, record_client_follows_hdr_mode,
 };
 use crate::session::stream::video::transport::link_budget::{self, PyroWavePacing};
 use crate::session::stream::video::transport::packet_size;
@@ -788,7 +788,7 @@ impl RtspServer {
 			None => rubylight_dolby.map(|codec| (codec, DolbyFraming::Rubylight)),
 		};
 		if foundation.is_some()
-			&& options.settings.profile.is_some_and(|profile| {
+			&& options.settings.stream_profile.is_some_and(|profile| {
 				profile.compatibility == moonshine_management::dto::ClientCompatibility::Standard
 			}) {
 			return Err(unavailable(
@@ -1061,11 +1061,7 @@ pub(super) fn negotiated_pace_mbps(pyrowave: bool, session: &sdp_types::Session)
 /// Whether a record-framed PyroWave client presents by the control stream's
 /// HDR mode. With an explicit Nightjar profile we know the renderer.
 /// For other profiles, use the presentation hints in the record offer.
-pub(super) fn negotiated_pyrowave_sdr_as_sdr(
-	codec: VideoCodec,
-	session: &sdp_types::Session,
-	nightjar: bool,
-) -> bool {
+pub(super) fn negotiated_pyrowave_sdr_as_sdr(codec: VideoCodec, session: &sdp_types::Session, nightjar: bool) -> bool {
 	let attribute = |name| unique_sdp_attribute(session, name).unwrap_or(Some(""));
 	codec == VideoCodec::PyroWave
 		&& (nightjar

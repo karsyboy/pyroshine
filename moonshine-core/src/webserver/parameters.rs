@@ -484,6 +484,6 @@ mod tests {
 		let http = observe_http(&params, HttpPhase::Resume, FamilyHint::Unknown, true);
 		assert_eq!(http.hdr_mode, Field::Invalid);
 		assert_eq!(http.luminance_triplet, LuminanceOffer::Invalid("maxBrightness"));
-		assert!(resume_parameters(&mut params.clone(), None, SessionScope::Any).is_err());
+		assert!(resume_parameters(&mut params.clone(), "client", SessionScope::Any).is_err());
 	}
 }

@@ -303,6 +303,8 @@ fn video_context(
 		// PyroWave is framed as Nightjar negotiates it: records, with SDR frames of
 		// an HDR stream sent as SDR.
 		pyrowave_sdr_as_sdr: pyrowave,
+		pyrowave_dialect: pyrowave
+			.then_some(moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed),
 		width,
 		height,
 		fps: workload.fps,
