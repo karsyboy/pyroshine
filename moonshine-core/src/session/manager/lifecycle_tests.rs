@@ -1225,6 +1225,62 @@ async fn a_client_changes_its_mode_during_the_stream() {
 	assert!(h.core.backend.plans.lock().unwrap().last().unwrap().video_recreated);
 }
 
+/// `/resume` is accepted while the replaced client's last resize still runs.
+#[tokio::test(start_paused = true)]
+async fn announce_waits_for_a_live_mode_change_to_end() {
+	let h = Harness::new();
+	let change = hold_at(&h, Op::ChangeMode).await;
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), h.client)
+		.await
+		.unwrap();
+	let grant = h.grant().await;
+
+	// A change that does not end leaves the session to a later attempt.
+	let asked = tokio::time::Instant::now();
+	assert_eq!(h.announce(&grant).await, Err(SessionError::Busy));
+	assert_eq!(asked.elapsed(), Duration::from_secs(2));
+	assert_eq!(h.phase().await, "changing");
+
+	let (announced, ()) = tokio::join!(h.announce(&grant), async {
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		h.release(Op::ChangeMode);
+	});
+	assert_eq!(announced, Ok(()));
+	assert_eq!(change.await.unwrap(), Ok(()));
+	h.core.start_session(&grant).await.unwrap();
+	assert_eq!(h.phase().await, "active");
+	assert_eq!(h.calls(Op::StopApplication), 0);
+}
+
+/// The wait holds nothing that a newer resume or a stop needs.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_announce_gives_way_to_a_newer_resume_and_a_stop() {
+	let h = Harness::new();
+	let change = hold_at(&h, Op::ChangeMode).await;
+	let resume = || h.core.resume_session(keys(), ResumeRequest::default(), h.client);
+	resume().await.unwrap();
+	let first = h.grant().await;
+	let asked = tokio::time::Instant::now();
+	let (replaced, resumed) = tokio::join!(h.announce(&first), async {
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		resume().await
+	});
+	assert_eq!((replaced, resumed), (Err(SessionError::Replaced), Ok(())));
+	let second = h.grant().await;
+	let (stopped, ended) = tokio::join!(h.announce(&second), async {
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		h.core.stop_session().await
+	});
+	assert!(stopped.is_err() && ended.is_ok());
+	assert!(
+		asked.elapsed() < Duration::from_secs(1),
+		"neither waited for the change"
+	);
+	assert!(change.await.unwrap().is_err());
+	h.assert_released().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn mode_requests_settle_and_are_spaced() {
 	let h = Harness::new();

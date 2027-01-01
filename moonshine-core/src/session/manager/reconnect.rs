@@ -13,13 +13,13 @@ use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::SessionShutdownReason;
 use super::backend::{ResumePlan, SessionBackend, StartRequest};
 use super::client_view::StreamMove;
-use super::session_core::SessionCore;
+use super::session_core::{InnerGuard, SessionCore};
 use super::state::{PendingStreams, SessionManagerInner, SessionState};
 use super::transition::{TransitionKind, TransitionTicket};
 
@@ -49,6 +49,9 @@ pub(super) fn reconnect_decision(
 		}
 	}
 }
+
+/// How long an ANNOUNCE waits for a live mode change that its `/resume` overtook.
+const MODE_CHANGE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// A PLAY whose prerequisites hold: the state it took out of the session, and
 /// the negotiated streams it commits.
@@ -303,6 +306,29 @@ impl<B: SessionBackend> SessionCore<B> {
 		self.lock().await.cached_announce(grant, body)
 	}
 
+	/// The manager's lock, once no live mode change holds the session. `/resume` is accepted
+	/// during one, which belongs to the client it replaced and ends on its own. The wait owns
+	/// nothing and leaves the lock free, so the change can commit and a stop can take over.
+	/// After [`MODE_CHANGE_PATIENCE`] the caller finds the session still busy.
+	async fn lock_after_mode_change(&self, grant: &StreamAuthorization) -> InnerGuard<'_, B> {
+		let deadline = tokio::time::Instant::now() + MODE_CHANGE_PATIENCE;
+		let mut status = self.subscribe_status();
+		loop {
+			let mut guard = self.lock().await;
+			let changing = guard.is_current(grant)
+				&& guard
+					.live()
+					.and_then(|live| live.transition)
+					.is_some_and(|transition| transition.kind == TransitionKind::ChangeMode);
+			if !changing || tokio::time::Instant::now() >= deadline {
+				return guard;
+			}
+			drop(guard);
+			// Releasing the lock publishes the end of a transition.
+			let _ = tokio::time::timeout_at(deadline, status.changed()).await;
+		}
+	}
+
 	pub(super) async fn commit_stream_context(
 		&self,
 		grant: &StreamAuthorization,
@@ -329,7 +355,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			generation: grant.generation(),
 		};
 		let (ticket, pause) = {
-			let mut guard = self.lock().await;
+			let mut guard = self.lock_after_mode_change(grant).await;
 			if !guard.is_current(grant) {
 				tracing::warn!(
 					generation = %grant.generation(),
