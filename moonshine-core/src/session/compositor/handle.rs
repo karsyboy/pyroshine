@@ -337,22 +337,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod reconfigure_tests {
-	use super::{CapturePacing, CompositorReady, LaunchedCompositor, OutputMode};
-
-	#[tokio::test]
-	async fn identical_variable_mode_reaches_the_compositor_to_reset_pacing() {
+impl LaunchedCompositor {
+	/// A handle whose requests arrive at the returned channel.
+	fn for_test(mode: OutputMode) -> (Self, calloop::channel::Channel<CompositorReconfigure>) {
 		let (reconfigure_tx, requests) = calloop::channel::channel();
-		let mode = OutputMode {
-			output_luminance: None,
-			auto_hdr_output: None,
-			width: 2880,
-			height: 1920,
-			refresh_rate: 120,
-			hdr: false,
-			capture_pacing: CapturePacing::Fixed,
-		};
-		let mut compositor = LaunchedCompositor {
+		let compositor = Self {
 			ready: CompositorReady {
 				display: crate::session::capture::ApplicationDisplay {
 					xdisplay: 0,
@@ -370,6 +359,31 @@ mod reconfigure_tests {
 			scaling_fit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			mode,
 		};
+		(compositor, requests)
+	}
+
+	/// An output in `mode` that takes no other.
+	pub(crate) fn refusing_modes_for_test(mode: OutputMode) -> Self {
+		Self::for_test(mode).0
+	}
+}
+
+#[cfg(test)]
+mod reconfigure_tests {
+	use super::{CapturePacing, LaunchedCompositor, OutputMode};
+
+	#[tokio::test]
+	async fn identical_variable_mode_reaches_the_compositor_to_reset_pacing() {
+		let mode = OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
+			width: 2880,
+			height: 1920,
+			refresh_rate: 120,
+			hdr: false,
+			capture_pacing: CapturePacing::Fixed,
+		};
+		let (mut compositor, requests) = LaunchedCompositor::for_test(mode);
 		// A codec/bitrate/chroma-only reconnect keeps the output untouched.
 		assert_eq!(compositor.reconfigure(mode).await, Ok(false));
 		assert!(requests.try_recv().is_err());

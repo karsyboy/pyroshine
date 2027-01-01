@@ -808,19 +808,7 @@ impl ActiveSession {
 			let Some(encoder) = self.video_handle.prepare_mode(video.clone(), generation).await? else {
 				return Ok(false);
 			};
-			let hdr = self.capture.reconfigure(video.output_mode(capture_pacing)).await?;
-			if hdr != video.format.hdr {
-				return Err(StreamError::HdrMode);
-			}
-			if let Some(size) = foundation.size {
-				let (sent, waiting) = tokio::sync::oneshot::channel();
-				let notice = super::live_mode::ResolutionNotice { size, sent: Some(sent) };
-				if foundation.notices.send(notice).await.is_ok() {
-					// The peer may detach while the output changes. In that case
-					// the control loop drops the notice and delivery stays paused.
-					let _ = waiting.await;
-				}
-			}
+			change_announced_output(&mut self.capture, video.output_mode(capture_pacing), &foundation).await;
 			encoder.activate().await?;
 			self.video_context = video;
 			return Ok(true);
@@ -828,9 +816,7 @@ impl ActiveSession {
 		if !self.video_handle.change_mode(video.clone(), generation).await? {
 			return Ok(false);
 		}
-		if let Err(error) = self.capture.reconfigure(video.output_mode(capture_pacing)).await {
-			tracing::warn!(%error, "The output keeps its mode; the picture is scaled to the client's");
-		}
+		change_output(&mut self.capture, video.output_mode(capture_pacing)).await;
 		self.video_context = video;
 		Ok(true)
 	}
@@ -848,6 +834,40 @@ impl ActiveSession {
 			.await?;
 		self.audio_context = context;
 		Ok(())
+	}
+}
+
+/// Let the output follow an encoder that has its new mode. A failure is no
+/// reason to end the application: the encoder scales whatever size it is given.
+async fn change_output(capture: &mut LiveCapture, mode: capture::OutputMode) {
+	match capture.reconfigure(mode).await {
+		Ok(hdr) if hdr != mode.hdr => {
+			tracing::warn!(requested = mode.hdr, effective = hdr, "The output has another HDR mode");
+		},
+		Ok(_) => {},
+		Err(error) => {
+			tracing::warn!(%error, "The output keeps its mode; the picture is scaled to the client's");
+		},
+	}
+}
+
+/// [`change_output`], then tell the client which size the pictures have from now
+/// on: that of the encoder, which the caller releases next, whatever the output did.
+async fn change_announced_output(
+	capture: &mut LiveCapture,
+	mode: capture::OutputMode,
+	request: &super::live_mode::FoundationMode,
+) {
+	change_output(capture, mode).await;
+	let Some(size) = request.size else {
+		return;
+	};
+	let (sent, waiting) = tokio::sync::oneshot::channel();
+	let notice = super::live_mode::ResolutionNotice { size, sent: Some(sent) };
+	if request.notices.send(notice).await.is_ok() {
+		// The peer may detach while the output changes. In that case
+		// the control loop drops the notice and delivery stays paused.
+		let _ = waiting.await;
 	}
 }
 
@@ -872,6 +892,53 @@ mod hdr_fallback_tests {
 		assert!(ok(true, false, false), "Desktop Mode streams SDR for an HDR client");
 		assert!(!ok(true, false, true), "an HDR-capable compositor must apply HDR");
 		assert!(!ok(false, true, true));
+	}
+}
+
+#[cfg(test)]
+mod change_output_tests {
+	use super::{CapturePacing, LiveCapture, change_announced_output};
+	use crate::session::capture::OutputMode;
+	use crate::session::compositor::LaunchedCompositor;
+	use crate::session::live_mode::FoundationMode;
+
+	/// The client still learns the size that the new encoder sends, and the stream goes on.
+	#[tokio::test]
+	async fn a_refused_output_mode_does_not_end_a_live_change() {
+		let old = OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
+			width: 1920,
+			height: 1080,
+			refresh_rate: 60,
+			hdr: false,
+			capture_pacing: CapturePacing::Fixed,
+		};
+		let new = OutputMode {
+			width: 8192,
+			height: 8192,
+			..old
+		};
+		let mut capture = LiveCapture::Isolated(LaunchedCompositor::refusing_modes_for_test(old));
+		let (notices, mut peer) = tokio::sync::mpsc::channel(1);
+		let request = FoundationMode {
+			size: Some((new.width, new.height)),
+			fps: None,
+			notices,
+		};
+		let client = async {
+			let notice = peer.recv().await.expect("the change is confirmed");
+			notice.sent.unwrap().send(()).unwrap();
+			notice.size
+		};
+		let change = async {
+			change_announced_output(&mut capture, new, &request).await;
+			drop(request);
+		};
+		let (size, ()) = tokio::join!(client, change);
+		assert_eq!(size, (8192, 8192));
+		assert!(capture.reconfigure(new).await.is_err(), "a later change tries again");
+		assert_eq!(capture.reconfigure(old).await, Ok(false), "the output kept its mode");
 	}
 }
 

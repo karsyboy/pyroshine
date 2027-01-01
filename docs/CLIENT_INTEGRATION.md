@@ -497,9 +497,10 @@ The manager coalesces size and frame-rate changes. For a conventional stream,
 it prepares the replacement encoder, updates the compositor output and input
 mapping, and queues the reliable resolution confirmation before releasing the
 new encoder to send an IDR. An unsupported mode keeps the previous encoder
-configuration. A failure to apply the output ends the session through managed
-teardown. Other subtypes, including retired subtype 9, are ignored. Bitrate
-requests use the existing encoder path shared with [live bitrate](#live-bitrate).
+configuration. If the output cannot take the new mode, it keeps the old one and
+the encoder scales its pictures to the confirmed size. Other subtypes, including
+retired subtype 9, are ignored. Bitrate requests use the existing encoder path
+shared with [live bitrate](#live-bitrate).
 
 The paired HTTPS `/serverinfo` advertises `FsCapabilityVersion=1` for this
 profile when the offered catalog contains exactly one Game Mode entry named

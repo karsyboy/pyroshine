@@ -226,7 +226,7 @@ rejected without touching the retained application or streams.
 
 The experimental [macOS live controls](CLIENT_INTEGRATION.md#experimental-macos-live-controls)
 hold the replacement conventional encoder until the Game Mode compositor has
-applied the output and the control worker has queued the resolution confirmation.
+applied or refused the output and the control worker has queued the resolution confirmation.
 Pointer coordinates use the compositor's updated output. A detach during the
 transition closes that peer's notification channel and leaves video delivery
 paused until reconnect. Encoder setup refusal preserves the old mode.
