@@ -112,7 +112,6 @@
             "rumble_intensity": 0.5,
             "suppress_home": false
           },
-          "moonlight_tvos_workaround": false,
           "motion_profile": "dualsense",
           "playstation_fallback": "dualsense",
           "sony_transport": "bluetooth",
@@ -1025,20 +1024,6 @@
         },
         "label": "Unknown controller with motion",
         "path": "stream.control.gamepad.motion_profile",
-        "required": false,
-        "section": "input"
-      },
-      {
-        "advanced": false,
-        "applies_when": [],
-        "caution": null,
-        "heading": "Controllers",
-        "help": "For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Moonlight tvOS Share and Options workaround",
-        "path": "stream.control.gamepad.moonlight_tvos_workaround",
         "required": false,
         "section": "input"
       },

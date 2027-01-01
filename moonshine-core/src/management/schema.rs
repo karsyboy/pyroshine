@@ -1040,9 +1040,16 @@ pub(crate) mod tests {
 	use crate::config::Config;
 
 	#[test]
-	fn tvos_workaround_is_disabled_by_default_and_can_be_enabled() {
+	fn legacy_tvos_workaround_is_read_but_absent_from_default_config_and_editor() {
 		let config: Config = toml::from_str("").unwrap();
 		assert!(!config.stream.control.gamepad.moonlight_tvos_workaround);
+		assert!(!toml::to_string(&config).unwrap().contains("moonlight_tvos_workaround"));
+		assert!(
+			!config_schema()
+				.fields
+				.iter()
+				.any(|field| field.path.ends_with(".moonlight_tvos_workaround"))
+		);
 		let config: Config = toml::from_str("[stream.control.gamepad]\nmoonlight_tvos_workaround = true").unwrap();
 		assert!(config.stream.control.gamepad.moonlight_tvos_workaround);
 	}

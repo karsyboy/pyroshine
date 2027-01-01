@@ -57,6 +57,8 @@ pub(crate) struct SessionOffers {
 	/// Game Mode draws its own output: it owns the capture clock (display phase
 	/// lock) and can leave the pointer out of the picture.
 	pub game_mode: bool,
+	/// Keep the pointer in the Game Mode picture for this client.
+	pub cursor_in_video: bool,
 	/// The paired client opted into the Qt V+ cursor protocol.
 	pub qt_cursor: bool,
 	/// The launched application can be paused.
@@ -105,7 +107,9 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	];
 	if offers.game_mode {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
-		messages.push(cursor::REQUEST);
+		if !offers.cursor_in_video {
+			messages.push(cursor::REQUEST);
+		}
 		messages.push(ModeRequest::MESSAGE_TYPE);
 		messages.push(display_luminance::MESSAGE_TYPE);
 	}
@@ -137,7 +141,7 @@ fn audio_codecs(game_mode: bool) -> u8 {
 /// The extension lines of a DESCRIBE answer, each ending in CRLF.
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// A client asks for positions only when the host's own message is listed too.
-	let positions = offers.game_mode.then_some(cursor::POSITION);
+	let positions = (offers.game_mode && !offers.cursor_in_video).then_some(cursor::POSITION);
 	let launch = offers.launch_curtain.then_some(launch_curtain::MESSAGE_TYPE);
 	let ids: Vec<_> = control_messages(offers)
 		.into_iter()

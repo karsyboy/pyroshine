@@ -118,6 +118,12 @@ impl Management {
 					last_address: client.last_seen.map(|(_, address)| display_address(address)),
 					permissions: client.credential.permissions,
 					settings: client.credential.settings,
+					legacy_moonlight_tvos_workaround: self
+						.running_config
+						.stream
+						.control
+						.gamepad
+						.moonlight_tvos_workaround,
 				})
 				.collect(),
 			legacy_client_ids,

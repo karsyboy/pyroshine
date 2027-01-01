@@ -167,7 +167,7 @@ impl StreamAuthorization {
 	}
 
 	pub(super) fn record_qt_cursor_output(&mut self, hdr: bool) {
-		self.qt_cursor_hdr = crate::clients::settings::qt_foundation(&self.options.settings).then_some(hdr);
+		self.qt_cursor_hdr = crate::clients::settings::qt_cursor_enabled(&self.options.settings).then_some(hdr);
 	}
 
 	pub(crate) fn qt_cursor_hdr(&self) -> Option<bool> {

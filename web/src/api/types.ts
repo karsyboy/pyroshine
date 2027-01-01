@@ -285,6 +285,8 @@ export interface ClientProfile {
   device?: ClientDevice | null;
   auto_hdr_tuning?: AutoHdrTuning | null;
   auto_hdr_veto?: boolean;
+  cursor_in_video?: boolean;
+  moonlight_tvos_workaround?: boolean;
   luminance?: DisplayLuminance | null;
   family: ClientFamilyPreference;
   compatibility: ClientCompatibility;
@@ -301,6 +303,7 @@ export interface EffectiveClientProfile {
 
 export interface PairedClient {
   authorized_profile?: EffectiveClientProfile | null;
+  legacy_moonlight_tvos_workaround?: boolean;
   fingerprint: string;
   client_ids: string[];
   label: string | null;

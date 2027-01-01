@@ -1829,6 +1829,60 @@ async fn qt_cursor_feature_flag_is_specific_to_opted_in_game_mode() {
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 
+#[tokio::test]
+async fn describe_omits_local_cursor_capabilities_when_the_client_prefers_video() {
+	use super::*;
+	use moonshine_management::dto::{ClientDevice, ClientFamilyPreference, ClientProfile};
+
+	let shutdown = ShutdownManager::new();
+	let manager = SessionManager::for_test(shutdown.clone());
+	let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+	let server = RtspServer::for_test(manager, RtspLimits::default());
+	let describe = rtsp_types::Request::builder(Method::Describe, rtsp_types::Version::V1_0).build(Vec::new());
+	for (family, device, cursor_in_video, flags) in [
+		(
+			ClientFamilyPreference::Nightjar,
+			Some(ClientDevice::Smartphone),
+			true,
+			3,
+		),
+		(ClientFamilyPreference::Auto, None, true, 3),
+		(ClientFamilyPreference::Auto, None, false, 3),
+		(ClientFamilyPreference::QtVPlus, Some(ClientDevice::Pc), true, 3),
+		(ClientFamilyPreference::QtVPlus, Some(ClientDevice::Pc), false, 67),
+	] {
+		let mut options = grant.options().clone();
+		options.settings.stream_profile = Some(ClientProfile {
+			family,
+			device,
+			cursor_in_video,
+			..Default::default()
+		});
+		let response = server
+			.handle_describe_request(&describe, 2, &grant.clone().with_options(options))
+			.await;
+		assert_eq!(response.status(), rtsp_types::StatusCode::Ok);
+		let sdp = std::str::from_utf8(response.body()).unwrap();
+		assert!(
+			sdp.lines()
+				.any(|line| line == format!("a=x-ss-general.featureFlags:{flags}"))
+		);
+		let control = sdp
+			.lines()
+			.find_map(|line| line.strip_prefix("a=x-rl-control:"))
+			.unwrap();
+		for cursor_message in ["0x5540", "0x5542"] {
+			assert_eq!(
+				control.split(',').any(|id| id == cursor_message),
+				!cursor_in_video,
+				"{family:?} {device:?}"
+			);
+		}
+		assert!(control.split(',').any(|id| id == "0x5530"));
+	}
+	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+}
+
 /// `a=x-rl-control` lists Nightjar's messages in the hex form it parses: the
 /// statistics overlay's in both modes, phase lock and the pointer in Game Mode only.
 #[tokio::test]
@@ -1840,6 +1894,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	let control = |game_mode, pause| {
 		let offers = crate::extensions::SessionOffers {
 			game_mode,
+			cursor_in_video: false,
 			qt_cursor: false,
 			pause,
 			launch_curtain: false,

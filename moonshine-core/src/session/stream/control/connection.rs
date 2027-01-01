@@ -204,7 +204,7 @@ pub(super) struct ClientMedia {
 pub(super) async fn run_control_loop(
 	stream_timeout: Duration,
 	(host, socket): (Host, ControlSocket),
-	input: InputHandler,
+	mut input: InputHandler,
 	media: ClientMedia,
 	context: ControlStreamContext,
 	stop: ShutdownManager<SessionShutdownReason>,
@@ -221,6 +221,9 @@ pub(super) async fn run_control_loop(
 		pause,
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
+	input.set_moonlight_tvos_workaround(crate::clients::settings::moonlight_tvos_workaround(
+		&authorization_rx.borrow().options().settings,
+	));
 	let mut launch_curtain = LaunchCurtain::new(launch);
 	launch_curtain.begin(authorization_rx.borrow().options().launch_curtain, Instant::now());
 	// Read again on the first pass, which applies the permissions.
@@ -565,6 +568,10 @@ impl ControlLoop {
 		if had_owner {
 			self.input.reset().await?;
 		}
+		self.input
+			.set_moonlight_tvos_workaround(crate::clients::settings::moonlight_tvos_workaround(
+				&self.authorization_rx.borrow().options().settings,
+			));
 		let choice = self.authorization_rx.borrow().options().gamepad;
 		self.input.choose_gamepad(choice).await?;
 		self.input.set_permissions(permissions).await?;
@@ -675,6 +682,14 @@ impl ControlLoop {
 	/// The client starts or stops drawing the pointer. Every start is a new
 	/// session: the client has forgotten what it was sent before.
 	async fn follow_cursor_request(&mut self, request: CursorRequest) {
+		{
+			let grant = self.authorization_rx.borrow();
+			if grant.generation() != self.peers.generation()
+				|| crate::clients::settings::cursor_in_video(&grant.options().settings)
+			{
+				return;
+			}
+		}
 		let Some(cursor) = self
 			.cursor
 			.as_mut()

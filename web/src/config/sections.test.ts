@@ -90,15 +90,6 @@ describe("settings that depend on another", () => {
     expect(applies(playstation, setPath(forced, "application", [{ gamepad_emulation: "auto" }]))).toBe(true);
   });
 
-  it("keeps the tvOS workaround available with a forced controller and native touchpad", () => {
-    const path = "stream.control.gamepad.moonlight_tvos_workaround";
-    const workaround = field(path);
-    expect(workaround.kind.type).toBe("bool");
-    expect(fixture.defaults.stream.control.gamepad.moonlight_tvos_workaround).toBe(false);
-    expect(applies(workaround, setPath(defaults, "stream.control.gamepad.emulation", "xbox"))).toBe(true);
-    expect(found("tvOS")).toContain(path);
-  });
-
   it("shows the shortcut in all modes and gestures when Native can cycle", () => {
     const prefix = "stream.control.gamepad";
     const mode = field(`${prefix}.touchpad_mode`);

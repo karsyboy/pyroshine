@@ -280,12 +280,6 @@ fn input() -> Section {
 						.applies_when("application_override[].gamepad_emulation", &[json!("auto")])
 				}
 			})
-			.chain([setting(
-				"stream.control.gamepad.moonlight_tvos_workaround",
-				"Moonlight tvOS Share and Options workaround",
-				"For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
-				FieldKind::Bool,
-			)])
 			.collect(),
 	)
 	.part(
@@ -378,7 +372,11 @@ fn input() -> Section {
 				"XKB layout, for example us or de; empty uses the host's keyboard layout (localectl). client uses \
 				 the layout of the client's keyboard, which Nightjar on Windows and Linux tells; for others, the \
 				 host's.",
-				text(false, Some("host layout"), &["client", "us", "gb", "de", "fr", "es", "it", "jp"]),
+				text(
+					false,
+					Some("host layout"),
+					&["client", "us", "gb", "de", "fr", "es", "it", "jp"],
+				),
 			),
 			setting(
 				"compositor.keyboard.variant",

@@ -533,13 +533,40 @@ const settingsGrid = {
   alignItems: "start",
 };
 
+function ClientWorkaround({ label, help, checked, disabled, onChange }: {
+  label: string;
+  help: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const helpId = useId();
+  return (
+    <Stack component="label" direction="row" sx={{ alignItems: "center", gap: 2 }}>
+      <Box component="span" sx={{ flex: 1, minWidth: 0 }}>
+        <Typography component="span" variant="subtitle2" sx={{ display: "block" }}>{label}</Typography>
+        <Typography component="span" id={helpId} variant="body2" color="text.secondary" sx={{ display: "block", mt: 0.25 }}>
+          {help}
+        </Typography>
+      </Box>
+      <Switch
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+        slotProps={{ input: { "aria-label": label, "aria-describedby": helpId } }}
+        sx={{ flexShrink: 0 }}
+      />
+    </Stack>
+  );
+}
+
 /// How one client's streams differ from the settings. Each change saves at once.
 export function ClientSettingsPanel({ client, busy, change }: {
   client: PairedClient;
   busy: boolean;
   change: (changes: Partial<ClientSettings>) => Promise<boolean>;
 }) {
-  const { settings, authorized_profile: authorized } = client;
+  const { settings } = client;
   const limit = settings.frame_limit;
   const fixedFps = typeof limit === "object" ? limit?.fps : undefined;
   const profile = settings.stream_profile ?? defaultProfile;
@@ -578,13 +605,20 @@ export function ClientSettingsPanel({ client, busy, change }: {
         >
           {Object.entries(compatibilityLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
         </TextField>
-        {authorized && (
-          <Typography variant="caption" color="text.secondary" sx={{ gridColumn: "1 / -1" }}>
-            Active profile: {authorized.family ? familyLabels[authorized.family] : "Unknown"} ({sourceLabels[authorized.family_source]})
-            {` · ${compatibilityLabels[authorized.compatibility]}`}
-            {authorized.luminance && ` · ${luminanceSources[authorized.luminance.source]}: ${describeLuminance(authorized.luminance.limits)}`}
-          </Typography>
-        )}
+        <ClientWorkaround
+          label="Cursor in video"
+          help="Game Mode draws the pointer in the stream. Nightjar's Automatic mouse mode becomes unavailable."
+          disabled={busy}
+          checked={Boolean(profile.cursor_in_video)}
+          onChange={(checked) => void changeProfile({ cursor_in_video: checked })}
+        />
+        <ClientWorkaround
+          label="Apple GameController Share and Options workaround"
+          help="For PlayStation controllers when Share seems stuck or Options opens the Home menu."
+          disabled={busy}
+          checked={profile.moonlight_tvos_workaround ?? client.legacy_moonlight_tvos_workaround ?? false}
+          onChange={(checked) => void changeProfile({ moonlight_tvos_workaround: checked })}
+        />
       </Box>
       <Divider />
       <Box sx={settingsGrid}>
@@ -741,12 +775,21 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
   const { profile: _last, profile_choices: _profiles, desktop_mode: _desktop, stream_profile: savedProfile, ...streams } = settings;
   const profile = savedProfile ?? defaultProfile;
+  const authorized = client.authorized_profile;
   const device = profile.device ?? "generic";
   const { Icon: DeviceIcon, label: deviceLabel } = devices[device];
   const family = familyLabels[profile.family];
-  const profileChanged = profile.family !== "auto" || profile.compatibility !== "auto"
-    || profile.luminance != null || profile.auto_hdr_veto || profile.auto_hdr_tuning != null;
-  const changed = Object.values(streams).filter((value) => value != null).length + Number(Boolean(profileChanged));
+  const controllerDefault = client.legacy_moonlight_tvos_workaround ?? false;
+  const changed = [
+    ...Object.values(streams).map((value) => value != null),
+    profile.family !== defaultProfile.family,
+    profile.compatibility !== defaultProfile.compatibility,
+    profile.cursor_in_video,
+    (profile.moonlight_tvos_workaround ?? controllerDefault) !== controllerDefault,
+    profile.luminance != null,
+    profile.auto_hdr_veto,
+    ...autoHdrFields.map(([key]) => profile.auto_hdr_tuning?.[key] != null),
+  ].filter(Boolean).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const profiles = daemon.profiles?.profiles ?? [];
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
@@ -874,6 +917,9 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
           {profile.family !== "auto" && (
             <Typography variant="body2" color="text.secondary">Family: {family}</Typography>
           )}
+          {profile.compatibility !== "auto" && (
+            <Typography variant="body2" color="text.secondary">Compatibility: {compatibilityLabels[profile.compatibility]}</Typography>
+          )}
           <Tooltip title={client.fingerprint}>
             <Typography variant="body2" color="text.secondary" sx={{ fontFamily: "monospace" }}>
               {fingerprint(client.fingerprint)}
@@ -885,6 +931,13 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               ? `Last seen ${relative(client.last_seen_ms, now)} from ${client.last_address}`
               : "Not seen since Pyroshine started"}
           </Typography>
+          {authorized && (
+            <Typography component="div" variant="caption" color="text.secondary">
+              Active profile: {authorized.family ? familyLabels[authorized.family] : "Unknown"} ({sourceLabels[authorized.family_source]})
+              {` · ${compatibilityLabels[authorized.compatibility]}`}
+              {authorized.luminance && ` · ${luminanceSources[authorized.luminance.source]}: ${describeLuminance(authorized.luminance.limits)}`}
+            </Typography>
+          )}
           <ClientProfiles client={client} snapshot={daemon.profiles} />
         </Box>
         <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>

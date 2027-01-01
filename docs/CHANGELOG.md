@@ -16,6 +16,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Cursor in video.** Turn it on in the paired client's settings to work around an invisible pointer in Game Mode. [Client settings](MANAGEMENT.md#manage-clients)
 - **Rubylight AC-3 and E-AC-3 in Game Mode.** Nightjar can select stereo or 5.1 Dolby audio with chunked RTP and FEC when FFmpeg and the client's audio output support it. [Rubylight Dolby audio](CLIENT_INTEGRATION.md#rubylight-dolby-audio)
 - **Foundation PCM, AC-3 and E-AC-3 in Game Mode.** Compatible paired clients such as Moonlight Enhanced can explicitly select stereo or 5.1. AC-3 and E-AC-3 use FFmpeg encoders when available. [Foundation audio](CLIENT_INTEGRATION.md#foundation-audio-in-game-mode)
 - **Auto HDR for PyroWave in Game Mode.** Record and Foundation streams support PQ and explicitly negotiated static HLG expansion at the negotiated chroma and range. The path uses Vulkan ITM or NVIDIA TrueHDR on GPUs that can share the conversion image with PyroWave. [PyroWave Auto HDR](PYROWAVE.md#auto-hdr-in-game-mode)
@@ -102,6 +103,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Changed
 
+- **Client compatibility settings.** The Apple GameController Share and Options workaround is now set per paired device. The client list shows manually selected compatibility alongside the family. [Client settings](MANAGEMENT.md#manage-clients)
 - **The Dashboard no longer shows "(record framed)" after PyroWave.** Pyroshine has sent PyroWave in one way only since 0.26.0, so the note said nothing.
 - **Pixelforge v0.18.1.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.18.1 (by Hans Gaiser, with changes by @hypertxtc and @freender; fixes #48). AV1 streams now state the level that their size and frame rate need. Before, they always stated level 3.1, and Chrome refused AV1 above 720p. This applies to AMD and Intel GPUs, and to NVIDIA GPUs that encode through Vulkan. Pyroshine's own Pixelforge changes are carried forward.
 - **HDR games look right on SDR devices** (Game Mode). When a game shows HDR and the device you stream to does not, bright skies, fire and lamps keep their color and detail instead of turning into white or yellow patches. Plain white is slightly less bright than before in such games. SDR games and HDR streams are unchanged.
@@ -127,6 +129,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Deprecated
 
+- The global `stream.control.gamepad.moonlight_tvos_workaround` setting remains a fallback for existing configurations. Move the choice to [each paired client that needs it](NATIVE_CONTROLLERS.md#playstation-options-at-connection).
 - **These go in 0.28.** The installer's `--linger` and `--no-linger` options, which Pyroshine does not need; the NixOS option `services.moonshine.uid`, which nothing reads any more; and `start-pyroshine.sh`, the start wrapper that the service has not used since 0.25.0. Remove them from your own scripts and configuration. Nothing changes in this release.
 
 ### Removed

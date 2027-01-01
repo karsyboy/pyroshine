@@ -211,12 +211,16 @@ this PC" when it is refused. See
 [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 
 Select the icon beside a client's name to choose **PC**, **Smartphone**,
-**Tablet**, **Console**, **TV** or **Generic**. An explicitly selected
-**Family** appears below the name. Open **Settings** to change the family or set stream preferences, such as night
-mode on the TV or a lower bitrate on the tablet.
+**Tablet**, **Console**, **TV** or **Generic**. **Family** and **Compatibility**
+appear below the name when explicitly selected. During a session, **Active profile**
+appears below the pairing and last-seen details for that client. Open **Settings**
+to change stream preferences, such as night mode on the TV or a lower bitrate on
+the tablet.
 
 | Setting | What it does |
 | --- | --- |
+| **Cursor in video** | If the cursor is missing, turn this on and start or resume a Game Mode stream. The pointer travels with the video and Nightjar's Automatic mouse mode becomes unavailable |
+| **Apple GameController Share and Options workaround** | Turn it on and start or resume a stream if your [PlayStation controller's Share or Options button](NATIVE_CONTROLLERS.md#playstation-options-at-connection) misbehaves |
 | **Highest bitrate** | The device never gets more, whatever it asks for. PyroWave needs a high bitrate, so leave this empty for a device that uses it |
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |

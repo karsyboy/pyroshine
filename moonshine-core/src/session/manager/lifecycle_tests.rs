@@ -570,12 +570,9 @@ async fn client_observation_follows_game_launch_resume_and_teardown() {
 		phase: HttpPhase::Launch,
 		paired: true,
 		profile: Some(ClientProfile {
-			device: None,
-			auto_hdr_tuning: None,
-			auto_hdr_veto: false,
 			family: ClientFamilyPreference::MacEnhanced,
 			compatibility: ClientCompatibility::Foundation,
-			luminance: None,
+			..Default::default()
 		}),
 		server_info_agent: Some(FamilyHint::QtVPlus),
 		agent: FamilyHint::Unknown,

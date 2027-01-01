@@ -41,8 +41,9 @@ impl RtspServer {
 		};
 		let surround_params = self.session_manager.requested_surround_params().await;
 		let mut offers = self.session_manager.offers().await;
+		offers.cursor_in_video = crate::clients::settings::cursor_in_video(&grant.options().settings);
 		offers.qt_cursor =
-			crate::clients::settings::qt_foundation(&grant.options().settings) && grant.browser().is_none();
+			crate::clients::settings::qt_cursor_enabled(&grant.options().settings) && grant.browser().is_none();
 		let peer = grant.client_ip();
 		let mut description = self.description_for_codecs(peer, supported_codecs, surround_params, offers);
 		if offers.game_mode

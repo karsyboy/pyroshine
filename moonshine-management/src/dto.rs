@@ -978,6 +978,10 @@ pub struct ClientProfile {
 	pub auto_hdr_tuning: Option<AutoHdrTuning>,
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub auto_hdr_veto: bool,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub cursor_in_video: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub moonlight_tvos_workaround: Option<bool>,
 	pub family: ClientFamilyPreference,
 	pub compatibility: ClientCompatibility,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -1132,6 +1136,8 @@ pub struct PairedClient {
 	pub last_address: Option<String>,
 	pub permissions: ClientPermissions,
 	pub settings: ClientSettings,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub legacy_moonlight_tvos_workaround: bool,
 	#[serde(default)]
 	pub authorized_profile: Option<EffectiveClientProfile>,
 }

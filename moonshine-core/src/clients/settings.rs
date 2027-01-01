@@ -194,13 +194,24 @@ pub(crate) fn mac_foundation(settings: &ClientSettings) -> bool {
 	})
 }
 
-/// Qt's cursor extension is selected by the paired device's compatibility profile.
-pub(crate) fn qt_foundation(settings: &ClientSettings) -> bool {
+/// Qt's cursor extension requires Foundation and a client-side cursor.
+pub(crate) fn qt_cursor_enabled(settings: &ClientSettings) -> bool {
 	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference};
 	settings.stream_profile.is_some_and(|profile| {
-		profile.family == ClientFamilyPreference::QtVPlus
+		!profile.cursor_in_video
+			&& profile.family == ClientFamilyPreference::QtVPlus
 			&& profile.effective_compatibility() == ClientCompatibility::Foundation
 	})
+}
+
+pub(crate) fn cursor_in_video(settings: &ClientSettings) -> bool {
+	settings.stream_profile.is_some_and(|profile| profile.cursor_in_video)
+}
+
+pub(crate) fn moonlight_tvos_workaround(settings: &ClientSettings) -> Option<bool> {
+	settings
+		.stream_profile
+		.and_then(|profile| profile.moonlight_tvos_workaround)
 }
 
 /// As much of `bitrate`, in bit/s, as the client may get.
@@ -233,6 +244,8 @@ mod tests {
 			desktop_mode: false,
 			stream_profile: Some(ClientProfile {
 				auto_hdr_veto: true,
+				cursor_in_video: true,
+				moonlight_tvos_workaround: Some(false),
 				..Default::default()
 			}),
 		}
@@ -253,6 +266,19 @@ mod tests {
 		stored.insert("future".into(), true.into());
 		write(&mut stored, &ClientSettings::default()).unwrap();
 		assert_eq!(stored.keys().collect::<Vec<_>>(), ["future"]);
+	}
+
+	#[test]
+	fn the_controller_workaround_choice_applies_without_an_apple_profile() {
+		let mut settings = ClientSettings::default();
+		assert_eq!(moonlight_tvos_workaround(&settings), None);
+		for choice in [None, Some(true), Some(false)] {
+			settings.stream_profile = Some(ClientProfile {
+				moonlight_tvos_workaround: choice,
+				..Default::default()
+			});
+			assert_eq!(moonlight_tvos_workaround(&settings), choice);
+		}
 	}
 
 	#[test]

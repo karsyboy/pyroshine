@@ -63,7 +63,9 @@ impl Default for HomeButtonConfig {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GamepadConfig {
-	/// Correct spurious Share and translated Options reports from Moonlight on tvOS.
+	/// UPGRADE: from 0.26, remove in 0.29.
+	/// Default for clients that have not set a per-client workaround.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub moonlight_tvos_workaround: bool,
 	/// Configuration for the intentional Home shortcut.
 	pub home_button: HomeButtonConfig,

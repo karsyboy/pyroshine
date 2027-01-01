@@ -80,6 +80,7 @@ const KNOWN_TYPES: [u16; 24] = [
 fn every_advertised_control_message_is_handled() {
 	let everything = crate::extensions::SessionOffers {
 		game_mode: true,
+		cursor_in_video: false,
 		qt_cursor: true,
 		pause: true,
 		launch_curtain: true,
@@ -799,9 +800,20 @@ mod enet {
 		/// An authenticated `/resume`: a new generation and key for the same
 		/// session, published in the session manager's order.
 		fn resume(&mut self, generation: AuthorizationGeneration, key: [u8; 16]) {
+			self.resume_with_profile(generation, key, None);
+		}
+
+		fn resume_with_profile(
+			&mut self,
+			generation: AuthorizationGeneration,
+			key: [u8; 16],
+			profile: Option<moonshine_management::dto::ClientProfile>,
+		) {
 			let mut next = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
 			next.require_session_id();
-			self.authorization_tx.send_replace(next);
+			let mut options = next.options().clone();
+			options.settings.stream_profile = profile;
+			self.authorization_tx.send_replace(next.with_options(options));
 			self.keys_tx.send_replace(self.ledger.publish(SessionKeyData::new(
 				RemoteInputKey::from_bytes(key),
 				RemoteInputKeyId::new(generation.get() as u32),
@@ -1219,6 +1231,8 @@ mod enet {
 	/// compositor is told each time, and the next client starts without it.
 	#[tokio::test]
 	async fn the_pointer_is_separate_only_while_the_client_draws_it() {
+		use moonshine_management::dto::ClientProfile;
+
 		let draw = plaintext_control(0x5540, &[2, 1, 127, 0, 3]);
 		let stop = plaintext_control(0x5540, &[2, 0, 0, 0, 0]);
 		let kinds = |client: &Client, key: &[u8]| -> Vec<(u16, u8)> {
@@ -1271,7 +1285,14 @@ mod enet {
 		client.send(&KEY, &draw).await;
 		let next_separation = server.separations.try_recv().unwrap().unwrap();
 		assert_ne!(view.separation, next_separation);
-		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		server.resume_with_profile(
+			AuthorizationGeneration::new(2),
+			NEW_KEY,
+			Some(ClientProfile {
+				cursor_in_video: true,
+				..Default::default()
+			}),
+		);
 		let mut next = server.connect().await;
 		next.send(&NEW_KEY, &ping()).await;
 		assert_eq!(
@@ -1284,6 +1305,19 @@ mod enet {
 			.send_modify(|view| view.as_mut().unwrap().position.0 = 10);
 		next.pump(Duration::from_millis(100)).await;
 		assert!(kinds(&next, &NEW_KEY).is_empty());
+		next.send(&NEW_KEY, &draw).await;
+		assert!(
+			server.separations.try_recv().is_err(),
+			"the workaround keeps the cursor in the picture"
+		);
+		assert!(kinds(&next, &NEW_KEY).is_empty());
+
+		next.disconnect().await;
+		const THIRD_KEY: [u8; 16] = [9; 16];
+		server.resume(AuthorizationGeneration::new(3), THIRD_KEY);
+		let mut regular = server.connect().await;
+		regular.send(&THIRD_KEY, &draw).await;
+		assert!(matches!(server.separations.try_recv(), Ok(Some(_))));
 		server.cancel().await;
 	}
 
@@ -1300,12 +1334,13 @@ mod enet {
 				.filter(|message| message.starts_with(&[9, 0x55]))
 				.collect::<Vec<_>>()
 		};
-		let opt_in = |server: &Server, hdr| {
+		let opt_in = |server: &Server, hdr, cursor_in_video| {
 			let grant = server.authorization_tx.borrow().clone();
 			let mut options = grant.options().clone();
 			options.settings.stream_profile = Some(ClientProfile {
 				family: ClientFamilyPreference::QtVPlus,
 				compatibility: ClientCompatibility::Foundation,
+				cursor_in_video,
 				..Default::default()
 			});
 			let mut grant = grant.with_options(options);
@@ -1330,7 +1365,7 @@ mod enet {
 		assert!(server.separations.try_recv().is_err());
 
 		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
-		opt_in(&server, false);
+		opt_in(&server, false, false);
 		let mut client = server.connect().await;
 		// Model an old report before the compositor acknowledges separation.
 		server.cursor_tx.send_replace(Some(view.clone()));
@@ -1371,7 +1406,7 @@ mod enet {
 		assert_eq!(server.separations.try_recv(), Ok(None));
 
 		server.resume(AuthorizationGeneration::new(3), KEY);
-		opt_in(&server, false);
+		opt_in(&server, false, false);
 		let mut same = server.connect().await;
 		same.send(&KEY, &local).await;
 		view.separation = server.separations.try_recv().unwrap().unwrap();
@@ -1380,13 +1415,20 @@ mod enet {
 		assert_eq!(packets(&same, &KEY), initial);
 
 		server.resume(AuthorizationGeneration::new(4), NEW_KEY);
-		opt_in(&server, true);
+		opt_in(&server, true, false);
 		let mut hdr = server.connect().await;
 		assert_eq!(server.separations.try_recv(), Ok(None));
 		hdr.send(&NEW_KEY, &local).await;
 		let hidden = packets(&hdr, &NEW_KEY);
 		assert_eq!(hidden.len(), 1);
 		assert_eq!(hidden[0][5], 0);
+		assert!(server.separations.try_recv().is_err());
+
+		server.resume(AuthorizationGeneration::new(5), KEY);
+		opt_in(&server, false, true);
+		let mut forced_video = server.connect().await;
+		forced_video.send(&KEY, &local).await;
+		assert!(packets(&forced_video, &KEY).is_empty());
 		assert!(server.separations.try_recv().is_err());
 		server.cancel().await;
 	}
