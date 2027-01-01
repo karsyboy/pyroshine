@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useReducer, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -39,10 +39,11 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientDevice, ClientFamilyPreference, ClientPermissions, ClientProfile, ClientSettings, DisplayLuminance, EffectiveClientProfile, Profile, ProfilesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientDevice, ClientFamilyPreference, ClientPermissions, ClientProfile, DisplayLuminance, EffectiveClientProfile, Profile, ProfilesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { ProfileBadge } from "../components/ProfileParts";
 import { comesWithMain, profilesOf, faceOf, hasMainProfile, hasNothing, list, MAIN_PROFILE, namedProfilesOf } from "../state/profiles";
+import { ClientSettingsQueue, type SettingsChange } from "../state/clientSettings";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
 
@@ -260,6 +261,7 @@ const SWITCHED_SETTINGS: Record<SwitchedSetting, { label: string; help: string }
 };
 
 /// A number that is saved when the field is left or Enter is pressed. Empty is `null`.
+/// It keeps what is typed until that is saved.
 function NumberSetting({
   label,
   help,
@@ -280,19 +282,18 @@ function NumberSetting({
   optional?: boolean;
   placeholder?: string;
   size?: "small";
-  disabled: boolean;
-  onSave: (value: number | null) => void;
+  disabled?: boolean;
+  onSave: (value: number | null) => Promise<boolean>;
 }) {
-  const [text, setText] = useState(value === null ? "" : String(value));
-  const [saved, setSaved] = useState(value);
-  if (value !== saved) {
-    setSaved(value);
-    setText(value === null ? "" : String(value));
-  }
+  const [typed, setTyped] = useState<string | null>(null);
+  if (disabled && typed !== null) setTyped(null);
+  const text = typed ?? (value === null ? "" : String(value));
   const parsed = text.trim() === "" ? null : Number(text);
   const invalid = parsed === null ? !optional : !(parsed >= bounds[0] && parsed <= bounds[1]);
-  const save = () => {
-    if (!disabled && !invalid && parsed !== value) onSave(parsed);
+  const save = async () => {
+    if (disabled || invalid) return;
+    // Typing may have gone on during the save.
+    if (parsed === value || (await onSave(parsed))) setTyped((current) => (current === text ? null : current));
   };
   return (
     <TextField
@@ -304,10 +305,10 @@ function NumberSetting({
       error={invalid}
       placeholder={optional ? placeholder : undefined}
       helperText={invalid ? `Between ${bounds[0]} and ${bounds[1]}` : help}
-      onChange={(event) => setText(event.target.value)}
-      onBlur={save}
+      onChange={(event) => setTyped(event.target.value)}
+      onBlur={() => void save()}
       onKeyDown={(event) => {
-        if (event.key === "Enter") save();
+        if (event.key === "Enter") void save();
       }}
       slotProps={{
         inputLabel: { shrink: true },
@@ -401,7 +402,7 @@ function DevicePicker({ device, disabled, onChange }: {
 
 function FamilyField({ family, disabled, onChange }: {
   family: ClientFamilyPreference;
-  disabled: boolean;
+  disabled?: boolean;
   onChange: (family: ClientFamilyPreference) => void;
 }) {
   return (
@@ -433,9 +434,8 @@ function luminanceProblem(limits: DisplayLuminance): string | null {
   return null;
 }
 
-function LuminanceFields({ luminance, disabled, save }: {
+function LuminanceFields({ luminance, save }: {
   luminance?: DisplayLuminance | null;
-  disabled: boolean;
   save: (limits: DisplayLuminance | null) => Promise<boolean>;
 }) {
   const values = {
@@ -443,8 +443,10 @@ function LuminanceFields({ luminance, disabled, save }: {
     max_nits: luminance?.max_nits.toString() ?? "",
     max_average_nits: luminance?.max_average_nits.toString() ?? "",
   };
-  const [manual, setManual] = useState(Boolean(luminance));
-  const [limits, setLimits] = useState(values);
+  const [choosing, setChoosing] = useState(false);
+  const manual = choosing || Boolean(luminance);
+  const [typed, setTyped] = useState<typeof values | null>(null);
+  const limits = typed ?? values;
   const [checked, setChecked] = useState(false);
   const helpId = useId();
   const dirty = luminanceFields.some(([key]) => limits[key] !== values[key]);
@@ -457,14 +459,18 @@ function LuminanceFields({ luminance, disabled, save }: {
   const problem = incomplete ? "Enter all three values." : luminanceProblem(nits);
   const error = manual && checked && dirty ? problem : null;
 
-  const saveLimits = () => {
-    if (disabled || !manual || !dirty) return;
+  const saveLimits = async () => {
+    if (!manual) return;
+    if (!dirty) return setTyped(null);
     if (problem) {
       setChecked(true);
       return;
     }
-    if (luminance && luminanceFields.every(([key]) => nits[key] === luminance[key])) return;
-    void save(nits);
+    const same = luminance && luminanceFields.every(([key]) => nits[key] === luminance[key]);
+    if (!same && !(await save(nits))) return;
+    setChoosing(false);
+    // Typing may have gone on during the save.
+    setTyped((current) => (current === typed ? null : current));
   };
 
   return (
@@ -473,14 +479,12 @@ function LuminanceFields({ luminance, disabled, save }: {
         select
         label="HDR display luminance"
         value={manual ? "manual" : "auto"}
-        disabled={disabled}
-        onChange={async (event) => {
-          if (event.target.value === "manual") setManual(true);
-          else if (!luminance || await save(null)) {
-            setManual(false);
-            setChecked(false);
-            setLimits({ min_nits: "", max_nits: "", max_average_nits: "" });
-          }
+        onChange={(event) => {
+          setChoosing(event.target.value === "manual");
+          if (event.target.value === "manual") return;
+          setChecked(false);
+          setTyped(null);
+          if (luminance) void save(null);
         }}
         helperText="Applies to Game Mode PQ on next launch or resume."
       >
@@ -491,12 +495,12 @@ function LuminanceFields({ luminance, disabled, save }: {
         role="group"
         aria-label="Manual display luminance"
         onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget)) saveLimits();
+          if (!event.currentTarget.contains(event.relatedTarget)) void saveLimits();
         }}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
             event.preventDefault();
-            saveLimits();
+            void saveLimits();
           }
         }}
         sx={{ ...numericOverrideGrid, "& > :last-child": { gridColumn: { xs: "1 / -1", lg: "auto" } } }}
@@ -509,8 +513,8 @@ function LuminanceFields({ luminance, disabled, save }: {
             size="small"
             required={manual}
             value={limits[key]}
-            disabled={disabled || !manual}
-            onChange={(event) => setLimits({ ...limits, [key]: event.target.value })}
+            disabled={!manual}
+            onChange={(event) => setTyped({ ...limits, [key]: event.target.value })}
             slotProps={{
               inputLabel: { shrink: true },
               htmlInput: { step: "any", "aria-describedby": helpId },
@@ -533,11 +537,10 @@ const settingsGrid = {
   alignItems: "start",
 };
 
-function ClientWorkaround({ label, help, checked, disabled, onChange }: {
+function ClientWorkaround({ label, help, checked, onChange }: {
   label: string;
   help: string;
   checked: boolean;
-  disabled: boolean;
   onChange: (checked: boolean) => void;
 }) {
   const helpId = useId();
@@ -551,7 +554,6 @@ function ClientWorkaround({ label, help, checked, disabled, onChange }: {
       </Box>
       <Switch
         checked={checked}
-        disabled={disabled}
         onChange={(event) => onChange(event.target.checked)}
         slotProps={{ input: { "aria-label": label, "aria-describedby": helpId } }}
         sx={{ flexShrink: 0 }}
@@ -560,17 +562,21 @@ function ClientWorkaround({ label, help, checked, disabled, onChange }: {
   );
 }
 
-/// How one client's streams differ from the settings. Each change saves at once.
-export function ClientSettingsPanel({ client, busy, change }: {
+/// How one client's streams differ from the settings. Each change saves at once. The fields stay enabled
+/// during a save: disabling them would take the keyboard from the one that was just entered.
+export function ClientSettingsPanel({ client, change }: {
   client: PairedClient;
-  busy: boolean;
-  change: (changes: Partial<ClientSettings>) => Promise<boolean>;
+  change: (change: SettingsChange) => Promise<boolean>;
 }) {
   const { settings } = client;
   const limit = settings.frame_limit;
   const fixedFps = typeof limit === "object" ? limit?.fps : undefined;
   const profile = settings.stream_profile ?? defaultProfile;
-  const changeProfile = (changes: Partial<ClientProfile>) => change({ stream_profile: { ...profile, ...changes } });
+  const changeProfile = (changes: (profile: ClientProfile) => Partial<ClientProfile>) =>
+    change(({ stream_profile }) => {
+      const current = stream_profile ?? defaultProfile;
+      return { stream_profile: { ...current, ...changes(current) } };
+    });
 
   const switchedSetting = (key: SwitchedSetting) => (
     <TextField
@@ -578,9 +584,8 @@ export function ClientSettingsPanel({ client, busy, change }: {
       select
       label={SWITCHED_SETTINGS[key].label}
       helperText={SWITCHED_SETTINGS[key].help}
-      disabled={busy}
       value={settings[key] === null ? "default" : settings[key] ? "on" : "off"}
-      onChange={(event) => void change({ [key]: event.target.value === "default" ? null : event.target.value === "on" })}
+      onChange={(event) => void change(() => ({ [key]: event.target.value === "default" ? null : event.target.value === "on" }))}
     >
       <MenuItem value="default">PC default</MenuItem>
       <MenuItem value="on">On</MenuItem>
@@ -594,30 +599,27 @@ export function ClientSettingsPanel({ client, busy, change }: {
         These apply from the next connection. What the device itself chooses comes first, except above the highest bitrate.
       </Typography>
       <Box sx={settingsGrid}>
-        <FamilyField family={profile.family} disabled={busy} onChange={(family) => void changeProfile({ family })} />
+        <FamilyField family={profile.family} onChange={(family) => void changeProfile(() => ({ family }))} />
         <TextField
           select
           label="Compatibility"
           value={profile.compatibility}
-          disabled={busy}
           helperText="Automatic uses Foundation Sunshine for Moonlight macOS Enhanced, Moonlight V+ for PC and VoidLink when selected as the family."
-          onChange={(event) => void changeProfile({ compatibility: event.target.value as ClientProfile["compatibility"] })}
+          onChange={(event) => void changeProfile(() => ({ compatibility: event.target.value as ClientProfile["compatibility"] }))}
         >
           {Object.entries(compatibilityLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
         </TextField>
         <ClientWorkaround
           label="Cursor in video"
           help="Game Mode draws the pointer in the stream. Nightjar's Automatic mouse mode becomes unavailable."
-          disabled={busy}
           checked={Boolean(profile.cursor_in_video)}
-          onChange={(checked) => void changeProfile({ cursor_in_video: checked })}
+          onChange={(checked) => void changeProfile(() => ({ cursor_in_video: checked }))}
         />
         <ClientWorkaround
           label="Apple GameController Share and Options workaround"
           help="For PlayStation controllers when Share seems stuck or Options opens the Home menu."
-          disabled={busy}
           checked={profile.moonlight_tvos_workaround ?? client.legacy_moonlight_tvos_workaround ?? false}
-          onChange={(checked) => void changeProfile({ moonlight_tvos_workaround: checked })}
+          onChange={(checked) => void changeProfile(() => ({ moonlight_tvos_workaround: checked }))}
         />
       </Box>
       <Divider />
@@ -629,19 +631,17 @@ export function ClientSettingsPanel({ client, busy, change }: {
           value={settings.max_bitrate_kbps === null ? null : settings.max_bitrate_kbps / 1000}
           bounds={[0.5, 4000]}
           optional
-          disabled={busy}
-          onSave={(value) => void change({ max_bitrate_kbps: value === null ? null : Math.round(value * 1000) })}
+          onSave={(value) => change(() => ({ max_bitrate_kbps: value === null ? null : Math.round(value * 1000) }))}
         />
         {switchedSetting("adaptive_bitrate")}
         <TextField
           select
           label="Frame limit"
           helperText="For games it starts, unless the game has a limit of its own."
-          disabled={busy}
           value={limit === null ? "default" : typeof limit === "string" ? limit : "fps"}
           onChange={(event) => {
             const value = event.target.value;
-            void change({ frame_limit: value === "default" ? null : value === "fps" ? { fps: 60 } : (value as "off" | "stream") });
+            void change(() => ({ frame_limit: value === "default" ? null : value === "fps" ? { fps: 60 } : (value as "off" | "stream") }));
           }}
         >
           <MenuItem value="default">PC default</MenuItem>
@@ -657,23 +657,21 @@ export function ClientSettingsPanel({ client, busy, change }: {
           bounds={[10, 1000]}
           optional={fixedFps === undefined}
           placeholder=""
-          disabled={busy || fixedFps === undefined}
-          onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
+          disabled={fixedFps === undefined}
+          onSave={async (fps) => fps !== null && change(() => ({ frame_limit: { fps: Math.round(fps) } }))}
         />
         {switchedSetting("night_mode")}
         {switchedSetting("headphone_surround")}
       </Box>
       <Divider />
       <Box sx={settingsGrid}>
-        <LuminanceFields key={JSON.stringify(profile.luminance ?? null)} luminance={profile.luminance}
-          disabled={busy} save={(luminance) => changeProfile({ luminance })} />
+        <LuminanceFields luminance={profile.luminance} save={(luminance) => changeProfile(() => ({ luminance }))} />
         <Stack sx={{ gap: 1.5 }}>
           <TextField
             select
             label="Auto HDR permission"
             value={profile.auto_hdr_veto ? "block" : "allow"}
-            disabled={busy}
-            onChange={(event) => void changeProfile({ auto_hdr_veto: event.target.value === "block" })}
+            onChange={(event) => void changeProfile(() => ({ auto_hdr_veto: event.target.value === "block" }))}
             helperText="Applies at next launch or resume."
           >
             <MenuItem value="allow">Follow application setting</MenuItem>
@@ -690,13 +688,13 @@ export function ClientSettingsPanel({ client, busy, change }: {
                 size="small"
                 optional
                 placeholder="Inherit"
-                disabled={busy || Boolean(profile.auto_hdr_veto)}
-                onSave={(value) => {
-                  const tuning = { ...profile.auto_hdr_tuning };
+                disabled={Boolean(profile.auto_hdr_veto)}
+                onSave={(value) => changeProfile(({ auto_hdr_tuning }) => {
+                  const tuning = { ...auto_hdr_tuning };
                   if (value === null) delete tuning[key];
                   else tuning[key] = Math.round(value);
-                  void changeProfile({ auto_hdr_tuning: Object.keys(tuning).length ? tuning : null });
-                }}
+                  return { auto_hdr_tuning: Object.keys(tuning).length ? tuning : null };
+                })}
               />
             ))}
           </Box>
@@ -763,10 +761,18 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
   const row = useRef<HTMLDivElement>(null);
   const [deviceMenu, setDeviceMenu] = useState<HTMLElement | null>(null);
   const deviceMenuId = useId();
-  const [savingSettings, setSavingSettings] = useState(false);
-  const settingsRequest = useRef(false);
-  const [savedSettings, setSavedSettings] = useState<{ previous: ClientSettings; value: ClientSettings } | null>(null);
-  const settings = savedSettings?.previous === client.settings ? savedSettings.value : client.settings;
+  const [, settingsChanged] = useReducer((count: number) => count + 1, 0);
+  const [queue] = useState(() => new ClientSettingsQueue(client.settings, async (value) => {
+    try {
+      await api.setClientSettings(client.fingerprint, value);
+      return true;
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+      return false;
+    }
+  }, settingsChanged));
+  queue.receive(client.settings);
+  const settings = queue.settings;
   useEffect(() => {
     if (!opened) return;
     setExpanded("settings");
@@ -793,25 +799,6 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const profiles = daemon.profiles?.profiles ?? [];
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
-
-  const changeSettings = async (changes: Partial<ClientSettings>) => {
-    if (settingsRequest.current) return false;
-    settingsRequest.current = true;
-    setSavingSettings(true);
-    const value = { ...settings, ...changes };
-    try {
-      await api.setClientSettings(client.fingerprint, value);
-      // Use the acknowledged settings until the next client snapshot arrives.
-      setSavedSettings({ previous: client.settings, value });
-      return true;
-    } catch (e) {
-      daemon.notify("error", errorMessage(e));
-      return false;
-    } finally {
-      settingsRequest.current = false;
-      setSavingSettings(false);
-    }
-  };
 
   const rename = async () => {
     try {
@@ -844,10 +831,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
             aria-haspopup="menu"
             aria-expanded={deviceMenu !== null}
             aria-controls={deviceMenu ? deviceMenuId : undefined}
-            aria-disabled={savingSettings}
-            onClick={(event) => {
-              if (!savingSettings) setDeviceMenu(event.currentTarget);
-            }}
+            onClick={(event) => setDeviceMenu(event.currentTarget)}
           >
             <DeviceIcon />
           </IconButton>
@@ -868,7 +852,9 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               onClick={() => {
                 setDeviceMenu(null);
                 if (device !== value) {
-                  void changeSettings({ stream_profile: { ...profile, device: value === "generic" ? null : value as ClientDevice } });
+                  void queue.change(({ stream_profile }) => ({
+                    stream_profile: { ...(stream_profile ?? defaultProfile), device: value === "generic" ? null : value as ClientDevice },
+                  }));
                 }
               }}
             >
@@ -965,7 +951,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
         </Stack>
       </Stack>
       <Collapse in={expanded === "settings"} unmountOnExit>
-        <ClientSettingsPanel client={{ ...client, settings }} busy={savingSettings} change={changeSettings} />
+        <ClientSettingsPanel client={{ ...client, settings }} change={(change) => queue.change(change)} />
       </Collapse>
       <Collapse in={expanded === "permissions"} unmountOnExit>
         <PermissionsPanel client={client} />

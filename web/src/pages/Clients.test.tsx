@@ -35,7 +35,7 @@ describe("client permissions", () => {
 });
 
 const panel = (device = client) => renderToStaticMarkup(
-  <ClientSettingsPanel client={device} busy={false} change={async () => true} />,
+  <ClientSettingsPanel client={device} change={async () => true} />,
 );
 
 describe("client stream settings", () => {
