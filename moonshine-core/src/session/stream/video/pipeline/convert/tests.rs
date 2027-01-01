@@ -736,6 +736,34 @@ fn true_hdr_converter_and_hevc_across_epochs_on_gpu() {
 	gpu::true_hdr();
 }
 
+#[test]
+fn a_stream_checks_every_conversion_it_can_need() {
+	use crate::session::auto_hdr::{AutoHdrConfig, SdrToHdr};
+	use crate::session::capture::frame::FrameColorSpace;
+
+	let itm = AutoHdrConfig::default().parameters();
+	let hlg = ColorSpace::Hlg(FrameColorSpace::Srgb);
+	for (initial, colors, expansions) in [
+		(
+			ColorSpace::Bt2020,
+			vec![ColorSpace::Bt2020, ColorSpace::Bt709],
+			vec![ColorSpace::AutoHdr(itm)],
+		),
+		(hlg, vec![hlg], vec![ColorSpace::AutoHdrHlg(itm, FrameColorSpace::Srgb)]),
+		(ColorSpace::Bt709, vec![ColorSpace::Bt709], vec![]),
+		(ColorSpace::Bt601, vec![ColorSpace::Bt601], vec![]),
+	] {
+		assert_eq!(super::self_check::stream_colors(initial), (colors, expansions));
+	}
+
+	// Without a correct ITM, its frames stay SDR and the others keep their path.
+	let itm_frame = Some(SdrToHdr::VulkanItm(itm));
+	let reference_white = Some(SdrToHdr::ReferenceWhite(203));
+	assert_eq!(super::usable_expansion(itm_frame, true), itm_frame);
+	assert_eq!(super::usable_expansion(itm_frame, false), None);
+	assert_eq!(super::usable_expansion(reference_white, false), reference_white);
+}
+
 /// End to end through the encoders: convert, encode, decode with `ffmpeg`
 /// and compare with the reference for every codec, chroma format and bit
 /// depth the GPU encodes, at aligned and unaligned extents.
@@ -1803,6 +1831,32 @@ mod gpu {
 			);
 			if let Err(e) = checked {
 				failures.push(format!("{format:?} self-check: {e}"));
+			}
+			if format.bit_depth() == 10 {
+				// What a stream adds for SDR content and Auto HDR, next to its
+				// own conversion.
+				let config = ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame: (1365, 767),
+					extent,
+					format,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt2020,
+					full_range: false,
+				};
+				let started = std::time::Instant::now();
+				let base = self_check(&context, config.queue, format, &[(config.color_space, false)]);
+				let base_time = started.elapsed();
+				let started = std::time::Instant::now();
+				let stream = super::super::self_check::check_stream(&context, config, false);
+				eprintln!(
+					"{format:?}: HDR10 self-check {:.2} ms, with SDR and Auto HDR {:.2} ms",
+					base_time.as_secs_f64() * 1e3,
+					started.elapsed().as_secs_f64() * 1e3
+				);
+				if base.is_err() || !matches!(stream, Ok(Ok(()))) {
+					failures.push(format!("{format:?} HDR10 self-check: {base:?} {stream:?}"));
+				}
 			}
 			if let Err(e) = InputConverter::new(
 				context.clone(),

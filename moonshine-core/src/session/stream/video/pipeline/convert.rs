@@ -369,6 +369,9 @@ pub(crate) struct InputConverter {
 	pending_luminance: bool,
 	true_hdr: Option<TrueHdr>,
 	true_hdr_gamma: Option<u32>,
+	/// Whether inverse tone mapping gives the right colors on this GPU, as far
+	/// as the self-check of this converter tells.
+	itm_usable: bool,
 }
 
 impl InputConverter {
@@ -389,15 +392,19 @@ impl InputConverter {
 		config: ConverterConfig,
 		packed: bool,
 	) -> Result<Self, ConverterError> {
-		let converter =
+		let mut converter =
 			Self::create_inner(context.clone(), config, false, packed, false).map_err(ConverterError::Create)?;
-		self_check::check(
-			&context,
-			config.queue,
-			config.format,
-			&[(config.color_space, config.full_range)],
-			packed,
-		)?;
+		converter.itm_usable = match self_check::check_stream(&context, config, packed)? {
+			Ok(()) => true,
+			Err(error) => {
+				tracing::warn!(
+					target: "moonshine_core::auto_hdr",
+					%error,
+					"Inverse tone mapping gives wrong colors on this GPU; the stream shows SDR games as SDR"
+				);
+				false
+			},
+		};
 		Ok(converter)
 	}
 
@@ -498,6 +505,7 @@ impl InputConverter {
 			pending_luminance: false,
 			true_hdr: None,
 			true_hdr_gamma: None,
+			itm_usable: true,
 			context,
 		};
 		// Partially created objects are released by Drop on error.
@@ -826,10 +834,12 @@ impl InputConverter {
 	) -> Result<(), String> {
 		self.clear_true_hdr();
 		let Some(SdrToHdr::TrueHdr { parameters, fallback }) = frame.sdr_to_hdr else {
+			frame.sdr_to_hdr = usable_expansion(frame.sdr_to_hdr, self.itm_usable);
 			return Ok(());
 		};
+		let itm = usable_expansion(Some(SdrToHdr::VulkanItm(parameters)), self.itm_usable);
 		if *true_hdr_failed && fallback {
-			frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+			frame.sdr_to_hdr = itm;
 			return Ok(());
 		}
 		let selected = if frame.scale_to_stream {
@@ -846,7 +856,7 @@ impl InputConverter {
 			Err(error) if fallback => {
 				tracing::warn!(target: "moonshine_core::auto_hdr", %error, backend = "vulkan_itm", "TrueHDR unavailable, using Vulkan ITM");
 				*true_hdr_failed = true;
-				frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+				frame.sdr_to_hdr = itm;
 				Ok(())
 			},
 			Err(error) => Err(format!("Requested TrueHDR is unavailable: {error}")),
@@ -1584,6 +1594,12 @@ impl InputConverter {
 		// writes host-visible and completed.
 		unsafe { std::slice::from_raw_parts(self.readback, self.layout.size as usize) }
 	}
+}
+
+/// `expansion` without inverse tone mapping where that is not `usable`: the
+/// game is then shown as the SDR it is.
+fn usable_expansion(expansion: Option<SdrToHdr>, usable: bool) -> Option<SdrToHdr> {
+	expansion.filter(|expansion| usable || !matches!(expansion, SdrToHdr::VulkanItm(_)))
 }
 
 /// The queue conversions are submitted to.

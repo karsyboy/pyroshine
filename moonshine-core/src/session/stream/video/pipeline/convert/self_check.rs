@@ -9,6 +9,8 @@ use super::{
 	ChromaSiting, ColorSpace, ConversionQueueMode, ConvertFormat, ConverterConfig, InputConverter, Layout, Output,
 	SourceBinding, reference,
 };
+use crate::session::auto_hdr::AutoHdrConfig;
+use crate::session::capture::frame::FrameColorSpace;
 
 /// Frame and conversion extents of the self-check: one partial block in each
 /// direction, with edge padding in both directions for 4:2:0 and none for
@@ -87,7 +89,45 @@ pub(in crate::session::stream::video) fn check(
 	packed: bool,
 ) -> Result<(), SelfCheckFailure> {
 	let target = if packed { Target::Packed } else { Target::Buffer };
-	self_check_inner(context, mode, format, colors, target).map_err(|detail| SelfCheckFailure { format, detail })
+	self_check_inner(context, mode, format, colors, &[], target)
+		.map(|_| ())
+		.map_err(|detail| SelfCheckFailure { format, detail })
+}
+
+/// [`check`] of everything a stream of `config` can need. The inner result is
+/// that of inverse tone mapping, without which the stream still works.
+pub(super) fn check_stream(
+	context: &VideoContext,
+	config: ConverterConfig,
+	packed: bool,
+) -> Result<Result<(), String>, SelfCheckFailure> {
+	let target = if packed { Target::Packed } else { Target::Buffer };
+	let (colors, expansions) = stream_colors(config.color_space);
+	let with_range =
+		|colors: Vec<ColorSpace>| -> Vec<_> { colors.into_iter().map(|color| (color, config.full_range)).collect() };
+	self_check_inner(
+		context,
+		config.queue,
+		config.format,
+		&with_range(colors),
+		&with_range(expansions),
+		target,
+	)
+	.map_err(|detail| SelfCheckFailure {
+		format: config.format,
+		detail,
+	})
+}
+
+/// The conversions of a stream that starts with `initial`, and those that Auto
+/// HDR adds. An HDR10 stream carries SDR content as BT.709.
+pub(super) fn stream_colors(initial: ColorSpace) -> (Vec<ColorSpace>, Vec<ColorSpace>) {
+	let itm = AutoHdrConfig::default().parameters();
+	match initial {
+		ColorSpace::Bt2020 => (vec![initial, ColorSpace::Bt709], vec![ColorSpace::AutoHdr(itm)]),
+		ColorSpace::Hlg(_) => (vec![initial], vec![ColorSpace::AutoHdrHlg(itm, FrameColorSpace::Srgb)]),
+		_ => (vec![initial], Vec::new()),
+	}
 }
 
 pub(crate) fn check_packed_luminance(context: &VideoContext, mode: ConversionQueueMode) -> Result<(), String> {
@@ -100,8 +140,10 @@ pub(crate) fn check_packed_luminance(context: &VideoContext, mode: ConversionQue
 			(ColorSpace::Bt709, false),
 			(ColorSpace::Bt2020, true),
 		],
+		&[],
 		Target::PackedLuminance,
 	)
+	.map(|_| ())
 }
 
 /// [`self_check`] of the shader that writes the planes of a VA-API surface, into
@@ -111,23 +153,24 @@ pub(super) fn self_check_external_planes(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), String> {
-	self_check_inner(
-		context,
-		mode,
-		format,
-		&[(ColorSpace::Bt709, false)],
-		Target::ExternalPlanes,
-	)
-	.map_err(|detail| format!("{format:?} planes: {detail}"))
+	let mut colors = vec![(ColorSpace::Bt709, false)];
+	if format.bit_depth() == 10 {
+		colors.push((ColorSpace::AutoHdr(AutoHdrConfig::default().parameters()), false));
+	}
+	self_check_inner(context, mode, format, &colors, &[], Target::ExternalPlanes)
+		.map(|_| ())
+		.map_err(|detail| format!("{format:?} planes: {detail}"))
 }
 
+/// The outer result is that of `colors`, the inner one that of `optional`.
 fn self_check_inner(
 	context: &VideoContext,
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 	colors: &[(ColorSpace, bool)],
+	optional: &[(ColorSpace, bool)],
 	target: Target,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
 	let packed = matches!(target, Target::Packed | Target::PackedLuminance);
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
@@ -166,10 +209,13 @@ fn self_check_inner(
 	} else {
 		None
 	};
-	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent, colors, packed);
+	let mut check =
+		|colors: &[_]| check_conversion(&mut converter, &source, planes.as_ref(), frame, extent, colors, packed);
+	let checked = check(colors).map(|()| if optional.is_empty() { Ok(()) } else { check(optional) });
 	if converter.stalled {
 		// The GPU may still use them (see `InputConverter::stalled`).
 		crate::kept::keep((source, planes));
+		return checked.and_then(|optional| optional.map(Ok));
 	}
 	checked
 }
