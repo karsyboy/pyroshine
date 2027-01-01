@@ -1,0 +1,17 @@
+nvidia_vfx.libs/libcudart-256e6409.so.12.9.79
+nvvfx/libs/libnppc.so.12
+nvvfx/libs/libnppial.so.12
+nvvfx/libs/libnppicc.so.12
+nvvfx/libs/libnppidei.so.12
+nvvfx/libs/libnppif.so.12
+nvvfx/libs/libnppig.so.12
+nvvfx/libs/libnppim.so.12
+nvvfx/libs/libnppist.so.12
+nvvfx/libs/libnppitc.so.12
+nvvfx/libs/libcudnn.so.9
+nvvfx/libs/libNVCVImage.so
+nvvfx/libs/libnvngxruntime.so
+nvvfx/libs/libVideoFXLocal.so
+nvvfx/libs/libVideoFX.so
+nvvfx/libs/libnvVFXTrueHDR.so
+nvvfx/libs/libnvidia-ngx-truehdr.so.1.2.3

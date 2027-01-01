@@ -4,12 +4,12 @@ use std::{
 	collections::HashMap,
 	ffi::{c_char, c_int, c_void},
 	os::unix::fs::OpenOptionsExt,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	ptr,
 	sync::{Mutex, OnceLock},
 };
 
-use libloading::Library;
+use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
 use pixelforge::VideoContext;
 
 use crate::session::{
@@ -36,8 +36,11 @@ pub(super) struct Images {
 
 type InitImage = unsafe extern "C" fn(*mut Image, u32, u32, i32, *mut c_void, c_int, c_int, u32, u32) -> Status;
 
+const CORE_LIBRARY: &str = "nvvfx/libs/libVideoFX.so";
+const LIBRARIES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../dist/truehdr-libraries.txt"));
+
 struct Api {
-	_library: Library,
+	_libraries: Vec<Library>,
 	create: unsafe extern "C" fn(*const c_char, *mut Handle) -> Status,
 	destroy: unsafe extern "C" fn(Handle),
 	load: unsafe extern "C" fn(Handle) -> Status,
@@ -50,14 +53,23 @@ struct Api {
 
 impl Api {
 	fn load() -> Result<Self, String> {
-		let path = configured_library().ok_or("MOONSHINE_TRUEHDR_LIBRARY is unset")??;
-		if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-			return Err("TrueHDR requires the Linux x86-64 VFX ABI".into());
-		}
-		// SAFETY: this is an explicitly configured NVIDIA runtime. The version
-		// query precedes use of any SDK structure. Symbols remain mapped in Api.
+		let root = runtime_root().ok_or("The bundled TrueHDR runtime is missing")?;
+		validate_runtime(root, has_home())?;
+		let mut core = None;
+		let mut libraries = Vec::new();
+		// SAFETY: this layout is installed with the executable from the pinned
+		// wheel. VFX and its plugins resolve dependencies by SONAME, so expose
+		// the bundled dependencies in load order and keep them mapped with Api.
 		unsafe {
-			let library = Library::new(&path).map_err(|error| error.to_string())?;
+			for name in LIBRARIES.lines() {
+				let library = Library::open(Some(root.join(name)), RTLD_NOW | RTLD_GLOBAL)
+					.map_err(|error| format!("Cannot load bundled TrueHDR library {name}: {error}"))?;
+				if name == CORE_LIBRARY {
+					core = Some(libraries.len());
+				}
+				libraries.push(library);
+			}
+			let library = &libraries[core.ok_or("The bundled TrueHDR manifest is missing VFX Core")?];
 			let version = *library
 				.get::<unsafe extern "C" fn(*mut u32) -> Status>(b"NvVFX_GetVersion\0")
 				.map_err(|error| error.to_string())?;
@@ -82,38 +94,68 @@ impl Api {
 				set_u32: symbol!("NvVFX_SetU32"),
 				init_image: symbol!("NvCVImage_Init"),
 				set_image: symbol!("NvVFX_SetImage"),
-				_library: library,
+				_libraries: libraries,
 			})
 		}
 	}
 }
 
-pub(in crate::session::stream::video::pipeline::convert) fn configured_library() -> Option<Result<PathBuf, String>> {
-	let path = std::env::var_os("MOONSHINE_TRUEHDR_LIBRARY").filter(|path| !path.is_empty())?;
-	let path = PathBuf::from(path);
-	Some(validate_library_path(
-		path,
-		std::env::var_os("HOME").is_some_and(|home| !home.is_empty()),
-	))
+pub(in crate::session::stream::video::pipeline::convert) fn runtime_root() -> Option<&'static Path> {
+	static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+	ROOT.get_or_init(|| {
+		if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+			return None;
+		}
+		bundled_runtime(std::env::current_exe().ok()?.parent()?)
+	})
+	.as_deref()
 }
 
-fn validate_library_path(path: PathBuf, has_home: bool) -> Result<PathBuf, String> {
-	if !path.is_absolute() {
-		return Err("MOONSHINE_TRUEHDR_LIBRARY must be an absolute path".into());
+fn bundled_runtime(bin: &Path) -> Option<PathBuf> {
+	#[cfg(test)]
+	let bin = cargo_profile_dir(bin).unwrap_or(bin);
+	[bin.join("../lib/pyroshine/truehdr"), bin.join("truehdr")]
+		.into_iter()
+		.find(|path| path.is_dir())
+}
+
+#[cfg(test)]
+fn cargo_profile_dir(test_bin_dir: &Path) -> Option<&Path> {
+	if test_bin_dir.ends_with("deps") {
+		return test_bin_dir.parent();
 	}
+	// Cargo also puts executables in profile/build/package/hash/out.
+	let build = test_bin_dir.ancestors().nth(3)?;
+	if test_bin_dir.ends_with("out") && build.ends_with("build") {
+		return build.parent();
+	}
+	None
+}
+
+pub(in crate::session::stream::video::pipeline::convert) fn runtime_environment() -> Option<Result<(), String>> {
+	runtime_root().map(|root| validate_runtime(root, has_home()))
+}
+
+fn has_home() -> bool {
+	std::env::var_os("HOME").is_some_and(|home| !home.is_empty())
+}
+
+fn validate_runtime(root: &Path, has_home: bool) -> Result<(), String> {
 	if !has_home {
 		// This SDK aborts instead of returning an error when HOME is absent.
 		return Err("TrueHDR requires HOME for the server account".into());
 	}
-	let file = std::fs::OpenOptions::new()
-		.read(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&path)
-		.map_err(|error| format!("TrueHDR runtime is unreadable: {error}"))?;
-	if !file.metadata().map_err(|error| error.to_string())?.is_file() {
-		return Err("MOONSHINE_TRUEHDR_LIBRARY must name a library file".into());
+	for name in LIBRARIES.lines() {
+		let file = std::fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(root.join(name))
+			.map_err(|error| format!("Bundled TrueHDR library {name} is unreadable: {error}"))?;
+		if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+			return Err(format!("Bundled TrueHDR library {name} must be a regular file"));
+		}
 	}
-	Ok(path)
+	Ok(())
 }
 
 fn check(status: Status, operation: &str) -> Result<(), String> {
@@ -316,23 +358,25 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn true_hdr_requires_absolute_readable_library_and_login_environment() {
-		let readable = std::env::current_exe().unwrap();
-		assert_eq!(validate_library_path(readable.clone(), true), Ok(readable.clone()));
-		assert!(
-			validate_library_path(readable.clone(), false)
-				.unwrap_err()
-				.contains("HOME")
+	fn true_hdr_uses_the_package_or_cargo_layout() {
+		let root = tempfile::tempdir().unwrap();
+		let bin = root.path().join("bin");
+		std::fs::create_dir(&bin).unwrap();
+		assert_eq!(bundled_runtime(&bin), None);
+
+		let cargo = bin.join("truehdr");
+		std::fs::create_dir(&cargo).unwrap();
+		assert_eq!(bundled_runtime(&bin), Some(cargo.clone()));
+		assert_eq!(bundled_runtime(&bin.join("deps")), Some(cargo.clone()));
+		assert_eq!(
+			bundled_runtime(&bin.join("build/moonshine-core/hash/out")),
+			Some(cargo.clone())
 		);
-		assert!(
-			validate_library_path(PathBuf::from("libVideoFX.so"), true)
-				.unwrap_err()
-				.contains("absolute")
-		);
-		assert!(
-			validate_library_path(readable.join("libVideoFX.so"), true)
-				.unwrap_err()
-				.contains("unreadable")
-		);
+		assert!(validate_runtime(&cargo, false).unwrap_err().contains("HOME"));
+		assert!(validate_runtime(&cargo, true).unwrap_err().contains("unreadable"));
+
+		let package = bin.join("../lib/pyroshine/truehdr");
+		std::fs::create_dir_all(&package).unwrap();
+		assert_eq!(bundled_runtime(&bin), Some(package));
 	}
 }

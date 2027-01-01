@@ -210,26 +210,17 @@ different output settings.
 
 ### Optional NVIDIA TrueHDR
 
-TrueHDR uses the NVIDIA Maxine VFX 1.3.1.0 Linux x86-64 runtime and the TrueHDR
-feature on the same GPU as Vulkan capture. Pyroshine loads the library only
-after it receives an eligible SDR frame. Configure the absolute path to the
-runtime's `libVideoFX.so` in `MOONSHINE_TRUEHDR_LIBRARY`. Make the matching VFX
-feature, model, and CUDA 12 dependencies available to the loader for the server
-process. Install these components separately from Pyroshine, using the
-runtime provider's installation instructions. A Core SDK without the TrueHDR
-feature cannot create the effect. The NVIDIA runtime requires the server's
-`HOME`, which the packaged systemd unit supplies through its login environment.
+Pyroshine packages for Linux x86-64 include the NVIDIA Maxine VFX 1.3.1.0
+runtime and the TrueHDR feature. Use an NVIDIA driver and GPU supported by the
+[TrueHDR runtime](https://pypi.org/project/nvidia-vfx/0.2.1.0/). The server
+uses the same GPU as Vulkan capture and loads the packaged libraries on the
+first eligible SDR frame. The packaged systemd unit supplies the service
+account's `HOME`, which the runtime needs. The runtime's licenses are shipped
+with it. See [building from source](BUILDING.md#build) for the staging command.
 
-For a packaged server, an administrator can use an instance drop-in. Adjust
-these example paths to the installed runtime and its dependencies. Use folders
-managed by the administrator and keep the library search path scoped to the
-service. Apply the unit after ongoing streams have ended.
-
-```ini
-[Service]
-Environment=MOONSHINE_TRUEHDR_LIBRARY=/usr/local/VideoFX/lib/libVideoFX.so
-Environment=LD_LIBRARY_PATH=/usr/local/VideoFX/lib:/usr/local/VideoFX/features/nvvfxtruehdr:/usr/local/VideoFX/external/cuda/lib
-```
+If you previously configured a systemd drop-in for TrueHDR, remove its old
+`MOONSHINE_TRUEHDR_LIBRARY` and TrueHDR-specific `LD_LIBRARY_PATH` entries
+before starting the new package. Preserve entries used by other software.
 
 Set the [application backend](CONFIGURATION.md#auto-hdr-for-a-game-mode-application)
 to `"true_hdr"` to require it, or use `"auto"` to try it with ITM fallback on

@@ -70,6 +70,10 @@ itself while its user is signed in to a desktop, as on other distributions.
    libva and host driver search paths. Intel GPUs encode H.264/HEVC/AV1
    through VA-API: add Intel's media driver with
    `hardware.graphics.extraPackages = [ pkgs.intel-media-driver ];`.
+   The x86-64 build includes NVIDIA's TrueHDR runtime. If you restrict
+   unfree software by package name, allow `moonshine` and
+   `pyroshine-nvidia-truehdr` in `nixpkgs.config.allowUnfreePredicate`.
+   The aarch64 build omits the NVIDIA runtime.
 3. Apply the configuration:
 
    ```sh
@@ -150,16 +154,19 @@ sudo nixos-rebuild switch
 
 ## Package-only builds and development
 
+On x86-64, use the unfree build setting to include the NVIDIA runtime:
+
 ```sh
-nix build github:karsyboy/pyroshine/main
+NIXPKGS_ALLOW_UNFREE=1 nix build --impure github:karsyboy/pyroshine/main
 ./result/bin/moonshine --help
 ```
 
 Building the package alone does not activate the service, device rules
-or firewall; use the module for a complete installation. To develop:
+or firewall; use the module for a complete installation. On aarch64, use
+`nix build` without the unfree setting. To develop on x86-64:
 
 ```sh
-nix develop
+NIXPKGS_ALLOW_UNFREE=1 nix develop --impure
 cargo build
 ```
 

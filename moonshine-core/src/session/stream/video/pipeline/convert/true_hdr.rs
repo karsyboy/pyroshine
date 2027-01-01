@@ -2,7 +2,7 @@
 
 mod vfx;
 
-pub(super) use vfx::configured_library;
+pub(super) use vfx::{runtime_environment, runtime_root};
 
 use ash::vk::{self, TaggedStructure};
 use pixelforge::VideoContext;

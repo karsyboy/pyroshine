@@ -42,18 +42,12 @@ pub(super) fn check_codecs(
 }
 
 pub(super) fn check_true_hdr_environment(report: &mut HealthReport, context: Option<&VideoContext>) {
-	let Some(environment) = convert::true_hdr_environment() else {
+	if !context.is_some_and(|context| context.device_properties().vendor_id == 0x10de) {
+		return;
+	}
+	let Some(result) = convert::true_hdr_environment() else {
 		return;
 	};
-	let result = environment.and_then(|()| {
-		let Some(context) = context else {
-			return Err("The Vulkan capture GPU is unavailable".into());
-		};
-		if context.device_properties().vendor_id != 0x10de {
-			return Err("The capture GPU is not NVIDIA".into());
-		}
-		Ok(())
-	});
 	match result {
 		Ok(()) => report.add_passed(
 			"TrueHDR environment",

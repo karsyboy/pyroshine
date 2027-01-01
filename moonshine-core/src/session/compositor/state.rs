@@ -339,6 +339,8 @@ impl MoonshineCompositor {
 		}
 		let (width, height) = (context.width, context.height);
 		let output = virtual_output(width, height, context.refresh_rate, context.output_scale);
+		let true_hdr_available = graphics.capture_context.device_properties().vendor_id == 0x10de
+			&& crate::session::stream::video::convert::true_hdr_is_bundled();
 		let feedback = client_buffer_feedback(&graphics)?;
 		// One capture slot proves at startup that the encoders import what GLES
 		// renders; composition allocates the rest on demand.
@@ -423,6 +425,7 @@ impl MoonshineCompositor {
 				crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults()
 					.with_overrides(config.auto_hdr)
 					.with_overrides(context.auto_hdr),
+				true_hdr_available,
 			),
 			auto_hdr_game_executable: context.auto_hdr_game_executable.clone(),
 			upscale_scaler: UpscaleScaler::default(),

@@ -8,18 +8,20 @@ user.
 ## Dependencies
 
 You need Git, a current stable Rust toolchain with Cargo, Node.js 20 or newer
-(for the web interface) and these native packages. On Debian and Ubuntu:
+(for the web interface), Python 3.11 or newer (for staging TrueHDR) and these
+native packages. On Debian and Ubuntu:
 
 ```sh
 sudo apt-get install -y --no-install-recommends \
   build-essential clang cmake dbus libclang-dev \
   libdrm-dev libgbm-dev libopus-dev libwayland-dev \
   libpipewire-0.3-dev libspa-0.2-dev \
-  libxkbcommon-dev pkg-config
+  libxkbcommon-dev pkg-config python3
 ```
 
 Other distributions need the matching development packages. With Nix,
-`nix develop` provides the Rust build environment.
+the [Nix development shell](NIXOS.md#package-only-builds-and-development)
+provides the Rust build environment.
 
 For Foundation and Rubylight AC-3 and E-AC-3, add `libavcodec-dev libavutil-dev`
 (FFmpeg 5 or later) before building. The server loads the matching major
@@ -35,6 +37,7 @@ libX11, libXRes and a working GPU driver with EGL and Vulkan; see
 ```sh
 ./scripts/build-pyrowave.sh /tmp/pyrowave-src /tmp/pyrowave-install
 cargo build --locked --release --workspace
+python3 scripts/stage-truehdr.py target/release/truehdr
 (cd web && npm ci && npm run build)
 ```
 
@@ -42,8 +45,14 @@ cargo build --locked --release --workspace
 | --- | --- |
 | `target/release/moonshine` | The server with its tray; installed as `pyroshine` |
 | `/tmp/pyrowave-install/lib/libpyrowave-shared.so.1` | The PyroWave encoder. Without it, the server offers only H.264, HEVC and AV1 |
+| `target/release/truehdr/` | The packaged NVIDIA TrueHDR runtime and licenses (Linux x86-64) |
 | `web/dist/` | The web interface |
 | `target/release/moonshine-bench` | [Benchmark tool](BENCHMARKING.md) for developers |
+
+On Linux x86-64, the staging command downloads NVIDIA's pinned wheel, checks
+its SHA-256, and extracts the native libraries and licenses used by TrueHDR.
+For an offline build, pass `--wheel` with a local copy of that exact archive.
+On other architectures, skip the staging and installation commands for TrueHDR.
 
 Check the build without installing it. Stop any running Pyroshine first,
 because the check uses the same ports:
@@ -84,6 +93,9 @@ or `/opt/pyroshine` installation first. On SteamOS, use the
    sudo install -Dm755 dist/pyroshine-gamescope /usr/bin/pyroshine-gamescope
    sudo ln -sfn pyroshine-gamescope /usr/bin/moonshine-gamescope
    sudo install -Dm755 /tmp/pyrowave-install/lib/libpyrowave-shared.so.1 /usr/lib/libpyrowave-shared.so.1
+   sudo install -d /usr/lib/pyroshine
+   sudo rm -rf /usr/lib/pyroshine/truehdr
+   sudo cp -R target/release/truehdr /usr/lib/pyroshine/truehdr
    sudo install -Dm644 dist/pyroshine@.service /usr/lib/systemd/system/pyroshine@.service
    sudo install -Dm644 dist/pyroshine-desktop-guard.service /usr/lib/systemd/user/pyroshine-desktop-guard.service
    sudo install -Dm644 dist/60-pyroshine.rules /usr/lib/udev/rules.d/60-pyroshine.rules

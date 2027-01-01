@@ -14,7 +14,7 @@ description: |
   Includes native PyroWave support, its web management interface and a
   desktop tray that the server shows while you are signed in to a desktop.
 homepage: "https://github.com/karsyboy/pyroshine"
-license: "BSD-2-Clause"
+license: "BSD-2-Clause AND LicenseRef-NvidiaProprietary"
 # The tray and launcher were the separate pyroshine-ui package before 0.18.
 replaces:
   - moonshine
@@ -43,6 +43,9 @@ contents:
     type: symlink
   - src: ./target/release/libpyrowave-shared.so.1
     dst: /usr/lib/libpyrowave-shared.so.1
+  - src: ./target/release/truehdr
+    dst: /usr/lib/pyroshine/truehdr
+    type: tree
   - src: ./dist/60-pyroshine.rules
     dst: /usr/lib/udev/rules.d/60-pyroshine.rules
   - src: ./dist/72-pyroshine-isolation.rules
