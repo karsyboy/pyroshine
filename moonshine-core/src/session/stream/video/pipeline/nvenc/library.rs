@@ -320,7 +320,7 @@ impl Drop for Current<'_> {
 #[cfg(test)]
 impl Cuda {
 	/// A stand-in for tests: every other call succeeds and does nothing.
-	pub(super) fn fake(
+	pub(in crate::session::stream::video::pipeline) fn fake(
 		ctx_push: unsafe extern "C" fn(CUcontext) -> CUresult,
 		mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
 	) -> Self {
@@ -382,7 +382,7 @@ impl Cuda {
 
 #[cfg(test)]
 impl CudaContext {
-	pub(super) fn fake(cuda: &'static Cuda, context: CUcontext) -> Self {
+	pub(in crate::session::stream::video::pipeline) fn fake(cuda: &'static Cuda, context: CUcontext) -> Self {
 		Self {
 			cuda,
 			device: 0,

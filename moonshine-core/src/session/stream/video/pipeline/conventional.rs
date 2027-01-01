@@ -783,6 +783,7 @@ impl<'a> ConventionalEpoch<'a> {
 		if self.config.log_stats {
 			self.convert_window.maybe_log(self.converter.async_compute);
 		}
+		self.converter.settle_auto_hdr(&mut frame);
 		let true_hdr_active = matches!(frame.sdr_to_hdr, Some(SdrToHdr::TrueHdr { .. }));
 		if true_hdr_active && !self.true_hdr_active {
 			tracing::info!(target: "moonshine_core::auto_hdr", backend = "true_hdr", "Auto HDR backend active");

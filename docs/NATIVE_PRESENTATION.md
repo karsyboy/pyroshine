@@ -232,15 +232,22 @@ Environment=LD_LIBRARY_PATH=/usr/local/VideoFX/lib:/usr/local/VideoFX/features/n
 ```
 
 Set the [application backend](CONFIGURATION.md#auto-hdr-for-a-game-mode-application)
-to `"true_hdr"` to require it, or use `"auto"` to try it with ITM fallback on
-initialization failure. For TrueHDR, choose a peak from 400 to 2000 nit and
+to `"true_hdr"` to require it, or use `"auto"` to try it with ITM fallback when
+it cannot be set up or fails on a frame. For TrueHDR, choose a peak from 400 to 2000 nit and
 retain 100% intensity and the default middle gray. Contrast and saturation
 use the NVIDIA effect's scale. SDR white applies to separable SDR layers.
 For static HLG output the effect's peak is capped at 1,000 cd/m². The
 converter decodes its PQ result to display light before blending layers
 and encoding HLG.
 Check the `moonshine_core::auto_hdr` journal for the selected backend and any
-fallback. A processing failure with uncertain GPU ownership stops that stream.
+fallback.
+
+A frame that the effect fails on is converted with ITM, which then serves the
+rest of the epoch; with `"true_hdr"` the stream ends and names the cause. The
+next epoch tries the effect again, or 60 seconds after a failed setup. If CUDA
+may still use the shared memory, that memory is never freed and TrueHDR stays
+off until the server restarts. A Vulkan upload that does not finish stops the
+stream, like any conversion the GPU does not finish.
 
 Vulkan prepares the SDR game as Rec.709 gamma 2.2 RGBA8. An opaque-FD buffer
 and two timeline semaphores share input and PQ RGB10A2 output with CUDA. The host

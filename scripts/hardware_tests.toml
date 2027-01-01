@@ -754,6 +754,11 @@ requires = ["nvidia-gpu", "vulkan-video-encode", "ffmpeg", "truehdr-library"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::true_hdr_failure_continues_with_itm_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::convert::tests::hdr_luminance_matches_reference_on_gpu"
 requires = ["vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }

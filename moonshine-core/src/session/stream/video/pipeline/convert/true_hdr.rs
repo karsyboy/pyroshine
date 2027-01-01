@@ -3,6 +3,8 @@
 mod vfx;
 
 pub(super) use vfx::configured_library;
+#[cfg(test)]
+pub(super) use vfx::fake;
 
 use ash::vk::{self, TaggedStructure};
 use pixelforge::VideoContext;
@@ -44,8 +46,21 @@ pub(super) struct TrueHdr {
 	output_image: vk::Image,
 	output_memory: vk::DeviceMemory,
 	output_view: vk::ImageView,
+	/// The upload was submitted and is not known to have finished: it may still
+	/// read the capture.
 	pending: bool,
+	/// Nothing is left on the CUDA stream that uses this slot's memory.
+	cuda_idle: bool,
 	copied: bool,
+}
+
+/// Why a frame was not expanded.
+pub(super) enum ProcessError {
+	/// The upload failed, or never finished.
+	Vulkan(vk::Result),
+	/// The effect or CUDA failed. Vulkan is done with the capture, which can be
+	/// converted without the effect; this slot cannot be used again.
+	Effect(String),
 }
 
 impl TrueHdr {
@@ -91,6 +106,7 @@ impl TrueHdr {
 			output_memory: vk::DeviceMemory::null(),
 			output_view: vk::ImageView::null(),
 			pending: false,
+			cuda_idle: true,
 			copied: false,
 		};
 		slot.create_resources()?;
@@ -311,7 +327,8 @@ impl TrueHdr {
 		}
 	}
 
-	pub(super) fn process(&mut self, queue: vk::Queue, cmd: vk::CommandBuffer) -> Result<(), vk::Result> {
+	/// Submit the recorded upload, run the effect and wait for both.
+	pub(super) fn process(&mut self, queue: vk::Queue, cmd: vk::CommandBuffer) -> Result<(), ProcessError> {
 		let device = self.context.device();
 		let value = self.value + 1;
 		let buffers = [cmd];
@@ -325,9 +342,11 @@ impl TrueHdr {
 		// SAFETY: the converter recorded cmd on this queue, and all objects live
 		// through completion. CUDA is only enqueued after Vulkan accepted it.
 		unsafe {
-			device.end_command_buffer(cmd)?;
-			device.reset_fences(&[self.upload_fence])?;
-			self.context.submit(queue, &[submit], self.upload_fence)?;
+			device
+				.end_command_buffer(cmd)
+				.and_then(|()| device.reset_fences(&[self.upload_fence]))
+				.and_then(|()| self.context.submit(queue, &[submit], self.upload_fence))
+				.map_err(ProcessError::Vulkan)?;
 		}
 		self.pending = true;
 		let inferred = self.run_and_wait(value);
@@ -335,16 +354,23 @@ impl TrueHdr {
 		// waiting for a value that CUDA will not signal.
 		// SAFETY: CUDA waited for the upload. Retire the Vulkan submission
 		// before resetting its command buffer.
-		unsafe { device.wait_for_fences(&[self.upload_fence], true, GPU_WAIT_TIMEOUT.as_nanos() as u64)? };
-		inferred?;
+		unsafe {
+			self.context
+				.device()
+				.wait_for_fences(&[self.upload_fence], true, GPU_WAIT_TIMEOUT.as_nanos() as u64)
+		}
+		.map_err(ProcessError::Vulkan)?;
+		self.pending = false;
+		inferred.map_err(ProcessError::Effect)?;
 		self.value = value;
 
 		Ok(())
 	}
 
-	fn run_and_wait(&self, value: u64) -> Result<(), vk::Result> {
+	fn run_and_wait(&mut self, value: u64) -> Result<(), String> {
+		self.cuda_idle = false;
 		let effect = self.lease.effect.as_ref().unwrap();
-		let _current = effect.cuda.push().map_err(|error| true_hdr_error(error.to_string()))?;
+		let _current = effect.cuda.push().map_err(|error| error.to_string())?;
 		let cuda = effect.cuda.cuda;
 		let mut wait = CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS::default();
 		let mut signal = CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS::default();
@@ -352,31 +378,35 @@ impl TrueHdr {
 		signal.params.fence.value = value;
 		// SAFETY: the semaphore orders transfer of the dedicated buffer to CUDA,
 		// then orders the release after all reads and writes on this stream.
-		unsafe {
+		let enqueued = unsafe {
 			cuda.check(
 				(effect.interop.wait_semaphore)(&self.cuda_semaphores[0], &wait, 1, effect.stream),
 				"cuWaitExternalSemaphoresAsync",
 			)
-			.map_err(true_hdr_error)?;
-			effect.run().map_err(true_hdr_error)?;
-			cuda.check(
-				(effect.interop.signal_semaphore)(&self.cuda_semaphores[1], &signal, 1, effect.stream),
-				"cuSignalExternalSemaphoresAsync",
-			)
-			.map_err(true_hdr_error)?;
-			// A bounded query detects asynchronous CUDA errors and avoids waiting
-			// on a Vulkan queue whose producer may have failed. Sleep between
-			// queries so the encode thread does not busy-spin while CUDA runs.
-			let deadline = Instant::now() + GPU_WAIT_TIMEOUT;
-			loop {
-				match (effect.interop.query_stream)(effect.stream) {
-					CUDA_SUCCESS => return Ok(()),
-					CUDA_ERROR_NOT_READY if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(50)),
-					CUDA_ERROR_NOT_READY | CUDA_ERROR_LAUNCH_TIMEOUT => return Err(vk::Result::TIMEOUT),
-					error => return Err(true_hdr_error(cuda.check(error, "cuStreamQuery").unwrap_err())),
-				}
+			.and_then(|()| effect.run())
+			.and_then(|()| {
+				cuda.check(
+					(effect.interop.signal_semaphore)(&self.cuda_semaphores[1], &signal, 1, effect.stream),
+					"cuSignalExternalSemaphoresAsync",
+				)
+			})
+		};
+		// After a failed call too: what was enqueued before it still uses the
+		// shared memory, which is freed only once the stream is empty.
+		//
+		// A bounded query detects asynchronous CUDA errors and avoids waiting
+		// on a Vulkan queue whose producer may have failed. Sleep between
+		// queries so the encode thread does not busy-spin while CUDA runs.
+		let deadline = Instant::now() + GPU_WAIT_TIMEOUT;
+		let finished = loop {
+			// SAFETY: the effect's own stream, with its context current.
+			match unsafe { (effect.interop.query_stream)(effect.stream) } {
+				CUDA_ERROR_NOT_READY if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(50)),
+				status => break cuda.check(status, "cuStreamQuery"),
 			}
-		}
+		};
+		self.cuda_idle = finished.is_ok();
+		enqueued.and(finished)
 	}
 
 	/// # Safety
@@ -448,7 +478,6 @@ impl TrueHdr {
 
 	pub(super) fn submitted(&mut self) {
 		self.copied = true;
-		self.pending = false;
 	}
 
 	pub(super) fn pending(&self) -> bool {
@@ -456,20 +485,13 @@ impl TrueHdr {
 	}
 }
 
-fn true_hdr_error(error: String) -> vk::Result {
-	tracing::error!(%error, "TrueHDR could not process a shared frame");
-	vk::Result::ERROR_DEVICE_LOST
-}
-
 impl Drop for TrueHdr {
 	fn drop(&mut self) {
-		if !self.release_cuda() {
-			// The driver may still own the memory or semaphore. Keep the device
+		if !self.cuda_idle || !self.release_cuda() {
+			// The driver may still use the memory or semaphores. Keep the device
 			// and effect alive and leave its GPU lease retired for this process.
-			std::mem::forget(self.lease.effect.take());
-			std::mem::forget(self.images.take());
-			std::mem::forget(self.context.clone());
-			tracing::warn!("Retiring TrueHDR after CUDA resource cleanup failed");
+			crate::kept::keep((self.lease.effect.take(), self.images.take(), self.context.clone()));
+			tracing::warn!("TrueHDR stays off until the server restarts: CUDA may still use its memory");
 			return;
 		}
 		let device = self.context.device();

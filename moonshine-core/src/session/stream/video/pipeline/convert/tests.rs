@@ -736,10 +736,22 @@ fn true_hdr_converter_and_hevc_across_epochs_on_gpu() {
 	gpu::true_hdr();
 }
 
+/// TrueHDR fails in the middle of a stream: the frame is converted with ITM and
+/// the stream goes on. The NVIDIA runtime and CUDA are stand-ins, the Vulkan
+/// side is real.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core true_hdr_failure -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan HEVC Main10 GPU: MOONSHINE_TEST_GPU=1"]
+fn true_hdr_failure_continues_with_itm_on_gpu() {
+	gpu::require();
+	gpu::true_hdr_failure();
+}
+
 #[test]
 fn a_stream_checks_every_conversion_it_can_need() {
 	use crate::session::auto_hdr::{AutoHdrConfig, SdrToHdr};
 	use crate::session::capture::frame::FrameColorSpace;
+	use crate::session::stream::video::TransferFunction;
 
 	let itm = AutoHdrConfig::default().parameters();
 	let hlg = ColorSpace::Hlg(FrameColorSpace::Srgb);
@@ -762,6 +774,17 @@ fn a_stream_checks_every_conversion_it_can_need() {
 	assert_eq!(super::usable_expansion(itm_frame, true), itm_frame);
 	assert_eq!(super::usable_expansion(itm_frame, false), None);
 	assert_eq!(super::usable_expansion(reference_white, false), reference_white);
+
+	// What a frame that TrueHDR fails on is converted with.
+	let source = FrameColorSpace::Gamma22;
+	assert_eq!(
+		super::itm_color(itm, TransferFunction::Pq, source),
+		ColorSpace::AutoHdr(itm)
+	);
+	assert_eq!(
+		super::itm_color(itm, TransferFunction::Hlg, source),
+		ColorSpace::AutoHdrHlg(itm, source)
+	);
 }
 
 /// End to end through the encoders: convert, encode, decode with `ffmpeg`
@@ -3880,6 +3903,102 @@ mod gpu {
 			}
 			previous_fds = Some(eventfds);
 		}
+	}
+
+	pub(super) fn true_hdr_failure() {
+		use crate::session::auto_hdr::{AutoHdrConfig, SdrToHdr};
+		use crate::session::capture::frame::{ExportedFrame, FrameColorSpace};
+		use crate::session::stream::video::pipeline::stall_tests::{Stream, read, until};
+		use crate::session::stream::video::pipeline::{EncoderPreference, nvenc::sys::*};
+		use crate::session::stream::video::{ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
+		use moonshine_management::dto::AutoHdrStatus;
+		use std::sync::atomic::Ordering::SeqCst;
+		use std::time::Duration;
+		use true_hdr::fake;
+
+		let parameters = AutoHdrConfig::default().parameters();
+		let true_hdr = |fallback| Some(SdrToHdr::TrueHdr { parameters, fallback });
+		let context = context();
+		let itm = ColorSpace::AutoHdr(parameters);
+
+		// The frame the effect fails on has the pixels of one that ITM converted.
+		let mut rng = Rng(0x7d4);
+		let (frame, rgba) = ((640, 360), vk::Format::R8G8B8A8_UNORM);
+		let source = source_image(&context, frame, rgba, &pattern(&mut rng, rgba, frame));
+		let planes = |fail: bool| {
+			fake::install(&context);
+			fake::RUN.store(-1, SeqCst);
+			let config = ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent: frame,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: itm,
+				full_range: false,
+			};
+			let mut converter = InputConverter::create(context.clone(), config, true).unwrap();
+			if fail {
+				converter.enable_true_hdr(parameters, FrameColorSpace::Srgb).unwrap();
+				converter.true_hdr_fallback = Some(itm);
+				converter.set_color(ColorSpace::Bt2020, false, 203.0);
+			}
+			let view = converter.source_view(&source, rgba).unwrap();
+			let binding = SourceBinding {
+				image: source.image(),
+				view,
+				extent: frame,
+				scaled: false,
+				first_use: false,
+			};
+			converter.convert_to_host(&binding, &[None, None]).unwrap();
+			assert_eq!(converter.true_hdr_error.is_some(), fail);
+			converter.layout.read_planes(converter.readback()).unwrap()
+		};
+		assert!(planes(false) == planes(true), "the redone frame differs from ITM");
+
+		let runtime = tokio::runtime::Runtime::new().unwrap();
+		let _runtime = runtime.enter();
+		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+		// The effect refuses the frame, or CUDA stops with work in flight. Only
+		// the first leaves an effect that another stream may use.
+		for (run, query, returned) in [(-1, CUDA_SUCCESS, true), (0, CUDA_ERROR_UNKNOWN, false)] {
+			fake::install(&context);
+			fake::RUN.store(run, SeqCst);
+			fake::QUERY.store(query, SeqCst);
+			fake::RUNS.store(0, SeqCst);
+			let mut stream = Stream::start_format(&context, EncoderPreference::Vulkan, format, || ());
+			for index in 0..3 {
+				let expand = |frame: &mut ExportedFrame| frame.sdr_to_hdr = true_hdr(true);
+				assert!(read(&stream.send_changed(expand)), "frame {index} is converted");
+				let stats = until(Duration::from_secs(5), || stream.stats.try_recv().ok());
+				let status = stats.unwrap_or_else(|| panic!("frame {index} is sent")).auto_hdr;
+				assert_eq!(status, Some(AutoHdrStatus::VulkanItm), "frame {index}");
+			}
+			assert_eq!(fake::RUNS.load(SeqCst), 1, "the effect is not tried on every frame");
+			assert!(stream.ended.try_recv().is_err(), "the stream goes on");
+			let _ = stream
+				.stop
+				.trigger_shutdown(crate::session::manager::SessionShutdownReason::VideoEncoderStopped);
+			let ended = stream.ended.recv_timeout(Duration::from_secs(5)).expect("a clean end");
+			assert!(ended.cause.is_none());
+			assert_eq!(fake::returned(&context), returned);
+		}
+
+		// An explicitly requested backend has no fallback, and names the reason.
+		fake::install(&context);
+		fake::RUN.store(-1, SeqCst);
+		fake::QUERY.store(CUDA_SUCCESS, SeqCst);
+		let stream = Stream::start_format(&context, EncoderPreference::Vulkan, format, || ());
+		for _ in 0..2 {
+			stream.send_changed(|frame| frame.sdr_to_hdr = true_hdr(false));
+		}
+		let ended = stream
+			.ended
+			.recv_timeout(Duration::from_secs(5))
+			.expect("the stream ends");
+		let cause = ended.cause.expect("the stream names its cause").detail;
+		assert!(cause.contains("Requested TrueHDR is unavailable: NvVFX_Run"), "{cause}");
 	}
 
 	pub(super) fn encode_decode_matrix(stream_config: bool) {

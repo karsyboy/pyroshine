@@ -6,7 +6,8 @@ use std::{
 	os::unix::fs::OpenOptionsExt,
 	path::PathBuf,
 	ptr,
-	sync::{Mutex, OnceLock},
+	sync::{LazyLock, Mutex, OnceLock},
+	time::{Duration, Instant},
 };
 
 use libloading::Library;
@@ -139,8 +140,15 @@ unsafe impl Send for Effect {}
 
 impl Effect {
 	fn new(context: &VideoContext) -> Result<Self, String> {
-		static API: OnceLock<Result<Api, String>> = OnceLock::new();
-		let api = API.get_or_init(Api::load).as_ref().map_err(Clone::clone)?;
+		// Only a loaded library is remembered: a missing one may be installed.
+		static API: OnceLock<Api> = OnceLock::new();
+		let api = match API.get() {
+			Some(api) => api,
+			None => {
+				let api = Api::load()?;
+				API.get_or_init(|| api)
+			},
+		};
 		let cuda = CudaContext::for_vulkan(context)?;
 		let interop = cuda.cuda.interop()?;
 		let mut effect = Self {
@@ -262,11 +270,60 @@ impl Drop for Effect {
 	}
 }
 
-/// Load at most once per GPU and process. VFX 1.3.1 leaks three eventfds on
-/// every Load/Destroy cycle, even at idle. A lease is returned after normal
-/// epoch teardown. An abandoned slot leaves the GPU entry disabled.
-type Pool = HashMap<[u8; 16], Option<Box<Effect>>>;
-static EFFECTS: Mutex<Option<Pool>> = Mutex::new(None);
+/// How long a GPU whose effect could not be loaded is left alone. A later
+/// stream tries again, because memory was short or the runtime is complete now.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The effect of each GPU, by its UUID. One that loaded stays for the process:
+/// VFX 1.3.1 leaks three eventfds on every Load/Destroy cycle, even at idle. A
+/// lease is returned after normal epoch teardown.
+struct Pool<E>(HashMap<[u8; 16], Slot<E>>);
+
+enum Slot<E> {
+	Idle(E),
+	/// Lent out, or never returned because CUDA may still use its memory.
+	Taken,
+	Failed {
+		at: Instant,
+		error: String,
+	},
+}
+
+impl<E> Pool<E> {
+	/// The GPU's loaded effect, or `None` for the caller to load it and report
+	/// with [`Self::failed`] when that does not work.
+	fn take(&mut self, uuid: [u8; 16], now: Instant) -> Result<Option<E>, String> {
+		use std::collections::hash_map::Entry;
+		match self.0.entry(uuid) {
+			Entry::Vacant(entry) => {
+				entry.insert(Slot::Taken);
+				Ok(None)
+			},
+			Entry::Occupied(mut entry) => {
+				if let Slot::Failed { at, error } = entry.get()
+					&& now.saturating_duration_since(*at) < RETRY_AFTER
+				{
+					return Err(error.clone());
+				}
+				match entry.insert(Slot::Taken) {
+					Slot::Idle(effect) => Ok(Some(effect)),
+					Slot::Failed { .. } => Ok(None),
+					Slot::Taken => Err("TrueHDR GPU is busy or retired".into()),
+				}
+			},
+		}
+	}
+
+	fn put(&mut self, uuid: [u8; 16], effect: E) {
+		self.0.insert(uuid, Slot::Idle(effect));
+	}
+
+	fn failed(&mut self, uuid: [u8; 16], now: Instant, error: String) {
+		self.0.insert(uuid, Slot::Failed { at: now, error });
+	}
+}
+
+static EFFECTS: LazyLock<Mutex<Pool<Box<Effect>>>> = LazyLock::new(|| Mutex::new(Pool(HashMap::new())));
 
 pub(super) struct Lease {
 	uuid: [u8; 16],
@@ -276,20 +333,12 @@ pub(super) struct Lease {
 impl Lease {
 	pub(super) fn acquire(context: &VideoContext) -> Result<Self, String> {
 		let uuid = crate::gpu::device_uuid(context);
-		use std::collections::hash_map::Entry;
-		let cached = {
-			let mut effects = EFFECTS.lock().unwrap();
-			match effects.get_or_insert_with(HashMap::new).entry(uuid) {
-				Entry::Occupied(mut entry) => Some(entry.get_mut().take().ok_or("TrueHDR GPU is busy or retired")?),
-				Entry::Vacant(entry) => {
-					entry.insert(None);
-					None
-				},
-			}
-		};
+		let cached = EFFECTS.lock().unwrap().take(uuid, Instant::now())?;
 		let effect = match cached {
 			Some(effect) => effect,
-			None => Box::new(Effect::new(context)?),
+			None => Box::new(Effect::new(context).inspect_err(|error| {
+				EFFECTS.lock().unwrap().failed(uuid, Instant::now(), error.clone());
+			})?),
 		};
 		Ok(Self {
 			uuid,
@@ -301,19 +350,157 @@ impl Lease {
 impl Drop for Lease {
 	fn drop(&mut self) {
 		if let Some(effect) = self.effect.take() {
-			EFFECTS
-				.lock()
-				.unwrap()
-				.as_mut()
-				.unwrap()
-				.insert(self.uuid, Some(effect));
+			EFFECTS.lock().unwrap().put(self.uuid, effect);
 		}
+	}
+}
+
+/// A stand-in for the runtime and CUDA, to fail on a GPU that has neither.
+#[cfg(test)]
+pub(in crate::session::stream::video::pipeline) mod fake {
+	use super::*;
+	use crate::session::stream::video::pipeline::nvenc::{library::Cuda, sys::*};
+	use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+	/// What `NvVFX_Run` and `cuStreamQuery` return.
+	pub(crate) static RUN: AtomicI32 = AtomicI32::new(0);
+	pub(crate) static QUERY: AtomicU32 = AtomicU32::new(CUDA_SUCCESS);
+	pub(crate) static RUNS: AtomicU32 = AtomicU32::new(0);
+
+	/// Make this the loaded effect of `context`'s GPU.
+	pub(crate) fn install(context: &VideoContext) {
+		unsafe extern "C" fn create(_: *const c_char, _: *mut Handle) -> Status {
+			0
+		}
+		unsafe extern "C" fn on_handle(_: Handle) {}
+		unsafe extern "C" fn load(_: Handle) -> Status {
+			0
+		}
+		unsafe extern "C" fn run(_: Handle, _: c_int) -> Status {
+			RUNS.fetch_add(1, Ordering::SeqCst);
+			RUN.load(Ordering::SeqCst)
+		}
+		unsafe extern "C" fn stream(_: Handle, _: *const c_char, _: CUstream) -> Status {
+			0
+		}
+		unsafe extern "C" fn set_u32(_: Handle, _: *const c_char, _: u32) -> Status {
+			0
+		}
+		unsafe extern "C" fn init_image(
+			_: *mut Image,
+			_: u32,
+			_: u32,
+			_: i32,
+			_: *mut c_void,
+			_: c_int,
+			_: c_int,
+			_: u32,
+			_: u32,
+		) -> Status {
+			0
+		}
+		unsafe extern "C" fn set_image(_: Handle, _: *const c_char, _: *mut Image) -> Status {
+			0
+		}
+		unsafe extern "C" fn push(_: CUcontext) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn mem_free(_: CUdeviceptr) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn create_stream(_: *mut CUstream, _: u32) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn destroy_stream(_: CUstream) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn query_stream(_: CUstream) -> CUresult {
+			QUERY.load(Ordering::SeqCst) as CUresult
+		}
+		unsafe extern "C" fn import_semaphore(
+			_: *mut CUexternalSemaphore,
+			_: *const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC,
+		) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn destroy_semaphore(_: CUexternalSemaphore) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn wait_semaphore(
+			_: *const CUexternalSemaphore,
+			_: *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
+			_: u32,
+			_: CUstream,
+		) -> CUresult {
+			CUDA_SUCCESS
+		}
+		unsafe extern "C" fn signal_semaphore(
+			_: *const CUexternalSemaphore,
+			_: *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
+			_: u32,
+			_: CUstream,
+		) -> CUresult {
+			CUDA_SUCCESS
+		}
+		let effect = Effect {
+			api: Box::leak(Box::new(Api {
+				_library: libloading::os::unix::Library::this().into(),
+				create,
+				destroy: on_handle,
+				load,
+				run,
+				stream,
+				set_u32,
+				init_image,
+				set_image,
+			})),
+			cuda: CudaContext::fake(Box::leak(Box::new(Cuda::fake(push, mem_free))), ptr::null_mut()),
+			interop: CudaInterop {
+				create_stream,
+				destroy_stream,
+				query_stream,
+				import_semaphore,
+				destroy_semaphore,
+				wait_semaphore,
+				signal_semaphore,
+			},
+			stream: ptr::null_mut(),
+			handle: ptr::null_mut(),
+			parameters: None,
+		};
+		EFFECTS
+			.lock()
+			.unwrap()
+			.put(crate::gpu::device_uuid(context), Box::new(effect));
+	}
+
+	/// Whether the GPU's effect was given back for the next stream.
+	pub(crate) fn returned(context: &VideoContext) -> bool {
+		Lease::acquire(context).is_ok()
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_failed_setup_is_tried_again_later() {
+		let (gpu, other) = ([1; 16], [2; 16]);
+		let start = Instant::now();
+		let mut pool = Pool(HashMap::new());
+		assert_eq!(pool.take(gpu, start), Ok(None), "nothing is loaded yet");
+		pool.failed(gpu, start, "out of memory".into());
+		let soon = start + RETRY_AFTER / 2;
+		assert_eq!(pool.take(gpu, soon), Err("out of memory".into()));
+		assert_eq!(pool.take(other, soon), Ok(None), "another GPU is not affected");
+		let later = start + RETRY_AFTER;
+		assert_eq!(pool.take(gpu, later), Ok(None), "a later stream loads it again");
+		pool.put(gpu, "effect");
+		assert_eq!(pool.take(gpu, later), Ok(Some("effect")));
+		// One that is never returned stays out of use.
+		assert!(pool.take(gpu, later + 100 * RETRY_AFTER).is_err());
+	}
 
 	#[test]
 	fn true_hdr_requires_absolute_readable_library_and_login_environment() {

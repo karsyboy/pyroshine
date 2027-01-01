@@ -71,7 +71,7 @@ use super::super::format::TransferFunction;
 use super::dmabuf::DmaBufImport;
 use crate::session::auto_hdr::{AutoHdrParameters, HLG_REFERENCE_PEAK_NITS, SdrToHdr};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayImage, fit_viewport};
-use true_hdr::TrueHdr;
+use true_hdr::{ProcessError, TrueHdr};
 
 /// Probe both SDR sample ranges and, at 10 bits, the PQ sample ranges.
 pub(crate) fn check_packed_chroma(
@@ -368,7 +368,13 @@ pub(crate) struct InputConverter {
 	luminance: Option<LuminanceSlot>,
 	pending_luminance: bool,
 	true_hdr: Option<TrueHdr>,
+	/// The source transfer of a frame that TrueHDR expands.
 	true_hdr_gamma: Option<u32>,
+	/// How that frame is converted if the effect fails on it. `None` drops it:
+	/// the backend was requested explicitly, or this GPU has no usable ITM.
+	true_hdr_fallback: Option<ColorSpace>,
+	/// Why the effect failed on a frame. This converter does not use it again.
+	true_hdr_error: Option<String>,
 	/// Whether inverse tone mapping gives the right colors on this GPU, as far
 	/// as the self-check of this converter tells.
 	itm_usable: bool,
@@ -505,6 +511,8 @@ impl InputConverter {
 			pending_luminance: false,
 			true_hdr: None,
 			true_hdr_gamma: None,
+			true_hdr_fallback: None,
+			true_hdr_error: None,
 			itm_usable: true,
 			context,
 		};
@@ -794,6 +802,7 @@ impl InputConverter {
 	/// in its layout.
 	pub(super) fn clear_true_hdr(&mut self) {
 		self.true_hdr_gamma = None;
+		self.true_hdr_fallback = None;
 	}
 
 	pub(super) fn true_hdr_access_unknown(&self) -> bool {
@@ -838,11 +847,14 @@ impl InputConverter {
 			return Ok(());
 		};
 		let itm = usable_expansion(Some(SdrToHdr::VulkanItm(parameters)), self.itm_usable);
+		*true_hdr_failed |= self.true_hdr_error.is_some();
 		if *true_hdr_failed && fallback {
 			frame.sdr_to_hdr = itm;
 			return Ok(());
 		}
-		let selected = if frame.scale_to_stream {
+		let selected = if let Some(error) = &self.true_hdr_error {
+			Err(error.clone())
+		} else if frame.scale_to_stream {
 			Err("TrueHDR needs an output-sized game layer".into())
 		} else {
 			let mut effect = parameters;
@@ -852,7 +864,12 @@ impl InputConverter {
 			self.enable_true_hdr(effect, frame.color_space)
 		};
 		match selected {
-			Ok(()) => Ok(()),
+			Ok(()) => {
+				self.true_hdr_fallback = itm
+					.filter(|_| fallback)
+					.map(|_| itm_color(parameters, transfer, frame.color_space));
+				Ok(())
+			},
 			Err(error) if fallback => {
 				tracing::warn!(target: "moonshine_core::auto_hdr", %error, backend = "vulkan_itm", "TrueHDR unavailable, using Vulkan ITM");
 				*true_hdr_failed = true;
@@ -861,6 +878,30 @@ impl InputConverter {
 			},
 			Err(error) => Err(format!("Requested TrueHDR is unavailable: {error}")),
 		}
+	}
+
+	/// After a conversion, make `frame` say what it was converted with: the
+	/// effect can fail on a frame that was selected for it.
+	pub(super) fn settle_auto_hdr(&self, frame: &mut ExportedFrame) {
+		if let Some(SdrToHdr::TrueHdr { parameters, .. }) = frame.sdr_to_hdr
+			&& self.true_hdr_gamma.is_none()
+		{
+			frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+		}
+	}
+
+	/// The effect failed on a frame: give it up for the lifetime of this
+	/// converter, whose current frame has not been converted yet.
+	fn retire_true_hdr(&mut self, error: String) {
+		tracing::warn!(
+			target: "moonshine_core::auto_hdr",
+			%error,
+			falls_back = self.true_hdr_fallback.is_some(),
+			"TrueHDR failed on a frame"
+		);
+		self.true_hdr_gamma = None;
+		self.true_hdr = None;
+		self.true_hdr_error = Some(error);
 	}
 
 	/// Write the expanded BT.2020/PQ RGB base and late layers to the image
@@ -1212,7 +1253,19 @@ impl InputConverter {
 			if source.scaled {
 				return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
 			}
-			hdr_source = self.expand_true_hdr(source, gamma)?;
+			hdr_source = match self.expand_true_hdr(source, gamma) {
+				Ok(expanded) => expanded,
+				Err(ProcessError::Vulkan(error)) => return Err(error),
+				Err(ProcessError::Effect(error)) => {
+					self.retire_true_hdr(error);
+					self.color_space = self.true_hdr_fallback.ok_or(vk::Result::ERROR_UNKNOWN)?;
+					// The finished upload acquired the capture and left it in GENERAL.
+					SourceBinding {
+						first_use: false,
+						..*source
+					}
+				},
+			};
 			&hdr_source
 		} else {
 			source
@@ -1421,7 +1474,7 @@ impl InputConverter {
 		}
 	}
 
-	fn expand_true_hdr(&mut self, source: &SourceBinding, gamma: u32) -> Result<SourceBinding, vk::Result> {
+	fn expand_true_hdr(&mut self, source: &SourceBinding, gamma: u32) -> Result<SourceBinding, ProcessError> {
 		let acquire = self.acquire_client_image(
 			source.image,
 			source.first_use,
@@ -1429,7 +1482,7 @@ impl InputConverter {
 		);
 		// SAFETY: the previous frame completed and this command buffer and the
 		// source view live through both the Vulkan upload and CUDA completion.
-		unsafe { self.begin_commands(self.context.device())? };
+		unsafe { self.begin_commands(self.context.device()) }.map_err(ProcessError::Vulkan)?;
 		let placeholders = std::array::from_fn(|slot| {
 			(
 				self.layer_textures[slot].views()[0],
@@ -1593,6 +1646,14 @@ impl InputConverter {
 		// bytes) for the converter's lifetime; the last dispatch made its
 		// writes host-visible and completed.
 		unsafe { std::slice::from_raw_parts(self.readback, self.layout.size as usize) }
+	}
+}
+
+/// The inverse tone mapping of a `source` frame into a stream of `transfer`.
+fn itm_color(parameters: AutoHdrParameters, transfer: TransferFunction, source: FrameColorSpace) -> ColorSpace {
+	match transfer {
+		TransferFunction::Hlg => ColorSpace::AutoHdrHlg(parameters, source),
+		_ => ColorSpace::AutoHdr(parameters),
 	}
 }
 

@@ -126,6 +126,21 @@ impl Stream {
 		encoder: EncoderPreference,
 		prepare: impl FnOnce() + Send + 'static,
 	) -> Self {
+		let format = NegotiatedVideoFormat::sdr(
+			VideoCodec::Hevc,
+			ChromaFormat::Yuv420,
+			BitDepth::Eight,
+			ColorRange::Limited,
+		);
+		Self::start_format(context, encoder, format, prepare)
+	}
+
+	pub(super) fn start_format(
+		context: &VideoContext,
+		encoder: EncoderPreference,
+		format: NegotiatedVideoFormat,
+		prepare: impl FnOnce() + Send + 'static,
+	) -> Self {
 		let generation = AuthorizationGeneration::new(1);
 		let (frames, receiver) = capture_channel();
 		frames.set_context(context.clone());
@@ -197,12 +212,7 @@ impl Stream {
 				bitrate: 10_000_000,
 				packet_size: 1024,
 				max_reference_frames: 4,
-				format: NegotiatedVideoFormat::sdr(
-					VideoCodec::Hevc,
-					ChromaFormat::Yuv420,
-					BitDepth::Eight,
-					ColorRange::Limited,
-				),
+				format,
 				..Default::default()
 			},
 			keys_rx,
@@ -249,7 +259,7 @@ impl Stream {
 		self.send_changed(|_| request())
 	}
 
-	fn send_changed(&self, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
+	pub(super) fn send_changed(&self, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
 		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
 		self.send_with(credit, change)
 	}
@@ -305,7 +315,7 @@ pub(super) fn until<T>(limit: Duration, mut poll: impl FnMut() -> Option<T>) -> 
 	}
 }
 
-fn read(consumed: &AtomicBool) -> bool {
+pub(super) fn read(consumed: &AtomicBool) -> bool {
 	until(Duration::from_secs(4), || {
 		consumed.load(Ordering::Acquire).then_some(())
 	})
