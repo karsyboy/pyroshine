@@ -107,7 +107,7 @@ fn video() -> Section {
 		setting(
 			"compositor.dolby_vision",
 			"Dolby Vision",
-			"Allow compatible Game Mode clients to negotiate Dolby Vision 8.1 or 8.4 with NVENC. Takes effect after a restart.",
+			"Allow compatible Game Mode clients to negotiate Dolby Vision 8.1 or 8.4. Needs an NVIDIA GPU and \"H.264/HEVC/AV1 encoder\" set to NVENC; with another encoder the stream stays HDR10. Takes effect after a restart.",
 			FieldKind::Bool,
 		)
 		.applies_when(hdr, &[json!(true)]),
