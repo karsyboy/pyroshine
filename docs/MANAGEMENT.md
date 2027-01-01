@@ -244,38 +244,35 @@ Once there are [profiles](#profiles), each device also shows which ones it has. 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
 
-To adjust a device’s Game Mode stream settings:
+### Set the client, HDR and Auto HDR of a device
 
-1. Under **Clients → Paired clients**, match the device by its certificate
-   fingerprint and open **Settings**.
-2. Select a **Family**, or leave it on **Automatic** to show hints from the next
-   launch or resume. **Automatic** compatibility uses **Foundation Sunshine**
-   when you select **Moonlight macOS Enhanced**, **Moonlight V+ for PC** or
-   **VoidLink**. You can override it with **Standard** or **Foundation Sunshine**.
-3. For **HDR display luminance**, choose **Automatic** to use the current
-   display report or host reference. Choose **Manual**, enter the minimum, peak
-   and maximum average in nits. The values save together when you leave the
-   fields or press Enter, once all three are valid.
-4. For **Auto HDR permission**, choose **Follow application setting** to use
-   the Auto HDR mode of the game, or **Block SDR expansion** for this client.
-   The tuning fields are enabled when expansion is allowed. The manual
-   luminance fields and fixed FPS value are also visible in other modes and
-   become editable when you select their corresponding mode.
-5. Check **Active profile** for the family, compatibility and display range
-   used by the current connection. Disconnect and resume to apply a saved
-   change to a running game.
+These settings apply in Game Mode, from the next time the device starts or resumes a stream.
 
-Under **Settings → Video**, show advanced settings and find **VRR capture**
-in **Capture and encoding**. Save and restart Pyroshine to apply the host
-setting. **Automatic** allows both explicit requests and the Qt V+ Foundation
-profile to select presentation-driven capture.
-[Configuration reference](CONFIGURATION.md#compositor)
+1. Under **Clients → Paired clients**, find the device and open **Settings**.
+2. Choose the client it uses as **Family**. With **Automatic**, Pyroshine only shows what the client
+   says about itself.
+3. Leave **Compatibility** on **Automatic**. If you chose **Moonlight macOS Enhanced**, **Moonlight V+
+   for PC** or **VoidLink** as the family, it acts like **Foundation Sunshine**, a host that these
+   clients have extras for. Choose **Standard** to turn the extras off if they cause trouble.
+4. Leave **HDR display luminance** on **Automatic** to use what the device reports about its display.
+   If it reports nothing or something wrong, choose **Manual** and enter the minimum, the peak and the
+   maximum average in nits. They are saved together once all three are valid and you leave the fields
+   or press Enter.
+5. Choose whether this device gets [Auto HDR](CONFIGURATION.md#auto-hdr-for-a-game-mode-application),
+   which expands SDR games to HDR. **Auto HDR permission → Block SDR expansion** turns it off for this
+   device, whatever the game is set to. With **Follow application setting** you can change the peak,
+   SDR white, middle gray, intensity, contrast and saturation for this device. An empty field keeps the
+   value of the application or the PC.
+6. Start or resume a stream from the device. **Active profile**, below its name, shows the family,
+   compatibility and display brightness that the stream uses.
 
-The game inherits the global mode and backend unless its profile specifies
-them. The paired client can override peak, SDR white, middle gray, intensity,
-contrast and saturation. Leave a field blank to inherit it. The veto takes
-precedence over the application's mode. Renaming a device retains its stream
-settings. Revoking the device removes them along with its pairing.
+Renaming a device keeps these settings. Revoking it removes them.
+
+For a screen with a variable refresh rate, Pyroshine can capture each picture when the game shows it.
+Clients that support this ask for it, and **Moonlight V+ for PC** gets it when you choose it as the
+family. To turn it off for every device, open **Settings → Video**, show the advanced settings, set
+**VRR capture** to **Off** under **Capture and encoding**, save and restart Pyroshine. See the
+[configuration reference](CONFIGURATION.md#compositor).
 
 ## Profiles
 
@@ -904,8 +901,9 @@ settings.
 
 A backup has no passwords, keys or certificates, so it pairs no devices: pair them with
 the other PC first, and then restore. It does hold the commands you configured, so
-restore only files that you made. Each PC keeps its own certificate files and web
-interface folder. A profile is in the backup with its name and settings only: its files, with
+restore only files that you made. Device settings that the file does not have go back to their
+defaults: a backup from an older version, for example, resets each device's family, display luminance
+and Auto HDR values. Each PC keeps its own certificate files and web interface folder. A profile is in the backup with its name and settings only: its files, with
 the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-profile-an-icon).
 
 The settings from before a restore stay on this PC, in

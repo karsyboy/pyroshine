@@ -62,9 +62,13 @@ executable's directory (`/opt/pyroshine/lib` for the portable install,
 `/usr/lib` for packages) when that file exists, then searches the loader paths
 for `libpyrowave-shared.so.1` and `libpyrowave-shared.so`. Administrators and
 developers may set `MOONSHINE_PYROWAVE_LIBRARY` to one explicit library path
-for packaging tests or diagnostics. When set, no fallback path is attempted;
-the accepted C API revisions are 1.1.1 and 1.1.0. Foundation BT.709 and either dialect’s HLG
-require 1.1.1. Record SDR and PQ and Foundation PQ also work with 1.1.0.
+for packaging tests or diagnostics. When set, no fallback path is attempted.
+The accepted C API revisions are 1.1.1 and 1.1.0, so an unpatched upstream
+build is rejected. Foundation BT.709 and either dialect's HLG require 1.1.1.
+Record SDR and PQ and Foundation PQ also work with 1.1.0. The library is loaded
+again for each encoder, and Pyroshine 0.26 and older accept only 1.1.0: a server
+that still runs when a package update replaces its library cannot start another
+PyroWave stream until it is restarted.
 
 ## Capability and negotiation extension
 

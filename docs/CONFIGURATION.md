@@ -357,8 +357,8 @@ to 1,088,000 bits/s.
 [Source](../moonshine-core/src/session/stream/control/input/gamepad.rs).
 
 The `touchpad_*` settings apply only in Game Mode. Desktop Mode always forwards
-native touchpad input and disables the mode shortcut. The Moonlight tvOS
-button workaround applies to both modes.
+native touchpad input and disables the mode shortcut. The Apple GameController
+workaround applies to both modes.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
@@ -450,18 +450,21 @@ suppress_home = true
 | `detached_frame_rate` | integer, `0` | Frame callbacks per second while no client receives the stream (detached or reconnecting), which paces most games (FIFO presentation) to that rate to save power and GPU time while nobody watches. `0` keeps the stream's rate. A returning client gets the stream rate on the next refresh. Games that render without waiting for the compositor are unaffected, and games may treat the lower rate like a slow display. |
 | `late_frame_callbacks` | boolean, `false` | Experimental. Let a game that waits for the display (V-Sync) and finishes its frames early start each one later, so the picture shows newer input. A game whose frames suddenly take longer can miss a frame; Pyroshine then goes back to the normal timing for a while. See [late frame callbacks](PIPELINE_OPTIMIZATION.md#late-frame-callbacks). |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
-| `dolby_vision` | boolean, `false` | Allow Dolby Vision 8.1 and 8.4 in Game Mode when HDR is enabled. Requires a matching client offer, Direct Surface and a successful NVENC probe for the requested base. Save and restart Pyroshine to apply this host setting. See [setting up Dolby Vision](NATIVE_PRESENTATION.md#dolby-vision-81). |
+| `dolby_vision` | boolean, `false` | Allow Dolby Vision 8.1 and 8.4 in Game Mode when HDR is enabled. Needs a client that asks for it and shows the video directly, and [`encoder = "nvenc"`](#streamvideo) on an NVIDIA graphics card that encodes 10-bit HEVC. Save and restart Pyroshine to apply this host setting. See [setting up Dolby Vision](NATIVE_PRESENTATION.md#dolby-vision-81). |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |
 | `keyboard` | table | XKB keyboard configuration below. |
 
 See [compositor architecture](COMPOSITOR.md) for scene capture and Steam input behavior.
 
-To allow Dolby Vision on an eligible host, add this setting to the existing
-`[compositor]` table in `config.toml` and restart Pyroshine:
+To allow Dolby Vision, set these fields in the existing tables of `config.toml`
+and restart Pyroshine:
 
 ```toml
 [compositor]
 dolby_vision = true
+
+[stream.video]
+encoder = "nvenc"
 ```
 
 GPU selection is verified against the opened capture node before codecs are
@@ -633,11 +636,22 @@ Desktop sessions have [session and login-screen limitations](TIPS.md#run-a-deskt
 
 ### Auto HDR for a Game Mode application
 
-Set Game Mode defaults under `[compositor.auto_hdr]` or **Settings → Video →
-Picture**. In a manual `[[application]]` or a discovered game's
-`[[application_override]]`, omitted fields inherit those defaults. An
-explicit `"off"` disables expansion for the application. Save and restart
-Pyroshine before launching it. For example, to set a global peak for recognized SDR games:
+Auto HDR expands the picture of an SDR game to HDR when the device streams in HDR. It is on by default
+for games that Pyroshine recognizes, such as Steam games. Games with their own HDR stay as they are.
+
+To change it in the web interface:
+
+1. For every application, open **Settings → Video → Picture** and set **Auto HDR**. It is there while
+   **HDR** is on. The brightness and color values are advanced settings.
+   For one application, choose **Edit** beside it under **Applications** instead.
+2. Save and restart Pyroshine.
+3. Start the game from a device with HDR turned on and a 10-bit HEVC, 10-bit AV1 or
+   [PyroWave HDR](PYROWAVE.md#auto-hdr-in-game-mode) stream.
+4. Check **Home → Video → Auto HDR**: it says **Active** and which conversion is used.
+
+A single device can [block Auto HDR or use other values](MANAGEMENT.md#set-the-client-hdr-and-auto-hdr-of-a-device).
+
+In `config.toml`, the values for every application are under `[compositor.auto_hdr]`:
 
 ```toml
 [compositor.auto_hdr]
@@ -645,29 +659,8 @@ auto_hdr_mode = "auto"
 auto_hdr_peak_nits = 750
 ```
 
-On the paired client, select PQ with 10-bit HEVC or AV1, or select a supported
-[PyroWave HDR mode](PYROWAVE.md#auto-hdr-in-game-mode). Choose 4:2:0 or native
-4:4:4 according to the encoder probe and client capabilities. To try static HLG
-with a verified 10-bit HEVC, AV1 or PyroWave HLG profile, select HLG without
-Dolby Vision and set the game's mode to `"explicit_sdr"`. HLG caps the
-expansion peak at 1,000 nit and uses 203 nit on the base when expansion
-is inactive. In **Clients → Settings**, leave a tuning field blank to inherit
-the application's resolved value. Client tuning can override the six numeric
-controls. The application
-and global settings select the mode and backend. The client can veto expansion
-at the next launch or resume. If client tuning makes the effective gray,
-white and peak inconsistent, Pyroshine logs the invalid combination and uses
-the application settings.
-
-The `auto` backend tries NVIDIA TrueHDR when its optional runtime is configured
-and the tuning fits its supported range. It uses Vulkan ITM if setup fails or
-the tuning requires ITM. `true_hdr` requires the runtime and reports setup
-failure for an eligible frame. You can inspect eligibility and the selected
-backend in the journal. [NVIDIA TrueHDR](NATIVE_PRESENTATION.md#optional-nvidia-truehdr).
-
-In the web interface, open **Settings → Video → Picture**. **Auto HDR** is
-shown when **HDR** is on. Backend and tuning controls apply when **Auto HDR**
-is **Automatic** or **Explicit SDR**.
+The same fields work in an `[[application]]` and in the `[[application_override]]` of a discovered game.
+What you leave out there follows `[compositor.auto_hdr]`.
 
 | Setting | Range or choices | Default |
 | --- | --- | --- |
@@ -680,16 +673,22 @@ is **Automatic** or **Explicit SDR**.
 | `auto_hdr_contrast_percent` | 50–200% | 100 |
 | `auto_hdr_saturation_percent` | 0–200% | 100 |
 
-Set middle gray below SDR white and SDR white below the peak. For example,
-to diagnose a standalone SDR application without a compositor game ID, add
-these fields to its entry.
+Middle gray must be below SDR white, and SDR white below the peak. If the values of a device break this
+rule together with the others, Pyroshine uses the application's values and says so in the log.
+
+**Mode.** `"auto"` expands only recognized games. `"explicit_sdr"` also expands an application that
+Pyroshine does not recognize as a game, and is needed for a stream in HLG, where the peak is at most
+1000 nits. `"off"` turns Auto HDR off. For an SDR application that is not recognized:
 
 ```toml
 auto_hdr_mode = "explicit_sdr"
-auto_hdr_backend = "vulkan_itm"
 auto_hdr_peak_nits = 750
 ```
 
+**Backend.** `"vulkan_itm"` is Pyroshine's own conversion and works on every supported graphics card.
+`"true_hdr"` is [NVIDIA TrueHDR](NATIVE_PRESENTATION.md#optional-nvidia-truehdr), which needs a runtime
+that you install yourself; a stream fails if it cannot be used. `"auto"` uses TrueHDR if you configured
+its runtime and the values are in its range, and Pyroshine's own conversion otherwise.
 
 ## `[desktop]`
 

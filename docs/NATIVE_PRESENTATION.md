@@ -256,7 +256,6 @@ SDR workload. The benchmark grants its loopback client permission to expand
 SDR when the backend flag is supplied. The actual backend appears in the
 journal. Client display verification requires a connected HDR client.
 
-
 ### HDR luminance diagnostics
 
 Set `MOONSHINE_HDR_LUMINANCE=1` in the server process environment to measure
@@ -296,7 +295,9 @@ p50, p95 and p99 at 1080p and 2160p.
 [Game Mode negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode)
 enables analysis for accepted HDR10+ streams on 10-bit NVENC HEVC PQ in
 4:2:0 and 4:4:4, and on AV1 Main10 PQ when the selected Game Mode encoder
-passes that profile's probe. The
+passes that profile's probe. With `encoder = "auto"`, Vulkan Video usually encodes
+HEVC on NVIDIA GPUs, and those streams carry no HDR10+. Set
+[`stream.video.encoder`](CONFIGURATION.md#streamvideo) to `"nvenc"` for it. The
 [packed Nightjar opt-in](CLIENT_INTEGRATION.md#packed-full-chroma-in-game-mode)
 uses a dedicated conversion variant for HEVC Main10 PQ on NVENC. It measures
 the visible RGB after color conversion and composition, before writing the
@@ -327,9 +328,12 @@ before packetization. Confirm receipt and use separately on the decoder.
 ### Dolby Vision 8.1
 
 In **Settings → Video → Picture**, check that **HDR** is on and turn on
-**Dolby Vision**. Save and restart Pyroshine. The setting is off by default
-and is also available as [`compositor.dolby_vision`](CONFIGURATION.md#compositor).
-Use Game Mode, NVENC and a compatible client that offers Direct Surface with
+**Dolby Vision**. Under **Capture and encoding**, an advanced setting, set
+**H.264/HEVC/AV1 encoder** to **NVENC**: **Automatic** usually takes Vulkan Video
+on NVIDIA GPUs, which has no Dolby Vision. Save and restart Pyroshine. Dolby Vision
+is off by default and is also available as
+[`compositor.dolby_vision`](CONFIGURATION.md#compositor).
+Use Game Mode and a compatible client that offers Direct Surface with
 limited-range HEVC Main10 4:2:0 PQ. With Dolby Vision disabled the host uses
 the [negotiated fallback](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
 Pyroshine uses the MIT-licensed
@@ -354,6 +358,7 @@ On Moonlight Enhanced 1.3.9 (1728), a session that already activated
 `dvh1` can retain that decoder when it returns to SDR. Use **HDR10
 Only** and resume for content that alternates between HDR and SDR on
 that client.
+
 ### Dolby Vision 8.4
 
 The same Dolby Vision setting enables profile 8.4 for clients that offer it with

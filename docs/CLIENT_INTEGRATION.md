@@ -62,7 +62,7 @@ carrier codec and bit depth as an ordinary stream.
    the padded height. At 1920×1080 this gives a 1920×2160 carrier.
 
 The source uses the requested sample range and the usual SDR or PQ transfer.
-Packed HEVC or AV1 PQ uses the carrier’s 10-bit 4:2:0 profile for
+Packed HEVC or AV1 PQ uses the carrier's 10-bit 4:2:0 profile for
 [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
 For HDR10+ on packed HEVC Main10 PQ, check
 `a=x-rl-video.packed444Hdr10Plus:1` in DESCRIBE and send
@@ -1270,13 +1270,13 @@ repeated; Pyroshine ignores it, as hosts before Rubylight 8.1 do. Nightjar on
 Android sends the request only to a host that names itself Rubylight, so it
 shows no time on the PC for Pyroshine.
 
-
 ## Moonlight Qt V+ local cursor in Game Mode
 
 For a paired Qt V+ device, select **Moonlight V+ for PC** under
 **Clients → Settings**. Set **Compatibility** to **Automatic** or
-**Foundation Sunshine**. On the next launch or resume, DESCRIBE adds `0x40` to `x-ss-general.featureFlags`. The client requests video or local
-cursor mode with the version 1 `0x5509` message on encrypted control.
+**Foundation Sunshine**. On the next launch or resume, DESCRIBE adds `0x40` to
+`x-ss-general.featureFlags`. The client requests video or local cursor mode
+with the version 1 `0x5509` message on encrypted control.
 
 In an SDR stream, **Absolute + local cursor** lets Qt draw the pointer. The
 compositor stops drawing that pointer in video and sends its visible shape

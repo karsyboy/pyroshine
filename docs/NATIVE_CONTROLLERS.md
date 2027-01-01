@@ -232,7 +232,7 @@ Desktop Mode always forwards native touchpad input to the virtual controller.
 Pyroshine disables its touchpad mouse gestures and mode shortcut to avoid
 duplicate pointer events. Pointer movement depends on the desktop's input
 settings and a virtual controller with a touchpad, such as a DUALSHOCK 4.
-An Xbox profile has no native touchpad. The Moonlight tvOS button workaround
+An Xbox profile has no native touchpad. The Apple GameController workaround
 applies in both modes when enabled.
 
 
