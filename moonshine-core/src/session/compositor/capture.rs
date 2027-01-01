@@ -750,8 +750,9 @@ mod tests {
 	#[test]
 	fn late_layers_blend_over_pq_only_with_a_pq_capable_consumer() {
 		use crate::session::capture::{admission::OverlayCaps, frame::FrameColorSpace};
-		let pyrowave = OverlayCaps::PIXELS.union(OverlayCaps::DMABUF);
-		let converter = pyrowave.union(OverlayCaps::PQ_SOURCE);
+		// The sets the two pipelines declare, so a change to either shows here.
+		let (pyrowave, converter) = (OverlayCaps::PYROWAVE, OverlayCaps::CONVERTER);
+		assert!(pyrowave.contains(OverlayCaps::EXPANDED_SOURCE) && converter.contains(OverlayCaps::EXPANDED_SOURCE));
 		for caps in [pyrowave, converter] {
 			assert!(super::late_layers_blend_over(FrameColorSpace::Srgb, caps));
 			for other in [

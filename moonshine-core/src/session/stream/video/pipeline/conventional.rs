@@ -284,12 +284,7 @@ impl<'a> ConventionalEpoch<'a> {
 			),
 		)?;
 
-		let overlays = OverlaySupport::declare(
-			&io.frames,
-			OverlayCaps::PIXELS
-				.union(OverlayCaps::DMABUF)
-				.union(OverlayCaps::PQ_SOURCE),
-		);
+		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::CONVERTER);
 		// A client that keeps playing keeps the bitrate it runs at.
 		let installed = match skipped.and_then(|_| io.commands.rate.applied()) {
 			Some(bitrate) => {

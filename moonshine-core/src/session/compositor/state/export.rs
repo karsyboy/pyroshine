@@ -250,7 +250,7 @@ impl MoonshineCompositor {
 			let has_layers = scene.notification.is_some() || scene.cursor_count != 0;
 			let caps = self.frame_tx.overlay_caps();
 			if has_layers
-				&& caps.contains(OverlayCaps::PQ_SOURCE)
+				&& caps.contains(OverlayCaps::EXPANDED_SOURCE)
 				&& self
 					.auto_hdr
 					.decision(base)

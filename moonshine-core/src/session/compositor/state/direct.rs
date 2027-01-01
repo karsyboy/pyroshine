@@ -447,7 +447,7 @@ impl MoonshineCompositor {
 			// Converter scaling and a GLES render do not sample the same
 			// texels. Keep the existing GLES sampling for expanded scaled games.
 			Some(DirectReject::AutoHdr)
-		} else if !caps.contains(OverlayCaps::PQ_SOURCE) {
+		} else if !caps.contains(OverlayCaps::EXPANDED_SOURCE) {
 			if overlays[0].is_some() {
 				Some(DirectReject::Notification)
 			} else {

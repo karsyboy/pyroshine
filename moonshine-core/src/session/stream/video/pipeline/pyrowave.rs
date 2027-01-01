@@ -384,12 +384,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			);
 		}
 
-		let overlays = OverlaySupport::declare(
-			&io.frames,
-			OverlayCaps::PIXELS
-				.union(OverlayCaps::DMABUF)
-				.union(OverlayCaps::PQ_SOURCE),
-		);
+		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::PYROWAVE);
 		let packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
 		let shard_pool = packetizer.shard_pool();

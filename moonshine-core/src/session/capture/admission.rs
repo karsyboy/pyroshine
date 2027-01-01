@@ -58,6 +58,17 @@ impl OverlayCaps {
 	/// white as GLES composition draws them. Without it such a frame is
 	/// composited.
 	pub(crate) const PQ_SOURCE: Self = Self(4);
+	/// Layers over an SDR source that the consumer expands to HDR (Auto HDR),
+	/// drawn at the SDR reference white after the expansion. Without it such a
+	/// frame is composited.
+	pub(crate) const EXPANDED_SOURCE: Self = Self(8);
+	/// What the H.264, HEVC and AV1 converter draws.
+	pub(crate) const CONVERTER: Self = Self::PYROWAVE.union(Self::PQ_SOURCE);
+	/// What the PyroWave pipeline draws. Its library blends layers onto the
+	/// source before any transfer function, so sRGB layers over a PQ game would
+	/// be read as PQ; the Auto HDR prepass draws the layers of an expanded
+	/// source itself.
+	pub(crate) const PYROWAVE: Self = Self::PIXELS.union(Self::DMABUF).union(Self::EXPANDED_SOURCE);
 	pub(crate) const fn union(self, other: Self) -> Self {
 		Self(self.0 | other.0)
 	}

@@ -1783,7 +1783,7 @@ fn wine_wayland_swapchain_subsurface(capture_mode: super::CaptureMode, hdr: bool
 		assert!(runtime.block_on(launched.reconfigure(output)).unwrap());
 		handles
 			.frames
-			.set_overlay_caps(OverlayCaps::PIXELS.union(OverlayCaps::PQ_SOURCE));
+			.set_overlay_caps(OverlayCaps::PIXELS.union(OverlayCaps::EXPANDED_SOURCE));
 	}
 	let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
 		.join(&launched.ready().display.wayland_display);

@@ -235,9 +235,10 @@ an HDR scene with overlays is composed with color management there, as is any
 other source encoding. A clean HDR scene remains directly exportable.
 
 For [Auto HDR](NATIVE_PRESENTATION.md#auto-hdr-eligibility), the conventional
-converter expands the SDR game base first and blends compatible layers at
-the configured white. These layers can accompany a direct DMA-BUF or a GLES
-capture of the base. The base and notification DMA-BUF remain held through
+converter, or PyroWave's Auto HDR pass, expands the SDR game base first and
+blends compatible layers at the configured white
+(`OverlayCaps::EXPANDED_SOURCE`). These layers can accompany a direct DMA-BUF
+or a GLES capture of the base. The base and notification DMA-BUF remain held through
 the same conversion completion.
 
 Every layer must be 1:1: one surface without subsurface content, buffer scale
