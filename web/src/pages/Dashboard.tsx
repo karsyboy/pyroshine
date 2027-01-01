@@ -20,7 +20,7 @@ import CheckCircleOutlined from "@mui/icons-material/CheckCircleOutlined";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
-import type { AudioDetails, CapturePathStats, CaptureStats, Profile, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
+import type { AudioDetails, AutoHdrStatus, CapturePathStats, CaptureStats, Profile, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
 import { fecPolicy, pacingDescription } from "../util/transport";
@@ -647,8 +647,15 @@ function captureRows(capture: SessionDetails["capture"]): [string, string][] {
   return rows;
 }
 
-function StreamDetails({ session, profiles }: { session: SessionDetails; profiles?: Profile[] }) {
+const autoHdrLabels: Record<AutoHdrStatus, string> = {
+  inactive: "Inactive",
+  vulkan_itm: "Active · Vulkan ITM",
+  true_hdr: "Active · NVIDIA TrueHDR",
+};
+
+function StreamDetails({ session, profiles, autoHdr }: { session: SessionDetails; profiles?: Profile[]; autoHdr?: AutoHdrStatus }) {
   const video = session.video;
+  const autoHdrLabel = autoHdr && video?.dynamic_range !== "SDR" ? autoHdrLabels[autoHdr] : undefined;
   // Always a wrapping row: in a column the cards' 300px flex basis becomes
   // their height, and Card's overflow: hidden clipped the facts on phones.
   return (
@@ -667,6 +674,7 @@ function StreamDetails({ session, profiles }: { session: SessionDetails; profile
                 ["Chroma", video.chroma],
                 ["Bit depth", `${video.bit_depth}-bit`],
                 ["Dynamic range", video.dynamic_range],
+                ...(autoHdrLabel ? [["Auto HDR", autoHdrLabel] as [string, string]] : []),
                 ["Color", `${video.primaries} primaries · ${video.transfer} · ${video.matrix} · ${video.range} range`],
                 ...(video.encoder ? [["Encoder", `${video.encoder.backend_label} on ${video.encoder.gpu || "the capture GPU"}`] as [string, string]] : []),
                 ["Target bitrate", bitrate(video.bitrate_bps)],
@@ -843,7 +851,13 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
           Collecting performance statistics…
         </Typography>
       )}
-      {session && <StreamDetails session={session} profiles={daemon.profiles?.profiles} />}
+      {session && (
+        <StreamDetails
+          session={session}
+          profiles={daemon.profiles?.profiles}
+          autoHdr={daemon.session?.phase === "streaming" && daemon.stats?.epoch === session.epoch ? daemon.stats.auto_hdr : undefined}
+        />
+      )}
       {!session && <Overview navigate={navigate} />}
       <ConfirmDialog
         open={confirm}

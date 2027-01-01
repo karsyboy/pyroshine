@@ -44,6 +44,7 @@ pub(crate) struct CompositorContext {
 	pub display_luminance: Option<DisplayLuminance>,
 	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
 	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
+	pub auto_hdr_game_executable: Option<String>,
 	pub output_scale: f64,
 	pub log_stats: bool,
 }
@@ -129,6 +130,7 @@ impl CompositorContext {
 			display_luminance: ctx.options.display_luminance,
 			output_luminance: ctx.output_luminance,
 			auto_hdr: ctx.application.auto_hdr,
+			auto_hdr_game_executable: ctx.application.auto_hdr_game_executable.clone(),
 			output_scale,
 			log_stats,
 		}

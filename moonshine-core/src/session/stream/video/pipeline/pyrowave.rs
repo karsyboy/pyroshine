@@ -758,7 +758,20 @@ impl<'a> PyroWaveEpoch<'a> {
 			},
 			std::mem::take(&mut self.waits),
 		)?;
+		let (color, metadata) = if prepared {
+			(
+				FrameColorSpace::Bt2020Pq,
+				match frame.sdr_to_hdr {
+					Some(SdrToHdr::VulkanItm(itm)) => Some(itm.mastering()),
+					Some(SdrToHdr::TrueHdr { parameters, .. }) => Some(parameters.mastering()),
+					_ => None,
+				},
+			)
+		} else {
+			(frame.color_space, frame.hdr_metadata)
+		};
 		let source = PyroWaveSource {
+			auto_hdr: crate::session::auto_hdr::frame_status(self.encoder.encodes_as_hdr(color), frame.sdr_to_hdr),
 			created_at: frame.created_at,
 			source_time: frame.source_time,
 			new_content: true,
@@ -772,18 +785,6 @@ impl<'a> PyroWaveEpoch<'a> {
 			epoch: self.epoch,
 			rate_generation,
 			retained_imports: self.encoder.retained_imports(),
-		};
-		let (color, metadata) = if prepared {
-			(
-				FrameColorSpace::Bt2020Pq,
-				match frame.sdr_to_hdr {
-					Some(SdrToHdr::VulkanItm(itm)) => Some(itm.mastering()),
-					Some(SdrToHdr::TrueHdr { parameters, .. }) => Some(parameters.mastering()),
-					_ => None,
-				},
-			)
-		} else {
-			(frame.color_space, frame.hdr_metadata)
 		};
 		self.follow_hdr(color, metadata);
 		self.last_frame_time = Instant::now();
@@ -831,6 +832,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		)?;
 		self.telemetry.rates.repeated();
 		let source = PyroWaveSource {
+			auto_hdr: None,
 			created_at: now,
 			source_time: now,
 			new_content: false,

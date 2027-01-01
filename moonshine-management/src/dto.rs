@@ -1192,11 +1192,23 @@ pub struct ConfigSaved {
 	pub restart_required: bool,
 }
 
+/// Auto HDR processing applied to a transmitted HDR frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHdrStatus {
+	Inactive,
+	VulkanItm,
+	TrueHdr,
+}
+
 /// Aggregated statistics of the live video stream, sent about once per
 /// second while a client is streaming.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StreamStats {
 	pub epoch: u64,
+	/// Processing on the latest transmitted content, absent for SDR or before a frame arrives.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub auto_hdr: Option<AutoHdrStatus>,
 	pub at_ms: u64,
 	/// Length of the aggregation window.
 	pub window_ms: u64,

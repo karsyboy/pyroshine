@@ -138,6 +138,7 @@ pub(crate) struct MoonshineCompositor {
 	/// The target transfer function is part of every composited pixel.
 	composition_color_space: FrameColorSpace,
 	pub(super) auto_hdr: scene::AutoHdrDiagnostics,
+	pub(super) auto_hdr_game_executable: Option<String>,
 	/// Scaling mode used to fit the focused window to the output.
 	pub upscale_scaler: UpscaleScaler,
 	/// Texture filter used when scaling.
@@ -423,6 +424,7 @@ impl MoonshineCompositor {
 					.with_overrides(config.auto_hdr)
 					.with_overrides(context.auto_hdr),
 			),
+			auto_hdr_game_executable: context.auto_hdr_game_executable.clone(),
 			upscale_scaler: UpscaleScaler::default(),
 			upscale_filter: TextureFilter::Linear,
 			applied_upscale_filter: None,

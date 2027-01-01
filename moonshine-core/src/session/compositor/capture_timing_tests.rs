@@ -39,6 +39,7 @@ impl Session {
 				hdr: false,
 				display_luminance: None,
 				auto_hdr: Default::default(),
+				auto_hdr_game_executable: None,
 				output_luminance: None,
 				output_scale: 1.0,
 				log_stats: false,

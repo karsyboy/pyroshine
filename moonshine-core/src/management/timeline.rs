@@ -277,6 +277,7 @@ mod tests {
 
 	fn window(at_ms: u64, fps: f64, fec: u8, unrecoverable: u64) -> StreamStats {
 		StreamStats {
+			auto_hdr: None,
 			epoch: 1,
 			at_ms,
 			window_ms: 1000,

@@ -41,6 +41,7 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	pub(super) source_time: Instant,
 	/// Whether the frame carries newly captured content (not a replay).
 	pub(super) new_content: bool,
+	pub(super) auto_hdr: Option<moonshine_management::dto::AutoHdrStatus>,
 	/// Captured with VRR (presentation-driven) pacing.
 	pub(super) vrr_capture: bool,
 	/// How the source frame was produced; diagnostics only.
@@ -323,6 +324,7 @@ impl PacketConsumer {
 		let stats = FrameStats {
 			frame_number: self.frame_number,
 			content_time: context.new_content.then_some(context.source_time),
+			auto_hdr: context.auto_hdr,
 			channel_wait: context.channel_wait,
 			import: context.import,
 			convert: context.convert + context.slot_wait,

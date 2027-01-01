@@ -144,7 +144,11 @@ scene behavior](COMPOSITOR.md).
 ## Auto HDR eligibility
 
 Game Mode defaults to Automatic Auto HDR, which requires the compositor's
-game identity. Explicit SDR permits a standalone primary application with
+game identity. For a Lutris Wine entry, Pyroshine can also identify a native
+Wayland game window when the configured Windows executable matches the
+entry's title and the window's process runs that executable. A Lutris entry
+that names a separate launcher as its executable gives no game identity
+through this check. Explicit SDR permits a standalone primary application with
 unknown game identity. The compositor excludes recognized Steam launcher
 windows, ambiguous scenes with multiple base windows or a visible HDR
 overlay, and native PQ or scRGB. Surface declarations determine color,

@@ -511,8 +511,12 @@ export interface StageStats {
   max_us: number;
 }
 
+export type AutoHdrStatus = "inactive" | "vulkan_itm" | "true_hdr";
+
 export interface StreamStats {
   epoch: number;
+  /** Processing on the latest transmitted HDR content. */
+  auto_hdr?: AutoHdrStatus;
   at_ms: number;
   window_ms: number;
   frames: number;

@@ -656,6 +656,7 @@ impl<'a> ConventionalEpoch<'a> {
 					// A replay shows the old content again now.
 					source_time: now,
 					new_content: false,
+					auto_hdr: None,
 					vrr_capture: self.last_vrr_capture,
 					capture_origin: self.last_capture_origin,
 					channel_wait: Duration::ZERO,
@@ -869,6 +870,10 @@ impl<'a> ConventionalEpoch<'a> {
 					created_at: frame.created_at,
 					source_time: frame.source_time,
 					new_content: true,
+					auto_hdr: crate::session::auto_hdr::frame_status(
+						self.signals_pq() || self.ctx.format.transfer == TransferFunction::Hlg,
+						frame.sdr_to_hdr,
+					),
 					vrr_capture: frame.vrr_capture,
 					capture_origin: frame.origin,
 					channel_wait: received_at.duration_since(frame.created_at),

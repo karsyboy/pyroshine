@@ -27,6 +27,14 @@ glance), **Play**, **Clients**, **Profiles**, **Applications**, **Settings** (wi
 the button at the top chooses one. On a phone or tablet the menu is a bar at the
 bottom, and you can [add the page to the home screen](#add-it-to-a-phones-home-screen).
 
+## Stream details
+
+On **Home**, open the **Video** details of the active stream. Just below
+**Dynamic range**, **Auto HDR** shows the processing used on the latest
+transmitted HDR content: **Active · Vulkan ITM**, **Active · NVIDIA TrueHDR**
+or **Inactive**. The row appears once HDR content is sent and disappears
+when the video returns to SDR.
+
 ## Sign in
 
 The first time, you choose an administrator password using a setup code that

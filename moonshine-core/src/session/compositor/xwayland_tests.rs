@@ -65,6 +65,7 @@ fn launch_in(width: u32, height: u32, hdr: bool, config: CompositorConfig) -> La
 			hdr,
 			display_luminance: None,
 			output_luminance: None,
+			auto_hdr_game_executable: None,
 			auto_hdr: Default::default(),
 			output_scale: 1.0,
 			log_stats: false,
@@ -1755,6 +1756,7 @@ fn wine_wayland_swapchain_subsurface(capture_mode: super::CaptureMode, hdr: bool
 			hdr,
 			display_luminance: None,
 			output_luminance: None,
+			auto_hdr_game_executable: None,
 			auto_hdr: AutoHdrConfig {
 				auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
 				..Default::default()

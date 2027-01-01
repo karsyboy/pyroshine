@@ -42,6 +42,7 @@ impl ClientTelemetry {
 /// Sent via `broadcast` channel, receivable through `SessionManager::bench_stats_receiver()`.
 #[derive(Clone, Debug, Default)]
 pub struct FrameStats {
+	pub(crate) auto_hdr: Option<moonshine_management::dto::AutoHdrStatus>,
 	/// The frame's number in the client's epoch, as its packets carry it.
 	pub frame_number: u32,
 	/// When the content became current (`ExportedFrame::source_time`); `None`

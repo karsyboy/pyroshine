@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use super::capture::frame::{FrameColorSpace, HdrMetadata, MasteringDisplay};
 use super::stream::video::{BitDepth, NegotiatedVideoFormat, TransferFunction, VideoCodec};
 
+pub(crate) fn windows_basename(path: &str) -> &str {
+	path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoHdrMode {
@@ -183,6 +187,19 @@ pub(crate) enum SdrToHdr {
 	},
 	/// Keep the negotiated HDR transfer when a visible SDR layer cannot be separated.
 	ReferenceWhite(u16),
+}
+
+pub(crate) fn frame_status(
+	hdr: bool,
+	conversion: Option<SdrToHdr>,
+) -> Option<moonshine_management::dto::AutoHdrStatus> {
+	use moonshine_management::dto::AutoHdrStatus;
+
+	hdr.then_some(match conversion {
+		Some(SdrToHdr::VulkanItm(_)) => AutoHdrStatus::VulkanItm,
+		Some(SdrToHdr::TrueHdr { .. }) => AutoHdrStatus::TrueHdr,
+		Some(SdrToHdr::ReferenceWhite(_)) | None => AutoHdrStatus::Inactive,
+	})
 }
 
 impl SdrToHdr {

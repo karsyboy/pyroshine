@@ -508,6 +508,7 @@ mod tests {
 	/// A healthy 60 fps window.
 	fn healthy() -> StreamStats {
 		StreamStats {
+			auto_hdr: None,
 			epoch: 1,
 			at_ms: 0,
 			window_ms: 1000,

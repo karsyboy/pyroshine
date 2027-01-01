@@ -16,6 +16,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Live Auto HDR status.** The Dashboard's Video details show whether Auto HDR is active on HDR content and which conversion backend was used. [Web interface](MANAGEMENT.md#stream-details)
 - **Cursor in video.** Turn it on in the paired client's settings to work around an invisible pointer in Game Mode. [Client settings](MANAGEMENT.md#manage-clients)
 - **Rubylight AC-3 and E-AC-3 in Game Mode.** Nightjar can select stereo or 5.1 Dolby audio with chunked RTP and FEC when FFmpeg and the client's audio output support it. [Rubylight Dolby audio](CLIENT_INTEGRATION.md#rubylight-dolby-audio)
 - **Foundation PCM, AC-3 and E-AC-3 in Game Mode.** Compatible paired clients such as Moonlight Enhanced can explicitly select stereo or 5.1. AC-3 and E-AC-3 use FFmpeg encoders when available. [Foundation audio](CLIENT_INTEGRATION.md#foundation-audio-in-game-mode)
@@ -141,6 +142,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **Automatic Auto HDR recognizes direct Lutris Wine games** when the native Wayland window comes from an executable named for the game in Lutris. [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility)
 - **Moonlight Enhanced can select the Desktop Mode entry with Connect** when the catalog offers one and the paired device uses the macOS Enhanced / Foundation profile. An unsupported AC-3 or E-AC-3 request now triggers Enhanced's Opus fallback on the next attempt. [Client integration](CLIENT_INTEGRATION.md#experimental-macos-live-controls)
 - **HEVC capability checks cover the actual sample ranges.** The server probes limited and full range for each HEVC profile, including PQ on 10-bit profiles. An ambiguous range request is refused. Dolby Vision selection requires a limited-range HEVC 4:2:0 base. [GPU compatibility](GPU_COMPATIBILITY.md#how-profiles-are-probed)
 - **The bitrate can be changed again after a short disconnect with PyroWave.** When a client came back to a running PyroWave stream with the same settings within a minute, every later change of the bitrate from the client's stream menu was refused, and so was each step of the automatic bitrate. Pyroshine also went on showing the bitrate of before the disconnect.

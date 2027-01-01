@@ -53,6 +53,7 @@ pub(super) struct PyroWaveSource {
 	pub(super) source_time: Instant,
 	/// False for a replay.
 	pub(super) new_content: bool,
+	pub(super) auto_hdr: Option<moonshine_management::dto::AutoHdrStatus>,
 	pub(super) pacing_origin: Instant,
 	pub(super) buffer_index: usize,
 	pub(super) channel_wait: Duration,
@@ -135,6 +136,7 @@ impl PacketConsumer {
 		let stats = FrameStats {
 			frame_number: frame.frame_number,
 			content_time: source.new_content.then_some(source.source_time),
+			auto_hdr: source.auto_hdr,
 			channel_wait: source.channel_wait,
 			import: frame.times.import,
 			outstanding: source.outstanding.min(u8::MAX as usize) as u8,
@@ -285,6 +287,7 @@ mod tests {
 			credit_wait: Duration::ZERO,
 		};
 		let source = PyroWaveSource {
+			auto_hdr: None,
 			created_at: now,
 			source_time: now,
 			new_content: true,

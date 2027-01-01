@@ -1309,6 +1309,7 @@ mod tests {
 
 	fn stats(epoch: u64, fps: f64) -> StreamStats {
 		StreamStats {
+			auto_hdr: None,
 			epoch,
 			at_ms: 0,
 			window_ms: 1000,

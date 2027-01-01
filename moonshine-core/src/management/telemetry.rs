@@ -16,7 +16,8 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::dto::{
-	CapturePathStats, CaptureStats, CompositionReason, FecStats, GpuStats, NetworkStats, StageStats, StreamStats,
+	AutoHdrStatus, CapturePathStats, CaptureStats, CompositionReason, FecStats, GpuStats, NetworkStats, StageStats,
+	StreamStats,
 };
 use tokio::sync::broadcast::{self, error::TryRecvError};
 use tokio::sync::watch;
@@ -104,6 +105,7 @@ const STAGES: &[Stage] = &[
 /// Accumulates one window of frame samples. Buffers are reused across
 /// windows, so steady-state aggregation does not allocate.
 pub(crate) struct StatsWindow {
+	auto_hdr: Option<AutoHdrStatus>,
 	started: Instant,
 	frames: u64,
 	key_frames: u64,
@@ -140,6 +142,7 @@ pub(crate) struct StatsWindow {
 impl StatsWindow {
 	pub(crate) fn new(now: Instant) -> Self {
 		Self {
+			auto_hdr: None,
 			started: now,
 			frames: 0,
 			key_frames: 0,
@@ -170,6 +173,14 @@ impl StatsWindow {
 	}
 
 	pub(crate) fn record(&mut self, stats: &FrameStats) {
+		// Replays and discarded frames do not change the last transmitted content.
+		if stats.content_time.is_some()
+			&& stats.wire_bytes > 0
+			&& stats.failed_packet_count == 0
+			&& stats.discarded_packet_count == 0
+		{
+			self.auto_hdr = stats.auto_hdr;
+		}
 		self.frames += 1;
 		self.key_frames += u64::from(stats.is_key_frame);
 		self.encoded_bytes += stats.encoded_bytes as u64;
@@ -377,6 +388,7 @@ impl StatsWindow {
 		let network = network(&counters);
 		let mut stats = StreamStats {
 			epoch,
+			auto_hdr: self.auto_hdr,
 			at_ms: unix_millis(SystemTime::now()),
 			window_ms: window.as_millis() as u64,
 			frames: self.frames,
@@ -408,6 +420,7 @@ impl StatsWindow {
 			intervals,
 			content_ages,
 			last_interval,
+			auto_hdr: self.auto_hdr,
 			..Self::new(now)
 		};
 		stats
@@ -599,6 +612,7 @@ mod tests {
 
 	fn frame(encoded: usize, wire: usize, encode_us: u64, key: bool) -> FrameStats {
 		FrameStats {
+			auto_hdr: None,
 			frame_number: 1,
 			content_time: None,
 			channel_wait: Duration::from_micros(10),
@@ -629,6 +643,67 @@ mod tests {
 			content_age: Duration::from_micros(40),
 			vrr_capture: false,
 			capture_origin: Default::default(),
+		}
+	}
+
+	#[test]
+	fn auto_hdr_follows_transmitted_content_across_windows() {
+		let start = Instant::now();
+		let mut window = StatsWindow::new(start);
+		let mut stats = frame(1_000, 1_100, 500, false);
+		stats.content_time = Some(start);
+		stats.auto_hdr = Some(AutoHdrStatus::VulkanItm);
+		window.record(&stats);
+		let mut finish = |second| {
+			window.finish(
+				start + Duration::from_secs(second),
+				1,
+				&TARGET,
+				None,
+				StreamTotals::default(),
+			)
+		};
+		assert_eq!(finish(1).auto_hdr, Some(AutoHdrStatus::VulkanItm));
+		assert_eq!(finish(2).auto_hdr, Some(AutoHdrStatus::VulkanItm));
+
+		stats.content_time = None;
+		stats.auto_hdr = None;
+		window.record(&stats);
+		stats.content_time = Some(start + Duration::from_secs(2));
+		stats.wire_bytes = 0;
+		window.record(&stats);
+		assert_eq!(
+			window
+				.finish(
+					start + Duration::from_secs(3),
+					1,
+					&TARGET,
+					None,
+					StreamTotals::default()
+				)
+				.auto_hdr,
+			Some(AutoHdrStatus::VulkanItm)
+		);
+		stats.wire_bytes = 1_100;
+		for (second, status) in [
+			(4, Some(AutoHdrStatus::Inactive)),
+			(5, Some(AutoHdrStatus::TrueHdr)),
+			(6, None),
+		] {
+			stats.auto_hdr = status;
+			window.record(&stats);
+			assert_eq!(
+				window
+					.finish(
+						start + Duration::from_secs(second),
+						1,
+						&TARGET,
+						None,
+						StreamTotals::default()
+					)
+					.auto_hdr,
+				status
+			);
 		}
 	}
 

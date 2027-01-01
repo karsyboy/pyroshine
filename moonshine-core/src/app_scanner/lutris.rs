@@ -120,17 +120,22 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 	};
 
 	let art = ArtLocations::new(&db_path);
+	let game_configs = game_config_dir(config.profile.as_deref());
 	let mut applications = Vec::new();
 	let mut slugs = HashSet::new();
 	let mut skipped = 0;
 
-	for (id, name, slug) in games {
+	for (id, name, slug, wine_config) in games {
 		if !is_valid_slug(&slug) {
 			tracing::debug!("Skipping game '{}' with invalid slug '{}'.", name, slug);
 			skipped += 1;
 			continue;
 		}
 
+		let auto_hdr_game_executable = game_configs
+			.as_deref()
+			.zip(wine_config.as_deref())
+			.and_then(|(directory, config_name)| game_executable(directory, config_name, &name));
 		let application = ApplicationConfig {
 			title: name,
 			mode: crate::session::application::SessionMode::Game,
@@ -147,6 +152,7 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 			frame_limit: config.frame_limit.clone(),
 			gamepad: Default::default(),
 			auto_hdr: Default::default(),
+			auto_hdr_game_executable,
 			env: config.env.clone(),
 			profile: config.profile.clone(),
 			host_gamepads: false,
@@ -169,6 +175,45 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 		units: vec![Unit::ok(key, applications)],
 		failure: None,
 	}
+}
+
+fn game_config_dir(profile: Option<&str>) -> Option<PathBuf> {
+	super::path_for(dirs::config_dir()?.join("lutris/games"), profile)
+}
+
+fn game_executable(directory: &Path, config_name: &str, title: &str) -> Option<String> {
+	if config_name.is_empty() || !is_valid_slug(config_name) {
+		return None;
+	}
+
+	#[derive(Deserialize)]
+	struct Config {
+		game: Game,
+	}
+	#[derive(Deserialize)]
+	struct Game {
+		exe: String,
+	}
+
+	let path = directory.join(format!("{config_name}.yml"));
+	let contents = crate::untrusted::read_file(&path, 256 << 10).ok()?;
+	let config: Config = yaml_serde::from_slice(&contents).ok()?;
+	let executable = crate::session::auto_hdr::windows_basename(&config.game.exe);
+	let (stem, extension) = executable.rsplit_once('.')?;
+	if !extension.eq_ignore_ascii_case("exe") {
+		return None;
+	}
+
+	// A Lutris entry may start a launcher. Require positive evidence that
+	// its configured executable is named for the game before matching it.
+	let normalize = |name: &str| {
+		name.bytes()
+			.filter(u8::is_ascii_alphanumeric)
+			.map(|byte| byte.to_ascii_lowercase())
+			.collect::<Vec<_>>()
+	};
+	let stem = normalize(stem);
+	(!stem.is_empty() && stem == normalize(title)).then(|| executable.to_owned())
 }
 
 /// Open Lutris's database to read it. `patience` is how long Lutris may keep it locked.
@@ -231,14 +276,24 @@ pub(super) fn games_table(in_profile: bool) -> String {
 	}
 }
 
-fn read_games(db_path: &Path, in_profile: bool) -> rusqlite::Result<Vec<(i64, String, String)>> {
+type LutrisGame = (i64, String, String, Option<String>);
+
+fn read_games(db_path: &Path, in_profile: bool) -> rusqlite::Result<Vec<LutrisGame>> {
 	let conn = open(db_path, in_profile, Duration::from_secs(5))?;
 	let games = games_table(in_profile);
-	let mut stmt = conn.prepare(&format!(
-		"SELECT id, name, slug FROM {games} WHERE installed = 1 ORDER BY name, id"
-	))?;
+	let mut stmt = conn.prepare(&format!("SELECT * FROM {games} WHERE installed = 1 ORDER BY name, id"))?;
+	// Older databases may have no runner or config path column.
+	let wine_config = stmt
+		.column_index("runner")
+		.ok()
+		.zip(stmt.column_index("configpath").ok());
 	let games = stmt
-		.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+		.query_map([], |row| {
+			let config = wine_config
+				.filter(|&(runner, _)| row.get_ref(runner).ok().and_then(|value| value.as_str().ok()) == Some("wine"))
+				.and_then(|(_, config)| row.get::<_, Option<String>>(config).ok().flatten());
+			Ok((row.get("id")?, row.get("name")?, row.get("slug")?, config))
+		})?
 		.collect::<rusqlite::Result<Vec<_>>>()?;
 	Ok(games)
 }
@@ -252,6 +307,9 @@ pub(crate) fn watch_targets(config: &LutrisApplicationScannerConfig) -> Vec<Watc
 		crate::durable::directory(&db_path).to_path_buf(),
 		Filter::Prefix("pga.db"),
 	)];
+	if let Some(directory) = game_config_dir(config.profile.as_deref()) {
+		targets.push(WatchTarget::directory(directory, Filter::Suffix(".yml")));
+	}
 	targets.extend(
 		ArtLocations::new(&db_path)
 			.directories
@@ -469,6 +527,46 @@ mod tests {
 		assert_eq!(entries[0].aliases, vec!["lutris:id:1".to_string()]);
 		assert_eq!(entries[0].application.command, vec!["lutris", "lutris:rungame/quake"]);
 		assert_eq!(entries[0].application.boxart, Some(cover));
+	}
+
+	#[test]
+	fn identifies_direct_wine_game_from_its_lutris_entry() {
+		let directory = tempfile::tempdir().unwrap();
+		let db = directory.path().join("pga.db");
+		database(
+			&db,
+			&[
+				(1, "Genshin Impact", "genshin-impact", true),
+				(2, "Genshin Impact (HoYoPlay)", "genshin-impact-hoyoplay", true),
+			],
+		);
+		let conn = Connection::open(&db).unwrap();
+		conn.execute_batch(
+			"ALTER TABLE games ADD COLUMN runner TEXT;
+			ALTER TABLE games ADD COLUMN configpath TEXT;
+			UPDATE games SET runner = 'wine', configpath = slug;",
+		)
+		.unwrap();
+		std::fs::write(
+			directory.path().join("genshin-impact.yml"),
+			"game:\n  exe: /prefix/drive_c/Program Files/HoYoPlay/games/Genshin\n    Impact game/GenshinImpact.exe\n",
+		)
+		.unwrap();
+		std::fs::write(
+			directory.path().join("genshin-impact-hoyoplay.yml"),
+			"game:\n  exe: /prefix/drive_c/Program Files/HoYoPlay/launcher.exe\n",
+		)
+		.unwrap();
+		let hints = read_games(&db, false)
+			.unwrap()
+			.into_iter()
+			.map(|(_, name, _, config)| game_executable(directory.path(), &config.unwrap(), &name))
+			.collect::<Vec<_>>();
+		assert_eq!(hints, vec![Some("GenshinImpact.exe".into()), None]);
+		assert_eq!(
+			game_executable(directory.path(), "../genshin-impact", "Genshin Impact"),
+			None
+		);
 	}
 
 	#[test]

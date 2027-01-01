@@ -340,6 +340,7 @@ pub(super) fn application(
 		frame_limit: config.frame_limit.clone(),
 		gamepad: Default::default(),
 		auto_hdr: Default::default(),
+		auto_hdr_game_executable: None,
 		env: config.env.clone(),
 		profile: config.profile.clone(),
 		host_gamepads: false,

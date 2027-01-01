@@ -361,7 +361,7 @@ impl MoonshineCompositor {
 		match meta {
 			Some(meta) if meta.is_steam() => Primary::Launcher,
 			Some(meta) if meta.excluded_from_primary_focus() => Primary::Missing,
-			Some(meta) if meta.has_game_id() || meta.steam_app_id != 0 => Primary::Game,
+			Some(meta) if meta.has_game_id() || meta.steam_app_id != 0 || meta.auto_hdr_game_process => Primary::Game,
 			_ => Primary::Unidentified,
 		}
 	}
