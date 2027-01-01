@@ -177,8 +177,20 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 	}
 }
 
+/// Where Lutris keeps the YAML file of each game.
 fn game_config_dir(profile: Option<&str>) -> Option<PathBuf> {
-	super::path_for(dirs::config_dir()?.join("lutris/games"), profile)
+	let config = super::path_for(dirs::config_dir()?.join("lutris"), profile)?;
+	let data = dirs::data_dir().and_then(|data| super::path_for(data.join("lutris"), profile));
+	Some(lutris_dir(config, data).join("games"))
+}
+
+/// Lutris uses `~/.config/lutris` only where that folder exists. A new
+/// installation has none and keeps its configuration in its data folder.
+fn lutris_dir(config: PathBuf, data: Option<PathBuf>) -> PathBuf {
+	match data {
+		Some(data) if !config.is_dir() => data,
+		_ => config,
+	}
 }
 
 fn game_executable(directory: &Path, config_name: &str, title: &str) -> Option<String> {
@@ -567,6 +579,22 @@ mod tests {
 			game_executable(directory.path(), "../genshin-impact", "Genshin Impact"),
 			None
 		);
+	}
+
+	/// A new Lutris installation has no `~/.config/lutris` and keeps the games' files in its data folder.
+	#[test]
+	fn game_files_are_looked_for_where_lutris_keeps_them() {
+		let home = tempfile::tempdir().unwrap();
+		let (config, data) = (
+			home.path().join(".config/lutris"),
+			home.path().join(".local/share/lutris"),
+		);
+		assert_eq!(lutris_dir(config.clone(), Some(data.clone())), data);
+		assert_eq!(lutris_dir(config.clone(), None), config);
+		std::fs::create_dir_all(&data).unwrap();
+		assert_eq!(lutris_dir(config.clone(), Some(data.clone())), data);
+		std::fs::create_dir_all(&config).unwrap();
+		assert_eq!(lutris_dir(config.clone(), Some(data)), config);
 	}
 
 	#[test]
