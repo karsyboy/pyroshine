@@ -49,23 +49,23 @@ impl Webserver {
 			"ServerCodecModeSupport",
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
 		);
-		if session
+		// What Game Mode alone offers is not promised while a Desktop Mode
+		// session runs: its DESCRIBE lacks it, and a client that counted on it
+		// refuses the handshake.
+		let game_mode = session
 			.as_ref()
-			.is_none_or(|session| session.application.mode.is_game())
-			&& let Some(formats) = crate::extensions::hdr_format_offers(self.supported_codecs)
-		{
+			.is_none_or(|session| session.application.mode.is_game());
+		if game_mode && let Some(formats) = crate::extensions::hdr_format_offers(self.supported_codecs) {
 			info.add("HdrFormats", formats);
 		}
-		info.add("Packed444Modes", self.packed_chroma_modes);
+		info.add("Packed444Modes", if game_mode { self.packed_chroma_modes } else { 0 });
 		let settings = match caller.fingerprint.as_deref() {
 			Some(client) if paired => self.client_manager.settings(client),
 			_ => Default::default(),
 		};
 		let mac_foundation = crate::clients::settings::mac_foundation(&settings);
 		let foundation = mac_foundation
-			&& session
-				.as_ref()
-				.is_none_or(|session| session.application.mode.is_game())
+			&& game_mode
 			&& match caller.fingerprint.as_deref() {
 				Some(client) => self.foundation_enabled(client).await,
 				None => false,
@@ -240,6 +240,43 @@ pub(super) fn get_mac_address(address: IpAddr) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::healthcheck::CODEC_HEVC_MAIN10_HLG;
+	use crate::session::application::SessionMode;
+	use crate::webserver::security_tests::{caller, exchange, fixture, session_context};
+	use crate::webserver::server::WebLimits;
+
+	/// A resume reads what the running session can do: Desktop Mode has neither
+	/// HLG nor packed full chroma, and DESCRIBE does not offer them there.
+	#[tokio::test]
+	async fn desktop_mode_offers_no_hlg_and_no_packed_chroma() {
+		for (mode, hdr_formats, packed_modes) in [
+			(None, true, 3),
+			(Some(SessionMode::Game), true, 3),
+			(Some(SessionMode::Desktop), false, 0),
+		] {
+			let mut server = fixture(true, WebLimits::default()).server;
+			server.supported_codecs = CODEC_HEVC_MAIN10 | CODEC_HEVC_MAIN10_HLG;
+			server.packed_chroma_modes = 3;
+			let _foreground = match mode {
+				Some(mode) => {
+					let mut session = session_context([127, 0, 0, 1].into());
+					session.application.mode = mode;
+					Some(server.session_manager.reporting_session_for_test(session).await)
+				},
+				None => None,
+			};
+			let caller = caller(([192, 168, 1, 50], 50000).into(), None, false);
+			let request = "GET /serverinfo HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n";
+			let body = exchange(&server, caller, request.into()).await;
+			assert_eq!(
+				body.contains("<HdrFormats>3</HdrFormats>"),
+				hdr_formats,
+				"{mode:?}: {body}"
+			);
+			let packed = format!("<Packed444Modes>{packed_modes}</Packed444Modes>");
+			assert!(body.contains(&packed), "{mode:?}: {body}");
+		}
+	}
 
 	#[test]
 	fn every_session_is_a_virtual_display_with_hdr_from_a_10_bit_encoder() {

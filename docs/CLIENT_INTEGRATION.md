@@ -53,7 +53,8 @@ carrier codec and bit depth as an ordinary stream.
 | 8 | AV1 Main (10 bit) | SDR or HDR10 |
 
 1. Read `Packed444Modes` from `/serverinfo` to see which modes the host can
-   offer in Game Mode. Zero means no packed carrier passed the probes.
+   offer in Game Mode. Zero means no packed carrier passed the probes, or that
+   a Desktop Mode session runs.
 2. Check `a=x-rl-video.packed444Version:1` and
    `a=x-rl-video.packed444Modes:<mask>` in DESCRIBE for the selected session.
 3. In ANNOUNCE, request an offered carrier with ordinary 4:2:0 sampling and
