@@ -146,17 +146,60 @@ pub(super) fn entrypoint_label(entrypoint: VAEntrypoint) -> &'static str {
 type VerifiedEntryPoint = (PathBuf, VAProfile, ColorDescription, VAEntrypoint);
 static VERIFIED: Mutex<Vec<VerifiedEntryPoint>> = Mutex::new(Vec::new());
 
+/// The entry point the startup probe verified for `color`.
+///
+/// The probe does not encode every color (Rec.601, full-range H.264). Such a
+/// stream uses the entry point that encoded another color with its profile:
+/// whether low-power encoding works is a property of the driver and profile.
 pub(super) fn verified_entrypoint(node: &Path, profile: VAProfile, color: ColorDescription) -> Option<VAEntrypoint> {
-	VERIFIED
-		.lock()
-		.unwrap_or_else(|e| e.into_inner())
-		.iter()
-		.find(|(n, p, c, _)| n == node && *p == profile && *c == color)
-		.map(|(.., entrypoint)| *entrypoint)
+	let verified = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+	let of_profile = |exact: bool| {
+		verified
+			.iter()
+			.rev()
+			.find(|(n, p, c, _)| n == node && *p == profile && (!exact || *c == color))
+			.map(|(.., entrypoint)| *entrypoint)
+	};
+	of_profile(true).or_else(|| of_profile(false))
 }
 
 pub(super) fn remember_verified(node: &Path, profile: VAProfile, color: ColorDescription, entrypoint: VAEntrypoint) {
 	let mut verified = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
 	verified.retain(|(n, p, c, _)| !(n == node && *p == profile && *c == color));
 	verified.push((node.to_path_buf(), profile, color, entrypoint));
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Rec.601 is never probed. Its stream must not try low-power encoding
+	/// first where the probe found that only slice encoding works.
+	#[test]
+	fn an_unprobed_color_uses_the_entry_point_verified_for_its_profile() {
+		let node = Path::new("/dev/dri/test-an-unprobed-color");
+		let (probed, unprobed) = (ColorDescription::bt709(), ColorDescription::bt601());
+		assert_eq!(verified_entrypoint(node, VAProfileHEVCMain, probed), None);
+		remember_verified(node, VAProfileHEVCMain, probed, VAEntrypointEncSlice);
+		assert_eq!(
+			verified_entrypoint(node, VAProfileHEVCMain, unprobed),
+			Some(VAEntrypointEncSlice)
+		);
+		// A color that was probed keeps its own answer.
+		remember_verified(node, VAProfileHEVCMain, unprobed, VAEntrypointEncSliceLP);
+		assert_eq!(
+			verified_entrypoint(node, VAProfileHEVCMain, probed),
+			Some(VAEntrypointEncSlice)
+		);
+		assert_eq!(
+			verified_entrypoint(node, VAProfileHEVCMain, unprobed),
+			Some(VAEntrypointEncSliceLP)
+		);
+		// Another profile or node has none.
+		assert_eq!(verified_entrypoint(node, VAProfileHEVCMain + 1, probed), None);
+		assert_eq!(
+			verified_entrypoint(Path::new("/dev/dri/test-another-node"), VAProfileHEVCMain, probed),
+			None
+		);
+	}
 }
