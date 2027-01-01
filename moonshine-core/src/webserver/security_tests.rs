@@ -2954,6 +2954,18 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 			.contains("invalid_request")
 	);
 	assert!(post(r#"{"scale_percent":150}"#).await.contains("permission_denied"));
+	// A body that never comes holds no connection: not at all without the profile, briefly with it.
+	for (connector, expected) in [(&standard_tls, "HTTP/1.1 404"), (&mac_tls, "HTTP/1.1 408")] {
+		let mut socket = connect_tls(address, connector).await.unwrap();
+		let request = "POST /display-scale HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n";
+		socket.write_all(request.as_bytes()).await.unwrap();
+		let mut status = [0; 12];
+		tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut status))
+			.await
+			.expect("the host waits for the body")
+			.unwrap();
+		assert_eq!(std::str::from_utf8(&status).unwrap(), expected);
+	}
 	// A running Desktop can outlive a catalog update to Game Mode only.
 	let mut context = session_context(REMOTE.parse::<SocketAddr>().unwrap().ip());
 	context.application.mode = SessionMode::Desktop;

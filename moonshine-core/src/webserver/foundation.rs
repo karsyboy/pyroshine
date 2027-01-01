@@ -1,5 +1,7 @@
 //! The Game Mode subset of Enhanced's Foundation host integration.
 
+use std::time::Duration;
+
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, header};
 use serde::Deserialize;
@@ -15,6 +17,7 @@ pub(super) const SCALE: &str = "/display-scale";
 const DISPLAY_ID: &str = "pyroshine-game-output";
 const DISPLAY_NAME: &str = "Pyroshine Game Mode";
 const MAX_SCALE_BODY: usize = 1024;
+const BODY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Enhanced's Connect button finds a Desktop entry by role or by name. Require
 /// an actual isolated entry with that name and no selectable Desktop Mode.
@@ -92,8 +95,15 @@ impl Webserver {
 				if !is_json {
 					return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
 				}
-				let Ok(body) = Limited::new(request.into_body(), MAX_SCALE_BODY).collect().await else {
-					return error(StatusCode::BAD_REQUEST, "invalid_request");
+				// Before the body, which a device without the profile could hold back.
+				if !self.foundation_enabled(client).await {
+					return error(StatusCode::NOT_FOUND, "display_not_found");
+				}
+				let body = Limited::new(request.into_body(), MAX_SCALE_BODY).collect();
+				let body = match tokio::time::timeout(BODY_TIMEOUT, body).await {
+					Ok(Ok(body)) => body,
+					Ok(Err(_)) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
+					Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "invalid_request"),
 				};
 				let Ok(body) = serde_json::from_slice::<ScaleBody>(&body.to_bytes()) else {
 					return error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -105,7 +115,7 @@ impl Webserver {
 			},
 			_ => return error(StatusCode::METHOD_NOT_ALLOWED, "invalid_request"),
 		};
-		let _authorization = self.client_manager.authorization_gate.read().await;
+		let authorization = self.client_manager.authorization_gate.read().await;
 		if let Err(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
 			return refusal;
 		}
@@ -122,7 +132,18 @@ impl Webserver {
 				}),
 			);
 		}
-		match self.session_manager.game_display_scale(client, percent).await {
+		let request = self.session_manager.request_display_scale(client, percent).await;
+		// A slow compositor must not delay a revocation.
+		drop(authorization);
+		let scale = match request {
+			Ok(answer) => match tokio::time::timeout(super::session::LIVE_BITRATE_REPLY_TIMEOUT, answer).await {
+				Ok(answer) => answer.unwrap_or(Err(ScaleError::Stopped)),
+				// The compositor skips a request that nobody waits for.
+				Err(_) => Err(ScaleError::Busy),
+			},
+			Err(error) => Err(error),
+		};
+		match scale {
 			Ok(scale) => {
 				let mut steps = STEPS.to_vec();
 				steps.push(scale.recommended);
