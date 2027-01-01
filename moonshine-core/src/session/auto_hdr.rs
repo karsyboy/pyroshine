@@ -217,7 +217,19 @@ impl Expansion {
 	}
 }
 
-pub(crate) fn decide_with_runtime(
+pub(crate) fn decide(
+	config: AutoHdrConfig,
+	client: ClientPermission,
+	format: NegotiatedVideoFormat,
+	scene: Scene,
+) -> Expansion {
+	static TRUE_HDR_CONFIGURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	let true_hdr_configured = *TRUE_HDR_CONFIGURED
+		.get_or_init(|| std::env::var_os("MOONSHINE_TRUEHDR_LIBRARY").is_some_and(|path| !path.is_empty()));
+	decide_with_runtime(config, client, format, scene, true_hdr_configured)
+}
+
+fn decide_with_runtime(
 	config: AutoHdrConfig,
 	client: ClientPermission,
 	format: NegotiatedVideoFormat,
@@ -385,7 +397,7 @@ mod tests {
 				inseparable_overlay: false,
 			};
 			assert_eq!(
-				decide_with_runtime(config, permission, format, scene, false),
+				decide(config, permission, format, scene),
 				expected,
 				"{mode:?} {scene:?} {format:?}"
 			);
@@ -406,7 +418,7 @@ mod tests {
 			inseparable_overlay: false,
 		};
 		let format = pq();
-		let decide = |config, format, scene| decide_with_runtime(config, ClientPermission::Allow, format, scene, false);
+		let decide = |config, format, scene| super::decide(config, ClientPermission::Allow, format, scene);
 		assert!(matches!(
 			decide(config, format, scene),
 			Expansion::Convert(SdrToHdr::VulkanItm(_))

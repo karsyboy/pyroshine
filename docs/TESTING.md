@@ -82,17 +82,6 @@ python3 scripts/hardware_tests.py run --json ~/hw/pyrowave.json \
   --only session::stream::video::pyrowave::tests::ffi_loads_pinned_api
 ```
 
-For the NVIDIA TrueHDR converter test, stage the runtime beside the Cargo
-profile being tested (`target/debug/truehdr` by default, or
-`target/release/truehdr` with `--release`). The hardware report detects it there
-or in the package layout next to a prebuilt test executable.
-
-```sh
-python3 scripts/stage-truehdr.py target/debug/truehdr
-python3 scripts/hardware_tests.py run --only \
-  session::stream::video::pipeline::convert::tests::true_hdr_converter_and_hevc_across_epochs_on_gpu
-```
-
 A test passes only when its harness reports exactly one passed test. Each
 test is killed and failed after `--timeout` seconds (default 900); tests that
 normally finish within a second carry a 120 s `timeout` in the registry, so a

@@ -280,9 +280,6 @@ jobs:
       if: steps.pyrowave.outputs.cache-hit != 'true'
       run: ./scripts/build-pyrowave.sh "$RUNNER_TEMP/pyrowave" "$RUNNER_TEMP/pyrowave-install"
 
-    - name: Stage pinned NVIDIA TrueHDR
-      run: python3 scripts/stage-truehdr.py "$RUNNER_TEMP/binaries/truehdr"
-
     # Only the server is shipped; the workspace's test tools are not built.
     - name: Build
       run: |
@@ -359,8 +356,6 @@ jobs:
         cp ./target/release/moonshine "$STAGE/bin/pyroshine"
         cp -R ./web/dist "$STAGE/share/pyroshine/web"
         cp ./target/release/libpyrowave-shared.so.1 "$STAGE/lib/"
-        mkdir -p "$STAGE/lib/pyroshine"
-        cp -R ./target/release/truehdr "$STAGE/lib/pyroshine/truehdr"
         cp ./dist/start-pyroshine.sh ./dist/60-pyroshine.rules ./dist/72-pyroshine-isolation.rules \
            ./dist/pyroshine.apparmor ./dist/50-pyroshine-inhibit-sleep.rules \
            ./dist/51-pyroshine-power.rules \

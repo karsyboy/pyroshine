@@ -322,11 +322,6 @@ install_opt() {
     "rm -f '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.0'"
     "install -m755 '${S}/lib/libpyrowave-shared.so.1' '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.1'"
 
-    # The pinned NVIDIA TrueHDR runtime and its accompanying notices.
-    "mkdir -p '${PYROSHINE_HOME}/lib/pyroshine'"
-    "rm -rf '${PYROSHINE_HOME}/lib/pyroshine/truehdr'"
-    "if [[ -d '${S}/lib/pyroshine/truehdr' ]]; then cp -R '${S}/lib/pyroshine/truehdr' '${PYROSHINE_HOME}/lib/pyroshine/truehdr'; fi"
-
     # The web management interface, served from share/
     "rm -rf '${PYROSHINE_HOME}/share/pyroshine/web'"
     "cp -R '${S}/share/pyroshine/web' '${PYROSHINE_HOME}/share/pyroshine/web'"

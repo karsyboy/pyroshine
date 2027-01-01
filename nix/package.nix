@@ -1,7 +1,6 @@
 {
   lib,
   rustPlatform,
-  stdenv,
   addDriverRunpath,
   cmake,
   pkg-config,
@@ -20,13 +19,10 @@
   callPackage,
   pyrowave ? callPackage ./pyrowave.nix { },
   pyroshine-web ? callPackage ./web.nix { },
-  truehdr ? callPackage ./truehdr.nix { },
 }:
 
 let
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
-
-  withTrueHdr = stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64;
 
   # Only what the build actually consumes, so touching flake.nix, the README,
   # or CI config doesn't rebuild the world. The web interface and PyroWave are
@@ -134,9 +130,6 @@ rustPlatform.buildRustPackage {
 
     # Not active; see docs/NIXOS.md.
     install -Dm644 dist/51-pyroshine-power.rules $out/share/pyroshine/51-pyroshine-power.rules
-  '' + lib.optionalString withTrueHdr ''
-    mkdir -p $out/lib/pyroshine
-    ln -s ${truehdr} $out/lib/pyroshine/truehdr
   '';
 
   postFixup = ''
@@ -168,7 +161,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "Pyroshine server with native PyroWave support";
     homepage = "https://github.com/karsyboy/pyroshine";
-    license = [ lib.licenses.bsd2 ] ++ lib.optional withTrueHdr lib.licenses.unfree;
+    license = lib.licenses.bsd2;
     platforms = [
       "x86_64-linux"
       "aarch64-linux"

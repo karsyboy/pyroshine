@@ -59,7 +59,7 @@ REQUIREMENTS = (
 
 # Probed environment worth recording beside each result.
 RECORDED_ENVIRONMENT = ("MOONSHINE_TEST_NVML", "MOONSHINE_PYROWAVE_LIBRARY", "MOONSHINE_TEST_RENDER_NODE",
-                        "MOONSHINE_RENDER_NODE")
+                        "MOONSHINE_RENDER_NODE", "MOONSHINE_TRUEHDR_LIBRARY")
 
 
 def group_name(gid):
@@ -246,20 +246,11 @@ def probe(args):
         bool(library and os.path.exists(library)),
         library or "no PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)",
     )
-    if args.test_binary:
-        profile = Path(args.test_binary).resolve().parent
-        if profile.name == "deps":
-            profile = profile.parent
-        elif profile.name == "out" and len(profile.parents) >= 4 and profile.parents[2].name == "build":
-            profile = profile.parents[3]
-    else:
-        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
-        profile = target / ("release" if args.release else "debug")
-    truehdr = next((directory for directory in (
-        profile / "../lib/pyroshine/truehdr", profile / "truehdr"
-    ) if (directory / "nvvfx/libs/libVideoFX.so").is_file()), None)
-    found["truehdr-library"] = (truehdr is not None, str(truehdr) if truehdr else
-                                f"stage the pinned TrueHDR runtime beside the test build in {profile}")
+    truehdr = os.environ.get("MOONSHINE_TRUEHDR_LIBRARY")
+    found["truehdr-library"] = (
+        bool(truehdr and Path(truehdr).is_absolute() and Path(truehdr).is_file()),
+        truehdr or "no TrueHDR library (MOONSHINE_TRUEHDR_LIBRARY)",
+    )
     unsupported = os.environ.get("MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE")
     found["unsupported-render-node"] = (
         bool(unsupported and writable(unsupported)),

@@ -271,7 +271,6 @@ pub(super) fn hidden_behind_focus(
 /// Diagnostics belong to this compositor and the applied output mode. Only
 /// opt-in applications inspect their scene, and only transitions are logged.
 pub(in crate::session::compositor) struct AutoHdrDiagnostics {
-	true_hdr_available: bool,
 	base_config: AutoHdrConfig,
 	config: AutoHdrConfig,
 	output: Option<(NegotiatedVideoFormat, ClientPermission)>,
@@ -279,9 +278,8 @@ pub(in crate::session::compositor) struct AutoHdrDiagnostics {
 }
 
 impl AutoHdrDiagnostics {
-	pub(super) fn new(config: AutoHdrConfig, true_hdr_available: bool) -> Self {
+	pub(super) fn new(config: AutoHdrConfig) -> Self {
 		Self {
-			true_hdr_available,
 			base_config: config,
 			config,
 			output: None,
@@ -338,19 +336,12 @@ impl AutoHdrDiagnostics {
 
 	pub(super) fn decision(&self, scene: Scene) -> Option<Expansion> {
 		let (negotiated, permission) = self.output?;
-		Some(auto_hdr::decide_with_runtime(
-			self.config,
-			permission,
-			negotiated,
-			scene,
-			self.true_hdr_available,
-		))
+		Some(auto_hdr::decide(self.config, permission, negotiated, scene))
 	}
 
 	pub(super) fn observe(&mut self, scene: Scene, capture: FrameColorSpace, overlay: bool) -> Option<Expansion> {
 		let (negotiated, permission) = self.output?;
-		let decision =
-			auto_hdr::decide_with_runtime(self.config, permission, negotiated, scene, self.true_hdr_available);
+		let decision = auto_hdr::decide(self.config, permission, negotiated, scene);
 		let current = Some((scene, capture, overlay, decision));
 		if self.last != current {
 			self.last = current;
@@ -395,7 +386,7 @@ mod auto_hdr_tests {
 			auto_hdr_sdr_white_nits: Some(100),
 			..Default::default()
 		};
-		let mut diagnostics = AutoHdrDiagnostics::new(global.with_overrides(application), false);
+		let mut diagnostics = AutoHdrDiagnostics::new(global.with_overrides(application));
 		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
 		let scene = Scene {
 			primary: Primary::Unidentified,
@@ -439,13 +430,10 @@ mod auto_hdr_tests {
 
 	#[test]
 	fn auto_hdr_scene_transitions_follow_the_current_output() {
-		let mut diagnostics = AutoHdrDiagnostics::new(
-			AutoHdrConfig {
-				auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
-				..Default::default()
-			},
-			false,
-		);
+		let mut diagnostics = AutoHdrDiagnostics::new(AutoHdrConfig {
+			auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+			..Default::default()
+		});
 		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
 		let sdr = Scene {
 			primary: Primary::Game,
