@@ -84,7 +84,8 @@ a library or extension name:
   both ranges and the BT.2020 matrix for 10-bit output. The chosen encoder of each profile is recorded
   (`EncoderTable`) and used by every stream of that profile until restart.
   Desktop Mode runs the same probe on the desktop's own GPU at each launch, with
-  `desktop.encoder`, and uses that result for the session. A GPU that converts with
+  `desktop.encoder` and without the PQ and HLG variants, since its capture is
+  SDR, and uses that result for the session. A GPU that converts with
   wrong colors keeps those profiles unadvertised and reports a **Color
   conversion** warning, or a failure when no profile remains. Stream setup runs
   the same self-check and stops the stream with a color-conversion cause

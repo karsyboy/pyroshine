@@ -18,11 +18,14 @@ use super::codecs::{
 };
 use super::report::{HealthReport, ProfileProbe};
 
+/// `hdr_queue` is the conversion queue that also checks the HLG conversion, or
+/// `None` for Desktop Mode, whose capture is SDR: no PQ or HLG variant is then
+/// probed.
 pub(super) fn check_codecs(
 	report: &mut HealthReport,
 	context: Option<&VideoContext>,
 	preference: EncoderPreference,
-	hlg_queue: Option<ConversionQueueMode>,
+	hdr_queue: Option<ConversionQueueMode>,
 ) {
 	let start = Instant::now();
 	let Some(context) = context else {
@@ -35,7 +38,7 @@ pub(super) fn check_codecs(
 	};
 	report.gpu.probe_identity = Some((crate::gpu::device_uuid(context), preference));
 	let mut offer = Offer::default();
-	probe_conventional(report, &mut offer, context, preference, hlg_queue);
+	probe_conventional(report, &mut offer, context, preference, hdr_queue);
 	probe_pyrowave(report, &mut offer, context, start);
 	report.supported_codecs = offer.profiles;
 	summarize(report, &offer, start);
@@ -78,19 +81,25 @@ fn probe_conventional(
 	offer: &mut Offer,
 	context: &VideoContext,
 	preference: EncoderPreference,
-	hlg_queue: Option<ConversionQueueMode>,
+	hdr_queue: Option<ConversionQueueMode>,
 ) {
 	let several = preference.candidates().len() > 1;
+	let mut hlg = HlgConversion::default();
 	for &(codec, chroma, depth, bit, label) in CONVENTIONAL_PROFILES {
 		let hlg_base = hlg_base_bit(bit);
-		if hlg_base.is_some_and(|base| hlg_queue.is_none() || offer.profiles & base == 0) {
+		if hlg_base.is_some_and(|base| hdr_queue.is_none() || offer.profiles & base == 0) {
 			continue;
 		}
 		let mut reasons = Vec::new();
 		let backend = preference.candidates().iter().copied().find(|&backend| {
-			let probe = match hlg_queue {
-				Some(queue) if hlg_base.is_some() => probe_hlg(context, backend, codec, chroma, queue),
-				_ => probe_profile(context, backend, codec, chroma, depth),
+			let probe = match hdr_queue {
+				Some(queue) if hlg_base.is_some() => probe_backend(context, backend, &hlg_variants(codec, chroma))
+					.and_then(|()| hlg.check(context, queue, backend.convert_format(chroma, depth)?)),
+				_ => probe_backend(
+					context,
+					backend,
+					&profile_variants(codec, chroma, depth, hdr_queue.is_some()),
+				),
 			};
 			if let Err(error) = &probe {
 				tracing::debug!(label, backend = backend.label(), %error, "Video profile is not supported");
@@ -321,61 +330,83 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 	),
 ];
 
-/// Probe a conventional profile on one backend exactly as a stream would use
-/// it (an encoder instance with constant-bitrate rate control); returns the
-/// first reason it cannot be used.
-fn probe_profile(
-	ctx: &VideoContext,
-	backend: EncoderBackend,
+/// A color variant of a profile, and its name in a probe error.
+type ColorVariant = (&'static str, NegotiatedVideoFormat);
+
+/// The variants that must all work before a profile is advertised.
+///
+/// The protocol uses one profile bit for both sample ranges and, at 10 bits,
+/// both SDR and PQ. `pq` is off for a capture that only delivers SDR.
+pub(super) fn profile_variants(
 	codec: VideoCodec,
 	chroma: ChromaFormat,
 	depth: BitDepth,
-) -> Result<(), String> {
-	let limited_sdr = NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Limited);
-	probe_backend(ctx, backend, limited_sdr)?;
-	// The protocol uses one profile bit for both sample ranges and, at
-	// 10 bits, both SDR and PQ. Probe both PQ ranges before advertising
-	// these HEVC and AV1 profiles.
+	pq: bool,
+) -> Vec<ColorVariant> {
+	let sdr = |range| NegotiatedVideoFormat::sdr(codec, chroma, depth, range);
+	let hdr10 = |range| NegotiatedVideoFormat::hdr10(codec, chroma, range);
+	let mut variants = vec![("", sdr(ColorRange::Limited))];
 	if codec == VideoCodec::Hevc {
-		probe_backend(
-			ctx,
-			backend,
-			NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Full),
-		)
-		.map_err(|error| format!("full-range SDR: {error}"))?;
+		variants.push(("full-range SDR", sdr(ColorRange::Full)));
 	}
-	if depth == BitDepth::Ten && matches!(codec, VideoCodec::Hevc | VideoCodec::Av1) {
-		for range in [ColorRange::Limited, ColorRange::Full] {
-			probe_backend(ctx, backend, NegotiatedVideoFormat::hdr10(codec, chroma, range))
-				.map_err(|error| format!("{range:?}-range PQ: {error}"))?;
+	if pq && depth == BitDepth::Ten && matches!(codec, VideoCodec::Hevc | VideoCodec::Av1) {
+		variants.push(("Limited-range PQ", hdr10(ColorRange::Limited)));
+		variants.push(("Full-range PQ", hdr10(ColorRange::Full)));
+	}
+	variants
+}
+
+fn hlg_variants(codec: VideoCodec, chroma: ChromaFormat) -> [ColorVariant; 2] {
+	let hlg = |range| NegotiatedVideoFormat::hlg(codec, chroma, range);
+	[
+		("Limited-range HLG", hlg(ColorRange::Limited)),
+		("Full-range HLG", hlg(ColorRange::Full)),
+	]
+}
+
+/// The HLG self-check of each converter output, which HEVC and AV1 share.
+#[derive(Default)]
+struct HlgConversion(Vec<(convert::ConvertFormat, Result<(), String>)>);
+
+impl HlgConversion {
+	fn check(
+		&mut self,
+		ctx: &VideoContext,
+		queue: ConversionQueueMode,
+		format: convert::ConvertFormat,
+	) -> Result<(), String> {
+		use crate::session::capture::frame::FrameColorSpace::Srgb;
+		if let Some((_, result)) = self.0.iter().find(|(known, _)| *known == format) {
+			return result.clone();
 		}
+		let hlg = convert::ColorSpace::Hlg(Srgb);
+		let result =
+			convert::self_check(ctx, queue, format, &[(hlg, false), (hlg, true)]).map_err(|error| error.detail);
+		self.0.push((format, result.clone()));
+		result
 	}
-	Ok(())
 }
 
-fn probe_hlg(
-	ctx: &VideoContext,
-	backend: EncoderBackend,
-	codec: VideoCodec,
-	chroma: ChromaFormat,
-	queue: ConversionQueueMode,
-) -> Result<(), String> {
-	use crate::session::capture::frame::FrameColorSpace::Srgb;
-	for range in [ColorRange::Limited, ColorRange::Full] {
-		let format = NegotiatedVideoFormat::hlg(codec, chroma, range);
-		probe_backend(ctx, backend, format).map_err(|error| format!("{range:?}-range HLG: {error}"))?;
-	}
-	let format = backend.convert_format(chroma, BitDepth::Ten)?;
-	let hlg = convert::ColorSpace::Hlg(Srgb);
-	convert::self_check(ctx, queue, format, &[(hlg, false), (hlg, true)]).map_err(|error| error.detail)
-}
-
-fn probe_backend(ctx: &VideoContext, backend: EncoderBackend, format: NegotiatedVideoFormat) -> Result<(), String> {
+/// Probe color variants of one profile on one backend exactly as a stream would
+/// use it (an encoder instance with constant-bitrate rate control); returns the
+/// first reason it cannot be used.
+fn probe_backend(ctx: &VideoContext, backend: EncoderBackend, variants: &[ColorVariant]) -> Result<(), String> {
 	use crate::session::stream::video::{nvenc, vaapi};
-	match backend {
-		EncoderBackend::Vulkan => probe_vulkan(ctx, format),
-		EncoderBackend::Vaapi => vaapi::probe(ctx, format),
-		EncoderBackend::Nvenc => nvenc::probe(ctx, format),
+	let probe = match backend {
+		EncoderBackend::Vulkan => return probe_vulkan_variants(ctx, variants),
+		EncoderBackend::Vaapi => vaapi::probe,
+		EncoderBackend::Nvenc => nvenc::probe,
+	};
+	variants
+		.iter()
+		.try_for_each(|&(name, format)| probe(ctx, format).map_err(|error| variant_error(name, error)))
+}
+
+fn variant_error(name: &str, error: String) -> String {
+	if name.is_empty() {
+		error
+	} else {
+		format!("{name}: {error}")
 	}
 }
 
@@ -430,14 +461,35 @@ pub(crate) fn probe_vulkan_capabilities(
 }
 
 pub(crate) fn probe_vulkan(ctx: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
+	probe_vulkan_variants(ctx, &[("", format)])
+}
+
+/// Probe `variants` of one profile with one encoder. With a YUV source the
+/// color is only part of the stream's headers, so an encoder takes another one
+/// the way it does in a stream, without a new video session.
+fn probe_vulkan_variants(ctx: &VideoContext, variants: &[ColorVariant]) -> Result<(), String> {
+	let mut encoder: Option<Encoder> = None;
+	for &(name, format) in variants {
+		let color = StreamColor::Other(color_description_for(format)?);
+		let result = match &mut encoder {
+			Some(encoder) => encoder
+				.reconfigure(Source::Yuv, color)
+				.map_err(|error| error.to_string()),
+			None => vulkan_probe_encoder(ctx, format, color).map(|created| encoder = Some(created)),
+		};
+		result.map_err(|error| variant_error(name, error))?;
+	}
+	Ok(())
+}
+
+fn vulkan_probe_encoder(
+	ctx: &VideoContext,
+	format: NegotiatedVideoFormat,
+	color: StreamColor,
+) -> Result<Encoder, String> {
 	let (pixelforge_codec, _, config) = vulkan_probe_config(ctx, format.codec, format.chroma, format.bit_depth)?;
 	probe_vulkan_capabilities(ctx, pixelforge_codec, format.chroma, format.bit_depth)?;
-	let config = config
-		.with_source(Source::Yuv)
-		.with_color(StreamColor::Other(color_description_for(format)?));
-	Encoder::new(ctx.clone(), config)
-		.map(drop)
-		.map_err(|error| error.to_string())
+	Encoder::new(ctx.clone(), config.with_source(Source::Yuv).with_color(color)).map_err(|error| error.to_string())
 }
 
 /// Indented lines naming the unavailable profiles within `mask`, one line per
@@ -516,11 +568,6 @@ pub(super) fn check_packed_chroma(
 			continue;
 		}
 		let result = (|| {
-			let layout = EncoderBackend::Nvenc.convert_format(ChromaFormat::Yuv420, depth)?;
-			conversion[usize::from(depth == BitDepth::Ten)]
-				.get_or_insert_with(|| convert::check_packed_chroma(context, queue, layout))
-				.as_ref()
-				.map_err(|error| error.detail.clone())?;
 			// Probe the larger carrier for both SDR ranges and (for Main10)
 			// both PQ ranges. A single wire bit covers all four requests.
 			let limits = nvenc::probe_packed(
@@ -539,6 +586,13 @@ pub(super) fn check_packed_chroma(
 					)?;
 				}
 			}
+			// Last: compiling its shader takes much longer than finding out
+			// that the host has no NVENC.
+			let layout = EncoderBackend::Nvenc.convert_format(ChromaFormat::Yuv420, depth)?;
+			conversion[usize::from(depth == BitDepth::Ten)]
+				.get_or_insert_with(|| convert::check_packed_chroma(context, queue, layout))
+				.as_ref()
+				.map_err(|error| error.detail.clone())?;
 			Ok::<_, String>(limits)
 		})();
 		match result {
