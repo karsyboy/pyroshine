@@ -695,7 +695,8 @@ mod negotiation_domains {
 		server.supported_codecs |= CODEC_PYROWAVE_EXTENDED_COLOR;
 		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
 		assert!(describe.contains("a=x-ss-pyrowave.capabilityFlags:1019\r\n"));
-		assert!(describe.contains("a=x-rl-video.hdrFormats:131\r\n"));
+		// HEVC Main10 passed no HLG probe here, so only PyroWave's flag is set.
+		assert!(describe.contains("a=x-rl-video.hdrFormats:129\r\n"));
 		assert!(!server.description().contains("a=x-rl-video.hdrFormats:"));
 		assert_eq!(announce(&server, &grant, sdp(&record_hlg)).await.0, 500);
 		let sdr_mask = CODEC_PYROWAVE | CODEC_PYROWAVE_EXTENDED_COLOR;

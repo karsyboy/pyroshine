@@ -577,7 +577,9 @@ If Enhanced cannot retry automatically, select **Opus** before reconnecting.
 Rubylight clients can request static HLG with
 `a=x-rl-video[0].hdrFormat:2` and `dynamicRangeMode:1`. Game Mode advertises
 HLG in `HdrFormats` and `a=x-rl-video.hdrFormats` after the profile probe.
-Bit 128 also permits an explicit record PyroWave HLG request. Foundation PYRF
+Bit 2 is set when every advertised 10-bit HEVC and AV1 profile passed its HLG
+probe, or when the host has none and PyroWave has HLG. Bit 128 permits an
+explicit record PyroWave HLG request. Foundation PYRF
 selects HLG through its own capability flags and `dynamicRangeMode:2`.
 See [PyroWave Auto HDR](PYROWAVE.md#auto-hdr-in-game-mode).
 

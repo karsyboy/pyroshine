@@ -29,26 +29,47 @@ pub(crate) const HDR_FORMAT_HLG: u8 = 2;
 pub(crate) const HDR_FORMAT_PYROWAVE_HLG: u8 = 128;
 pub(crate) const HDR_FORMAT_ANNOUNCE: &str = "x-rl-video[0].hdrFormat";
 
-/// HLG is advertised only when a corresponding probed ten-bit profile exists.
+/// The `HdrFormats` of a host, or `None` when it has nothing beyond stock HDR10.
+///
+/// A client reads [`HDR_FORMAT_HLG`] before the codec is known, so it is offered
+/// only when each advertised 10-bit HEVC and AV1 profile passed its HLG probe:
+/// with the others the host would refuse what it offered.
+/// [`HDR_FORMAT_PYROWAVE_HLG`] says that PyroWave has HLG. Nightjar asks for
+/// that only when it also sees [`HDR_FORMAT_HLG`], which a host without 10-bit
+/// HEVC and AV1 therefore sends too.
 pub(crate) fn hdr_format_offers(capabilities: u32) -> Option<u8> {
 	use crate::healthcheck::supports_video_format;
 	use crate::session::stream::video::{ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
 
-	let supports_hlg = |codec| {
-		[ChromaFormat::Yuv420, ChromaFormat::Yuv444].into_iter().any(|chroma| {
-			supports_video_format(
-				capabilities,
-				NegotiatedVideoFormat::hlg(codec, chroma, ColorRange::Limited),
-			)
-		})
+	let chromas = [ChromaFormat::Yuv420, ChromaFormat::Yuv444];
+	let hlg = |codec, chroma| {
+		supports_video_format(
+			capabilities,
+			NegotiatedVideoFormat::hlg(codec, chroma, ColorRange::Limited),
+		)
 	};
-	if supports_hlg(VideoCodec::PyroWave) {
-		Some(HDR_FORMAT_PQ | HDR_FORMAT_HLG | HDR_FORMAT_PYROWAVE_HLG)
-	} else if supports_hlg(VideoCodec::Hevc) || supports_hlg(VideoCodec::Av1) {
-		Some(HDR_FORMAT_PQ | HDR_FORMAT_HLG)
+	let pyrowave = chromas.into_iter().any(|chroma| hlg(VideoCodec::PyroWave, chroma));
+	let mut conventional = [VideoCodec::Hevc, VideoCodec::Av1]
+		.into_iter()
+		.flat_map(|codec| chromas.map(|chroma| (codec, chroma)))
+		.filter(|&(codec, chroma)| {
+			let hdr10 = NegotiatedVideoFormat::hdr10(codec, chroma, ColorRange::Limited);
+			supports_video_format(capabilities, hdr10)
+		})
+		.peekable();
+	let any_codec = if conventional.peek().is_some() {
+		conventional.all(|(codec, chroma)| hlg(codec, chroma))
 	} else {
-		None
+		pyrowave
+	};
+	let mut formats = HDR_FORMAT_PQ;
+	if any_codec {
+		formats |= HDR_FORMAT_HLG;
 	}
+	if pyrowave {
+		formats |= HDR_FORMAT_PYROWAVE_HLG;
+	}
+	(formats != HDR_FORMAT_PQ).then_some(formats)
 }
 
 /// What depends on the session a DESCRIBE answers for.
@@ -232,4 +253,49 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		pause::VERSION,
 		cipher::OFFERED,
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::healthcheck::{
+		CODEC_AV1_MAIN10, CODEC_AV1_MAIN10_HLG, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG,
+		CODEC_HEVC_REXT_10444, CODEC_HEVC_REXT_10444_HLG, CODEC_PYROWAVE, CODEC_PYROWAVE_444,
+		CODEC_PYROWAVE_EXTENDED_COLOR, CODEC_PYROWAVE_HDR,
+	};
+
+	#[test]
+	fn hlg_is_offered_only_for_the_codecs_that_have_it() {
+		const HEVC: u32 = CODEC_HEVC | CODEC_HEVC_MAIN10;
+		const HEVC_HLG: u32 = HEVC | CODEC_HEVC_MAIN10_HLG;
+		const AV1_HLG: u32 = CODEC_AV1_MAIN10 | CODEC_AV1_MAIN10_HLG;
+		const PYROWAVE: u32 = CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+		const PYROWAVE_HLG: u32 = PYROWAVE | CODEC_PYROWAVE_EXTENDED_COLOR;
+		for (name, capabilities, offers) in [
+			("nothing", 0, None),
+			("8-bit only", CODEC_H264 | CODEC_HEVC, None),
+			("PQ only", HEVC | PYROWAVE, None),
+			("HEVC", HEVC_HLG, Some(3)),
+			("HEVC and AV1", HEVC_HLG | AV1_HLG, Some(3)),
+			("HEVC, but not AV1", HEVC_HLG | CODEC_AV1_MAIN10, None),
+			("4:2:0, but not 4:4:4", HEVC_HLG | CODEC_HEVC_REXT_10444, None),
+			(
+				"4:2:0 and 4:4:4",
+				HEVC_HLG | CODEC_HEVC_REXT_10444 | CODEC_HEVC_REXT_10444_HLG,
+				Some(3),
+			),
+			("HEVC, with PyroWave in PQ", HEVC_HLG | PYROWAVE, Some(3)),
+			("every codec", HEVC_HLG | AV1_HLG | PYROWAVE_HLG, Some(131)),
+			("PyroWave, but not HEVC", HEVC | PYROWAVE_HLG, Some(129)),
+			(
+				"PyroWave, but not AV1",
+				HEVC_HLG | CODEC_AV1_MAIN10 | PYROWAVE_HLG,
+				Some(129),
+			),
+			("PyroWave beside 8-bit HEVC", CODEC_HEVC | PYROWAVE_HLG, Some(131)),
+			("PyroWave alone", PYROWAVE_HLG, Some(131)),
+		] {
+			assert_eq!(hdr_format_offers(capabilities), offers, "{name}");
+		}
+	}
 }
