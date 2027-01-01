@@ -7,6 +7,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+#include <libavutil/log.h>
 #include <libavutil/version.h>
 
 #define STRINGIFY_INNER(value) #value
@@ -27,7 +28,8 @@
     X(av_frame_alloc)            \
     X(av_frame_free)             \
     X(av_frame_get_buffer)       \
-    X(av_frame_make_writable)
+    X(av_frame_make_writable)    \
+    X(av_log_set_level)
 
 #define DECLARE(name) __typeof__(&name) name;
 static struct {
@@ -37,8 +39,10 @@ static struct {
 } api;
 #undef DECLARE
 
+static const char codec_library[] = "libavcodec.so." STRINGIFY(LIBAVCODEC_VERSION_MAJOR);
+
 static void load_ffmpeg(void) {
-    void *codec = dlopen("libavcodec.so." STRINGIFY(LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    void *codec = dlopen(codec_library, RTLD_NOW | RTLD_LOCAL);
     void *util = dlopen("libavutil.so." STRINGIFY(LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
     if (!codec || !util)
         goto unavailable;
@@ -50,6 +54,8 @@ static void load_ffmpeg(void) {
 #undef LOAD_CODEC
 #undef LOAD_UTIL
 
+    // FFmpeg writes to stderr itself, and warns at every close of an encoder.
+    api.av_log_set_level(AV_LOG_ERROR);
     // The function pointers stay valid for the life of the process.
     api.ready = 1;
     return;
@@ -65,6 +71,10 @@ static const AVCodec *find_encoder(const char *name) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, load_ffmpeg);
     return api.ready ? api.avcodec_find_encoder_by_name(name) : NULL;
+}
+
+const char *moonshine_dolby_library(void) {
+    return codec_library;
 }
 
 int moonshine_dolby_available(const char *name) {

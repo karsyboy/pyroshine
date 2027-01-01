@@ -1,6 +1,7 @@
 //! AC-3 and E-AC-3 encoding shared by Foundation and Rubylight.
 
 use std::fmt;
+use std::sync::LazyLock;
 
 use super::AudioChannels;
 
@@ -88,16 +89,36 @@ mod encoder;
 #[cfg(foundation_dolby)]
 pub(super) use encoder::DolbyEncoder;
 
-pub(crate) fn available(codec: DolbyCodec) -> bool {
+/// The bits of the codecs that this host encodes. Finding out loads FFmpeg, so
+/// [`probe`] does it when the server starts and not while a client waits.
+static CODECS: LazyLock<u8> = LazyLock::new(|| {
 	#[cfg(foundation_dolby)]
 	{
-		encoder::available(codec)
+		let codecs = [DolbyCodec::Ac3, DolbyCodec::Eac3]
+			.into_iter()
+			.filter(|codec| encoder::available(*codec))
+			.fold(0, |mask, codec| mask | codec.rubylight_bit());
+		if codecs == 0 {
+			tracing::info!(
+				library = encoder::library(),
+				"AC-3 and E-AC-3 audio is not offered: cannot use the FFmpeg library this build needs"
+			);
+		}
+		codecs
 	}
 	#[cfg(not(foundation_dolby))]
 	{
-		let _ = codec;
-		false
+		tracing::info!("AC-3 and E-AC-3 audio is not offered: Pyroshine was built without FFmpeg");
+		0
 	}
+});
+
+pub(crate) fn probe() {
+	LazyLock::force(&CODECS);
+}
+
+pub(crate) fn available(codec: DolbyCodec) -> bool {
+	rubylight_codecs() & codec.rubylight_bit() != 0
 }
 
 /// Rubylight v1 uses first/last flags, a little-endian frame index and zero padding.
@@ -110,8 +131,5 @@ pub(super) fn write_chunk(payload: &mut [u8], piece: &[u8], index: u16, first: b
 }
 
 pub(crate) fn rubylight_codecs() -> u8 {
-	[DolbyCodec::Ac3, DolbyCodec::Eac3]
-		.into_iter()
-		.filter(|codec| available(*codec))
-		.fold(0, |mask, codec| mask | codec.rubylight_bit())
+	*CODECS
 }

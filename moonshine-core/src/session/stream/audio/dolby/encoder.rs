@@ -15,6 +15,7 @@ struct Encoder {
 }
 
 unsafe extern "C" {
+	fn moonshine_dolby_library() -> *const c_char;
 	fn moonshine_dolby_available(name: *const c_char) -> i32;
 	fn moonshine_dolby_open(name: *const c_char, channels: i32, bitrate: i32, out: *mut *mut Encoder) -> i32;
 	fn moonshine_dolby_free(encoder: *mut Encoder);
@@ -32,6 +33,14 @@ fn name(codec: DolbyCodec) -> &'static CStr {
 		DolbyCodec::Ac3 => c"ac3",
 		DolbyCodec::Eac3 => c"eac3",
 	}
+}
+
+/// The library that the encoders come from.
+pub(super) fn library() -> &'static str {
+	// The shim returns a static, NUL-terminated ASCII string.
+	unsafe { CStr::from_ptr(moonshine_dolby_library()) }
+		.to_str()
+		.unwrap_or_default()
 }
 
 pub(super) fn available(codec: DolbyCodec) -> bool {

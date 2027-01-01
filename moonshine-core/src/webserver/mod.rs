@@ -204,6 +204,9 @@ impl Webserver {
 			limits: WebLimits::default(),
 		};
 
+		// `/serverinfo` names the audio codecs; looking for them loads FFmpeg.
+		crate::session::stream::audio::dolby::probe();
+
 		// Run HTTP webserver.
 		let http_address = resolve_listen_address(address, server.webserver_config.port)?;
 		server.spawn_listener("http", http_address, None, ShutdownReason::HttpShutdown);
