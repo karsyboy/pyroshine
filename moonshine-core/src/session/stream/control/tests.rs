@@ -1433,6 +1433,57 @@ mod enet {
 		server.cancel().await;
 	}
 
+	/// An application animates its pointer faster than images may go: the client gets
+	/// some of them, and the last one although nothing changes after it.
+	#[tokio::test]
+	async fn qt_cursor_images_are_limited_and_end_with_the_newest() {
+		use moonshine_management::dto::{ClientFamilyPreference, ClientProfile};
+
+		let server = Server::start(60);
+		let grant = server.authorization_tx.borrow().clone();
+		let mut options = grant.options().clone();
+		options.settings.stream_profile = Some(ClientProfile {
+			family: ClientFamilyPreference::QtVPlus,
+			..Default::default()
+		});
+		let mut grant = grant.with_options(options);
+		grant.record_qt_cursor_output(false);
+		server.authorization_tx.send_replace(grant);
+		let mut client = server.connect().await;
+		client.send(&KEY, &plaintext_control(0x5509, &[1, 1, 0, 0])).await;
+		let separation = server.separations.try_recv().unwrap().unwrap();
+
+		let started = Instant::now();
+		let mut newest = 0;
+		for value in 0..60 {
+			let image = CursorImage::new(2, 1, (0, 0), vec![value; 8].into()).unwrap();
+			newest = image.id;
+			server.cursor_tx.send_replace(Some(CursorView {
+				separation,
+				shape: CursorShape::Image(Arc::new(image)),
+				visible: true,
+				position: (1, 2),
+				clip: None,
+				warps: 0,
+			}));
+			client.pump(Duration::from_millis(5)).await;
+		}
+		client.pump(Duration::from_millis(200)).await;
+		let most = started.elapsed().as_millis() / 33 + 1;
+		let images: Vec<_> = client
+			.feedback(&KEY)
+			.into_iter()
+			.filter(|message| message.starts_with(&[9, 0x55]))
+			.collect();
+		assert!(
+			(2..=most).contains(&(images.len() as u128)),
+			"{} of at most {most}",
+			images.len()
+		);
+		assert_eq!(images.last().unwrap()[8..12], newest.to_le_bytes());
+		server.cancel().await;
+	}
+
 	/// The statistics overlay: a client gets what it asked for, on the clock of
 	/// the frames it receives, and the next client starts without any reports.
 	#[tokio::test]

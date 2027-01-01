@@ -1,5 +1,7 @@
 //! Moonlight Qt V+ cursor mode and image updates (Sunshine feature 0x40).
 
+use std::time::{Duration, Instant};
+
 use super::overlay::Message;
 use crate::session::capture::cursor::{CursorImage, CursorShape, CursorView, shrink_cursor};
 
@@ -12,6 +14,11 @@ const VISIBLE: u8 = 2;
 const MAX_EDGE: u32 = 256;
 // Keep each chunk inside both 16-bit control lengths, including encryption overhead.
 const CHUNK: usize = 60_000;
+/// An application may change its pointer with every frame. Images go reliably,
+/// in order with rumble and HDR changes and beside the video's bitrate, so
+/// neither their number nor their size may take the connection over.
+const IMAGE_INTERVAL: Duration = Duration::from_millis(33);
+const IMAGE_BYTES_PER_SECOND: u32 = 2_500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -35,19 +42,44 @@ impl Mode {
 pub(super) struct Pointer {
 	installed: Option<u32>,
 	visible: Option<bool>,
+	/// When the connection is free for the next image.
+	next_image: Option<Instant>,
+	/// The newest image waits for that time.
+	waiting: bool,
 }
 
 impl Pointer {
-	pub(super) fn update(&mut self, view: &CursorView) -> Vec<Message> {
+	/// When to call [`Self::update`] again although the view did not change.
+	pub(super) fn due_at(&self) -> Option<Instant> {
+		self.next_image.filter(|_| self.waiting)
+	}
+
+	/// Whether an image waited until now. True once for each.
+	pub(super) fn take_due(&mut self, now: Instant) -> bool {
+		let due = self.due_at().is_some_and(|due| due <= now);
+		self.waiting &= !due;
+		due
+	}
+
+	pub(super) fn update(&mut self, view: &CursorView, now: Instant) -> Vec<Message> {
+		self.waiting = false;
 		let image = match &view.shape {
 			CursorShape::Image(image) => Some(image),
 			CursorShape::Default(image) => image.as_ref(),
 		};
 		let visible = view.visible && image.is_some();
 		if let Some(image) = image.filter(|image| visible && self.installed != Some(image.id)) {
+			if self.next_image.is_some_and(|next| now < next) {
+				self.waiting = true;
+				return Vec::new();
+			}
 			self.installed = Some(image.id);
 			self.visible = Some(true);
-			return image_messages(image);
+			let messages = image_messages(image);
+			let bytes: usize = messages.iter().map(|message| message.body.len()).sum();
+			let busy = Duration::from_secs(1) * bytes as u32 / IMAGE_BYTES_PER_SECOND;
+			self.next_image = Some(now + busy.max(IMAGE_INTERVAL));
+			return messages;
 		}
 		if self.visible.replace(visible) != Some(visible) {
 			return vec![visibility(self.installed.unwrap_or_default(), visible)];
@@ -197,18 +229,72 @@ mod tests {
 			warps: 0,
 		};
 		let mut pointer = Pointer::default();
-		let original_packets = pointer.update(&view);
+		let mut now = Instant::now();
+		// Far enough apart for every image.
+		let mut update = |view: &CursorView| {
+			now += Duration::from_secs(1);
+			pointer.update(view, now)
+		};
+		let original_packets = update(&view);
 		assert_eq!(original_packets[0].body[1], 3);
 		view.position = (20, 40);
-		assert!(pointer.update(&view).is_empty());
+		assert!(update(&view).is_empty());
 		view.visible = false;
-		assert_eq!(pointer.update(&view)[0].body[1], 0);
+		assert_eq!(update(&view)[0].body[1], 0);
 		view.visible = true;
-		assert_eq!(pointer.update(&view)[0].body[1], 2);
+		assert_eq!(update(&view)[0].body[1], 2);
 		view.shape = CursorShape::Default(Some(image(2)));
-		assert_eq!(pointer.update(&view)[0].body[1], 3);
+		assert_eq!(update(&view)[0].body[1], 3);
 		view.shape = original;
-		assert_eq!(pointer.update(&view), original_packets);
-		assert_eq!(Pointer::default().update(&view), original_packets);
+		assert_eq!(update(&view), original_packets);
+		assert_eq!(Pointer::default().update(&view, Instant::now()), original_packets);
+	}
+
+	#[test]
+	fn images_are_limited_and_the_newest_waits_its_turn() {
+		let image = |side: u32, value: u8| {
+			let rgba = vec![value; (side * side * 4) as usize].into();
+			Arc::new(CursorImage::new(side, side, (0, 0), rgba).unwrap())
+		};
+		let id = |messages: &[Message]| messages[0].body[4..8].to_vec();
+		let mut view = CursorView {
+			separation: crate::session::capture::cursor::SeparationId::new(),
+			shape: CursorShape::Image(image(32, 0)),
+			visible: true,
+			position: (0, 0),
+			clip: None,
+			warps: 0,
+		};
+		let start = Instant::now();
+		let at = |ms| start + Duration::from_millis(ms);
+		let mut pointer = Pointer::default();
+		assert_eq!(pointer.update(&view, at(0)).len(), 1, "the first goes at once");
+		assert_eq!(pointer.due_at(), None);
+
+		let newest = image(32, 2);
+		for (ms, next) in [(5, image(32, 1)), (10, newest.clone())] {
+			view.shape = CursorShape::Image(next);
+			assert!(pointer.update(&view, at(ms)).is_empty());
+		}
+		assert_eq!(pointer.due_at(), Some(at(33)));
+		assert!(!pointer.take_due(at(32)));
+		assert!(pointer.take_due(at(33)));
+		assert!(!pointer.take_due(at(33)));
+		assert_eq!(id(&pointer.update(&view, at(33))), newest.id.to_le_bytes());
+
+		// Hiding does not wait, and nothing is left to send after it.
+		view.shape = CursorShape::Image(image(32, 3));
+		assert!(pointer.update(&view, at(40)).is_empty());
+		view.visible = false;
+		assert_eq!(pointer.update(&view, at(41))[0].body[1], 0);
+		assert_eq!(pointer.due_at(), None);
+
+		// A large image keeps the next one waiting for longer.
+		view.visible = true;
+		view.shape = CursorShape::Image(image(256, 4));
+		assert_eq!(pointer.update(&view, at(1000)).len(), 5);
+		view.shape = CursorShape::Image(image(32, 5));
+		assert!(pointer.update(&view, at(1100)).is_empty());
+		assert_eq!(pointer.update(&view, at(1110)).len(), 1);
 	}
 }

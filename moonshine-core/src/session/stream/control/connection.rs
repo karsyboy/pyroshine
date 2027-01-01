@@ -407,6 +407,7 @@ impl ControlLoop {
 		);
 		self.send_queued_feedback().await;
 		self.send_due_reports().await;
+		self.send_due_pointer().await;
 
 		let event = match self.wait_for_traffic().await? {
 			Wake::Enet(event) => event,
@@ -454,11 +455,16 @@ impl ControlLoop {
 			timeout.min(deadline.saturating_duration_since(Instant::now()))
 		});
 		let curtain = self.launch_curtain.due_at().filter(|_| attached);
+		let pointer = match &self.client_pointer {
+			Some((_, SeparatePointer::Qt(pointer))) => pointer.due_at(),
+			_ => None,
+		};
 		let timeout = self
 			.reports
 			.due_at()
 			.into_iter()
 			.chain(curtain)
+			.chain(pointer)
 			.min()
 			.map_or(timeout, |due| {
 				timeout.min(due.saturating_duration_since(Instant::now()))
@@ -809,7 +815,7 @@ impl ControlLoop {
 		}
 		let sent = match pointer {
 			SeparatePointer::Qt(pointer) => {
-				let messages = pointer.update(&view);
+				let messages = pointer.update(&view, Instant::now());
 				for message in &messages {
 					self.send_to_client(&message.as_packet(), "Qt cursor");
 				}
@@ -829,6 +835,15 @@ impl ControlLoop {
 		};
 		if sent {
 			self.host.flush().await;
+		}
+	}
+
+	/// Send the pointer image that waited for its turn, if that came.
+	async fn send_due_pointer(&mut self) {
+		if let Some((_, SeparatePointer::Qt(pointer))) = &mut self.client_pointer
+			&& pointer.take_due(Instant::now())
+		{
+			self.send_pointer().await;
 		}
 	}
 
