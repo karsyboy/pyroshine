@@ -2974,6 +2974,45 @@ async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry(
 		.unwrap();
 }
 
+/// Clients poll `/serverinfo` to see whether the PC is there. A launch holds the gate until its
+/// application has started, and a revocation or a settings change queues behind it; new readers
+/// then wait, too. The poll must not be one of them.
+#[tokio::test]
+async fn server_info_answers_while_a_launch_holds_the_gate_and_a_change_waits_for_it() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	client_manager
+		.persistent_state()
+		.pair("A".into(), "cert-A".into())
+		.unwrap();
+	let mut paired = caller(REMOTE.parse().unwrap(), None, true);
+	paired.fingerprint = Some("cert-A".into());
+	let launch = client_manager.authorization_gate.clone().read_owned().await;
+	let change = tokio::spawn(client_manager.authorization_gate.clone().write_owned());
+	for _ in 0..10 {
+		tokio::task::yield_now().await;
+	}
+	assert!(!change.is_finished());
+	// The change is queued: another launch waits behind it.
+	let gate = client_manager.authorization_gate.clone();
+	assert!(
+		tokio::time::timeout(Duration::from_millis(200), gate.read_owned())
+			.await
+			.is_err()
+	);
+	let answer = server.serve_paired("/serverinfo", Default::default(), &paired, FamilyHint::Unknown);
+	let answer = tokio::time::timeout(Duration::from_secs(10), answer)
+		.await
+		.expect("/serverinfo waits for the authorization gate");
+	let body = body_text(answer).await;
+	assert!(body.contains("<PairStatus>1</PairStatus>"), "{body}");
+	drop(launch);
+	drop(change.await.unwrap());
+}
+
 #[tokio::test(start_paused = true)]
 async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
 	let Fixture {

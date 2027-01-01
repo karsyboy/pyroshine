@@ -735,6 +735,50 @@ async fn a_reset_does_not_wait_for_a_sync_with_the_authorization_gate() {
 	drop((server.management.turn_of_profiles().await, launch));
 }
 
+/// A launch holds the gate until its application has started. Saving a device's settings must
+/// not wait for that, because the requests of every other client would queue behind it.
+#[tokio::test]
+async fn a_settings_save_does_not_queue_behind_a_launch_for_long() {
+	let server = start().await;
+	let fingerprint = "ab".repeat(32);
+	let state = server.clients.persistent_state();
+	state
+		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
+		.unwrap();
+	let night = ClientSettings {
+		night_mode: Some(true),
+		..Default::default()
+	};
+	let launch = server.clients.authorization_gate.clone().read_owned().await;
+	let refused = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		server
+			.management
+			.op_set_client_settings(&fingerprint, night.clone(), "test"),
+	)
+	.await
+	.expect("the save waits for the launch");
+	assert!(matches!(
+		refused,
+		Err(moonshine_management::ManagementError::Conflict(_))
+	));
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
+	// Nothing is left waiting at the gate, and the save goes through once the launch is over.
+	let gate = server.clients.authorization_gate.clone();
+	drop(
+		tokio::time::timeout(std::time::Duration::from_millis(500), gate.read_owned())
+			.await
+			.unwrap(),
+	);
+	drop(launch);
+	server
+		.management
+		.op_set_client_settings(&fingerprint, night.clone(), "test")
+		.await
+		.unwrap();
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), night);
+}
+
 #[tokio::test]
 async fn profiles_are_made_changed_reset_and_deleted() {
 	let server = start().await;

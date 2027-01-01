@@ -275,7 +275,14 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
 		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
-		let _authorization = self.clients.authorization_gate.write().await;
+		// A launch holds the gate until its application has started, and requests
+		// of other clients queue behind a waiting writer: do not wait for long.
+		let gate = self.clients.authorization_gate.write();
+		let _authorization = tokio::time::timeout(super::profiles::GATE_PATIENCE, gate)
+			.await
+			.map_err(|_| {
+				ManagementError::Conflict("A session is starting or stopping. Try again in a moment.".into())
+			})?;
 		let current = self.clients.settings(&fingerprint);
 		self.profiles
 			.registry

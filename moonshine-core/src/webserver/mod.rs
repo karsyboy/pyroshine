@@ -319,7 +319,10 @@ impl Webserver {
 	) -> Response<Full<Bytes>> {
 		// Drain in-flight launch/resume/cancel operations before revoking trust
 		// and stopping sessions. Requests starting afterward recheck durable trust.
-		let _authorization = if matches!(path, "/serverinfo" | "/launch" | "/resume" | "/cancel") {
+		// `/serverinfo` stays outside: clients poll it to see whether the PC is
+		// there, and a launch can hold this gate for as long as an application
+		// takes to start.
+		let _authorization = if matches!(path, "/launch" | "/resume" | "/cancel") {
 			Some(self.client_manager.authorization_gate.read().await)
 		} else {
 			None
