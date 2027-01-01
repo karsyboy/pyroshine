@@ -2,13 +2,17 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(foundation_dolby)]
+use std::time::Instant;
 
 use async_shutdown::ShutdownManager;
 use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use tokio::sync::mpsc;
 
 #[cfg(foundation_dolby)]
-use super::dolby::{CHUNK_BYTES, CHUNK_PAYLOAD_BYTES, DolbyEncoder, DolbyFraming, dolby_payload_bytes, write_chunk};
+use super::dolby::{
+	CHUNK_BYTES, CHUNK_PAYLOAD_BYTES, DOLBY_PACKET_MS, DolbyEncoder, DolbyFraming, dolby_payload_bytes, write_chunk,
+};
 use super::listening::Listener;
 use super::pcm::{AudioCodec, PcmPacker};
 use super::pulse_server::AudioFrame;
@@ -63,7 +67,7 @@ enum Payloads {
 	/// Of a size of their own, across the frames.
 	Pcm(PcmPacker),
 	#[cfg(foundation_dolby)]
-	Dolby(DolbyEncoder, Option<RubylightChunks>),
+	Dolby(DolbyEncoder, Option<RubylightChunks>, DolbyFailures),
 }
 
 impl Payloads {
@@ -80,6 +84,7 @@ impl Payloads {
 				DolbyEncoder::new(codec, context.audio_config.channels, bitrate)
 					.map_err(|code| StreamSetupError::Dolby { codec, code })?,
 				(framing == DolbyFraming::Rubylight).then(|| RubylightChunks::new(bitrate)),
+				DolbyFailures::default(),
 			),
 			#[cfg(not(foundation_dolby))]
 			AudioCodec::Dolby { codec, .. } => return Err(StreamSetupError::DolbyUnavailable(codec)),
@@ -199,6 +204,38 @@ impl RubylightChunks {
 			first = false;
 		}
 		self.index = self.index.wrapping_add(1);
+		true
+	}
+}
+
+/// Failed Dolby frames, each of which is left out of the stream.
+#[cfg(foundation_dolby)]
+#[derive(Default)]
+struct DolbyFailures {
+	in_a_row: u32,
+	logged: Option<Instant>,
+}
+
+#[cfg(foundation_dolby)]
+impl DolbyFailures {
+	/// Without one good frame for about a second, the encoder is broken.
+	const LIMIT: u32 = 1000 / DOLBY_PACKET_MS;
+	const LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+	/// Count a failed frame. False when the encoder cannot go on.
+	fn tolerate(&mut self, codec: AudioCodec, code: i32, now: Instant) -> bool {
+		self.in_a_row += 1;
+		if self.in_a_row >= Self::LIMIT {
+			tracing::error!(%codec, code, "FFmpeg audio encoding keeps failing");
+			return false;
+		}
+		if self
+			.logged
+			.is_none_or(|logged| now.duration_since(logged) >= Self::LOG_INTERVAL)
+		{
+			self.logged = Some(now);
+			tracing::warn!(%codec, code, "FFmpeg failed to encode audio; leaving the frame out");
+		}
 		true
 	}
 }
@@ -466,13 +503,14 @@ impl EncoderThread {
 				}
 			},
 			#[cfg(foundation_dolby)]
-			Payloads::Dolby(encoder, chunks) => loop {
+			Payloads::Dolby(encoder, chunks, failures) => loop {
 				let payload = match chunks {
 					Some(chunks) => &mut chunks.frame,
 					None => self.writer.rtp.payload(),
 				};
 				match encoder.fill(&mut samples, payload) {
 					Ok(Some(len)) => {
+						failures.in_a_row = 0;
 						let sent = match chunks {
 							Some(chunks) => chunks.send_frame(&mut self.writer, &self.link),
 							None => self.writer.send(len, &self.link),
@@ -483,8 +521,10 @@ impl EncoderThread {
 					},
 					Ok(None) => return true,
 					Err(code) => {
-						tracing::warn!(codec = %self.link.context.codec, code, "FFmpeg audio encoding failed");
-						return false;
+						if !failures.tolerate(self.link.context.codec, code, Instant::now()) {
+							return false;
+						}
+						encoder.reset();
 					},
 				}
 			},
@@ -708,6 +748,67 @@ mod tests {
 				assert_eq!(packet, block[n], "{audio_codec} {channels}");
 			}
 		}
+	}
+
+	/// A Dolby stream on an encoder thread that does not run, where FFmpeg has the codec.
+	#[cfg(foundation_dolby)]
+	fn dolby_thread() -> Option<(EncoderThread, mpsc::Receiver<AudioPacketMessage>)> {
+		use crate::session::stream::audio::dolby::{self, DolbyCodec};
+		if !dolby::available(DolbyCodec::Ac3) {
+			return None;
+		}
+		let context = AudioStreamContext {
+			packet_duration_ms: DOLBY_PACKET_MS,
+			codec: AudioCodec::Dolby {
+				codec: DolbyCodec::Ac3,
+				bitrate: DOLBY_BITRATE,
+				framing: DolbyFraming::Foundation,
+			},
+			..Default::default()
+		};
+		let keys = authenticated_keys(&mut KeyLedger::default(), SessionCipher::Aes128Gcm, 77);
+		let (link, sent) = unstarted(&context, &keys, &Default::default());
+		let thread = EncoderThread {
+			payloads: Payloads::new(48_000, &context).unwrap(),
+			writer: PacketWriter::new(&context, &keys, &Default::default()),
+			listener: Listener::new(link.listening.clone(), &context),
+			speakers: None,
+			link,
+			stop: ShutdownManager::new(),
+		};
+		Some((thread, sent))
+	}
+
+	#[cfg(foundation_dolby)]
+	const DOLBY_BITRATE: u32 = 192_000;
+
+	/// Encode one Dolby frame, which fails unless `good`: whether the encoder goes on, and
+	/// whether it sent the frame.
+	#[cfg(foundation_dolby)]
+	fn encode_dolby(
+		(thread, sent): &mut (EncoderThread, mpsc::Receiver<AudioPacketMessage>),
+		good: bool,
+	) -> (bool, bool) {
+		let Payloads::Dolby(encoder, ..) = &mut thread.payloads else {
+			unreachable!();
+		};
+		encoder.expect_payload(dolby_payload_bytes(DOLBY_BITRATE) - usize::from(!good));
+		let goes_on = thread.encode(&mut [0.25; 1536 * 2]);
+		let packets = std::iter::from_fn(|| sent.try_recv().ok()).count();
+		(goes_on, packets > 0)
+	}
+
+	#[cfg(foundation_dolby)]
+	#[test]
+	fn a_failed_dolby_frame_is_left_out_and_only_lasting_failure_ends_the_stream() {
+		let Some(mut stream) = dolby_thread() else { return };
+		for good in [true, false, true, false, false, true] {
+			assert_eq!(encode_dolby(&mut stream, good), (true, good));
+		}
+		for _ in 1..DolbyFailures::LIMIT {
+			assert_eq!(encode_dolby(&mut stream, false), (true, false));
+		}
+		assert_eq!(encode_dolby(&mut stream, false), (false, false));
 	}
 
 	/// Review 2026-10-05 PERF-001: while no client receives audio, PCM is

@@ -48,8 +48,20 @@ pub(super) fn available(codec: DolbyCodec) -> bool {
 	unsafe { moonshine_dolby_available(name(codec).as_ptr()) != 0 }
 }
 
+fn open(codec: DolbyCodec, channels: AudioChannels, bitrate: u32) -> Result<NonNull<Encoder>, i32> {
+	let mut encoder = ptr::null_mut();
+	// The shim writes a unique handle only on success and frees partial state on error.
+	let result = unsafe { moonshine_dolby_open(name(codec).as_ptr(), channels as i32, bitrate as i32, &mut encoder) };
+	if result < 0 {
+		return Err(result);
+	}
+	Ok(NonNull::new(encoder).expect("successful encoder creation supplies a handle"))
+}
+
 pub(in crate::session::stream::audio) struct DolbyEncoder {
 	encoder: NonNull<Encoder>,
+	/// What the encoder was opened with.
+	settings: (DolbyCodec, AudioChannels, u32),
 	samples: Box<[f32]>,
 	filled: usize,
 	pts: i64,
@@ -62,20 +74,32 @@ unsafe impl Send for DolbyEncoder {}
 
 impl DolbyEncoder {
 	pub fn new(codec: DolbyCodec, channels: AudioChannels, bitrate: u32) -> Result<Self, i32> {
-		let mut encoder = ptr::null_mut();
-		// The shim writes a unique handle only on success and frees partial state on error.
-		let result =
-			unsafe { moonshine_dolby_open(name(codec).as_ptr(), channels as i32, bitrate as i32, &mut encoder) };
-		if result < 0 {
-			return Err(result);
-		}
 		Ok(Self {
-			encoder: NonNull::new(encoder).expect("successful encoder creation supplies a handle"),
+			encoder: open(codec, channels, bitrate)?,
+			settings: (codec, channels, bitrate),
 			samples: vec![0.0; FRAME_SAMPLES * channels as usize].into_boxed_slice(),
 			filled: 0,
 			pts: 0,
 			payload_bytes: dolby_payload_bytes(bitrate),
 		})
+	}
+
+	/// Start over after a failed frame, of which FFmpeg may still hold a part.
+	/// Without a new encoder, the old one goes on.
+	pub fn reset(&mut self) {
+		let (codec, channels, bitrate) = self.settings;
+		if let Ok(encoder) = open(codec, channels, bitrate) {
+			let failed = std::mem::replace(&mut self.encoder, encoder);
+			// Nothing else refers to the replaced handle.
+			unsafe { moonshine_dolby_free(failed.as_ptr()) };
+			self.pts = 0;
+		}
+	}
+
+	/// Take only frames of `bytes`: with any other size than the codec's, they fail.
+	#[cfg(test)]
+	pub fn expect_payload(&mut self, bytes: usize) {
+		self.payload_bytes = bytes;
 	}
 
 	pub fn fill(&mut self, samples: &mut &[f32], payload: &mut [u8]) -> Result<Option<usize>, i32> {
