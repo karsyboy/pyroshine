@@ -91,6 +91,7 @@ const EVENTS: StreamEventName[] = [
   "library",
   "history",
   "update",
+  "true-hdr",
 ];
 
 function stream(handlers: StreamHandlers): () => void {
@@ -251,6 +252,11 @@ export const http: Backend = {
   checkUpdates: () => request("POST", "updates/check", {}),
   updateSettings: (automatic, channel) => request("PUT", "updates/settings", { automatic, channel }),
   dismissUpdate: (version) => request("POST", "updates/dismiss", { version }),
+
+  trueHdr: () => json("true-hdr"),
+  downloadTrueHdr: (acceptTerms) => request("POST", "true-hdr/download", { accept_terms: acceptTerms }),
+  cancelTrueHdr: () => request("POST", "true-hdr/cancel", {}),
+  removeTrueHdr: () => request("POST", "true-hdr/remove", {}),
 
   streamToken: () => request("POST", "stream/token", {}),
 

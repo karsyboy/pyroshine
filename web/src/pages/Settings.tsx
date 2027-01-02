@@ -26,10 +26,12 @@ import { DesktopDevicesCard } from "../components/DesktopDevices";
 import { RestartButton } from "../components/Restart";
 import { FieldControl, FieldRow } from "../components/fields";
 import { SIDE_TABS, SectionNav } from "../components/SectionNav";
+import { TrueHdrCard } from "../components/TrueHdr";
 import { changedFields, draftAfterReload, equal, getPath, issueField, normalize, setPath } from "../config/draft";
 import { ELSEWHERE, applies, conditionText, findSection, matches, pageSections, runs, searchSettings, valueText } from "../config/sections";
 import { useDaemon } from "../state/daemon";
 import { setPreference, usePreferences } from "../state/preferences";
+import { TRUE_HDR } from "../state/trueHdr";
 import { DesktopModeControls } from "./DesktopMode";
 
 function RestartNotice({ saved }: { saved: boolean }) {
@@ -188,6 +190,7 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
   const hiddenAdvanced = currentFields.filter((field) => field.advanced && applies(field, draft) && !fields.includes(field)).length;
   const results = query.trim() ? searchSettings(schema, query.trim()) : null;
   const browserPreferenceFound = results !== null && matches(query.trim(), `${INFO_FINDINGS.label} ${INFO_FINDINGS.help}`);
+  const trueHdrFound = results !== null && matches(query.trim(), `${TRUE_HDR.label} ${TRUE_HDR.help}`);
   const fieldError = (field: FieldSpec) =>
     issues
       .filter((issue) => issueField(issue.path) === field.path)
@@ -328,8 +331,9 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
                 {rows(hits, true)}
               </Box>
             ))}
+            {trueHdrFound && <TrueHdrCard />}
             {browserPreferenceFound && <BrowserPreferences />}
-            {results.length === 0 && !browserPreferenceFound && (
+            {results.length === 0 && !trueHdrFound && !browserPreferenceFound && (
               <Typography color="text.secondary" role="status">
                 No setting matches “{query.trim()}”. Applications and game launchers are on the{" "}
                 <Link component="button" type="button" variant="body1" onClick={() => navigate("library")} sx={{ verticalAlign: "baseline" }}>
@@ -358,6 +362,11 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
                     </Typography>
                   )}
                   {rows(part.items)}
+                  {current.id === "video" && part.key === "Picture" && (
+                    <Box sx={{ mt: 2 }}>
+                      <TrueHdrCard />
+                    </Box>
+                  )}
                 </Box>
               ))}
             </Stack>
