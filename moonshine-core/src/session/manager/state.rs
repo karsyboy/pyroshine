@@ -6,6 +6,8 @@ use crate::session::SessionContext;
 use crate::session::SessionKeysSender;
 use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
+use crate::session::client_observation::{ClientObservation, HttpObservation};
+use crate::session::compositor::VrrCapture;
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::ids::SessionEpoch;
@@ -148,6 +150,7 @@ pub(crate) struct SessionView {
 
 pub(super) struct SessionManagerInner<B: SessionBackend> {
 	pub(super) lifecycle: Lifecycle<B>,
+	vrr_capture: VrrCapture,
 
 	/// State handed back by transitions that were cancelled or superseded.
 	/// Drained by the teardown of their epoch after all workers completed.
@@ -179,6 +182,7 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 
 	/// Next authorization generation. Never reset, so a stale grant from an
 	/// earlier session cannot match a later one.
+	pub(super) client_observation: Option<ClientObservation>,
 	next_generation: AuthorizationGeneration,
 
 	/// Last client-driven protocol progress (launch, resume, ANNOUNCE, PLAY);
@@ -196,9 +200,10 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 }
 
 impl<B: SessionBackend> SessionManagerInner<B> {
-	pub(super) fn new() -> Self {
+	pub(super) fn new(vrr_capture: VrrCapture) -> Self {
 		Self {
 			lifecycle: Lifecycle::Idle,
+			vrr_capture,
 			orphans: Vec::new(),
 			next_epoch: SessionEpoch::FIRST,
 			next_transition: TransitionId::FIRST,
@@ -207,6 +212,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			pending: None,
 			resume_request: None,
 			authorization_tx: None,
+			client_observation: None,
 			next_generation: AuthorizationGeneration::FIRST,
 			progress_at: Instant::now(),
 			seen_curtain: Default::default(),
@@ -235,6 +241,10 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					stopping: live.record.stop.is_shutdown_triggered(),
 					reconnect_pending: streaming && (self.pending.is_some() || self.resume_request.is_some()),
 					generation: self.generation(),
+					client_profile: self
+						.client_observation
+						.as_ref()
+						.and_then(|observation| observation.profile.clone()),
 					first_generation: live.record.first_generation,
 					choosing: live.record.context.launch_metadata.selection.is_some(),
 					profile: live.record.context.application.profile.clone(),
@@ -259,15 +269,27 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		client_ip: IpAddr,
 		options: ClientOptions,
 		browser: Option<Arc<crate::session::browser::BrowserEndpoint>>,
+		observation: Option<HttpObservation>,
+		verified_fingerprint: Option<&str>,
 	) -> Result<(), aws_lc_rs::error::Unspecified> {
 		let mut authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_options(options)
 			.with_browser(browser);
+		let vrr_enabled = self.vrr_capture.enabled();
+		let observation = observation.map(|http| ClientObservation::new(http, verified_fingerprint));
 		if let Some(live) = self.live() {
 			if live.record.owner.is_some() {
 				authorization.set_permissions(ClientPermissions::NONE);
 			}
 			authorization.set_curtain_lifted(live.record.curtain_lifted);
+			authorization.resolve_capture_pacing(
+				vrr_enabled && live.record.context.application.mode.is_game() && authorization.browser().is_none(),
+				observation.as_ref().is_some_and(ClientObservation::uses_foundation_vrr),
+			);
+		}
+		self.client_observation = observation;
+		if let Some(summary) = &self.client_observation {
+			summary.log(self.next_generation, "authorization");
 		}
 		self.next_generation.advance();
 		self.progress_at = Instant::now();

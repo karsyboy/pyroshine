@@ -48,12 +48,11 @@ function conditionValues(values: ConfigValues, path: string): unknown[] {
 
 /// Whether the setting has an effect with the other settings as they are.
 export function applies(field: FieldSpec, values: ConfigValues): boolean {
-  return (
-    field.applies_when.length === 0 ||
-    field.applies_when.some((condition) =>
-      conditionValues(values, condition.path).some((value) => condition.values.some((wanted) => equal(value, wanted))),
-    )
-  );
+  const matches = (condition: FieldSpec["applies_when"][number]) =>
+    conditionValues(values, condition.path).some((value) => condition.values.some((wanted) => equal(value, wanted)));
+  return field.applies_when_all
+    ? field.applies_when.every(matches)
+    : field.applies_when.length === 0 || field.applies_when.some(matches);
 }
 
 /// A value as the page shows it, or null when it is not a short one.
@@ -81,11 +80,14 @@ export function valueText(field: FieldSpec, value: unknown): string | null {
 
 /// Which choice makes a setting apply, for a setting found while it does not.
 export function conditionText(field: FieldSpec, schema: ConfigSchema): string | null {
-  const [condition] = field.applies_when;
-  const controlling = schema.fields.find((candidate) => candidate.path === condition?.path);
-  if (!controlling) return null;
-  const values = condition.values.map((value) => valueText(controlling, value));
-  return `Has no effect now. Applies when ${controlling.label} is ${values.join(" or ")}.`;
+  const rules = field.applies_when_all ? field.applies_when : field.applies_when.slice(0, 1);
+  const conditions = rules.flatMap((condition) => {
+    const controlling = schema.fields.find((candidate) => candidate.path === condition.path);
+    if (!controlling) return [];
+    const values = [...new Set(condition.values.map((value) => valueText(controlling, value)))];
+    return [`${controlling.label} is ${values.join(" or ")}`];
+  });
+  return conditions.length ? `Has no effect now. Applies when ${conditions.join(" and ")}.` : null;
 }
 
 /// Whether every word of `query` occurs in `text`.

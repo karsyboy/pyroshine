@@ -15,9 +15,9 @@ use crate::session::ids::SessionEpoch;
 use crate::state::StateError;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport,
-	LibrarySnapshot, PairingLink, PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats,
-	ValidationReport,
+	ClientDevice, ClientPermissions, ClientProfile, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved,
+	ConfigSchema, HealthReport, LibrarySnapshot, PairingLink, PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo,
+	SessionSnapshot, StreamStats, ValidationReport,
 };
 
 use super::Management;
@@ -119,6 +119,7 @@ impl Management {
 		request: &str,
 		pin: &str,
 		label: &str,
+		profile: Option<ClientProfile>,
 		actor: &str,
 	) -> Result<(), ManagementError> {
 		let client_id = bounded(client_id, "client ID", 256)?;
@@ -145,14 +146,18 @@ impl Management {
 			));
 		}
 		self.clients
-			.register_pin_with_label(client_id, pin, request, label)
+			.register_pin_with_profile(client_id, pin, request, label, profile)
 			.map_err(|error| ManagementError::Failed(format!("The PIN could not be applied: {error}.")))?;
 		tracing::info!(actor, requester = %pending.requester, "Pairing PIN entered through the management interface");
 		Ok(())
 	}
 
 	/// A link with which one client pairs without a PIN. It replaces an earlier one.
-	pub(crate) fn op_create_pairing_link(&self, actor: &str) -> Result<PairingLink, ManagementError> {
+	pub(crate) fn op_create_pairing_link(
+		&self,
+		device: Option<ClientDevice>,
+		actor: &str,
+	) -> Result<PairingLink, ManagementError> {
 		if !self.pairing_enabled {
 			return Err(ManagementError::Conflict("Pairing is turned off.".into()));
 		}
@@ -163,7 +168,10 @@ impl Management {
 		let host_id = host_id.map_err(|error| failed(&error.to_string()))?;
 		let certificate = self.clients.host_fingerprint();
 		let certificate = certificate.ok_or_else(|| failed("this PC's certificate cannot be read"))?;
-		let secret = self.clients.invite().map_err(|error| failed(&error.to_string()))?;
+		let secret = self
+			.clients
+			.invite(device)
+			.map_err(|error| failed(&error.to_string()))?;
 		// Rubylight's scheme, which Nightjar opens.
 		let query = url::form_urlencoded::Serializer::new(String::new())
 			.append_pair("v", "1")
@@ -259,7 +267,7 @@ impl Management {
 
 	/// Set how a paired client's streams differ from the configuration, from its
 	/// next launch or resume.
-	pub(crate) fn op_set_client_settings(
+	pub(crate) async fn op_set_client_settings(
 		&self,
 		fingerprint: &str,
 		settings: ClientSettings,
@@ -267,6 +275,14 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
 		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
+		// A launch holds the gate until its application has started, and requests
+		// of other clients queue behind a waiting writer: do not wait for long.
+		let gate = self.clients.authorization_gate.write();
+		let _authorization = tokio::time::timeout(super::profiles::GATE_PATIENCE, gate)
+			.await
+			.map_err(|_| {
+				ManagementError::Conflict("A session is starting or stopping. Try again in a moment.".into())
+			})?;
 		let current = self.clients.settings(&fingerprint);
 		self.profiles
 			.registry

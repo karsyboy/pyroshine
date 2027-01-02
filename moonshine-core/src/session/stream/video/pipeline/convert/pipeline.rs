@@ -38,6 +38,7 @@ const OUTPUT: u32 = 1;
 /// The first of [`MAX_OVERLAYS`] layers.
 const LAYERS: u32 = 2;
 const SECOND_PLANE: u32 = LAYERS + MAX_OVERLAYS as u32;
+const LUMINANCE: u32 = SECOND_PLANE + 1;
 
 /// Mirrors the shader's push-constant block (std430 offsets).
 #[repr(C)]
@@ -59,10 +60,11 @@ pub(super) struct PushConstants {
 	pub(super) blocks_y: u32,
 	pub(super) scaled: u32,
 	pub(super) chroma_siting: u32,
-	pub(super) _padding: u32,
+	pub(super) itm_saturation: f32,
 	pub(super) layer_rect: [[i32; 4]; MAX_OVERLAYS],
 	pub(super) layer_opacity: [f32; MAX_OVERLAYS],
 	pub(super) layer_opaque: [u32; MAX_OVERLAYS],
+	/// Viewport for scaled input, or peak/gray/intensity/contrast (f32 bits) for ITM.
 	pub(super) viewport: [u32; 4],
 }
 
@@ -83,12 +85,14 @@ pub(super) struct ConvertPipeline {
 	bound_layers: [Option<SampledView>; MAX_OVERLAYS],
 	bound_output: Option<[vk::ImageView; 2]>,
 	bound_buffer: vk::Buffer,
+	second_plane: bool,
 	/// Shader invocations per frame.
 	pub(super) blocks: (u32, u32),
 }
 
 struct Shader {
 	spirv: &'static [u8],
+	luminance: bool,
 	/// Value of specialization constant 0.
 	subsampled: Option<bool>,
 	output: vk::DescriptorType,
@@ -97,15 +101,61 @@ struct Shader {
 }
 
 impl ConvertPipeline {
-	/// Writes the converted planes into a storage buffer.
-	pub(super) fn to_buffer(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
+	pub(super) fn to_true_hdr_input(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
 		let shader = Shader {
-			spirv: CONVERT_SPIRV,
+			spirv: include_bytes!("../shaders/true_hdr_input.spv"),
+			luminance: false,
+			subsampled: None,
+			output: vk::DescriptorType::STORAGE_BUFFER,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, blocks).map_err(|error| format!("TrueHDR input converter {error}"))
+	}
+
+	/// Writes the converted planes into a storage buffer.
+	pub(super) fn to_buffer(context: &VideoContext, blocks: (u32, u32), luminance: bool) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: if luminance {
+				include_bytes!("../shaders/convert_luminance.spv")
+			} else {
+				CONVERT_SPIRV
+			},
+			luminance,
 			subsampled: None,
 			output: vk::DescriptorType::STORAGE_BUFFER,
 			output_bindings: &[OUTPUT],
 		};
 		Self::new(context, &shader, blocks).map_err(|error| format!("converter {error}"))
+	}
+
+	pub(super) fn to_packed_chroma(
+		context: &VideoContext,
+		blocks: (u32, u32),
+		luminance: bool,
+	) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: if luminance {
+				include_bytes!("../shaders/convert_packed_chroma_luminance.spv")
+			} else {
+				include_bytes!("../shaders/convert_packed_chroma.spv")
+			},
+			luminance,
+			subsampled: None,
+			output: vk::DescriptorType::STORAGE_BUFFER,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, blocks).map_err(|error| format!("packed full-chroma converter {error}"))
+	}
+
+	pub(super) fn to_rgb(context: &VideoContext, extent: (u32, u32)) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: include_bytes!("../shaders/convert_rgb.spv"),
+			luminance: false,
+			subsampled: None,
+			output: vk::DescriptorType::STORAGE_IMAGE,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, extent)
 	}
 
 	/// Writes two planes through `STORAGE` views of their images.
@@ -114,14 +164,20 @@ impl ConvertPipeline {
 		format: &FormatInfo,
 		views: PlaneViews,
 		blocks: (u32, u32),
+		luminance: bool,
 	) -> Result<Self, String> {
 		let shader = Shader {
-			spirv: match (views, format.luma_bytes) {
-				(PlaneViews::Integer, 2) => CONVERT_IMAGE_10_SPIRV,
-				(PlaneViews::Integer, _) => CONVERT_IMAGE_8_SPIRV,
-				(PlaneViews::Normalized, 2) => CONVERT_IMAGE_NORMALIZED_10_SPIRV,
-				(PlaneViews::Normalized, _) => CONVERT_IMAGE_NORMALIZED_8_SPIRV,
+			spirv: match (views, format.luma_bytes, luminance) {
+				(PlaneViews::Integer, 2, true) => include_bytes!("../shaders/convert_image_10_luminance.spv"),
+				(PlaneViews::Normalized, 2, true) => {
+					include_bytes!("../shaders/convert_image_normalized_10_luminance.spv")
+				},
+				(PlaneViews::Integer, 2, _) => CONVERT_IMAGE_10_SPIRV,
+				(PlaneViews::Integer, _, _) => CONVERT_IMAGE_8_SPIRV,
+				(PlaneViews::Normalized, 2, _) => CONVERT_IMAGE_NORMALIZED_10_SPIRV,
+				(PlaneViews::Normalized, _, _) => CONVERT_IMAGE_NORMALIZED_8_SPIRV,
 			},
+			luminance,
 			subsampled: Some(format.subsampled),
 			output: vk::DescriptorType::STORAGE_IMAGE,
 			output_bindings: &[OUTPUT, SECOND_PLANE],
@@ -139,6 +195,7 @@ impl ConvertPipeline {
 			bound_layers: [None; MAX_OVERLAYS],
 			bound_output: None,
 			bound_buffer: vk::Buffer::null(),
+			second_plane: shader.output_bindings.contains(&SECOND_PLANE),
 			blocks,
 		};
 		match pipeline.create(context.device(), shader) {
@@ -168,8 +225,13 @@ impl ConvertPipeline {
 					.iter()
 					.map(|&index| binding(index, shader.output)),
 			)
+			.chain(
+				shader
+					.luminance
+					.then(|| binding(LUMINANCE, vk::DescriptorType::STORAGE_BUFFER)),
+			)
 			.collect();
-		let pool_sizes = [
+		let mut pool_sizes = vec![
 			vk::DescriptorPoolSize::default()
 				.ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
 				.descriptor_count(1 + MAX_OVERLAYS as u32),
@@ -177,6 +239,17 @@ impl ConvertPipeline {
 				.ty(shader.output)
 				.descriptor_count(shader.output_bindings.len() as u32),
 		];
+		if shader.luminance {
+			if shader.output == vk::DescriptorType::STORAGE_BUFFER {
+				pool_sizes[1].descriptor_count += 1;
+			} else {
+				pool_sizes.push(
+					vk::DescriptorPoolSize::default()
+						.ty(vk::DescriptorType::STORAGE_BUFFER)
+						.descriptor_count(1),
+				);
+			}
+		}
 		let push_range = [vk::PushConstantRange::default()
 			.stage_flags(vk::ShaderStageFlags::COMPUTE)
 			.size(std::mem::size_of::<PushConstants>() as u32)];
@@ -274,18 +347,28 @@ impl ConvertPipeline {
 		if self.bound_buffer == buffer {
 			return;
 		}
+		unsafe { self.bind_buffer(device, OUTPUT, buffer) };
+		self.bound_buffer = buffer;
+	}
+
+	/// # Safety
+	/// The pipeline has the luminance binding and its descriptor set is idle.
+	pub(super) unsafe fn bind_luminance(&self, device: &ash::Device, buffer: vk::Buffer) {
+		unsafe { self.bind_buffer(device, LUMINANCE, buffer) };
+	}
+
+	unsafe fn bind_buffer(&self, device: &ash::Device, binding: u32, buffer: vk::Buffer) {
 		let info = [vk::DescriptorBufferInfo::default()
 			.buffer(buffer)
 			.offset(0)
 			.range(vk::WHOLE_SIZE)];
 		let write = vk::WriteDescriptorSet::default()
 			.dst_set(self.descriptor_set)
-			.dst_binding(OUTPUT)
+			.dst_binding(binding)
 			.descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
 			.buffer_info(&info);
 		// SAFETY: guaranteed by the caller.
 		unsafe { device.update_descriptor_sets(&[write], &[]) };
-		self.bound_buffer = buffer;
 	}
 
 	/// Write the images of the next dispatch. `output` is given for a pipeline
@@ -334,7 +417,9 @@ impl ConvertPipeline {
 			&& self.bound_output != output
 		{
 			push(write(OUTPUT, vk::DescriptorType::STORAGE_IMAGE).image_info(&planes[0]));
-			push(write(SECOND_PLANE, vk::DescriptorType::STORAGE_IMAGE).image_info(&planes[1]));
+			if self.second_plane {
+				push(write(SECOND_PLANE, vk::DescriptorType::STORAGE_IMAGE).image_info(&planes[1]));
+			}
 		}
 		for (slot, info) in layer_infos.iter().enumerate() {
 			if self.bound_layers[slot] != Some(layers[slot]) {

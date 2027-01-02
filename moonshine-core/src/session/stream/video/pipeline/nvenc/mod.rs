@@ -29,13 +29,13 @@ use ash::vk::TaggedStructure;
 use pixelforge::{ColorDescription, VideoContext};
 use sys::*;
 
-use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
+use super::backend::{EncodeError, NativeFormat, PacketFuture};
 use super::convert::{ConvertFormat, Layout, Target};
-use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+use crate::session::stream::video::{BitDepth, ChromaFormat, NegotiatedVideoFormat, VideoCodec};
 
 #[cfg(test)]
 mod failure_tests;
-mod library;
+pub(super) mod library;
 mod profile;
 mod readback;
 
@@ -526,6 +526,9 @@ impl NvencEncoder {
 				if self.layout.plane_count() > 1 {
 					register.chromaOffset[0] = self.layout.chroma_offset * 4;
 				}
+				if let Some(cr) = self.layout.cr_offset() {
+					register.chromaOffset[1] = cr * 4;
+				}
 				// SAFETY: valid session and CUDA allocation.
 				unsafe {
 					shared.check(
@@ -704,10 +707,10 @@ impl NvencEncoder {
 	/// Apply a changed color description: reinitialize with the new VUI and
 	/// start over with an IDR.
 	fn reconfigure(&mut self, description: ColorDescription) -> Result<(), EncodeError> {
-		let chroma = if self.layout.plane_count() == 1 {
-			ChromaFormat::Yuv444
-		} else {
+		let chroma = if self.layout.format.subsampled() {
 			ChromaFormat::Yuv420
+		} else {
+			ChromaFormat::Yuv444
 		};
 		let depth = if self.layout.format.bit_depth() == 10 {
 			BitDepth::Ten
@@ -902,28 +905,33 @@ impl Drop for NvencEncoder {
 	}
 }
 
-/// Create an encoder for `codec`/`chroma`/`depth` on the capture GPU and
-/// encode one frame: the startup probe of an NVENC profile.
-pub(crate) fn probe(
+/// Create an encoder for this stream format on the capture GPU and encode
+/// one frame: the startup probe of an NVENC profile.
+pub(crate) fn probe(context: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
+	let mut encoder = NvencEncoder::new(context, NativeFormat::for_probe(format)?)?;
+	probe_key_frame(&mut encoder)
+}
+
+pub(crate) fn probe_packed(
 	context: &VideoContext,
-	codec: VideoCodec,
-	chroma: ChromaFormat,
-	depth: BitDepth,
-) -> Result<(), String> {
-	profile(codec, chroma, depth)?;
-	let mut encoder = NvencEncoder::new(
-		context,
-		NativeFormat {
-			codec,
-			chroma,
-			bit_depth: depth,
-			width: PROBE_EXTENT.0,
-			height: PROBE_EXTENT.1,
-			fps: 60,
-			bitrate: 10_000_000,
-			color: ColorDescription::srgb(),
-		},
-	)?;
+	format: NegotiatedVideoFormat,
+) -> Result<crate::session::stream::video::packed_chroma::CodedLimits, String> {
+	use crate::session::stream::video::packed_chroma::{CodedLimits, coded_extent};
+
+	let mut native = NativeFormat::for_probe(format)?;
+	(native.width, native.height) = coded_extent(1920, 1080).unwrap();
+	let mut encoder = NvencEncoder::new(context, native)?;
+	probe_key_frame(&mut encoder)?;
+	let profile = profile(native.codec, native.chroma, native.bit_depth)?;
+	let _current = encoder.shared.cuda.push().map_err(|error| error.to_string())?;
+	let cap = |key| encoder.caps(profile.codec, key).max(0) as u32;
+	Ok(CodedLimits {
+		min: (cap(NV_ENC_CAPS_WIDTH_MIN), cap(NV_ENC_CAPS_HEIGHT_MIN)),
+		max: (cap(NV_ENC_CAPS_WIDTH_MAX), cap(NV_ENC_CAPS_HEIGHT_MAX)),
+	})
+}
+
+fn probe_key_frame(encoder: &mut NvencEncoder) -> Result<(), String> {
 	let target = encoder.input_target().map_err(|e| e.to_string())?;
 	let PacketFuture::Native(receiver) = encoder.encode(target).map_err(|e| e.to_string())? else {
 		unreachable!("NVENC frames resolve through the readback thread")

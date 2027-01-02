@@ -123,7 +123,7 @@ export interface AudioDetails {
   opus_streams: number;
   opus_coupled_streams: number;
   sample_rate_hz: number;
-  codec: "opus" | "pcm";
+  codec: "opus" | "pcm" | "ac3" | "eac3";
 }
 
 export interface LastStop {
@@ -258,9 +258,52 @@ export interface ClientSettings {
   profile_choices: string[];
   /** Whether it is offered Desktop Mode. Only a device that has the Main profile ever is. */
   desktop_mode: boolean;
+  stream_profile?: ClientProfile | null;
+}
+
+export type ClientDevice = "pc" | "smartphone" | "tablet" | "console" | "tv";
+
+export type ClientFamilyPreference = "auto" | "mac_enhanced" | "qt_v_plus" | "moonlight_apple" | "void_link" | "nightjar";
+export type ClientCompatibility = "auto" | "standard" | "foundation";
+
+export interface DisplayLuminance {
+  min_nits: number;
+  max_nits: number;
+  max_average_nits: number;
+}
+
+export interface AutoHdrTuning {
+  peak_nits?: number;
+  sdr_white_nits?: number;
+  middle_gray_nits?: number;
+  intensity_percent?: number;
+  contrast_percent?: number;
+  saturation_percent?: number;
+}
+
+export interface ClientProfile {
+  device?: ClientDevice | null;
+  auto_hdr_tuning?: AutoHdrTuning | null;
+  auto_hdr_veto?: boolean;
+  cursor_in_video?: boolean;
+  moonlight_tvos_workaround?: boolean;
+  luminance?: DisplayLuminance | null;
+  family: ClientFamilyPreference;
+  compatibility: ClientCompatibility;
+}
+
+export interface EffectiveClientProfile {
+  auto_hdr_tuning?: AutoHdrTuning | null;
+  auto_hdr_veto?: boolean;
+  luminance?: { source: "manual" | "client" | "host"; limits: DisplayLuminance } | null;
+  family: Exclude<ClientFamilyPreference, "auto"> | null;
+  family_source: "manual" | "detected" | "unknown" | "conflicting";
+  compatibility: ClientCompatibility;
 }
 
 export interface PairedClient {
+  authorized_profile?: EffectiveClientProfile | null;
+  legacy_moonlight_tvos_workaround?: boolean;
   fingerprint: string;
   client_ids: string[];
   label: string | null;
@@ -468,8 +511,12 @@ export interface StageStats {
   max_us: number;
 }
 
+export type AutoHdrStatus = "inactive" | "vulkan_itm" | "true_hdr";
+
 export interface StreamStats {
   epoch: number;
+  /** Processing on the latest transmitted HDR content. */
+  auto_hdr?: AutoHdrStatus;
   at_ms: number;
   window_ms: number;
   frames: number;
@@ -706,6 +753,7 @@ export interface FieldSpec {
   /** Heading within the section, shared by neighbouring settings. */
   heading: string | null;
   /** The setting has an effect while any of these holds; always when empty. */
+  applies_when_all?: boolean;
   applies_when: AppliesWhen[];
   advanced: boolean;
   caution: string | null;

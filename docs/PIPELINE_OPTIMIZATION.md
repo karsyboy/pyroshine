@@ -52,9 +52,19 @@ vsync'd game that cannot sustain the refresh rate waits for whole ticks.
 A client presenting on a VRR display paces playback itself from RTP timestamps
 and asks for presentation-driven capture with `clientVrrRequested=1` on
 `/launch` or `/resume`. The request belongs to that authorization generation:
-a later client that does not send it (any standard Moonlight) gets fixed
-pacing, and a pacing change alone reconfigures only the compositor, never the
-video pipeline. `[compositor] vrr_capture = "off"` disables it.
+`[compositor] vrr_capture = "auto"` allows that request to select
+presentation-driven capture in Game Mode. A paired Qt V+ client using
+Foundation compatibility also gets this cadence when it omits the request,
+as Foundation Sunshine enables it on the host. With the global setting off,
+an explicit opt-out, or an ordinary client that omits the request, the
+compositor uses the fixed clock. The host retains the original
+request for launch environment variables and diagnostics. The server
+capture mode and the physical display's refresh are measured separately.
+
+A pacing change alone reconfigures the compositor on the fast reconnect path.
+Reapplying variable pacing clears its limiter, source timestamp and any
+scheduled or credit-deferred flip, including on an identical-mode resume.
+This lets the new consumer capture the current scene with fresh timing.
 
 With VRR pacing a *flip* is one capture opportunity followed by frame
 callbacks and presentation feedback, like a variable-refresh panel whose
@@ -288,6 +298,12 @@ writes the encoder's input itself wherever the driver allows that:
 | Any other: packed 4:4:4 VA-API surfaces, drivers without such views | The buffer shader into the converter's own buffer, then one buffer-to-image copy |
 
 The extra copy reads and writes the whole frame before the encode can start.
+
+NVENC HEVC 4:4:4 10-bit uses a pitched CUDA-imported buffer with three
+full-resolution Y, Cb and Cr planes. The shader writes the samples in the
+high bits of 16-bit words. The planes share the row pitch and padded height.
+The existing external buffer handoff makes all three planes visible before
+NVENC reads the slot.
 
 4:2:0 chroma is generated where the encoder signals it. H.264 and HEVC use
 the 2x2 mean, centered in the block, and signal `chroma_sample_loc_type` 1.

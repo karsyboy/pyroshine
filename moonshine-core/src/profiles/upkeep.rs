@@ -1101,6 +1101,7 @@ mod tests {
 	fn session_in(profile: &str) -> crate::session::SessionContext {
 		use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 		crate::session::SessionContext {
+			output_luminance: None,
 			application: crate::session::application::ApplicationConfig {
 				title: "Steam".into(),
 				profile: Some(profile.into()),

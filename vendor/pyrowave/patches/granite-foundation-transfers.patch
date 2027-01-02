@@ -1,0 +1,104 @@
+diff --git a/Granite/assets/shaders/util/scaler.comp b/Granite/assets/shaders/util/scaler.comp
+index 3b516659..70fffa24 100644
+--- a/Granite/assets/shaders/util/scaler.comp
++++ b/Granite/assets/shaders/util/scaler.comp
+@@ -27,6 +27,8 @@ const bool OVERLAY = (CONTROL & CONTROL_OVERLAY_BIT) != 0;
+ const int TRANSFER_IDENTITY = 0;
+ const int TRANSFER_SRGB = 1;
+ const int TRANSFER_PQ = 2;
++const int TRANSFER_BT709 = 3;
++const int TRANSFER_HLG = 4;
+ 
+ layout(constant_id = 1) const int EOTF = TRANSFER_IDENTITY;
+ layout(constant_id = 2) const int OETF = TRANSFER_IDENTITY;
+@@ -175,6 +177,22 @@ f16vec4 apply_oetf(f16vec4 v)
+         v.rgb = f16vec3(n);
+     }
+ 
++    else if (OETF == TRANSFER_BT709)
++    {
++        vec3 linear = clamp(vec3(v.rgb), 0.0, 1.0);
++        v.rgb = f16vec3(mix(1.099 * pow(linear, vec3(0.45)) - 0.099,
++                           4.5 * linear, lessThan(linear, vec3(0.018))));
++    }
++    else if (OETF == TRANSFER_HLG)
++    {
++        // BT.2100 display light at a nominal 1000 nit peak and system gamma 1.2.
++        vec3 display = max(vec3(v.rgb) / 1000.0, 0.0);
++        float y = dot(display, vec3(0.2627, 0.6780, 0.0593));
++        vec3 scene = y <= 0.0 ? vec3(0.0) : clamp(display * pow(y, 1.0 / 1.2 - 1.0), 0.0, 1.0);
++        v.rgb = f16vec3(mix(0.17883277 * log(max(12.0 * scene - 0.28466892, 1e-6)) + 0.55991073,
++                           sqrt(3.0 * scene), lessThanEqual(scene, vec3(1.0 / 12.0))));
++    }
++
+     return v;
+ }
+ 
+diff --git a/Granite/video/scaler.cpp b/Granite/video/scaler.cpp
+index 335b4259..5e1cdc6b 100644
+--- a/Granite/video/scaler.cpp
++++ b/Granite/video/scaler.cpp
+@@ -74,7 +74,9 @@ enum
+ {
+ 	TRANSFER_IDENTITY = 0,
+ 	TRANSFER_SRGB = 1, // The piece-wise linear approximation.
+-	TRANSFER_PQ = 2
++	TRANSFER_PQ = 2,
++	TRANSFER_BT709 = 3,
++	TRANSFER_HLG = 4
+ };
+ 
+ void VideoScaler::update_weights(CommandBuffer &cmd, const RescaleInfo &info)
+@@ -175,7 +177,10 @@ void VideoScaler::set_ycbcr_range(VkSamplerYcbcrRange range, unsigned bit_depth)
+ 
+ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ {
+-	if (!recognized_color_space(info.input_color_space) || !recognized_color_space(info.output_color_space))
++	if (!recognized_color_space(info.input_color_space) ||
++	    (!recognized_color_space(info.output_color_space) &&
++	     info.output_color_space != VK_COLOR_SPACE_BT709_NONLINEAR_EXT &&
++	     info.output_color_space != VK_COLOR_SPACE_HDR10_HLG_EXT))
+ 	{
+ 		LOGE("Attempting to use unrecognized color space.\n");
+ 		return;
+@@ -273,6 +278,12 @@ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ 
+ 	switch (info.output_color_space)
+ 	{
++	case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
++		oetf = TRANSFER_BT709;
++		break;
++	case VK_COLOR_SPACE_HDR10_HLG_EXT:
++		oetf = TRANSFER_HLG;
++		break;
+ 	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+ 		oetf = TRANSFER_SRGB;
+ 		break;
+@@ -378,7 +389,7 @@ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ 	auto *ubo = cmd.allocate_typed_constant_data<UBO>(0, 4, 1);
+ 
+ 	vec3 cr_row, y_row, cb_row;
+-	if (info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
++	if ((info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT || info.output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT))
+ 	{
+ 		cr_row = vec3(0.5f, -0.459786f, -0.0402143f);
+ 		y_row = vec3(0.2627f, 0.678f, 0.0593f);
+@@ -422,7 +433,7 @@ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ 
+ 	if (info.input_color_space != info.output_color_space)
+ 	{
+-		auto &output_primaries = info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
++		auto &output_primaries = (info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT || info.output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT) ? bt2020 : bt709;
+ 		auto &input_primaries = info.input_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
+ 		mat3 output_transform = inverse(compute_xyz_matrix(output_primaries));
+ 		mat3 input_transform = compute_xyz_matrix(input_primaries);
+@@ -437,7 +448,8 @@ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ 
+ 		if (info.output_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
+ 			sdr_scale /= 80.0f;
+-		else if (info.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++		else if (info.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
++		         info.output_color_space == VK_COLOR_SPACE_BT709_NONLINEAR_EXT)
+ 			// PQ is in nits; SDR linear RGB is relative to 203-nit white.
+ 			sdr_scale /= 203.0f;
+ 

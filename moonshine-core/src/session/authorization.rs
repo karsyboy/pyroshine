@@ -19,6 +19,7 @@
 //! by AES-GCM with the HTTPS-delivered session key.
 
 use crate::session::ClientOptions;
+use crate::session::capture::CapturePacing;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use std::net::{IpAddr, SocketAddr};
@@ -61,8 +62,13 @@ pub struct StreamAuthorization {
 	video_ping_payload: [u8; PING_PAYLOAD_LENGTH],
 	control_connect_data: u32,
 	session_id_v1: bool,
+	pub(super) accepted_announce: Option<super::dynamic_hdr::AcceptedAnnounce>,
+	/// HDR selection from ANNOUNCE for the Qt V+ cursor protocol.
+	qt_cursor_hdr: Option<bool>,
 	/// What its launch or resume request asked for.
 	options: ClientOptions,
+	/// Host capture policy resolved for this generation.
+	capture_pacing: CapturePacing,
 	/// The browser this generation streams to, instead of a network client.
 	browser: Option<Arc<BrowserEndpoint>>,
 	/// Its client was told to go; only another resume lets one stream again.
@@ -100,7 +106,10 @@ impl StreamAuthorization {
 			// "no connect data", so keep it nonzero (a decimal without a leading 0).
 			control_connect_data: connect_data.max(1),
 			session_id_v1: false,
+			accepted_announce: None,
+			qt_cursor_hdr: None,
 			options: ClientOptions::default(),
+			capture_pacing: CapturePacing::Fixed,
 			browser: None,
 			dismissed: false,
 			curtain_lifted: false,
@@ -157,8 +166,28 @@ impl StreamAuthorization {
 		self
 	}
 
+	pub(super) fn record_qt_cursor_output(&mut self, hdr: bool) {
+		self.qt_cursor_hdr = crate::clients::settings::qt_cursor_enabled(&self.options.settings).then_some(hdr);
+	}
+
+	pub(crate) fn qt_cursor_hdr(&self) -> Option<bool> {
+		self.qt_cursor_hdr
+	}
+
 	pub(crate) fn options(&self) -> &ClientOptions {
 		&self.options
+	}
+
+	pub(crate) fn resolve_capture_pacing(&mut self, vrr_enabled: bool, foundation_vrr: bool) {
+		self.capture_pacing = if vrr_enabled && (self.options.vrr_requested || foundation_vrr) {
+			CapturePacing::Vrr
+		} else {
+			CapturePacing::Fixed
+		};
+	}
+
+	pub(crate) fn capture_pacing(&self) -> CapturePacing {
+		self.capture_pacing
 	}
 
 	/// Monotonic launch/resume generation; never reused within a server process.
@@ -286,7 +315,10 @@ impl ClientMover {
 				&& authorization.may_roam_to(to, mode);
 			if moves {
 				let to = canonical_ip(to);
-				authorization.roamed |= to != authorization.client_ip;
+				if to != authorization.client_ip {
+					authorization.roamed = true;
+					authorization.accepted_announce = None;
+				}
 				authorization.client_ip = to;
 				authorization.moves = authorization.moves.wrapping_add(1);
 			}

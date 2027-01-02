@@ -27,6 +27,14 @@ glance), **Play**, **Clients**, **Profiles**, **Applications**, **Settings** (wi
 the button at the top chooses one. On a phone or tablet the menu is a bar at the
 bottom, and you can [add the page to the home screen](#add-it-to-a-phones-home-screen).
 
+## Stream details
+
+On **Home**, open the **Video** details of the active stream. Just below
+**Dynamic range**, **Auto HDR** shows the processing used on the latest
+transmitted HDR content: **Active · Vulkan ITM**, **Active · NVIDIA TrueHDR**
+or **Inactive**. The row appears once HDR content is sent and disappears
+when the video returns to SDR.
+
 ## Sign in
 
 The first time, you choose an administrator password using a setup code that
@@ -122,9 +130,9 @@ it from the home screen and add it again.
    shows a PIN. If the host is not listed, add its LAN or VPN address.
 2. Open **Clients**. The request appears at once; the tray's **Pairing
    request** notification opens it directly.
-3. Check that the request comes from your device. Enter its PIN, name it if
-   you like, and select **Pair**. Select **Reject** for requests you did not
-   start.
+3. Check that the request comes from your device. Enter its PIN, choose a
+   **Device type** icon and the client **Family**, and select **Pair**. You can
+   also name the device. Select **Reject** for requests you did not start.
 
 Pairing worked when **Client paired** appears, the device is listed under
 **Paired clients**, and the client shows the host's applications.
@@ -136,7 +144,8 @@ new PIN. A failed or expired pairing needs a fresh request from the client.
 
 Nightjar can pair from a code that this PC shows:
 
-1. Open **Clients** and select **Show code**.
+1. Open **Clients**, choose a **Device type** icon and select **Show code**.
+   Pairing with the code sets the client family to **Nightjar**.
 2. On a phone or tablet, open **Add PC → Scan QR code** in Nightjar and scan it.
    On a computer, select **Copy link** here and paste it in **Add PC**.
 
@@ -209,11 +218,17 @@ Each switch is saved at once and applies to a running stream. The device shows
 this PC" when it is refused. See
 [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 
-**Stream settings** makes one device's streams differ from the PC's settings, for
-example night mode only on the TV or a lower bitrate only on the phone:
+Select the icon beside a client's name to choose **PC**, **Smartphone**,
+**Tablet**, **Console**, **TV** or **Generic**. **Family** and **Compatibility**
+appear below the name when explicitly selected. During a session, **Active profile**
+appears below the pairing and last-seen details for that client. Open **Settings**
+to change stream preferences, such as night mode on the TV or a lower bitrate on
+the tablet.
 
 | Setting | What it does |
 | --- | --- |
+| **Cursor in video** | If the cursor is missing, turn this on and start or resume a Game Mode stream. The pointer travels with the video and Nightjar's Automatic mouse mode becomes unavailable |
+| **Apple GameController Share and Options workaround** | Turn it on and start or resume a stream if your [PlayStation controller's Share or Options button](NATIVE_CONTROLLERS.md#playstation-options-at-connection) misbehaves |
 | **Highest bitrate** | The device never gets more, whatever it asks for. PyroWave needs a high bitrate, so leave this empty for a device that uses it |
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
@@ -228,6 +243,36 @@ Once there are [profiles](#profiles), each device also shows which ones it has. 
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
+
+### Set the client, HDR and Auto HDR of a device
+
+These settings apply in Game Mode, from the next time the device starts or resumes a stream.
+
+1. Under **Clients → Paired clients**, find the device and open **Settings**.
+2. Choose the client it uses as **Family**. With **Automatic**, Pyroshine only shows what the client
+   says about itself.
+3. Leave **Compatibility** on **Automatic**. If you chose **Moonlight macOS Enhanced**, **Moonlight V+
+   for PC** or **VoidLink** as the family, it acts like **Foundation Sunshine**, a host that these
+   clients have extras for. Choose **Standard** to turn the extras off if they cause trouble.
+4. Leave **HDR display luminance** on **Automatic** to use what the device reports about its display.
+   If it reports nothing or something wrong, choose **Manual** and enter the minimum, the peak and the
+   maximum average in nits. They are saved together once all three are valid and you leave the fields
+   or press Enter.
+5. Choose whether this device gets [Auto HDR](CONFIGURATION.md#auto-hdr-for-a-game-mode-application),
+   which expands SDR games to HDR. **Auto HDR permission → Block SDR expansion** turns it off for this
+   device, whatever the game is set to. With **Follow application setting** you can change the peak,
+   SDR white, middle gray, intensity, contrast and saturation for this device. An empty field keeps the
+   value of the application or the PC.
+6. Start or resume a stream from the device. **Active profile**, below its name, shows the family,
+   compatibility and display brightness that the stream uses.
+
+Renaming a device keeps these settings. Revoking it removes them.
+
+For a screen with a variable refresh rate, Pyroshine can capture each picture when the game shows it.
+Clients that support this ask for it, and **Moonlight V+ for PC** gets it when you choose it as the
+family. To turn it off for every device, open **Settings → Video**, show the advanced settings, set
+**VRR capture** to **Off** under **Capture and encoding**, save and restart Pyroshine. See the
+[configuration reference](CONFIGURATION.md#compositor).
 
 ## Profiles
 
@@ -856,8 +901,9 @@ settings.
 
 A backup has no passwords, keys or certificates, so it pairs no devices: pair them with
 the other PC first, and then restore. It does hold the commands you configured, so
-restore only files that you made. Each PC keeps its own certificate files and web
-interface folder. A profile is in the backup with its name and settings only: its files, with
+restore only files that you made. Device settings that the file does not have go back to their
+defaults: a backup from an older version, for example, resets each device's family, display luminance
+and Auto HDR values. Each PC keeps its own certificate files and web interface folder. A profile is in the backup with its name and settings only: its files, with
 the sign-in, saves and games, stay on this PC, and so does a [picture of your own](#give-a-profile-an-icon).
 
 The settings from before a restore stay on this PC, in

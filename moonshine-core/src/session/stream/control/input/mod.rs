@@ -64,6 +64,7 @@ pub(crate) struct InputHandler {
 	mouse: MouseButtons,
 	touchpad: Option<Box<TouchpadMouse>>,
 	buttons: Option<GamepadButtons>,
+	legacy_moonlight_tvos_workaround: bool,
 	input_tx: calloop::channel::Sender<CaptureInputEvent>,
 	gamepad_tx: mpsc::Sender<GamepadCommand>,
 	/// What the client that owns the session may send.
@@ -106,7 +107,7 @@ impl InputHandler {
 		F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D> + Send + 'static,
 	{
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
-		let buttons = gamepad_config.moonlight_tvos_workaround.then(GamepadButtons::default);
+		let legacy_moonlight_tvos_workaround = gamepad_config.moonlight_tvos_workaround;
 		let touchpad = TouchpadMouse::new(gamepad_config.clone());
 		let trouble = Arc::new(InputTrouble::default());
 		let pad_trouble = trouble.clone();
@@ -149,7 +150,8 @@ impl InputHandler {
 		Ok(Self {
 			mouse: MouseButtons::new(input_tx.clone()),
 			touchpad,
-			buttons,
+			buttons: legacy_moonlight_tvos_workaround.then(GamepadButtons::default),
+			legacy_moonlight_tvos_workaround,
 			input_tx,
 			gamepad_tx,
 			keys: Default::default(),
@@ -163,6 +165,13 @@ impl InputHandler {
 	/// What goes wrong with the input of the current client.
 	pub(super) fn trouble(&self) -> Arc<InputTrouble> {
 		self.trouble.clone()
+	}
+
+	/// Start with fresh button history for each launch or resume authorization.
+	pub(super) fn set_moonlight_tvos_workaround(&mut self, choice: Option<bool>) {
+		self.buttons = choice
+			.unwrap_or(self.legacy_moonlight_tvos_workaround)
+			.then(GamepadButtons::default);
 	}
 
 	/// The pad a new client picked for its controllers, before the host's choice.

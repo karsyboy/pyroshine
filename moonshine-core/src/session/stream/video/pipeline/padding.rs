@@ -102,7 +102,7 @@ fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) {
 ///
 /// Using `memmem` on `[0, 0, 1]` instead of `memchr(1)` avoids ~700 false
 /// loop exits per 4K compressed frame on random `0x01` payload bytes.
-fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+pub(super) fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 	static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
 		std::sync::LazyLock::new(|| memchr::memmem::Finder::new(&[0, 0, 1]));
 	let search_start = from.saturating_sub(2);
@@ -175,7 +175,7 @@ fn write_leb128(field: &mut [u8], mut value: u64) {
 }
 
 /// Decode an unsigned LEB128 value of at most 8 bytes: (value, bytes read).
-fn leb128(data: &[u8]) -> Option<(u64, usize)> {
+pub(super) fn leb128(data: &[u8]) -> Option<(u64, usize)> {
 	let mut value = 0u64;
 	for (index, &byte) in data.iter().take(8).enumerate() {
 		value |= u64::from(byte & 0x7F) << (7 * index);

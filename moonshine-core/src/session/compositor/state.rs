@@ -42,7 +42,7 @@ use super::client_cursor::ClientCursor;
 use super::clipboard::SessionClipboard;
 use super::color_management::ColorManagementState;
 use super::color_render::ColorShaders;
-use super::config::{CompositorConfig, VrrCapture};
+use super::config::CompositorConfig;
 use super::cursor::{self, CursorState, PointerElement};
 use super::focus::WindowMetadata;
 use super::focus_windows::FocusWindows;
@@ -127,6 +127,7 @@ pub(crate) struct MoonshineCompositor {
 	/// below it while a focused game is larger than the stream (see
 	/// `fit_output_to_game`), and returns to it afterwards.
 	pub(crate) base_output_scale: f64,
+	pub(super) configured_output_scale: f64,
 	/// Reported with readiness; `hdr()` says whether HDR can be switched on.
 	capabilities: CaptureCapabilities,
 
@@ -136,6 +137,8 @@ pub(crate) struct MoonshineCompositor {
 	color_shaders: ColorShaders,
 	/// The target transfer function is part of every composited pixel.
 	composition_color_space: FrameColorSpace,
+	pub(super) auto_hdr: scene::AutoHdrDiagnostics,
+	pub(super) auto_hdr_game_executable: Option<String>,
 	/// Scaling mode used to fit the focused window to the output.
 	pub upscale_scaler: UpscaleScaler,
 	/// Texture filter used when scaling.
@@ -307,9 +310,6 @@ impl MoonshineCompositor {
 		// The previous limiter phase belongs to the old rate.
 		let interval = self.refresh_interval();
 		self.pacing.limiter.set_interval(interval);
-		if let Some(color_management) = self.color_management.as_mut() {
-			color_management.reconfigure(hdr);
-		}
 
 		self.redraw_output();
 		self.resize_windows_to_output();
@@ -329,7 +329,7 @@ impl MoonshineCompositor {
 		encoder_scaling_fit: Arc<AtomicBool>,
 	) -> Result<Self, String> {
 		let display_handle = display.handle();
-		let capabilities = graphics.capabilities(config.vrr_capture == VrrCapture::Auto);
+		let capabilities = graphics.capabilities(config.vrr_capture.enabled());
 		let hdr = context.hdr && capabilities.hdr();
 		if config.hdr && context.hdr && !hdr {
 			tracing::warn!(
@@ -399,6 +399,7 @@ impl MoonshineCompositor {
 				&display_handle,
 				hdr,
 				context.display_luminance,
+				context.output_luminance,
 			)),
 			deferred_info_done: Vec::new(),
 			_globals: globals,
@@ -411,12 +412,19 @@ impl MoonshineCompositor {
 			cached_output_rect,
 			retained_fullscreen_subsurface: None,
 			base_output_scale: output.current_scale().fractional_scale(),
+			configured_output_scale: output.current_scale().fractional_scale(),
 			capabilities,
 
 			renderer: graphics.renderer,
 			damage_tracker: OutputDamageTracker::from_output(&output),
 			color_shaders: graphics.color_shaders,
 			composition_color_space: FrameColorSpace::Srgb,
+			auto_hdr: scene::AutoHdrDiagnostics::new(
+				crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults()
+					.with_overrides(config.auto_hdr)
+					.with_overrides(context.auto_hdr),
+			),
+			auto_hdr_game_executable: context.auto_hdr_game_executable.clone(),
 			upscale_scaler: UpscaleScaler::default(),
 			upscale_filter: TextureFilter::Linear,
 			applied_upscale_filter: None,
@@ -435,7 +443,7 @@ impl MoonshineCompositor {
 			),
 			buffers,
 			scanout: ScanoutBuffers::default(),
-			late_layers: LateLayerCache::new(default_cursor),
+			late_layers: LateLayerCache::new(default_cursor.clone()),
 			deferred_presentation: None,
 			stats: CaptureStats::new(context.log_stats),
 			screen_dirty: true,
@@ -449,7 +457,7 @@ impl MoonshineCompositor {
 			input_method: super::input_method::InputMethodState::new(&display_handle),
 			cursor_position,
 			cursor: Default::default(),
-			client_cursor: ClientCursor::new(outputs.cursor_tx),
+			client_cursor: ClientCursor::new(outputs.cursor_tx, &default_cursor),
 			clipboard: SessionClipboard::new(outputs.copied_tx),
 			keymap,
 			pointer_element,

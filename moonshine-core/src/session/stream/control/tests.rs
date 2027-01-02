@@ -69,9 +69,9 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 23] = [
+const KNOWN_TYPES: [u16; 24] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e,
+	0x5503, 0x5509, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
@@ -80,6 +80,8 @@ const KNOWN_TYPES: [u16; 23] = [
 fn every_advertised_control_message_is_handled() {
 	let everything = crate::extensions::SessionOffers {
 		game_mode: true,
+		cursor_in_video: false,
+		qt_cursor: true,
 		pause: true,
 		launch_curtain: true,
 		client_keyboard: true,
@@ -413,7 +415,7 @@ fn arbitrary_bytes_never_panic() {
 }
 
 mod enet {
-	use crate::session::capture::cursor::{CursorEndpoint, CursorShape, CursorView};
+	use crate::session::capture::cursor::{CursorEndpoint, CursorImage, CursorShape, CursorView, SeparationId};
 	use crate::session::display_luminance::DisplayLuminance;
 	use crate::session::ids::AuthorizationGeneration;
 	use std::net::{Ipv4Addr, SocketAddr};
@@ -595,12 +597,14 @@ mod enet {
 		/// The video stream's clock and frame counts.
 		video: VideoStreamHandle,
 		/// Whether the client draws the pointer, as told to the compositor.
-		separations: calloop::channel::Channel<bool>,
+		separations: calloop::channel::Channel<Option<SeparationId>>,
 		cursor_tx: watch::Sender<Option<CursorView>>,
 		pause: Arc<GamePause>,
 		foreground_tx: watch::Sender<Option<ForegroundApplication>>,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
+		mode_requests: watch::Receiver<crate::session::live_mode::NewestRequest>,
+		_rates: crate::session::stream::video::rate::RateReceiver,
 	}
 
 	impl Server {
@@ -686,7 +690,10 @@ mod enet {
 			let (cursor_tx, view) = watch::channel(None);
 			let input_handler =
 				InputHandler::new(input_tx, stop.clone(), Default::default(), None, Vec::new()).unwrap();
-			let (video_handle, probe) = VideoStreamHandle::for_test();
+			let (mut video_handle, probe) = VideoStreamHandle::for_test();
+			let (rate_control, rates) = crate::session::stream::video::rate::channel(AuthorizationGeneration::new(1));
+			video_handle.rate_control = rate_control;
+			let (mode_tx, mode_requests) = watch::channel(None);
 			let video_pauses = Arc::new(AtomicUsize::new(0));
 			let mut packet_rx = probe.packet_rx;
 			if video_alive {
@@ -736,7 +743,8 @@ mod enet {
 						foreground,
 						steam_game: None,
 					},
-					mode_requests: watch::channel(None).0,
+					mode_requests: Arc::new(mode_tx),
+					game_mode: true,
 					pause: Some(pause.clone()),
 				},
 				video_handle.clone(),
@@ -763,6 +771,8 @@ mod enet {
 				pause,
 				foreground_tx,
 				phase_lock,
+				mode_requests,
+				_rates: rates,
 			}
 		}
 
@@ -790,9 +800,20 @@ mod enet {
 		/// An authenticated `/resume`: a new generation and key for the same
 		/// session, published in the session manager's order.
 		fn resume(&mut self, generation: AuthorizationGeneration, key: [u8; 16]) {
+			self.resume_with_profile(generation, key, None);
+		}
+
+		fn resume_with_profile(
+			&mut self,
+			generation: AuthorizationGeneration,
+			key: [u8; 16],
+			profile: Option<moonshine_management::dto::ClientProfile>,
+		) {
 			let mut next = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
 			next.require_session_id();
-			self.authorization_tx.send_replace(next);
+			let mut options = next.options().clone();
+			options.settings.stream_profile = profile;
+			self.authorization_tx.send_replace(next.with_options(options));
 			self.keys_tx.send_replace(self.ledger.publish(SessionKeyData::new(
 				RemoteInputKey::from_bytes(key),
 				RemoteInputKeyId::new(generation.get() as u32),
@@ -880,6 +901,95 @@ mod enet {
 		assert_eq!(server.presses(), 1);
 		assert!(!client.disconnected);
 		server.assert_alive("after the request of another");
+	}
+
+	#[tokio::test]
+	async fn foundation_live_commands_follow_only_the_started_opted_in_peer() {
+		use crate::session::live_mode::{DYNAMIC_PARAMETER, ModeChange, RESOLUTION_CHANGED, ResolutionNotice};
+		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+		let mut server = Server::start(60);
+		let packet = |words: &[u32]| {
+			let body: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+			plaintext_control(DYNAMIC_PARAMETER, &body)
+		};
+		let resize = packet(&[0, 1280, 720]);
+		let rate = packet(&[2, 8000]);
+		let mut standard = server.connect().await;
+		standard.send(&KEY, &start_b()).await;
+		standard.send(&KEY, &resize).await;
+		standard.send(&KEY, &rate).await;
+		assert!(server.mode_requests.borrow().is_none());
+		assert!(server.video.rate_control.status().is_none());
+		standard.disconnect().await;
+
+		let grant = server.authorization_tx.borrow().clone();
+		let mut options = grant.options().clone();
+		options.settings.stream_profile = Some(ClientProfile {
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility: ClientCompatibility::Foundation,
+			..Default::default()
+		});
+		server.authorization_tx.send_replace(grant.with_options(options));
+		let mut mac = server.connect().await;
+		mac.sequence = standard.sequence;
+		mac.send(&KEY, &resize).await;
+		assert!(server.mode_requests.borrow().is_none(), "requires StartB");
+		mac.send(&KEY, &start_b()).await;
+
+		let mut other = server.connect().await;
+		other.send(&KEY, &resize).await;
+		assert!(
+			server.mode_requests.borrow().is_none(),
+			"the second peer cannot replace the owner"
+		);
+
+		mac.send(&KEY, &packet(&[0, 1024, 768])).await;
+		mac.send(&KEY, &packet(&[1, 90f32.to_bits()])).await;
+		mac.send(&KEY, &resize).await;
+		mac.send(&KEY, &packet(&[9, 203f32.to_bits()])).await;
+		mac.send(&KEY, &rate).await;
+		let Some((generation, ModeChange::Foundation(mode))) = server.mode_requests.borrow().clone() else {
+			panic!("missing Foundation mode");
+		};
+		assert_eq!(generation, AuthorizationGeneration::new(1));
+		assert_eq!(mode.size, Some((1280, 720)));
+		assert_eq!(mode.fps, Some(90));
+		assert_eq!(server.video.rate_control.status().unwrap().requested_bps, 8_000_000);
+		let (sent, waiting) = tokio::sync::oneshot::channel();
+		mode.notices
+			.send(ResolutionNotice {
+				size: (1280, 720),
+				sent: Some(sent),
+			})
+			.await
+			.unwrap();
+		mac.pump(Duration::from_millis(100)).await;
+		waiting.await.unwrap();
+		let confirmations: Vec<_> = mac
+			.feedback(&KEY)
+			.into_iter()
+			.filter(|packet| packet.starts_with(&RESOLUTION_CHANGED.to_le_bytes()))
+			.collect();
+		assert_eq!(confirmations, [[0x07, 0x55, 8, 0, 0, 5, 0, 0, 0xd0, 2, 0, 0]]);
+		assert!(
+			other
+				.feedback(&KEY)
+				.iter()
+				.all(|packet| !packet.starts_with(&RESOLUTION_CHANGED.to_le_bytes()))
+		);
+
+		mac.disconnect().await;
+		assert!(mode.notices.is_closed(), "the result cannot go to a replacement peer");
+		assert!(server.mode_requests.borrow().is_none(), "detach clears queued edits");
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut next = server.connect().await;
+		next.send(&NEW_KEY, &start_b()).await;
+		next.send(&NEW_KEY, &resize).await;
+		assert!(
+			server.mode_requests.borrow().is_none(),
+			"the next grant uses its own profile"
+		);
+		server.cancel().await;
 	}
 
 	/// The client pauses the game: it hears so, nothing it does reaches the
@@ -999,12 +1109,37 @@ mod enet {
 		server.cancel().await;
 	}
 
+	#[tokio::test]
+	async fn hlg_control_enables_hdr_without_pq_metadata() {
+		let mut server = Server::start(60);
+		server.hdr_tx.send_replace(HdrModeState::hlg());
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.pump(Duration::from_millis(100)).await;
+		let messages = client.feedback(&KEY);
+		let hlg = messages.iter().find(|msg| msg.starts_with(&[0x0e, 0x01])).unwrap();
+		assert_eq!(hlg[4], 1);
+		assert_eq!(hlg[5..], [0; 30]);
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		server.hdr_tx.send_replace(HdrModeState::new(true));
+		let mut client = server.connect().await;
+		client.send(&NEW_KEY, &start_b()).await;
+		client.pump(Duration::from_millis(100)).await;
+		let messages = client.feedback(&NEW_KEY);
+		let pq = messages.iter().find(|msg| msg.starts_with(&[0x0e, 0x01])).unwrap();
+		assert_eq!(pq[4], 1);
+		assert!(pq[5..].iter().any(|byte| *byte != 0));
+		server.cancel().await;
+	}
+
 	/// Every stream starts with the display of its own launch or resume; one that
 	/// the client moves to replaces it, and a report without a peak does not.
 	#[tokio::test]
 	async fn each_client_shows_the_game_on_its_own_display() {
 		let mut server = Server::start(60);
 		let undeclared = |peak| HdrModeState {
+			hlg: false,
 			enabled: true,
 			metadata: Some(
 				DisplayLuminance {
@@ -1096,6 +1231,8 @@ mod enet {
 	/// compositor is told each time, and the next client starts without it.
 	#[tokio::test]
 	async fn the_pointer_is_separate_only_while_the_client_draws_it() {
+		use moonshine_management::dto::ClientProfile;
+
 		let draw = plaintext_control(0x5540, &[2, 1, 127, 0, 3]);
 		let stop = plaintext_control(0x5540, &[2, 0, 0, 0, 0]);
 		let kinds = |client: &Client, key: &[u8]| -> Vec<(u16, u8)> {
@@ -1106,8 +1243,9 @@ mod enet {
 				.filter(|(message_type, _)| [0x5541, 0x5542].contains(message_type))
 				.collect()
 		};
-		let view = CursorView {
-			shape: CursorShape::Default,
+		let mut view = CursorView {
+			separation: SeparationId::new(),
+			shape: CursorShape::Default(None),
 			visible: true,
 			position: (1, 2),
 			clip: None,
@@ -1122,7 +1260,7 @@ mod enet {
 
 		server.cursor_tx.send_replace(None);
 		client.send(&KEY, &draw).await;
-		assert_eq!(server.separations.try_recv(), Ok(true));
+		view.separation = server.separations.try_recv().unwrap().unwrap();
 		assert!(kinds(&client, &KEY).is_empty(), "the frames may still show it");
 		server.cursor_tx.send_replace(Some(view.clone()));
 		client.pump(Duration::from_millis(100)).await;
@@ -1136,8 +1274,8 @@ mod enet {
 		assert_eq!(kinds(&client, &KEY).len(), 3, "a new request gets everything again");
 		client.send(&KEY, &stop).await;
 		client.received.clear();
-		assert_eq!(server.separations.try_recv(), Ok(true));
-		assert_eq!(server.separations.try_recv(), Ok(false));
+		assert_eq!(server.separations.try_recv(), Ok(Some(view.separation)));
+		assert_eq!(server.separations.try_recv(), Ok(None));
 		server
 			.cursor_tx
 			.send_modify(|view| view.as_mut().unwrap().position.0 = 9);
@@ -1145,13 +1283,21 @@ mod enet {
 		assert!(kinds(&client, &KEY).is_empty(), "it stopped");
 
 		client.send(&KEY, &draw).await;
-		assert_eq!(server.separations.try_recv(), Ok(true));
-		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let next_separation = server.separations.try_recv().unwrap().unwrap();
+		assert_ne!(view.separation, next_separation);
+		server.resume_with_profile(
+			AuthorizationGeneration::new(2),
+			NEW_KEY,
+			Some(ClientProfile {
+				cursor_in_video: true,
+				..Default::default()
+			}),
+		);
 		let mut next = server.connect().await;
 		next.send(&NEW_KEY, &ping()).await;
 		assert_eq!(
 			server.separations.try_recv(),
-			Ok(false),
+			Ok(None),
 			"the next client sees it in the frames"
 		);
 		server
@@ -1159,6 +1305,182 @@ mod enet {
 			.send_modify(|view| view.as_mut().unwrap().position.0 = 10);
 		next.pump(Duration::from_millis(100)).await;
 		assert!(kinds(&next, &NEW_KEY).is_empty());
+		next.send(&NEW_KEY, &draw).await;
+		assert!(
+			server.separations.try_recv().is_err(),
+			"the workaround keeps the cursor in the picture"
+		);
+		assert!(kinds(&next, &NEW_KEY).is_empty());
+
+		next.disconnect().await;
+		const THIRD_KEY: [u8; 16] = [9; 16];
+		server.resume(AuthorizationGeneration::new(3), THIRD_KEY);
+		let mut regular = server.connect().await;
+		regular.send(&THIRD_KEY, &draw).await;
+		assert!(matches!(server.separations.try_recv(), Ok(Some(_))));
+		server.cancel().await;
+	}
+
+	#[tokio::test]
+	async fn qt_cursor_is_opt_in_and_resets_at_disconnect_resume_and_hdr() {
+		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+
+		let local = plaintext_control(0x5509, &[1, 1, 0, 0]);
+		let video = plaintext_control(0x5509, &[1, 0, 0, 0]);
+		let packets = |client: &Client, key: &[u8]| {
+			client
+				.feedback(key)
+				.into_iter()
+				.filter(|message| message.starts_with(&[9, 0x55]))
+				.collect::<Vec<_>>()
+		};
+		let opt_in = |server: &Server, hdr, cursor_in_video| {
+			let grant = server.authorization_tx.borrow().clone();
+			let mut options = grant.options().clone();
+			options.settings.stream_profile = Some(ClientProfile {
+				family: ClientFamilyPreference::QtVPlus,
+				compatibility: ClientCompatibility::Foundation,
+				cursor_in_video,
+				..Default::default()
+			});
+			let mut grant = grant.with_options(options);
+			grant.record_qt_cursor_output(hdr);
+			server.authorization_tx.send_replace(grant);
+		};
+		let mut view = CursorView {
+			separation: SeparationId::new(),
+			shape: CursorShape::Image(Arc::new(CursorImage::new(2, 1, (1, 0), vec![255; 8].into()).unwrap())),
+			visible: true,
+			position: (1, 2),
+			clip: None,
+			warps: 0,
+		};
+		let mut server = Server::start(60);
+		server
+			.authorization_tx
+			.send_modify(|grant| grant.record_qt_cursor_output(false));
+		let mut standard = server.connect().await;
+		standard.send(&KEY, &local).await;
+		assert!(packets(&standard, &KEY).is_empty());
+		assert!(server.separations.try_recv().is_err());
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		opt_in(&server, false, false);
+		let mut client = server.connect().await;
+		// Model an old report before the compositor acknowledges separation.
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.send(&NEW_KEY, &local).await;
+		view.separation = server.separations.try_recv().unwrap().unwrap();
+		assert!(packets(&client, &NEW_KEY).is_empty());
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		let initial = packets(&client, &NEW_KEY);
+		assert_eq!(initial.len(), 1);
+		assert_eq!(initial[0][5], 3);
+		assert_eq!(initial[0][16..18], [1, 0]);
+
+		client.received.clear();
+		client.send(&NEW_KEY, &local).await;
+		assert!(packets(&client, &NEW_KEY).is_empty());
+		assert!(server.separations.try_recv().is_err());
+		client.send(&NEW_KEY, &video).await;
+		assert_eq!(server.separations.try_recv(), Ok(None));
+		view.position.0 = 5;
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		assert!(packets(&client, &NEW_KEY).is_empty());
+
+		client.send(&NEW_KEY, &local).await;
+		let restarted = server.separations.try_recv().unwrap().unwrap();
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		assert!(
+			packets(&client, &NEW_KEY).is_empty(),
+			"a late old report belongs to the preceding separation"
+		);
+		view.separation = restarted;
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(packets(&client, &NEW_KEY), initial);
+		client.disconnect().await;
+		assert_eq!(server.separations.try_recv(), Ok(None));
+
+		server.resume(AuthorizationGeneration::new(3), KEY);
+		opt_in(&server, false, false);
+		let mut same = server.connect().await;
+		same.send(&KEY, &local).await;
+		view.separation = server.separations.try_recv().unwrap().unwrap();
+		server.cursor_tx.send_replace(Some(view));
+		same.pump(Duration::from_millis(100)).await;
+		assert_eq!(packets(&same, &KEY), initial);
+
+		server.resume(AuthorizationGeneration::new(4), NEW_KEY);
+		opt_in(&server, true, false);
+		let mut hdr = server.connect().await;
+		assert_eq!(server.separations.try_recv(), Ok(None));
+		hdr.send(&NEW_KEY, &local).await;
+		let hidden = packets(&hdr, &NEW_KEY);
+		assert_eq!(hidden.len(), 1);
+		assert_eq!(hidden[0][5], 0);
+		assert!(server.separations.try_recv().is_err());
+
+		server.resume(AuthorizationGeneration::new(5), KEY);
+		opt_in(&server, false, true);
+		let mut forced_video = server.connect().await;
+		forced_video.send(&KEY, &local).await;
+		assert!(packets(&forced_video, &KEY).is_empty());
+		assert!(server.separations.try_recv().is_err());
+		server.cancel().await;
+	}
+
+	/// An application animates its pointer faster than images may go: the client gets
+	/// some of them, and the last one although nothing changes after it.
+	#[tokio::test]
+	async fn qt_cursor_images_are_limited_and_end_with_the_newest() {
+		use moonshine_management::dto::{ClientFamilyPreference, ClientProfile};
+
+		let server = Server::start(60);
+		let grant = server.authorization_tx.borrow().clone();
+		let mut options = grant.options().clone();
+		options.settings.stream_profile = Some(ClientProfile {
+			family: ClientFamilyPreference::QtVPlus,
+			..Default::default()
+		});
+		let mut grant = grant.with_options(options);
+		grant.record_qt_cursor_output(false);
+		server.authorization_tx.send_replace(grant);
+		let mut client = server.connect().await;
+		client.send(&KEY, &plaintext_control(0x5509, &[1, 1, 0, 0])).await;
+		let separation = server.separations.try_recv().unwrap().unwrap();
+
+		let started = Instant::now();
+		let mut newest = 0;
+		for value in 0..60 {
+			let image = CursorImage::new(2, 1, (0, 0), vec![value; 8].into()).unwrap();
+			newest = image.id;
+			server.cursor_tx.send_replace(Some(CursorView {
+				separation,
+				shape: CursorShape::Image(Arc::new(image)),
+				visible: true,
+				position: (1, 2),
+				clip: None,
+				warps: 0,
+			}));
+			client.pump(Duration::from_millis(5)).await;
+		}
+		client.pump(Duration::from_millis(200)).await;
+		let most = started.elapsed().as_millis() / 33 + 1;
+		let images: Vec<_> = client
+			.feedback(&KEY)
+			.into_iter()
+			.filter(|message| message.starts_with(&[9, 0x55]))
+			.collect();
+		assert!(
+			(2..=most).contains(&(images.len() as u128)),
+			"{} of at most {most}",
+			images.len()
+		);
+		assert_eq!(images.last().unwrap()[8..12], newest.to_le_bytes());
 		server.cancel().await;
 	}
 

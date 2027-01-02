@@ -13,7 +13,7 @@ each codec and format does, see the [capability inventory](CAPABILITIES.md).
 | --- | --- | --- | --- |
 | Vulkan Video (vendored Pixelforge) | H.264, HEVC, AV1 at the profiles the driver supports | the GPU's fixed-function video encoder | Vulkan 1.3 with `VK_KHR_video_queue`, `VK_KHR_video_encode_queue`, a codec extension (`VK_KHR_video_encode_h264`/`h265`/`av1`), a video encode queue and constant-bitrate rate control for the profile |
 | VA-API | H.264 High; HEVC Main, Main 10, Main 4:4:4 8/10-bit; AV1 Main 8/10-bit | the GPU's fixed-function video encoder | `libva.so.2` and `libva-drm.so.2`, a VA-API driver with an encoder for the profile on the capture GPU's render node (Intel: `intel-media-driver`/iHD; AMD: Mesa), constant-bitrate rate control and packed headers, and `VK_EXT_queue_family_foreign` on the Vulkan side |
-| NVENC | H.264 High and High 4:4:4; HEVC Main, Main 10, RExt 4:4:4 8-bit; AV1 Main 8/10-bit | NVIDIA's video encoder | the NVIDIA driver's `libcuda.so.1` and `libnvidia-encode.so.1` (NVENC API 12.1 or newer) |
+| NVENC | H.264 High and High 4:4:4; HEVC Main, Main 10, RExt 4:4:4 8/10-bit; AV1 Main 8/10-bit | NVIDIA's video encoder | the NVIDIA driver's `libcuda.so.1` and `libnvidia-encode.so.1` (NVENC API 12.1 or newer) |
 | PyroWave | PyroWave 4:2:0, 4:4:4, HDR10 | compute shaders | Vulkan 1.3 compute, the pinned PyroWave library, and the same DMA-BUF import as capture |
 
 The conventional encoders share the capture, color conversion and everything
@@ -45,6 +45,11 @@ that encoder's input format; nothing is inferred from the GPU vendor or name.
 
 ## How profiles are probed
 
+Game Mode probes 10-bit HLG for each HEVC and AV1 profile in 4:2:0 and
+4:4:4. It uses the actual BT.2020 HLG description and checks the output
+in both sample ranges against known code values. Clients see the standard
+10-bit HEVC and AV1 capabilities and request HLG in SDP.
+
 The startup probe (`gpu.rs`, `healthcheck/encoders.rs` `check_codecs`) decides what
 the host advertises. Paths are relative to `moonshine-core/src/`.
 
@@ -72,11 +77,15 @@ a library or extension name:
   profile without CBR, such as ANV's Gen12 encoder, is not usable; VA-API and
   NVENC also encode one frame), and after the stream converter's known-answer
   self-check passes for the input format that encoder takes (NV12, P010,
-  YUV444, YUV444P10, or packed XYUV/Y410 for VA-API and NVENC 4:4:4), on the
-  configured conversion queue. The chosen encoder of each profile is recorded
+  YUV444, YUV444P10, packed XYUV/Y410, or three 16-bit planes for
+  NVENC HEVC 4:4:4 10-bit), on the
+  configured conversion queue. HEVC profile probes use both limited and full
+  ranges in SDR and, for 10-bit profiles, PQ. The converter self-check covers
+  both ranges and the BT.2020 matrix for 10-bit output. The chosen encoder of each profile is recorded
   (`EncoderTable`) and used by every stream of that profile until restart.
   Desktop Mode runs the same probe on the desktop's own GPU at each launch, with
-  `desktop.encoder`, and uses that result for the session. A GPU that converts with
+  `desktop.encoder` and without the PQ and HLG variants, since its capture is
+  SDR, and uses that result for the session. A GPU that converts with
   wrong colors keeps those profiles unadvertised and reports a **Color
   conversion** warning, or a failure when no profile remains. Stream setup runs
   the same self-check and stops the stream with a color-conversion cause
@@ -115,7 +124,8 @@ encodes it; other encoders tested on that GPU follow in parentheses.
 | AMD RX 9070 XT (RDNA4) | RADV and radeonsi, Mesa 26.2.4 | Vulkan Video: H.264; HEVC Main, Main10; AV1 Main 8/10-bit (VA-API: the same profiles, AV1 only at sizes in multiples of 8) | 4:2:0, 4:4:4, HDR10 | Vulkan Video, VA-API, PyroWave | Pending for every encoder |
 | AMD RDNA2, RDNA3 | RADV, Mesa 25.0 or newer | Vulkan Video: H.264, HEVC; AV1 on RDNA3 | expected | Expected: RADV enables encode by default on VCN 2–4 | Pending |
 | AMD Polaris, Vega and older (UVD/VCE) | RADV, radeonsi | VA-API where Mesa's VCE/UVD encoder offers constant bitrate | untested | Untested | Untested |
-| NVIDIA RTX 3080 (Ampere) | NVIDIA 615.78.08 | Vulkan Video: H.264 incl. High 4:4:4 Predictive; HEVC Main, Main10, RExt 4:4:4 8/10-bit; no AV1 (no AV1 encoder in Ampere) (NVENC: the same except HEVC 4:4:4 10-bit) | 4:2:0, 4:4:4, HDR10 | Vulkan Video, NVENC, PyroWave | Pending for every encoder |
+| NVIDIA RTX 3080 (Ampere) | NVIDIA 615.78.08 | Vulkan Video: H.264 incl. High 4:4:4 Predictive; HEVC Main, Main10, RExt 4:4:4 8/10-bit; no AV1 (no AV1 encoder in Ampere). NVENC tested through HEVC 4:4:4 8-bit | 4:2:0, 4:4:4, HDR10 | Vulkan Video, NVENC, PyroWave | Pending for every encoder |
+| NVIDIA RTX 3090 Ti (Ampere) | NVIDIA 620.70.10 | Vulkan Video: H.264 and HEVC including RExt 4:4:4 10-bit. NVENC: HEVC RExt 4:4:4 10-bit verified in SDR10 and PQ, limited and full range | 4:2:0, 4:4:4, HDR10 | Vulkan Video, NVENC | HEVC 4:4:4 → 4:2:0 loopback reconnect verified. Physical client pending |
 | NVIDIA Turing, Ada, Blackwell | NVIDIA 535 or newer | Vulkan Video: H.264, HEVC; AV1 on Ada and newer | expected | Expected | Pending |
 | NVIDIA Pascal and older | NVIDIA | NVENC where Vulkan Video encode is missing | untested | Untested | Untested |
 | Intel UHD 730 (Alder Lake-S GT1, Gen12) | ANV, Mesa 26.2.4; iHD 26.3.5 | VA-API: H.264; HEVC Main, Main10, Main 4:4:4 8/10-bit (ANV's Vulkan Video encoder, behind `ANV_DEBUG=video-encode`, has no constant-bitrate control) | 4:2:0 and HDR10 at 1080p60; 4:4:4 reaches 30 FPS | VA-API, PyroWave | Pending |
@@ -175,9 +185,9 @@ advertised resolution.
   example older Intel GPUs without the HuC firmware its rate control needs).
   H.264/HEVC keep a bounded short-term DPB for trusted-reference recovery; AV1
   still requests a keyframe on loss.
-- **NVENC:** HEVC 4:4:4 10-bit is not implemented (Vulkan Video encodes it on
-  NVIDIA). The encoder uses NVIDIA's lowest-latency preset with infinite GOP
-  and recovers from loss with reference invalidation.
+- **NVENC:** HEVC 4:4:4 10-bit is offered when the driver passes the RExt
+  encoder and color conversion probes. The encoder uses NVIDIA's lowest-latency
+  preset with infinite GOP and recovers from loss with reference invalidation.
 - **Any GPU:** the capture and encode GPU are the same device. A multi-GPU
   host streams from the GPU configured in `compositor.gpu`
   (or `MOONSHINE_RENDER_NODE`); another GPU is never used instead.

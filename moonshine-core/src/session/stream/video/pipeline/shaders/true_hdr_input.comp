@@ -1,0 +1,31 @@
+#version 450
+
+// Pack the game in the full-range Rec.709 gamma 2.2 format expected by VFX.
+// Overlay layers remain in the regular PQ-to-YCbCr dispatch.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform PushConstants {
+    uvec2 extent;
+    uvec2 source_max;
+    uint pitch_words;
+    uint source_gamma; // 0 = sRGB, 1 = gamma 2.2, 2 = gamma 2.4
+} params;
+
+layout(binding = 0) uniform sampler2D source_image;
+layout(std430, binding = 1) writeonly buffer VfxInput {
+    uint pixels[];
+};
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, params.extent)))
+        return;
+    vec3 rgb = clamp(texelFetch(source_image, ivec2(min(pixel, params.source_max)), 0).rgb, 0.0, 1.0);
+    if (params.source_gamma == 0u) {
+        vec3 linear = mix(pow((rgb + 0.055) / 1.055, vec3(2.4)), rgb / 12.92,
+                          lessThanEqual(rgb, vec3(0.04045)));
+        rgb = pow(linear, vec3(1.0 / 2.2));
+    } else if (params.source_gamma == 2u) {
+        rgb = pow(rgb, vec3(2.4 / 2.2));
+    }
+    pixels[pixel.y * params.pitch_words + pixel.x] = packUnorm4x8(vec4(rgb, 1.0));
+}

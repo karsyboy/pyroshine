@@ -680,7 +680,10 @@ fn a_vast_pointer_is_not_copied() {
 
 	let (stop, handles, launched) = launch();
 	let cursor = handles.cursor.as_ref().unwrap();
-	cursor.separate.send(true).unwrap();
+	cursor
+		.separate
+		.send(Some(crate::session::capture::cursor::SeparationId::new()))
+		.unwrap();
 	let mut it = Attack::new(Program::over(Program::socket(&launched)));
 	let shm = it.program.bind("wl_shm");
 	let viewporter = it.program.bind("wp_viewporter");
@@ -731,7 +734,7 @@ fn a_vast_pointer_is_not_copied() {
 		assert!(wait_until(|| matches!(shape(), Some(CursorShape::Image(_)))));
 		show(from, to);
 		assert!(
-			wait_until(|| matches!(shape(), Some(CursorShape::Default))),
+			wait_until(|| matches!(shape(), Some(CursorShape::Default(_)))),
 			"{from:?} shown at {to:?}"
 		);
 	}

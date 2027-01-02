@@ -28,6 +28,8 @@ runs:
           clang \
           cmake \
           dbus \
+          libavcodec-dev \
+          libavutil-dev \
           libclang-dev \
           libdrm-dev \
           libgbm-dev \

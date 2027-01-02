@@ -44,6 +44,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 			Packetizer::new(false, keys_rx),
 			EncoderLink {
 				credits: Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+				generation: AuthorizationGeneration::FIRST,
 				key_frame: idr_tx,
 				parity_level: Default::default(),
 				packet_buffers: None,
@@ -63,6 +64,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 		let (applied, mut waiting) = tokio::sync::oneshot::channel();
 		consumer_tx
 			.send(ConsumerMessage::ResetCounters(EpochActivation {
+				gate: None,
 				generation: RESUMED,
 				applied,
 			}))
@@ -72,6 +74,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 			context: activated,
 			generation: RESUMED,
 			ready,
+			preserve_pause: false,
 		}) = packet_rx.recv().await
 		else {
 			panic!("reset must order transport activation before acknowledging PLAY");
@@ -134,6 +137,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 		Packetizer::new(false, keys_rx),
 		EncoderLink {
 			credits: Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+			generation: AuthorizationGeneration::FIRST,
 			key_frame: idr_tx,
 			parity_level: parity_level.clone(),
 			packet_buffers: None,
@@ -162,6 +166,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 	let (applied, waiting) = tokio::sync::oneshot::channel();
 	consumer_tx
 		.send(ConsumerMessage::ResetCounters(EpochActivation {
+			gate: None,
 			generation: AuthorizationGeneration::new(2),
 			applied,
 		}))
@@ -508,6 +513,7 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 			};
 			reconfig_tx
 				.send(VideoReconfigureCommand {
+					gate: None,
 					context: next_ctx,
 					generation: AuthorizationGeneration::new(2),
 					continues: false,
@@ -517,6 +523,7 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 		} else {
 			reset_tx
 				.send(super::EpochActivation {
+					gate: None,
 					generation: AuthorizationGeneration::new(2),
 					applied: applied_tx,
 				})

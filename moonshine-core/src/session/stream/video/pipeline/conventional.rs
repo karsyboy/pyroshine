@@ -6,7 +6,6 @@
 //! encoding thread.
 
 use std::ops::ControlFlow;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock};
@@ -19,32 +18,32 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFuture};
-use super::color::{color_description_for, drm_fourcc_to_vk, frame_color};
-use super::convert::{ColorSpace, InputConverter, Target};
+use super::color::{color_description_for, frame_color, signaled};
+use super::convert::{ColorSpace, InputConverter, LuminanceSample, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
-use super::dmabuf::{DmaBufImport, DmaBufImporter, DmaBufPlane, MAX_PLANES};
+use super::dmabuf::{DmaBufImport, DmaBufImporter};
 use super::epoch::{EpochActivation, LoopExit};
 use super::error::{LoopError, apply_failure, conversion_error, encoder_failure};
 use super::failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess};
 use super::io::{ConsumerOutputs, EncoderCommands, PipelineIo};
-use super::overlay::{OverlaySupport, import_overlay};
+use super::overlay::{LayerImports, OverlaySupport, import_layers, import_source, layers};
 use super::recovery::{LossAnswer, LossRecovery};
 use super::still::StillPicture;
 use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
+use crate::session::auto_hdr::SdrToHdr;
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
-use crate::session::capture::frame::{
-	CaptureOrigin, ExportedFrame, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS, OverlayContent,
-};
+use crate::session::capture::frame::{CaptureOrigin, ExportedFrame, FrameColorSpace, HdrMetadata, HdrModeState};
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::video::NegotiatedVideoFormat;
 use crate::session::stream::video::handle::ReferenceReport;
 use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::EncoderBudget;
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
 use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{NegotiatedVideoFormat, TransferFunction};
 
 mod consumer;
 
@@ -91,7 +90,7 @@ struct EncodeInput {
 
 /// A capture's conversion and, for encoders that chain on the GPU, its encode.
 struct Conversion {
-	converted: Result<(), EncodeError>,
+	converted: Result<Option<convert::LuminanceSample>, EncodeError>,
 	/// The encode submitted behind the conversion; `None` when the encoder
 	/// reads the converted input only once it is complete.
 	encode: Option<Result<PacketFuture, EncodeError>>,
@@ -121,6 +120,7 @@ struct ConventionalEpoch<'a> {
 	demand: &'a DemandTracker,
 	frames: &'a CaptureReceiver,
 	commands: &'a mut EncoderCommands,
+	generation: &'a mut AuthorizationGeneration,
 	hdr_metadata: &'a watch::Sender<HdrModeState>,
 	stop: &'a ShutdownManager<SessionShutdownReason>,
 	telemetry: &'a ClientTelemetry,
@@ -140,6 +140,10 @@ struct ConventionalEpoch<'a> {
 	has_encoded: bool,
 	/// Whether the converter output holds the latest frame, for static recovery.
 	last_output: bool,
+	/// Measurement of the exact converted pixels retained for recovery, in
+	/// the current authorization. Never use it to describe a new capture.
+	last_dynamic_hdr_luminance: Option<LuminanceSample>,
+	last_dolby_vision: bool,
 	/// Pacing and origin of the last captured frame, reported for its replays.
 	last_vrr_capture: bool,
 	last_capture_origin: CaptureOrigin,
@@ -155,6 +159,8 @@ struct ConventionalEpoch<'a> {
 	still: StillPicture,
 	last_drop_warning: Option<Instant>,
 	convert_window: convert::ConvertWindow,
+	true_hdr_failed: bool,
+	true_hdr_active: bool,
 
 	converter: InputConverter,
 	encoder: ConventionalEncoder,
@@ -178,16 +184,24 @@ impl VideoPipelineInner {
 			let _ = io.hdr_metadata.send(initial.clone());
 			initial
 		};
+		let live_resize = applied.as_ref().is_some_and(|activation| activation.gate.is_some());
 		self.activate_reconfigured_epoch(io, applied)?;
 		// Start the 60s attach window once the encoder is ready and the epoch
 		// is active, so slow encoder setup cannot consume the client's grace.
 		self.demand.reset_attach_grace();
-		ConventionalEpoch::start(self, io, encoder, converter, hdr_state)?.run()
+		let mut epoch = ConventionalEpoch::start(self, io, encoder, converter, hdr_state)?;
+		if live_resize {
+			epoch.request_key_frame();
+		}
+		epoch.run()
 	}
 }
 
 /// A desktop output remains SDR when the client selects an HDR-capable profile.
 fn initial_conventional_hdr_state(format: NegotiatedVideoFormat, capture_sdr_only: bool) -> HdrModeState {
+	if format.transfer == TransferFunction::Hlg && !capture_sdr_only {
+		return HdrModeState::hlg();
+	}
 	HdrModeState::new(format.hdr && !capture_sdr_only)
 }
 
@@ -209,11 +223,20 @@ impl<'a> ConventionalEpoch<'a> {
 		pipeline: &'a VideoPipelineInner,
 		io: &'a mut PipelineIo,
 		mut encoder: ConventionalEncoder,
-		converter: InputConverter,
+		mut converter: InputConverter,
 		hdr_state: HdrModeState,
 	) -> Result<Self, LoopError> {
 		let ctx = &pipeline.context;
 		let config = &pipeline.config;
+		if !ctx.hdr10_plus
+			&& ctx.dolby_vision.is_none()
+			&& !pipeline.capture_sdr_only
+			&& ctx.format.transfer == TransferFunction::Pq
+			&& std::env::var("MOONSHINE_HDR_LUMINANCE").as_deref() == Ok("1")
+			&& let Err(error) = converter.enable_luminance()
+		{
+			tracing::warn!(%error, "HDR luminance diagnostics unavailable");
+		}
 		let packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
 
@@ -249,6 +272,7 @@ impl<'a> ConventionalEpoch<'a> {
 				packetizer,
 				EncoderLink {
 					credits: credits.clone(),
+					generation: io.generation,
 					key_frame: io.commands.idr_tx.clone(),
 					parity_level: budget.level(),
 					packet_buffers: encoder.packet_buffer_pool(),
@@ -260,12 +284,7 @@ impl<'a> ConventionalEpoch<'a> {
 			),
 		)?;
 
-		let overlays = OverlaySupport::declare(
-			&io.frames,
-			OverlayCaps::PIXELS
-				.union(OverlayCaps::DMABUF)
-				.union(OverlayCaps::PQ_SOURCE),
-		);
+		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::CONVERTER);
 		// A client that keeps playing keeps the bitrate it runs at.
 		let installed = match skipped.and_then(|_| io.commands.rate.applied()) {
 			Some(bitrate) => {
@@ -287,6 +306,7 @@ impl<'a> ConventionalEpoch<'a> {
 			demand: &pipeline.demand,
 			frames: &io.frames,
 			commands: &mut io.commands,
+			generation: &mut io.generation,
 			hdr_metadata: &io.hdr_metadata,
 			stop: &io.stop,
 			telemetry: &io.telemetry,
@@ -303,6 +323,8 @@ impl<'a> ConventionalEpoch<'a> {
 			still: StillPicture::new(Duration::from_secs_f64(1.0 / ctx.fps as f64)),
 			has_encoded: false,
 			last_output: false,
+			last_dynamic_hdr_luminance: None,
+			last_dolby_vision: false,
 			last_vrr_capture: false,
 			last_capture_origin: CaptureOrigin::default(),
 			signaled: Some(color_description_for(ctx.format)?),
@@ -311,6 +333,8 @@ impl<'a> ConventionalEpoch<'a> {
 			last_frame_time: Instant::now(),
 			last_drop_warning: None,
 			convert_window: convert::ConvertWindow::default(),
+			true_hdr_failed: false,
+			true_hdr_active: false,
 			converter,
 			encoder,
 		})
@@ -429,11 +453,16 @@ impl<'a> ConventionalEpoch<'a> {
 	fn restart_for_client(&mut self, activation: EpochActivation) -> Result<(), LoopError> {
 		tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 		self.frames.reset();
+		self.last_dynamic_hdr_luminance = None;
+		self.last_dolby_vision = false;
 		self.demand.reset_attach_grace();
 		let generation = activation.generation;
 		// The consumer orders activation after every old encoder future/batch.
 		send_blocking(&self.consumer_tx, ConsumerMessage::ResetCounters(activation))
 			.map_err(|_| "video consumer stopped during resume")?;
+		// Keep the active generation if a later live resize fails and the
+		// encoding loop has to recreate this mode without another activation.
+		*self.generation = generation;
 		self.commands.rate.activate(generation);
 		self.rate.pending = None;
 		self.rate.installed = install_negotiated_rate(&mut self.encoder, self.ctx)?;
@@ -622,6 +651,7 @@ impl<'a> ConventionalEpoch<'a> {
 					// A replay shows the old content again now.
 					source_time: now,
 					new_content: false,
+					auto_hdr: None,
 					vrr_capture: self.last_vrr_capture,
 					capture_origin: self.last_capture_origin,
 					channel_wait: Duration::ZERO,
@@ -631,9 +661,12 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit: submitted_at.duration_since(now),
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.signals_pq(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
+					luminance: self.last_dynamic_hdr_luminance.clone(),
+					inject_hdr10_plus: self.ctx.hdr10_plus && self.signals_pq(),
+					inject_dolby_vision: self.last_dolby_vision && self.last_dynamic_hdr_luminance.is_some(),
 				};
 				self.telemetry.rates.repeated();
 				self.still.repeated(now);
@@ -678,8 +711,9 @@ impl<'a> ConventionalEpoch<'a> {
 		Ok(())
 	}
 
-	fn signals_hdr(&self) -> bool {
-		self.signaled.is_some_and(|description| description.is_hdr())
+	fn signals_pq(&self) -> bool {
+		self.ctx.format.transfer == TransferFunction::Pq
+			&& self.signaled.is_some_and(|description| description.is_hdr())
 	}
 
 	/// Drop `frame` for `failure`, releasing its source if no GPU work can
@@ -708,7 +742,7 @@ impl<'a> ConventionalEpoch<'a> {
 		// it reads nothing, so that is done while the render still runs. Only this
 		// thread submits to the encoders' device, and nothing until the conversion,
 		// so no other work is made to wait for the render.
-		let Some(input) = self.acquire_input(&frame)? else {
+		let Some(input) = self.acquire_input(&mut frame)? else {
 			return Ok(NEXT);
 		};
 		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
@@ -728,19 +762,72 @@ impl<'a> ConventionalEpoch<'a> {
 			&layers(&frame, &input.layers),
 			input.target,
 		);
-		if let Err(error) = conversion.converted {
-			self.last_output = false;
-			self.conversion_failed(&frame, input, &error, conversion.encode)?;
-			return Ok(NEXT);
-		}
+		let luminance = match conversion.converted {
+			Ok(luminance) => luminance,
+			Err(error) => {
+				self.last_output = false;
+				self.last_dynamic_hdr_luminance = None;
+				if metadata_key_frame {
+					self.metadata_refresh.failed();
+				}
+				let recovery = self.conversion_failed(&frame, input, &error, conversion.encode);
+				if self.converter.true_hdr_access_unknown() {
+					// Pending Vulkan/CUDA work can still refer to the original
+					// capture or a late layer. Retain their leases with the imports.
+					crate::kept::keep(frame);
+				}
+				recovery?;
+				return Ok(NEXT);
+			},
+		};
 		if self.config.log_stats {
 			self.convert_window.maybe_log(self.converter.async_compute);
 		}
+		self.converter.settle_auto_hdr(&mut frame);
+		let true_hdr_active = matches!(frame.sdr_to_hdr, Some(SdrToHdr::TrueHdr { .. }));
+		if true_hdr_active && !self.true_hdr_active {
+			tracing::info!(target: "moonshine_core::auto_hdr", backend = "true_hdr", "Auto HDR backend active");
+		}
+		self.true_hdr_active = true_hdr_active;
 
 		// The DMA-BUF content has been read into the encoder's input image —
 		// signal the compositor that this GBM buffer is free.
 		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
+		// Store the measurement only alongside the matching output. A
+		// conversion to SDR, TrueHDR or a frame with no valid measurement
+		// replaces it even when the subsequent encode fails.
+		let inject_hdr10_plus = self.ctx.hdr10_plus && self.signals_pq() && !true_hdr_active;
+		let inject_dolby_vision = frame.sdr_to_hdr.is_none()
+			&& luminance.is_some()
+			&& match self.ctx.dolby_vision {
+				Some(crate::session::stream::video::DolbyVisionProfile::Pq) => {
+					self.signals_pq()
+						&& matches!(
+							frame.color_space,
+							FrameColorSpace::Bt2020Pq | FrameColorSpace::ScrgbLinear
+						)
+				},
+				// HLG stays active across SDR and HDR content. The SDR reference
+				// white is part of the HLG base and is measured in the same units.
+				Some(crate::session::stream::video::DolbyVisionProfile::Hlg) => {
+					self.ctx.format.transfer == TransferFunction::Hlg
+				},
+				None => false,
+			};
+		if self.last_dolby_vision != inject_dolby_vision {
+			// NVENC submits below, after conversion. A change of RPU
+			// availability must be decodable from this picture onward.
+			self.request_key_frame();
+			tracing::debug!(target: "moonshine_core::dolby_vision", active = inject_dolby_vision,
+				"Changed native HDR metadata availability");
+		}
+		self.last_dolby_vision = inject_dolby_vision;
+		self.last_dynamic_hdr_luminance = if inject_hdr10_plus || inject_dolby_vision {
+			luminance.clone()
+		} else {
+			None
+		};
 		let (target, slot_wait) = (input.target, input.slot_wait);
 
 		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
@@ -779,6 +866,10 @@ impl<'a> ConventionalEpoch<'a> {
 					created_at: frame.created_at,
 					source_time: frame.source_time,
 					new_content: true,
+					auto_hdr: crate::session::auto_hdr::frame_status(
+						self.signals_pq() || self.ctx.format.transfer == TransferFunction::Hlg,
+						frame.sdr_to_hdr,
+					),
 					vrr_capture: frame.vrr_capture,
 					capture_origin: frame.origin,
 					channel_wait: received_at.duration_since(frame.created_at),
@@ -788,9 +879,12 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit,
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.signals_pq(),
 					recovers_invalidation: false,
 					hdr_metadata,
+					luminance,
+					inject_hdr10_plus,
+					inject_dolby_vision,
 				};
 				if !self.hand_to_consumer(context, future, display_order) {
 					tracing::debug!("Packet consumer gone; stopping encoding loop.");
@@ -819,7 +913,7 @@ impl<'a> ConventionalEpoch<'a> {
 
 	/// Import a capture and its layers, and wait for an encoder input. `None`
 	/// when the frame was dropped.
-	fn acquire_input(&mut self, frame: &ExportedFrame) -> Result<Option<EncodeInput>, LoopError> {
+	fn acquire_input(&mut self, frame: &mut ExportedFrame) -> Result<Option<EncodeInput>, LoopError> {
 		tracing::trace!(
 			"Received frame: format=0x{:08X}, modifier={:#x}, {}x{}, planes={}",
 			frame.format,
@@ -839,23 +933,27 @@ impl<'a> ConventionalEpoch<'a> {
 		// Imported for this conversion only (see `DmaBufImporter`). A fresh import
 		// is in UNDEFINED layout and owned by the foreign producer; the conversion
 		// acquires it.
-		let (source, format) = match self.import_source(frame) {
+		let (source, format) = match import_source(&self.importer, frame) {
 			Ok(source) => source,
 			Err(message) => {
 				self.drop_capture(frame, &not_imported(message))?;
 				return Ok(None);
 			},
 		};
-		let (color_space, white_nits) = self.follow_color(frame)?;
-		self.converter
-			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
-		let layers = match self.import_layers(frame) {
+		let layers = match import_layers(&self.importer, frame) {
 			Ok(layers) => layers,
 			Err(message) => {
 				self.drop_capture(frame, &not_imported(message))?;
 				return Ok(None);
 			},
 		};
+		if let Err(error) = self
+			.converter
+			.select_auto_hdr(frame, self.ctx.format.transfer, &mut self.true_hdr_failed)
+		{
+			frame.consumed.store(true, Ordering::Release);
+			return Err(error.into());
+		}
 		// Blocks until the readback of the frame submitted earlier into this slot
 		// has freed it (the encoder's pipeline depth).
 		let slot_started = Instant::now();
@@ -879,6 +977,9 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
+		let (color_space, white_nits) = self.follow_color(frame)?;
+		self.converter
+			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
 		Ok(Some(EncodeInput {
 			source,
 			format,
@@ -903,64 +1004,57 @@ impl<'a> ConventionalEpoch<'a> {
 		}
 	}
 
-	/// Import the capture's DMA-BUF. The raw descriptors are borrowed from the
-	/// frame's source lease, which `frame` holds for the whole conversion; the
-	/// importer duplicates what it keeps.
-	fn import_source(&self, frame: &ExportedFrame) -> Result<(DmaBufImport, vk::Format), String> {
-		let mut planes = [DmaBufPlane {
-			fd: 0,
-			offset: 0,
-			stride: 0,
-			modifier: 0,
-		}; MAX_PLANES];
-		let count = frame.planes().len().min(MAX_PLANES);
-		for (plane, exported) in planes.iter_mut().zip(frame.planes()) {
-			*plane = DmaBufPlane {
-				fd: exported.fd.as_raw_fd(),
-				offset: exported.offset,
-				stride: exported.stride,
-				modifier: frame.modifier,
-			};
-		}
-		if count == 0 {
-			return Err("compositor exported a DMA-BUF without planes".into());
-		}
-		let format = drm_fourcc_to_vk(frame.format)?;
-		let import = self
-			.importer
-			.import(frame.width, frame.height, format, &planes[..count])
-			.map_err(|e| format!("failed to import DMA-BUF: {e}"))?;
-		Ok((import, format))
-	}
-
-	/// DMA-BUF layers are imported for this conversion like the source.
-	fn import_layers(&self, frame: &ExportedFrame) -> Result<LayerImports, String> {
-		let mut imports = LayerImports::default();
-		for (import, layer) in imports.iter_mut().zip(&frame.overlays) {
-			if let Some(FrameOverlay {
-				content: OverlayContent::Dmabuf { dmabuf, .. },
-				..
-			}) = layer
-			{
-				*import = Some(
-					import_overlay(&self.importer, dmabuf)
-						.map_err(|e| format!("failed to import overlay DMA-BUF: {e}"))?,
-				);
-			}
-		}
-		Ok(imports)
-	}
-
 	/// Select the frame's conversion: its color space and the SDR reference
 	/// white in nits ([`frame_color`]).
 	///
 	/// In HDR mode the encoder's signalling also follows the frame.
 	fn follow_color(&mut self, frame: &ExportedFrame) -> Result<(ColorSpace, f32), LoopError> {
+		if self.ctx.format.transfer == TransferFunction::Hlg {
+			// The stream keeps HLG even over SDR launch screens so the decoder
+			// sees the same transfer until a new epoch is negotiated.
+			return Ok(match frame.sdr_to_hdr {
+				Some(SdrToHdr::VulkanItm(itm)) => (
+					ColorSpace::AutoHdrHlg(itm, frame.color_space),
+					f32::from(itm.sdr_white_nits),
+				),
+				// Decode the effect's BT.2020 PQ output before blending
+				// SDR layers and applying the HLG transfer.
+				Some(SdrToHdr::TrueHdr { parameters, .. }) => (
+					ColorSpace::Hlg(FrameColorSpace::Bt2020Pq),
+					f32::from(parameters.sdr_white_nits),
+				),
+				_ => (
+					ColorSpace::Hlg(frame.color_space),
+					super::color::BT2408_SDR_REFERENCE_NITS,
+				),
+			});
+		}
 		let (space, description, white_nits) = frame_color(self.ctx.format, frame.color_space);
 		if !self.ctx.format.hdr {
 			// One description for the whole SDR session, signaled at creation.
 			return Ok((space, white_nits));
 		}
+		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
+		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
+		let (space, description, white_nits) = match frame.sdr_to_hdr {
+			Some(SdrToHdr::VulkanItm(itm)) => (
+				ColorSpace::AutoHdr(itm),
+				ColorDescription::bt2020_pq(),
+				f32::from(itm.sdr_white_nits),
+			),
+			Some(SdrToHdr::TrueHdr { parameters, .. }) => (
+				ColorSpace::Bt2020,
+				ColorDescription::bt2020_pq(),
+				f32::from(parameters.sdr_white_nits),
+			),
+			Some(SdrToHdr::ReferenceWhite(white_nits)) => (
+				ColorSpace::SrgbToBt2020Pq,
+				ColorDescription::bt2020_pq(),
+				f32::from(white_nits),
+			),
+			None => (space, description, white_nits),
+		};
+		let description = signaled(description, self.ctx.format);
 		// Switch the encoder's signalling first: the converter follows only once
 		// the encoder accepted it, so the two stay in sync.
 		if self.signaled != Some(description) {
@@ -986,13 +1080,19 @@ impl<'a> ConventionalEpoch<'a> {
 	/// semaphore. Returns the metadata to inject and whether it made this frame a
 	/// key frame.
 	fn follow_hdr_metadata(&mut self, frame: &ExportedFrame, now: Instant) -> (Option<HdrMetadata>, bool) {
-		if !self.ctx.format.hdr {
-			return (self.hdr_state.metadata, false);
+		if self.ctx.format.transfer != TransferFunction::Pq {
+			return (None, false);
 		}
 		let mut key_frame = false;
 		let state = HdrModeState {
-			enabled: self.signals_hdr(),
-			metadata: frame.hdr_metadata,
+			hlg: false,
+			enabled: self.signals_pq(),
+			metadata: match frame.sdr_to_hdr {
+				Some(SdrToHdr::VulkanItm(itm)) => Some(itm.mastering()),
+				Some(SdrToHdr::TrueHdr { parameters, .. }) => Some(parameters.mastering()),
+				Some(SdrToHdr::ReferenceWhite(_)) => None,
+				None => frame.hdr_metadata,
+			},
 		};
 		// Metadata-only changes keep the PQ color description, so nothing else
 		// makes the next frame a key frame carrying it.
@@ -1048,7 +1148,10 @@ impl<'a> ConventionalEpoch<'a> {
 			let converted = self
 				.converter
 				.convert(source, format, true, frame.scale_to_stream, layers, target)
-				.map(|outcome| window.record(outcome.gpu_ns, frame.has_overlays()))
+				.map(|outcome| {
+					window.record(outcome.gpu_ns, frame.has_overlays());
+					outcome.luminance
+				})
 				.map_err(conversion_error);
 			let finished_at = Instant::now();
 			return Conversion {
@@ -1083,7 +1186,10 @@ impl<'a> ConventionalEpoch<'a> {
 		let converted = self
 			.converter
 			.finish_convert()
-			.map(|outcome| window.record(outcome.gpu_ns, frame.has_overlays()))
+			.map(|outcome| {
+				window.record(outcome.gpu_ns, frame.has_overlays());
+				outcome.luminance
+			})
 			.map_err(conversion_error);
 		let finished_at = Instant::now();
 		Conversion {
@@ -1164,31 +1270,4 @@ impl<'a> ConventionalEpoch<'a> {
 fn install_negotiated_rate(encoder: &mut ConventionalEncoder, ctx: &VideoStreamContext) -> Result<u32, LoopError> {
 	let bitrate = ctx.bitrate.try_into().map_err(|_| "bitrate exceeds u32")?;
 	Ok(encoder.set_bitrate(bitrate)?)
-}
-
-type LayerImports = [Option<DmaBufImport>; MAX_OVERLAYS];
-
-/// The frame's layers as the converter reads them, bottom to top.
-fn layers<'a>(frame: &'a ExportedFrame, imports: &'a LayerImports) -> convert::Layers<'a> {
-	std::array::from_fn(|slot| {
-		let layer = frame.overlays[slot].as_ref()?;
-		let input = match &layer.content {
-			OverlayContent::Pixels(image) => convert::LayerInput::Pixels(image),
-			OverlayContent::Dmabuf { dmabuf, opaque } => convert::LayerInput::Imported {
-				import: imports[slot].as_ref()?,
-				// Known: the import above accepted it.
-				format: drm_fourcc_to_vk(smithay::backend::allocator::Buffer::format(dmabuf).code as u32).ok()?,
-				first_use: true,
-				opaque: *opaque,
-			},
-		};
-		Some(convert::Layer {
-			input,
-			x: layer.x,
-			y: layer.y,
-			width: layer.width(),
-			height: layer.height(),
-			opacity: layer.opacity,
-		})
-	})
 }

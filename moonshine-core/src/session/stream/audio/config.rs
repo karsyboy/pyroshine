@@ -4,6 +4,7 @@ use super::pulse_server::CAPTURE_SAMPLE_RATE;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
 
+use super::dolby::{CHUNK_BYTES, CHUNK_PAYLOAD_BYTES, DOLBY_PACKET_MS, DolbyFraming, dolby_payload_bytes};
 use super::encoder;
 use super::listening::Listening;
 use super::pcm::{AudioCodec, PcmFraming};
@@ -426,14 +427,16 @@ impl AudioStreamContext {
 	pub(crate) fn packet_us(&self) -> u32 {
 		match self.codec {
 			AudioCodec::Opus => self.packet_duration_ms * 1000,
+			AudioCodec::Dolby { .. } => DOLBY_PACKET_MS * 1000,
 			AudioCodec::Pcm(framing) => framing.packet_us(self.audio_config.channels),
 		}
 	}
 
-	/// How much the RTP timestamp grows with each packet.
+	/// How much the RTP timestamp grows with each complete audio frame.
 	pub(super) fn timestamp_step(&self) -> u32 {
 		match self.codec {
 			AudioCodec::Opus => self.packet_duration_ms,
+			AudioCodec::Dolby { .. } => DOLBY_PACKET_MS,
 			AudioCodec::Pcm(framing) => framing.timestamp_step(self.audio_config.channels),
 		}
 	}
@@ -442,17 +445,19 @@ impl AudioStreamContext {
 	pub fn encoded_bitrate(&self) -> u32 {
 		match self.codec {
 			AudioCodec::Opus => self.opus_bitrate(),
+			AudioCodec::Dolby { bitrate, .. } => bitrate,
 			AudioCodec::Pcm(_) => PcmFraming::bitrate(self.audio_config.channels),
 		}
 	}
 
 	/// What the sound takes of the client's bitrate: for Opus its nominal bitrate,
-	/// as Sunshine counts it, and for PCM what goes over the wire with its parity.
+	/// as Sunshine counts it, and for other codecs the wire rate with parity.
 	pub(crate) fn reserved_bitrate(&self) -> u32 {
 		match self.codec {
 			AudioCodec::Opus => self.audio_config.stream_config.bitrate,
-			// Padding and tag are the same size here: PCM payloads are whole AES blocks.
-			AudioCodec::Pcm(_) => u32::try_from(self.wire_bitrate(false) * 3 / 2).unwrap_or(u32::MAX),
+			AudioCodec::Pcm(_) | AudioCodec::Dolby { .. } => {
+				u32::try_from(self.wire_bitrate(false) * 3 / 2).unwrap_or(u32::MAX)
+			},
 		}
 	}
 
@@ -461,19 +466,38 @@ impl AudioStreamContext {
 		let payload = match self.codec {
 			AudioCodec::Opus => self.opus_bitrate() as usize * self.packet_duration_ms as usize / 8000,
 			AudioCodec::Pcm(framing) => framing.payload_bytes(self.audio_config.channels),
+			AudioCodec::Dolby {
+				framing: DolbyFraming::Rubylight,
+				..
+			} => CHUNK_PAYLOAD_BYTES,
+			AudioCodec::Dolby { bitrate, .. } => dolby_payload_bytes(bitrate),
 		};
 		let payload = match (self.encrypt_audio, authenticated) {
 			(false, _) => payload,
 			(true, false) => (payload / 16 + 1) * 16,
 			(true, true) => payload + TAG_LEN,
 		};
-		redundancy::wire_bitrate(payload, self.packet_us())
+		redundancy::wire_bitrate(payload, self.packet_us()) * self.packets_per_audio_frame() as u64
+	}
+
+	fn packets_per_audio_frame(&self) -> usize {
+		match self.codec {
+			AudioCodec::Dolby {
+				bitrate,
+				framing: DolbyFraming::Rubylight,
+				..
+			} => dolby_payload_bytes(bitrate).div_ceil(CHUNK_BYTES),
+			_ => 1,
+		}
 	}
 
 	/// The sender's memory for repeats, for a client that takes them.
 	pub(super) fn repeater(&self, repeats: &Repeats, authenticated: bool) -> Option<Repeater> {
 		repeats.begin_epoch(self.redundancy.then(|| self.wire_bitrate(authenticated)));
-		self.redundancy.then(|| Repeater::new(self.packet_us()))
+		self.redundancy.then(|| {
+			// Repeat a chunk with the next syncframe's burst, outside the loss that hit its own burst.
+			Repeater::with_minimum_distance(self.packet_us(), self.packets_per_audio_frame())
+		})
 	}
 
 	/// The Opus bitrate the encoder uses for this context.

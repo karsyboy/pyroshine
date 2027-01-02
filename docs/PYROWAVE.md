@@ -27,7 +27,7 @@ series in `vendor/pyrowave-patches/`, and is never edited by hand.
 
 - upstream: `https://github.com/Themaister/pyrowave`
 - base: `vendor/pyrowave-patches/UPSTREAM` (`a32b05e03d70826b19d4d11ff74fe166ed74371b`)
-- C API: 1.1.0 (upstream 1.0 plus the series' additions)
+- C API: 1.1.1 (upstream 1.0 plus the series' additions)
 - Granite: `53090429539bf3404250d18fe58db971f0907c04`
 - Volk: `47cddf7ed97b94118a08aacb548a411188e016cc`
 - Vulkan-Headers: `6802bb4733b63ed5efd3adb308a6c885ef180ea1`
@@ -35,11 +35,11 @@ series in `vendor/pyrowave-patches/`, and is never edited by hand.
 The series holds everything Pyroshine needs beyond upstream: coefficient
 packet validation in the decoder, the 4:4:4 payload size, the C API 1.1
 additions (sequence-header color metadata, overlay layers for late
-composition, and the completion contract below), their tests, and three
+composition, and the completion contract below), their tests, and four
 Granite scaler patches in `vendor/pyrowave/patches/` (SDR normalization,
-two-layer 1:1 overlays, and the BT.2408 203-nit reference white). Upstream
-`shaders/slangmosh_scaler.hpp` is replaced by one generated from the patched
-scaler; the 203-nit patch changes only host code. What each patch does and
+two-layer 1:1 overlays, the BT.2408 203-nit reference white, and the Foundation
+output transfers). The embedded scaler shaders are generated from the patched
+scaler. What each patch does and
 which can be offered upstream is in
 [`vendor/pyrowave/LOCAL_CHANGES.md`](../vendor/pyrowave/LOCAL_CHANGES.md).
 
@@ -62,9 +62,13 @@ executable's directory (`/opt/pyroshine/lib` for the portable install,
 `/usr/lib` for packages) when that file exists, then searches the loader paths
 for `libpyrowave-shared.so.1` and `libpyrowave-shared.so`. Administrators and
 developers may set `MOONSHINE_PYROWAVE_LIBRARY` to one explicit library path
-for packaging tests or diagnostics. When set, no fallback path is attempted;
-the library must expose exactly C API 1.1.0, so an unpatched upstream build is
-rejected.
+for packaging tests or diagnostics. When set, no fallback path is attempted.
+The accepted C API revisions are 1.1.1 and 1.1.0, so an unpatched upstream
+build is rejected. Foundation BT.709 and either dialect's HLG require 1.1.1.
+Record SDR and PQ and Foundation PQ also work with 1.1.0. The library is loaded
+again for each encoder, and Pyroshine 0.26 and older accept only 1.1.0: a server
+that still runs when a package update replaces its library cannot start another
+PyroWave stream until it is restarted.
 
 ## Capability and negotiation extension
 
@@ -86,7 +90,7 @@ which Pyroshine never sends (`healthcheck::server_codec_mode_support`). A host w
 every profile advertises `0x07800000` plus its conventional codec bits. Never
 set bit 31: clients parse the value into a signed `int`.
 
-The server advertises a chroma bit only after loading API 1.1.0, matching
+The server advertises a chroma bit only after loading a supported C API, matching
 PyroWave to the capture-verified Vulkan adapter, confirming external-memory
 interoperability, and creating the corresponding SDR encoder. It advertises the
 shared HDR bit only when every advertised chroma mode also passes its 10-bit
@@ -103,8 +107,12 @@ profiles that passed startup probes (`x-ss-pyrowave.profiles`). A client's
 ANNOUNCE declares record framing by feature bit 1
 (`x-ss-video[0].pyrowaveFeatures`). An ANNOUNCE without it, an unknown
 bitstream, and duplicate or malformed markers are rejected. See [compatibility](PYROWAVE_COMPATIBILITY.md).
+Game Mode also serves the separate [Foundation PYRF](PYROWAVE_COMPATIBILITY.md#foundation-pyrf-for-moonlight-qt-v)
+format for Qt V+ in full-range 4:2:0 BT.709 SDR, static PQ and static HLG.
+Clients with the corresponding decoder and renderer support can also request
+4:4:4 and limited range over PYRF.
 
-A compatible client selects the following ANNOUNCE SDP attributes:
+Record-framed clients select the following ANNOUNCE SDP attributes:
 
 | Attribute | Values |
 | --- | --- |
@@ -134,6 +142,35 @@ are advertised by chroma and dynamic range only.
 PyroWave has floating-point decoded samples rather than a coded 8/10-bit
 profile. Pyroshine's bit-depth selection controls the scaler's R8 or R16
 intermediate planes; HDR10 always uses the R16 path with BT.2020/PQ metadata.
+
+## Auto HDR in Game Mode
+
+Auto HDR can expand eligible SDR in PQ on both Record Framed and Foundation
+streams. Both dialects support static HLG expansion in Explicit SDR mode
+when the client offers HLG for that dialect.
+Both use the negotiated 4:2:0 or 4:4:4 chroma and limited or full range.
+The profile, transfer and framing must already be supported by the client and
+the host's PyroWave probe. See [eligibility and tuning](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
+
+The Vulkan prepass applies ITM or NVIDIA TrueHDR and composites separable
+layers at SDR white. It exports a single FP16 RGB image in BT.2020/PQ
+on the capture GPU. PyroWave samples it in place, converts to the negotiated
+transfer and quantizes the YCbCr planes. The converter and encoder transfer
+ownership through explicit Vulkan image barriers. The converter waits before
+submitting the encode, and PyroWave's completion fence permits the next
+conversion to reuse the image. A failed setup leaves the negotiated base
+available. An uncertain GPU completion retains the resources in use.
+
+On a PQ session, record clients that follow HDR mode receive SDR for an
+ordinary SDR scene and PQ for expanded or native HDR. Static HLG keeps HLG
+across scene changes. Pyroshine advertises record HLG with bit 128 in
+`HdrFormats` and `x-rl-video.hdrFormats`. A record client selects HLG with
+`x-rl-video[0].hdrFormat:2` alongside `dynamicRangeMode:1`. Record HLG uses
+the original sequence code 0, with the transfer supplied by SDP. Foundation
+uses sequence code 1 and its own capability flags.
+Synthetic PQ mastering data travels on the HDR mode control path. PyroWave
+uses static HDR metadata. The prepass uses the pinned encoder ABI and
+the existing client bitstream.
 
 ## Bitrate and bandwidth
 
@@ -465,8 +502,8 @@ native unsafe boundaries exist elsewhere in Pyroshine.
 
 ## Transport extension
 
-PyroWave frames travel record-framed through the ordinary GameStream
-packetizer: the frame (sequence header and blocks, up to 3 MiB) fills the
+For Nightjar and other Nonary-derived clients, PyroWave frames travel
+record-framed through the ordinary GameStream packetizer: the frame (sequence header and blocks, up to 3 MiB) fills the
 shards back to back, shards that begin a record are flagged, and the first
 shard names the packets of the critical prefix (see
 [record compatibility](PYROWAVE_COMPATIBILITY.md#record-compatibility-boundary)).
@@ -474,7 +511,8 @@ There is no per-shard PyroWave length prefix or padding inside the encoded
 frame. Existing sequencing, encryption, multi-block FEC, and frame boundaries
 remain unchanged. Every PyroWave frame is independently decodable, so IDR
 requests resend the last complete PyroWave frame and reference-frame
-invalidation has no codec state to modify.
+invalidation has no codec state to modify. Foundation uses the same encoder
+and enclosing RTP transport, with a [separate packetizer](PYROWAVE_COMPATIBILITY.md#foundation-pyrf-for-moonlight-qt-v).
 
 The web interface's browser stream can also carry PyroWave, when the user
 chooses it. The browser asks for `pyrowave` (and `yuv444` for 4:4:4) in its

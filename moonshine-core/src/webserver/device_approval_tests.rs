@@ -172,7 +172,7 @@ async fn a_wrong_pin_a_denial_and_a_lost_permission_let_nobody_in() {
 #[tokio::test]
 async fn a_link_pairs_one_client_without_a_pin() {
 	let host = host().await;
-	let secret = host.client_manager.invite().unwrap();
+	let secret = host.client_manager.invite(None).unwrap();
 	let proof =
 		|client: &PairingClient| format!("&otpauth={}", crate::clients::invitation_proof(&secret, &client.salt));
 	let wrong = PairingClient::new("phone", &secret.pin);

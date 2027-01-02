@@ -21,6 +21,11 @@ sudo apt-get install -y --no-install-recommends \
 Other distributions need the matching development packages. With Nix,
 `nix develop` provides the Rust build environment.
 
+For Foundation and Rubylight AC-3 and E-AC-3, add `libavcodec-dev libavutil-dev`
+(FFmpeg 5.1 or later) before building. The server loads the matching major
+versions of both shared libraries when checking codec availability. The Nix build includes those
+libraries in its runtime search path.
+
 To run your build, the host also needs bubblewrap, `dbus-daemon`, Xwayland,
 libX11, libXRes and a working GPU driver with EGL and Vulkan; see
 [platform compatibility](INSTALLATION.md#platform-compatibility).

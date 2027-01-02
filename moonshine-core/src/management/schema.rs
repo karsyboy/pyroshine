@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::app_scanner::overrides::HookMode;
 use crate::session::application::SessionMode;
+use crate::session::auto_hdr::{AutoHdrBackend, AutoHdrConfig, AutoHdrMode};
 use crate::session::compositor::{CaptureMode, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
@@ -43,6 +44,7 @@ impl Field {
 			kind,
 			heading: None,
 			applies_when: Vec::new(),
+			applies_when_all: false,
 			advanced: false,
 			caution: None,
 			required: false,
@@ -374,7 +376,7 @@ fn vrr_capture(mode: VrrCapture) -> (&'static str, &'static str) {
 	match mode {
 		VrrCapture::Auto => (
 			"Automatic",
-			"Capture each new frame as it is presented when the client requests VRR presentation.",
+			"Allow presentation-driven capture on request and for Qt V+ in Foundation compatibility.",
 		),
 		VrrCapture::Off => ("Off", "Always capture on the fixed refresh clock."),
 	}
@@ -620,6 +622,7 @@ fn application_fields() -> Vec<FieldSpec> {
 		.0,
 	];
 	fields.extend(launch_fields(section, false));
+	fields.extend(auto_hdr_fields(section, ""));
 	fields.extend(controller_fields().map(|(path, label, help, kind)| {
 		Field::new(
 			&format!("gamepad_{path}"),
@@ -948,6 +951,85 @@ pub(crate) fn config_schema() -> ConfigSchema {
 	schema
 }
 
+fn auto_hdr_fields(section: &str, prefix: &str) -> Vec<FieldSpec> {
+	let mut fields = vec![
+		Field::new(
+			&format!("{prefix}auto_hdr_mode"),
+			section,
+			"Auto HDR",
+			"Expand eligible Game Mode SDR content in supported 10-bit HEVC, AV1 or PyroWave HDR streams.",
+			optional(
+				choices(
+					&[AutoHdrMode::Off, AutoHdrMode::Auto, AutoHdrMode::ExplicitSdr],
+					|mode| match mode {
+						AutoHdrMode::Off => ("Off", "Keep standard presentation."),
+						AutoHdrMode::Auto => ("Automatic", "Requires an identified game."),
+						AutoHdrMode::ExplicitSdr => (
+							"Explicit SDR",
+							"Allows an unidentified primary application and enables expansion on verified static HLG.",
+						),
+					},
+				),
+				if prefix.is_empty() {
+					"Global setting"
+				} else {
+					"Automatic"
+				},
+			),
+		)
+		.0,
+		Field::new(
+			&format!("{prefix}auto_hdr_backend"),
+			section,
+			"Auto HDR backend",
+			"Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+			optional(
+				choices(
+					&[AutoHdrBackend::Auto, AutoHdrBackend::VulkanItm, AutoHdrBackend::TrueHdr],
+					|backend| match backend {
+						AutoHdrBackend::Auto => ("Automatic", "Select an available backend."),
+						AutoHdrBackend::VulkanItm => ("Vulkan ITM", "Request Vulkan inverse tone mapping."),
+						AutoHdrBackend::TrueHdr => (
+							"TrueHDR",
+							"Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+						),
+					},
+				),
+				if prefix.is_empty() {
+					"Global setting"
+				} else {
+					"Automatic"
+				},
+			),
+		)
+		.advanced()
+		.0,
+	];
+	fields.extend(
+		AutoHdrConfig::FIELDS
+			.iter()
+			.map(|&(key, label, min, max, default, unit)| {
+				Field::new(
+					&format!("{prefix}{key}"),
+					section,
+					label,
+					&format!("Built-in default {default} {unit}. Used when SDR expansion is available."),
+					optional(
+						integer(min.into(), max.into(), Some(unit)),
+						if prefix.is_empty() {
+							"Global setting"
+						} else {
+							"Built-in default"
+						},
+					),
+				)
+				.advanced()
+				.0
+			}),
+	);
+	fields
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 	use std::collections::BTreeSet;
@@ -958,9 +1040,16 @@ pub(crate) mod tests {
 	use crate::config::Config;
 
 	#[test]
-	fn tvos_workaround_is_disabled_by_default_and_can_be_enabled() {
+	fn legacy_tvos_workaround_is_read_but_absent_from_default_config_and_editor() {
 		let config: Config = toml::from_str("").unwrap();
 		assert!(!config.stream.control.gamepad.moonlight_tvos_workaround);
+		assert!(!toml::to_string(&config).unwrap().contains("moonlight_tvos_workaround"));
+		assert!(
+			!config_schema()
+				.fields
+				.iter()
+				.any(|field| field.path.ends_with(".moonlight_tvos_workaround"))
+		);
 		let config: Config = toml::from_str("[stream.control.gamepad]\nmoonlight_tvos_workaround = true").unwrap();
 		assert!(config.stream.control.gamepad.moonlight_tvos_workaround);
 	}
@@ -1003,6 +1092,14 @@ pub(crate) mod tests {
 			"boxart": "/tmp/art.png",
 			"output_scale": 1.5,
 			"host_gamepads": true,
+			"auto_hdr_mode": "explicit_sdr",
+			"auto_hdr_backend": "vulkan_itm",
+			"auto_hdr_peak_nits": 750,
+			"auto_hdr_sdr_white_nits": 203,
+			"auto_hdr_middle_gray_nits": 36,
+			"auto_hdr_intensity_percent": 80,
+			"auto_hdr_contrast_percent": 110,
+			"auto_hdr_saturation_percent": 120,
 			"gamepad_emulation": "dualshock4",
 			"gamepad_sony_transport": "usb",
 			"gamepad_xbox_fallback": "xbox_elite",
@@ -1017,6 +1114,15 @@ pub(crate) mod tests {
 			"touchpad_two_finger": "off",
 			"touchpad_corner": "on",
 		});
+		config["compositor"]["auto_hdr"] = Value::Object(
+			application
+				.as_object()
+				.unwrap()
+				.iter()
+				.filter(|(key, _)| key.starts_with("auto_hdr_"))
+				.map(|(key, value)| (key.clone(), value.clone()))
+				.collect(),
+		);
 		merge(&mut application, &launch);
 		let mut application_override = application.clone();
 		application_override["key"] = json!("lutris:game");

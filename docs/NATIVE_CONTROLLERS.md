@@ -151,12 +151,12 @@ mapping and the touchpad shortcut, including with mouse emulation disabled.
 It requires a PlayStation touchpad controller advertising Start and Back
 without Home.
 
-In **Settings → Controllers & keyboard → Controllers**, turn on
-**Moonlight tvOS Share and Options workaround** if Share seems stuck or
-Options opens the Home menu with Moonlight on Apple TV. Save and start a new
-session. This global setting is off by default: the server recognizes the
-pattern only from controller capabilities and button reports, so other
-clients, such as Moonlight on iPhone and iPad, can match it too.
+In **Clients**, open the paired device's **Settings**.
+Turn on **Apple GameController Share and Options workaround**
+if Share seems stuck or Options opens the Home menu. Start or resume a stream
+and check that Options reaches the game. The switch is off by default. An
+existing global setting remains the default until you choose a value for the
+client.
 
 Pyroshine filters the first Share press when it coincides with another
 button press, stick or trigger activation, or touchpad contact or movement
@@ -232,7 +232,7 @@ Desktop Mode always forwards native touchpad input to the virtual controller.
 Pyroshine disables its touchpad mouse gestures and mode shortcut to avoid
 duplicate pointer events. Pointer movement depends on the desktop's input
 settings and a virtual controller with a touchpad, such as a DUALSHOCK 4.
-An Xbox profile has no native touchpad. The Moonlight tvOS button workaround
+An Xbox profile has no native touchpad. The Apple GameController workaround
 applies in both modes when enabled.
 
 

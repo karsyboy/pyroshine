@@ -162,6 +162,8 @@ overrides:
       - xdg-utils
       - libva2
       - libva-drm2
+      # Foundation AC-3 and E-AC-3 use the Ubuntu 24.04 build ABI.
+      - libavcodec60
     # pyroshine-gamescope runs a game in gamescope at the client's resolution;
     # MangoHud is the optional frame limiter (`[frame_limit] method = "mangohud"`).
     suggests:

@@ -17,8 +17,13 @@ and reconnect to the still-running session.
 | --- | --- |
 | 1920x1080 SDR H.264 | 3840x2160 SDR H.264 |
 | 3840x2160 SDR HEVC | 3840x2160 HDR HEVC |
+| HEVC 4:4:4 10-bit PQ | HEVC 4:2:0 10-bit PQ |
+| Nightjar HEVC Main10 PQ packed 4:4:4 with HDR10+ | Same packed mode with HDR10 static, then HDR10+ again |
 | 3840x2160 HDR HEVC | 3840x2160 HDR AV1 |
 | PyroWave 4:2:0 8-bit SDR | PyroWave 4:4:4 10-bit HDR |
+| Qt V+ Foundation PyroWave 4:2:0 full-range SDR | Qt V+ Foundation PyroWave full-range PQ or HLG |
+| Qt V+ Foundation PyroWave 4:2:0 full-range PQ or HLG | Nightjar record-framed PyroWave or HEVC Main10 PQ |
+| Foundation PyroWave 4:2:0 full-range PQ | Foundation PyroWave 4:4:4 limited-range PQ with a client that requests it |
 | Any supported mode | The identical mode |
 | Any supported mode | Same codec/resolution/HDR with a different bitrate |
 | Any supported mode | Same resolution with a different FPS |
@@ -27,6 +32,8 @@ and reconnect to the still-running session.
 Repeat reversible mode changes in both directions, including HDR back to SDR
 and surround back to stereo. Where the client exposes them, also vary packet
 size/encryption and exercise codec/chroma/bit-depth changes independently.
+With a client that exposes YCbCr range, repeat HEVC PQ with full and limited
+range at the same chroma and verify both the new VUI and decoded levels.
 
 Before client testing, `moonshine-bench --reconnect-cycles 100` and `--cycles 100`
 ([lifecycle cycles](BENCHMARKING.md#lifecycle-cycles)) exercise the same
@@ -67,11 +74,70 @@ reconnect; PLAY waits for ordered encoder/key/sample/FEC reset and transport act
 before completing, including identical-mode resumes. Dropped paused batches must
 still release PyroWave's send completion/capture credit.
 
+For a client that sends a dynamic HDR offer, repeat the same ANNOUNCE body after
+PLAY and verify that the accepted format and reason are identical and the
+stream keeps running. Resume with a new renderer or no offer and verify that
+the new generation has its own response. The first ANNOUNCE of that generation
+still passes through the media pause barrier. On an eligible NVENC HEVC PQ
+stream, switch between HDR10+ and base only in both directions. Verify that
+the video epoch changes and that the first eligible IDR carries only the new
+epoch's metadata. An identical HDR10+ resume continues with fresh frame
+measurements and restarted counters.
+Repeat between HEVC 4:2:0 and 4:4:4 when both profiles were probed on NVENC.
+Read the chroma from the new SPS and verify HDR10+ on its first eligible IDR.
+Repeat the base and HDR10+ transitions on a host with a verified AV1 Main10
+encoder. Verify the AV1 sequence header and first key frame, including the
+T.35 metadata OBU in the dynamic case. Repeat HEVC → AV1 → HEVC with a client
+that supports both profiles.
+
+For HLG, reconnect with the same settings, then change HLG → PQ → HLG.
+Read each epoch's first IDR for transfer, range and static metadata.
+Check the new control peer receives HDR enabled with zero static metadata
+in HLG and that PQ resumes with its own metadata. Include an unsupported
+HLG offer and verify ANNOUNCE rejects it before PLAY. On a host that probes
+both chroma profiles, repeat the HLG cycle for HEVC 4:4:4 in each sample range.
+
+With the host's Dolby Vision setting off, offer 8.1 on PQ and 8.4 on HLG.
+Verify that each stream keeps its base and carries no RPU. Verify HDR10+
+remains selectable when offered on PQ.
+
+Enable **Dolby Vision** in **Settings → Video → Picture** and restart Pyroshine.
+Repeat with limited-range HEVC Main10 4:2:0 on NVENC. Verify one NAL 62 on
+the first native PQ IDR, no RPU on SDR or an unoffered profile, and fresh metadata after an identical resume
+or resize. After losing a frame, read from the next RPU-bearing IDR with an
+independent decoder. Repeat with Direct Surface absent and with a base-only
+resume to verify the fallbacks.
+
+For explicit SDR Auto HDR on HLG, compare disabled, Vulkan ITM and TrueHDR
+with the same SDR ramp, late overlays and a native HDR source. Verify the
+same HLG VUI across content changes, a fresh effect decision on resume and
+the reference white when the peer vetoes expansion. Include a separable
+overlay and an inseparable overlay, and resume between limited 4:2:0 and
+any other available HLG profile. With Dolby Vision 8.4, verify that the
+encoder continues to receive the unexpanded, measured base.
+
+For profile 8.4, offer mask 16 with HLG and Direct Surface. Verify HLG
+VUI and one RPU on the first IDR at launch and again on identical resume.
+Change the stream from 8.4 to 8.1 and back with matching offers, then
+resume with base only. Check the transfer, RPU reshaping and absence of
+RPU in the base-only epoch. Repeat with full range or 4:4:4 and check the
+ordinary HLG base. Finish with a standard PQ client and check teardown.
+
 Leave the desktop still during disconnect, then reconnect without moving the
 pointer or typing. The first recovery frame must wait for StartB and the current
 client's video PING, and capture must retain the newest producer picture while
 delivery is paused. Repeat with a delayed video PING and with the PING arriving
 before PLAY; neither ordering may require another desktop redraw to show video.
+
+With the same game and stream format, alternate a Game Mode client that
+requests VRR capture with one that leaves out the request. Check the original
+request and the selected capture mode for each authorization. Repeat with an
+identical resume from a static scene, a changed FPS, and a live mode change
+from a client that supports it. With **Moonlight V+ for PC** selected as the
+paired client's family, omit the VRR request and verify presentation-driven
+capture with **Automatic** and **Foundation Sunshine** compatibility, and fixed
+capture with **Standard**. With `[compositor] vrr_capture = "off"`, verify fixed
+capture both with an explicit request and with **Foundation Sunshine**.
 
 Repeat PyroWave → PyroWave, PyroWave → HEVC, HEVC → HEVC and HEVC →
 PyroWave → PyroWave while the same game remains running. Inspect client frame
@@ -94,6 +160,17 @@ scene keeps rendering. Capture interval p95/p99 should stay near the refresh
 interval, `same_slot_captures` at zero, and the share of captures covering
 exactly one commit unchanged; Moonlight's average FPS alone cannot show uneven
 sampling.
+
+### Packed full chroma
+
+In Game Mode, request an advertised packed HEVC or AV1 carrier and verify
+the displayed size, 4:4:4 reconstruction and selected color range. Keep
+the same stream settings on resume, then resume twice at the same viewport,
+turning packing off and back on. Check for an encoder epoch and IDR on
+each packing change. Change the viewport with packing enabled and verify
+the carrier's padded dimensions and the displayed image. Request an
+unsupported packed size and check that RTSP refuses it before the running
+stream changes and the client can retry with ordinary 4:2:0.
 
 ## Epoch and failure checks
 
@@ -140,10 +217,19 @@ For same-mode resume, repeat with unchanged keys and fresh keys. Play recognizab
 PCM before/after the disconnect. Verify silence after Pause acknowledgment even
 when PING discovers the next endpoint; the first new audio must use its current
 key, channel layout, 5/10 ms duration and restarted sequence/FEC group. Change
-quality, stereo/5.1/7.1/7.1.4, Opus/PCM and duration independently and together. Pulse application
-connections must remain open, with no application restart. Existing source streams
-are converted into the new sink layout; applications may choose a new source
-format when they next negotiate playback.
+quality, stereo/5.1/7.1/7.1.4, Opus/PCM and duration independently and together.
+For [Foundation audio](CLIENT_INTEGRATION.md#foundation-audio-in-game-mode),
+test stereo and 5.1, PCM at 5 ms and available AC-3/E-AC-3 at 32 ms. Resume with
+the same codec, switch codecs and layouts, then resume from a standard Opus
+client. Verify frame sizes, millisecond timestamps, CBC/FEC recovery and that
+the first packet uses the new epoch. Pulse application connections must remain
+open throughout. The sink converts existing source streams to the new layout.
+Applications may choose a new source format when they next negotiate playback.
+
+For [Rubylight Dolby audio](CLIENT_INTEGRATION.md#rubylight-dolby-audio), test
+a Nightjar output that offers AC-3 or E-AC-3. Verify CBC recovery with a
+missing chunk, a shared RTP timestamp across each frame's chunks and reset of
+the frame index on resume. Include a switch to PCM and a standard Opus peer.
 
 Disconnect while holding a key and modifier, mouse button, touch and pen contact,
 queued clipboard text, each stick/trigger and controller button. No input may remain

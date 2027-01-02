@@ -1257,6 +1257,7 @@ mod tests {
 				audio_channel_mask: 3,
 			},
 			video: video.then(|| VideoDetails {
+				pyrowave_dialect: None,
 				codec: "hevc".into(),
 				codec_label: "HEVC".into(),
 				chroma: "4:2:0".into(),
@@ -1308,6 +1309,7 @@ mod tests {
 
 	fn stats(epoch: u64, fps: f64) -> StreamStats {
 		StreamStats {
+			auto_hdr: None,
 			epoch,
 			at_ms: 0,
 			window_ms: 1000,

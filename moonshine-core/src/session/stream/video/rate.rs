@@ -8,6 +8,9 @@ use std::sync::{
 };
 use tokio::sync::oneshot;
 
+pub(crate) mod abr;
+use abr::AbrOwner;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateState {
@@ -32,6 +35,7 @@ pub struct RateUpdate {
 
 struct Command {
 	id: u64,
+	automatic: bool,
 	update: RateUpdate,
 	reply: oneshot::Sender<RateUpdate>,
 }
@@ -41,9 +45,20 @@ struct State {
 	closed: bool,
 	command: Option<Command>,
 	status: Option<(u64, RateUpdate)>,
-	/// The generation whose client chose its bitrate itself.
-	chosen: Option<AuthorizationGeneration>,
+	abr_owner: AbrOwner,
 }
+impl State {
+	fn cancel_automatic(&mut self) {
+		if self.command.as_ref().is_some_and(|command| command.automatic)
+			&& let Some(mut command) = self.command.take()
+		{
+			command.update.state = RateState::Superseded;
+			self.status = Some((command.id, command.update.clone()));
+			let _ = command.reply.send(command.update);
+		}
+	}
+}
+
 struct Shared {
 	generation: AtomicU64,
 	pending: AtomicBool,
@@ -77,7 +92,7 @@ impl RateControl {
 		generation: AuthorizationGeneration,
 		bitrate: u32,
 	) -> Result<oneshot::Receiver<RateUpdate>, String> {
-		self.request_locked(&mut self.state(), generation, bitrate)
+		self.request_locked(&mut self.state(), generation, bitrate, false)
 	}
 
 	/// The client asks for `bitrate`. From then on the host does not change it
@@ -88,24 +103,25 @@ impl RateControl {
 		bitrate: u32,
 	) -> Result<oneshot::Receiver<RateUpdate>, String> {
 		let mut state = self.state();
-		let waiting = self.request_locked(&mut state, generation, bitrate)?;
-		state.chosen = Some(generation);
+		let waiting = self.request_locked(&mut state, generation, bitrate, false)?;
+		state.abr_owner = AbrOwner::Manual;
 		Ok(waiting)
 	}
 
 	/// Change the bitrate for the network, unless the client chose one.
 	pub fn adapt(&self, generation: AuthorizationGeneration, bitrate: u32) {
 		let mut state = self.state();
-		if state.chosen == Some(generation) {
+		if !matches!(state.abr_owner, AbrOwner::Native) {
 			return;
 		}
-		if let Err(error) = self.request_locked(&mut state, generation, bitrate) {
+		if let Err(error) = self.request_locked(&mut state, generation, bitrate, true) {
 			tracing::debug!(%error, "Cannot adapt the bitrate to the network");
 		}
 	}
 
 	pub fn chosen_by_client(&self, generation: AuthorizationGeneration) -> bool {
-		self.state().chosen == Some(generation)
+		let state = self.state();
+		generation.get() == self.0.generation.load(Ordering::Acquire) && !matches!(state.abr_owner, AbrOwner::Native)
 	}
 
 	fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -117,6 +133,7 @@ impl RateControl {
 		state: &mut State,
 		generation: AuthorizationGeneration,
 		bitrate: u32,
+		automatic: bool,
 	) -> Result<oneshot::Receiver<RateUpdate>, String> {
 		if bitrate == 0 {
 			return Err("live bitrate must be non-zero".into());
@@ -140,6 +157,7 @@ impl RateControl {
 		let (reply, waiting) = oneshot::channel();
 		if let Some(mut old) = state.command.replace(Command {
 			id,
+			automatic,
 			update: update.clone(),
 			reply,
 		}) {
@@ -174,11 +192,12 @@ impl RateReceiver {
 		RateControl(self.0.clone()).applied()
 	}
 	pub fn activate(&self, generation: AuthorizationGeneration) {
+		let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
 		if self.0.generation.swap(generation.get(), Ordering::AcqRel) != generation.get() {
 			// A new generation starts at its own negotiated rate.
 			self.0.applied_bps.store(0, Ordering::Release);
+			state.abr_owner = AbrOwner::Native;
 		}
-		let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
 		if state
 			.command
 			.as_ref()
@@ -239,6 +258,7 @@ impl PendingRate {
 	}
 	pub fn finish(mut self, result: RateState, frame: Option<u64>, error: Option<String>) {
 		let mut command = self.command.take().expect("owned rate request");
+		let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
 		command.update.state = if command.update.generation.get() == self.shared.generation.load(Ordering::Acquire) {
 			result
 		} else {
@@ -251,7 +271,6 @@ impl PendingRate {
 		}
 		command.update.first_affected_frame = frame;
 		command.update.error = error;
-		let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
 		if state.status.as_ref().is_some_and(|(id, _)| *id == command.id) {
 			state.status = Some((command.id, command.update.clone()));
 		}

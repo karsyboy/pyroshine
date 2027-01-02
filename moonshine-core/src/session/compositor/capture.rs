@@ -74,6 +74,7 @@ pub(super) struct SceneExtras {
 #[repr(usize)]
 pub(crate) enum DirectReject {
 	ForcedComposition,
+	AutoHdr,
 	Cursor,
 	Overlay,
 	Notification,
@@ -94,12 +95,13 @@ pub(crate) enum DirectReject {
 	Format,
 }
 impl DirectReject {
-	pub const COUNT: usize = 18;
+	pub const COUNT: usize = 19;
 	/// Every reason, indexed by its discriminant.
 	pub const ALL: [Self; Self::COUNT] = {
 		use DirectReject::*;
 		[
 			ForcedComposition,
+			AutoHdr,
 			Cursor,
 			Overlay,
 			Notification,
@@ -125,6 +127,7 @@ impl DirectReject {
 		use DirectReject::*;
 		match self {
 			ForcedComposition => "forced_composition",
+			AutoHdr => "auto_hdr",
 			Cursor => "cursor",
 			Overlay => "steam_overlay",
 			Notification => "notification",
@@ -150,6 +153,7 @@ impl DirectReject {
 		use DirectReject::*;
 		match self {
 			ForcedComposition => "Composition is forced by the configuration",
+			AutoHdr => "Auto HDR uses compositor scaling for this game",
 			Cursor => "A cursor the encoder cannot draw itself is visible",
 			Overlay => "The Steam overlay is open",
 			Notification => "A Steam notification is visible",
@@ -469,6 +473,42 @@ mod tests {
 	}
 
 	#[test]
+	fn idle_capture_at_stream_clock_cadences() {
+		for refresh_millihz in [24_000, 30_000, 59_940, 60_000, 120_000] {
+			let start = Instant::now();
+			let step = Duration::from_nanos(1_000_000_000_000 / refresh_millihz);
+			let mut published = start;
+			let mut captures = Vec::new();
+			let mut held = Vec::<(Arc<AtomicBool>, u32, ())>::new();
+			let mut indices = HashMap::new();
+			for tick in 1.. {
+				let at = start + step * tick;
+				if at - start > Duration::from_secs(5) {
+					break;
+				}
+				// Input alone does not dirty the scene. The capture gate is
+				// the same for fixed refresh ticks and idle VRR heartbeats.
+				if prepare_capture(&mut held, &mut indices, false, at - published, || {}).render {
+					assert!((Duration::from_secs(1)..Duration::from_secs(1) + step).contains(&(at - published)));
+					captures.push(at - published);
+					published = at;
+				}
+			}
+			assert_eq!(captures.len(), 4);
+			let changed_at = start + Duration::from_millis(5_020);
+			assert!(prepare_capture(&mut held, &mut indices, true, changed_at - published, || {}).render);
+			let mut limiter = PresentationLimiter::new(step);
+			limiter.delivered(start);
+			assert_eq!(limiter.next_delivery(changed_at), changed_at);
+			eprintln!(
+				"{refresh_millihz} mHz: {} keepalives, interval {:?}; first changed frame eligible immediately",
+				captures.len(),
+				captures[0]
+			);
+		}
+	}
+
+	#[test]
 	fn cropping_scaling_offsets_and_rotation_require_composition() {
 		use smithay::backend::renderer::utils::SurfaceView;
 		use smithay::utils::{Rectangle, Transform};
@@ -710,8 +750,9 @@ mod tests {
 	#[test]
 	fn late_layers_blend_over_pq_only_with_a_pq_capable_consumer() {
 		use crate::session::capture::{admission::OverlayCaps, frame::FrameColorSpace};
-		let pyrowave = OverlayCaps::PIXELS.union(OverlayCaps::DMABUF);
-		let converter = pyrowave.union(OverlayCaps::PQ_SOURCE);
+		// The sets the two pipelines declare, so a change to either shows here.
+		let (pyrowave, converter) = (OverlayCaps::PYROWAVE, OverlayCaps::CONVERTER);
+		assert!(pyrowave.contains(OverlayCaps::EXPANDED_SOURCE) && converter.contains(OverlayCaps::EXPANDED_SOURCE));
 		for caps in [pyrowave, converter] {
 			assert!(super::late_layers_blend_over(FrameColorSpace::Srgb, caps));
 			for other in [
@@ -1586,6 +1627,23 @@ mod cadence_tests {
 		limiter.delivered(resumed);
 		let burst = resumed + Duration::from_millis(1);
 		assert_eq!(limiter.next_delivery(burst), resumed + interval);
+	}
+
+	#[test]
+	fn fractional_stream_clock_preserves_irregular_latches_without_running_over_cap() {
+		let start = Instant::now();
+		// 59.94 Hz, using the compositor's millihertz interval conversion.
+		let interval = Duration::from_nanos(1_000_000_000_000 / 59_940);
+		let mut limiter = PresentationLimiter::new(interval);
+		let requests: Vec<_> = (0..120)
+			.map(|i| start + interval * (2 * (i / 2)) + Duration::from_millis(12 * u64::from(i % 2)))
+			.collect();
+		assert_eq!(deliver(&mut limiter, &requests), requests);
+		limiter.reset();
+		let requests: Vec<_> = (0..600).map(|i| start + Duration::from_millis(i)).collect();
+		let delivered = deliver(&mut limiter, &requests);
+		assert!((36..=38).contains(&delivered.len()), "{} deliveries", delivered.len());
+		assert!(delivered[2..].windows(2).all(|pair| pair[1] - pair[0] >= interval));
 	}
 
 	#[test]

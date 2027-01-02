@@ -130,8 +130,8 @@ impl Webserver {
 		let invited = match &start.otp_auth {
 			Some(proof) => {
 				let salt = bytes::<16>(start.salt_hex.as_deref().unwrap_or_default())?;
-				let pin = self.client_manager.redeem_invitation(&salt, proof);
-				Some(pin.ok_or_else(|| {
+				let invitation = self.client_manager.redeem_invitation(&salt, proof);
+				Some(invitation.ok_or_else(|| {
 					tracing::warn!(requester = %caller.address, "Refused a pairing link that is wrong, used or expired");
 					(StatusCode::FORBIDDEN, "This pairing link is wrong, used or expired.")
 				})?)

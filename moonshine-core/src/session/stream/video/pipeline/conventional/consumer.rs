@@ -4,9 +4,10 @@
 use crate::session::AuthorizationReceiver;
 use crate::session::browser::{EncodedFrame, FrameReport};
 use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
-use crate::session::stream::video::FrameStats;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::video::diagnostics::PipelineWindow;
 use crate::session::stream::video::pipeline::backend::{Packet, PacketFuture};
+use crate::session::stream::video::pipeline::convert::LuminanceSample;
 use crate::session::stream::video::pipeline::epoch::EpochActivation;
 use crate::session::stream::video::pipeline::error::{apply_failure, encoder_failure};
 use crate::session::stream::video::pipeline::failure::{
@@ -19,11 +20,15 @@ use crate::session::stream::video::transport::fec::{FecChoice, FecController, Fr
 use crate::session::stream::video::transport::packetizer::{FrameInfo, FrameType, Packetizer};
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{BatchObserver, FrameCredits, NetworkCredit, QueueDepth};
+use crate::session::stream::video::{FrameStats, VideoCodec};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
+
+#[cfg(test)]
+mod tests;
 
 /// Per-submitted-frame context handed to the packet consumer thread, in
 /// submission order. It travels alongside that frame's [`PacketFuture`] in a
@@ -36,6 +41,7 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	pub(super) source_time: Instant,
 	/// Whether the frame carries newly captured content (not a replay).
 	pub(super) new_content: bool,
+	pub(super) auto_hdr: Option<moonshine_management::dto::AutoHdrStatus>,
 	/// Captured with VRR (presentation-driven) pacing.
 	pub(super) vrr_capture: bool,
 	/// How the source frame was produced; diagnostics only.
@@ -61,6 +67,10 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	pub(super) recovers_invalidation: bool,
 	/// HDR mastering metadata to inject, if any.
 	pub(super) hdr_metadata: Option<HdrMetadata>,
+	/// Optional measurement of these converted pixels, under the frame credit.
+	pub(super) luminance: Option<LuminanceSample>,
+	pub(super) inject_hdr10_plus: bool,
+	pub(super) inject_dolby_vision: bool,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
@@ -119,6 +129,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		diagnostics: PipelineWindow::new(config.log_stats),
 		outputs,
 		packetizer,
+		generation: encoder.generation,
 		encoder,
 		fec_feedback,
 		loss_reports,
@@ -130,6 +141,8 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		sequence_number,
 		rtp_clock,
 		logged_padding: false,
+		dolby_vision: Default::default(),
+		reported_rpu_error: false,
 	}
 	.run(messages)
 	.await
@@ -139,6 +152,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 pub(in crate::session::stream::video::pipeline) struct EncoderLink {
 	/// The encoding thread's admission bound; diagnostics only.
 	pub credits: Arc<FrameCredits>,
+	pub generation: AuthorizationGeneration,
 	/// Asks the encoder for a key frame when one it predicts from is not sent.
 	pub key_frame: broadcast::Sender<()>,
 	/// The parity the encoder budgets its next frames for (`EncoderBudget`).
@@ -157,6 +171,7 @@ struct PacketConsumer {
 	fec_feedback: watch::Receiver<FrameFecStatus>,
 	loss_reports: watch::Receiver<LossReport>,
 	authorization: AuthorizationReceiver,
+	generation: AuthorizationGeneration,
 	fec: FecController,
 	failures: FailurePolicy,
 	network_queue: Arc<QueueDepth>,
@@ -165,6 +180,8 @@ struct PacketConsumer {
 	sequence_number: u32,
 	rtp_clock: RtpClock,
 	logged_padding: bool,
+	dolby_vision: super::super::dolby_vision::RpuWriter,
+	reported_rpu_error: bool,
 	diagnostics: PipelineWindow,
 }
 
@@ -182,8 +199,12 @@ impl PacketConsumer {
 				},
 				ConsumerMessage::ResetCounters(activation) => {
 					self.restart();
+					let generation = activation.generation;
 					match self.outputs.begin_epoch(activation).await {
-						Ok(()) => ControlFlow::Continue(()),
+						Ok(()) => {
+							self.generation = generation;
+							ControlFlow::Continue(())
+						},
 						Err(_) => ControlFlow::Break(()),
 					}
 				},
@@ -224,6 +245,8 @@ impl PacketConsumer {
 			.parity_level
 			.store(self.fec.percentage(), Ordering::Relaxed);
 		self.rtp_clock.reset(now);
+		self.dolby_vision = Default::default();
+		self.reported_rpu_error = false;
 	}
 
 	fn follow_fec_feedback(&mut self) {
@@ -269,7 +292,7 @@ impl PacketConsumer {
 			},
 		};
 		let encode_wait = Instant::now().saturating_duration_since(context.submitted_at);
-		self.complete_bitstream(&mut packet, &context);
+		let hdr10_plus_inserted = self.complete_bitstream(&mut packet, &context);
 
 		// RTP carries the frame's content time; see `rtp_clock`.
 		let rtp_timestamp = self.rtp_clock.timestamp(context.source_time);
@@ -284,9 +307,24 @@ impl PacketConsumer {
 			.capture_timing
 			.then(|| self.rtp_clock.capture_time(context.source_time));
 		self.frame_number += 1;
+		if hdr10_plus_inserted {
+			tracing::trace!(
+				target: "moonshine_core::hdr10_plus",
+				generation = %self.generation,
+				frame = self.frame_number,
+				replay = !context.new_content,
+				"{}",
+				if self.outputs.context.format.codec == VideoCodec::Av1 {
+					"Prepared HDR10+ metadata OBU"
+				} else {
+					"Prepared HDR10+ prefix SEI"
+				}
+			);
+		}
 		let stats = FrameStats {
 			frame_number: self.frame_number,
 			content_time: context.new_content.then_some(context.source_time),
+			auto_hdr: context.auto_hdr,
 			channel_wait: context.channel_wait,
 			import: context.import,
 			convert: context.convert + context.slot_wait,
@@ -425,6 +463,23 @@ impl PacketConsumer {
 
 		// Up to here this thread's own work; the observer reports the send.
 		let queued_at = Instant::now();
+		if context.new_content
+			&& let Some(sample) = &context.luminance
+			&& tracing::enabled!(target: "moonshine_core::hdr_luminance", tracing::Level::TRACE)
+			&& self.authorization.borrow().generation() == self.generation
+		{
+			tracing::trace!(
+				target: "moonshine_core::hdr_luminance",
+				generation = %self.generation,
+				frame = frame.frame_number,
+				peak_nits = sample.peak_nits,
+				max_rgb_nits = sample.max_rgb_nits,
+				p50_nits = sample.percentile_nits(50),
+				p95_nits = sample.percentile_nits(95),
+				p99_nits = sample.percentile_nits(99),
+				"HDR luminance at packet enqueue"
+			);
+		}
 		let enqueue = queued_at - packetized_at;
 		self.report(&FrameStats {
 			enqueue,
@@ -445,8 +500,8 @@ impl PacketConsumer {
 		}
 	}
 
-	/// Drop rate-control padding and add the HDR metadata of a key frame.
-	fn complete_bitstream(&mut self, packet: &mut Packet, context: &FrameContext) {
+	/// Drop rate-control padding and add the frame’s static and dynamic HDR metadata.
+	fn complete_bitstream(&mut self, packet: &mut Packet, context: &FrameContext) -> bool {
 		let codec = self.outputs.context.format.codec;
 		// Rate-control padding only consumes bandwidth (see `padding`).
 		let padding_bytes = padding::strip(&mut packet.data, codec);
@@ -465,6 +520,50 @@ impl PacketConsumer {
 			let metadata = Hdr10Metadata::for_stream(context.hdr_metadata.as_ref());
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &metadata, codec);
 		}
+		if self.authorization.borrow().generation() != self.generation {
+			return false;
+		}
+		if let Some(profile) = self.outputs.context.dolby_vision {
+			self.write_dolby_vision(packet, context, profile);
+		}
+		context.inject_hdr10_plus
+			&& context.luminance.as_ref().is_some_and(|sample| match codec {
+				VideoCodec::Hevc => hdr_sei::inject_hdr10_plus(&mut packet.data, sample),
+				VideoCodec::Av1 => hdr_sei::inject_av1_hdr10_plus(&mut packet.data, sample),
+				_ => false,
+			})
+	}
+
+	fn write_dolby_vision(
+		&mut self,
+		packet: &mut Packet,
+		context: &FrameContext,
+		profile: crate::session::stream::video::DolbyVisionProfile,
+	) {
+		let Some(sample) = context.luminance.as_ref().filter(|_| context.inject_dolby_vision) else {
+			self.dolby_vision.clear_scene();
+			return;
+		};
+		// PQ keeps the source mastering metadata. HLG has a fixed
+		// 1,000-nit reference and no declared content light levels.
+		let metadata = Hdr10Metadata::for_stream(match profile {
+			crate::session::stream::video::DolbyVisionProfile::Pq => context.hdr_metadata.as_ref(),
+			crate::session::stream::video::DolbyVisionProfile::Hlg => None,
+		});
+		match self
+			.dolby_vision
+			.write(&mut packet.data, sample, profile, metadata, packet.is_key_frame)
+		{
+			Ok(true) => tracing::trace!(target: "moonshine_core::dolby_vision",
+				generation = %self.generation, frame = self.frame_number + 1,
+				key_frame = packet.is_key_frame, replay = !context.new_content, ?profile, "Prepared Dolby Vision RPU"),
+			Ok(false) => {},
+			Err(error) if !self.reported_rpu_error => {
+				self.reported_rpu_error = true;
+				tracing::warn!(%error, "Dolby Vision metadata unavailable; sending the base layer");
+			},
+			Err(_) => {},
+		}
 	}
 
 	fn report(&mut self, stats: &FrameStats) {
@@ -472,6 +571,3 @@ impl PacketConsumer {
 			.record(stats, self.encoder.credits.outstanding(), self.outputs.queued(), None);
 	}
 }
-
-#[cfg(test)]
-mod tests;

@@ -25,8 +25,10 @@ layout(push_constant) uniform PushConstants {
     // untouched so coded-extent granularity padding keeps its initial values).
     uint extent_x;
     uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
-                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB; plus 8: the
-                         // BT.601 matrix in place of BT.709's (modes 0, 4 and 5)
+                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB, 6=Auto HDR
+                         // 8–12=HLG from sRGB, PQ, scRGB, gamma 2.2, BT.1886
+                         // 13–15=HLG ITM from sRGB, gamma 2.2, BT.1886
+                         // plus 16: the BT.601 matrix for modes 0, 4 and 5
     uint full_range;
     float sdr_white_nits;
     uint extent_y;
@@ -39,7 +41,7 @@ layout(push_constant) uniform PushConstants {
     uint scaled;
     // 4:2:0 chroma position: 0 centered in the 2x2 block, 1 left-sited.
     uint chroma_siting;
-    uint _padding;
+    float itm_saturation;
     // Layer rectangles in output pixels (x, y, width, height), bottom to top;
     // width 0 disables a layer.
     ivec4 layer_rect[2];
@@ -56,7 +58,9 @@ layout(binding = 0) uniform sampler2D inputImage;
 // Vulkan Video's planes are written through integer views. The planes of a
 // VA-API surface are images of their own, which a driver may import only in
 // their normalized format; a code value then is `code / max`.
-#if CONVERT_NORMALIZED
+#ifdef CONVERT_RGB
+layout(binding = 1, rgba16f) uniform writeonly image2D outRgb;
+#elif CONVERT_NORMALIZED
 #if CONVERT_10BIT
 layout(binding = 1, r16) uniform writeonly image2D outLuma;
 layout(binding = 4, rg16) uniform writeonly image2D outChroma;
@@ -88,9 +92,9 @@ const float BT601_KB = 0.114;
 const float BT2020_KR = 0.2627;
 const float BT2020_KB = 0.0593;
 
-// The conversion mode without the matrix choice in bit 3.
+// The conversion mode without the BT.601 flag in bit 4.
 uint color_mode() {
-    return params.color_space & 7u;
+    return params.color_space & 15u;
 }
 
 const float PQ_M1 = 0.1593017578125;
@@ -135,8 +139,13 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 // blended in PQ, as GLES composition does (`compositor/color.frag`): the
 // layer is unpremultiplied, converted to PQ at the SDR reference white, and
 // premultiplied again before the blend.
+#include "auto_hdr.glsl"
+#include "hlg.glsl"
+
 vec4 layer_signal(vec4 o) {
-    if (color_mode() != 1u || o.a <= 0.0)
+    if (output_hlg() && o.a > 0.0)
+        return vec4(srgb_to_hlg_display(o.rgb / o.a) * o.a, o.a);
+    if ((color_mode() != 1u && color_mode() != 6u) || o.a <= 0.0)
         return o;
     vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
     return vec4(linear_to_pq(nits) * o.a, o.a);
@@ -166,7 +175,8 @@ vec3 blend_layer1(vec3 dst, ivec2 coord) {
     return o.rgb + dst * (1.0 - o.a);
 }
 
-vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
+vec3 read_rgb(ivec2 coord, bool hit0, bool hit1, out vec3 hlg_scene) {
+    hlg_scene = vec3(0.0);
     vec3 rgb = vec3(0.0);
     if (params.scaled != 0u) {
         ivec2 rel = coord - ivec2(params.viewport.xy);
@@ -183,8 +193,21 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
         ivec2 texel = min(coord, ivec2(params.source_max_x, params.source_max_y));
         rgb = texelFetch(inputImage, texel, 0).rgb;
     }
+    if (output_hlg())
+        rgb = source_to_hlg_display(rgb);
+    else if (params.color_space == 6u)
+        rgb = linear_to_pq(auto_hdr_display(bt709_to_bt2020(srgb_to_linear(rgb))) / 10000.0);
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
+    if (output_hlg()) {
+#ifdef CONVERT_RGB
+        // HLG effects and layers are in display light. Hand that same light
+        // to PyroWave in PQ, before HLG OOTF inversion and quantization.
+        return linear_to_pq(rgb / 10.0);
+#else
+        return display_to_hlg(rgb, hlg_scene);
+#endif
+    }
     uint mode = color_mode();
     if (mode == 2u) {
         vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
@@ -194,18 +217,26 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
         vec3 linear_2020 = bt709_to_bt2020(rgb);
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
     }
-    if (mode >= 4u) {
+    if (mode == 4u || mode == 5u) {
         float gamma = mode == 4u ? 2.2 : 2.4;
         return linear_to_srgb(pow(clamp(rgb, 0.0, 1.0), vec3(gamma)));
     }
     return rgb;
 }
 
+#ifdef CONVERT_RGB
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(coord, ivec2(params.width, params.height)))) return;
+    vec3 unused;
+    imageStore(outRgb, coord, vec4(read_rgb(coord, true, true, unused), 1.0));
+}
+#else
 vec3 rgb_to_yuv(vec3 rgb) {
     uint mode = color_mode();
-    bool bt2020 = mode >= 1u && mode <= 3u;
+    bool bt2020 = (mode >= 1u && mode <= 3u) || mode == 6u || output_hlg();
     // BT.601 is an SDR matrix: the BT.2020 modes never take it.
-    bool bt601 = (params.color_space & 8u) != 0u;
+    bool bt601 = (params.color_space & 16u) != 0u;
     float kr = bt2020 ? BT2020_KR : (bt601 ? BT601_KR : BT709_KR);
     float kb = bt2020 ? BT2020_KB : (bt601 ? BT601_KB : BT709_KB);
     float y = kr * rgb.r + (1.0 - kr - kb) * rgb.g + kb * rgb.b;
@@ -216,7 +247,8 @@ vec3 rgb_to_yuv(vec3 rgb) {
 
 vec3 pixel(uint x, uint y, bool hit0, bool hit1) {
     ivec2 coord = ivec2(min(x, params.width - 1u), min(y, params.height - 1u));
-    return rgb_to_yuv(read_rgb(coord, hit0, hit1));
+    vec3 hlg_scene;
+    return rgb_to_yuv(read_rgb(coord, hit0, hit1, hlg_scene));
 }
 
 uint quantize(float value, float max_code) {
@@ -255,7 +287,9 @@ bool layer_hits_block(ivec4 rect, int min_x, int max_x, int min_y, int max_y) {
         && min_y < rect.y + rect.w;
 }
 
-void main() {
+#include "hdr_luminance.glsl"
+
+void convert_block() {
     uint bx = gl_GlobalInvocationID.x;
     uint by = gl_GlobalInvocationID.y;
     if (bx >= params.blocks_x || by >= params.blocks_y) return;
@@ -270,10 +304,10 @@ void main() {
     bool hit0 = layer_hits_block(params.layer_rect[0], min_x, max_x, min_y, max_y);
     bool hit1 = layer_hits_block(params.layer_rect[1], min_x, max_x, min_y, max_y);
 
-    vec3 a0 = pixel(x0, y0, hit0, hit1);
-    vec3 a1 = pixel(x0 + 1u, y0, hit0, hit1);
-    vec3 b0 = pixel(x0, y0 + 1u, hit0, hit1);
-    vec3 b1 = pixel(x0 + 1u, y0 + 1u, hit0, hit1);
+    vec3 a0 = frame_pixel(x0, y0, hit0, hit1);
+    vec3 a1 = frame_pixel(x0 + 1u, y0, hit0, hit1);
+    vec3 b0 = frame_pixel(x0, y0 + 1u, hit0, hit1);
+    vec3 b1 = frame_pixel(x0 + 1u, y0 + 1u, hit0, hit1);
 
     int ix = int(x0);
     int iy = int(y0);
@@ -311,3 +345,13 @@ void main() {
         }
     }
 }
+
+#ifdef HDR_LUMINANCE
+void main() {
+    begin_luminance();
+    convert_block();
+    end_luminance();
+}
+#endif
+
+#endif // CONVERT_RGB

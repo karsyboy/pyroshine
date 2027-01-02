@@ -436,6 +436,108 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 }
 
 #[tokio::test]
+async fn client_profile_api_requires_admin_and_validates_each_field() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	let path = "/api/v1/clients/settings";
+	let fingerprint = "ab".repeat(32);
+	let request = json!({ "fingerprint": fingerprint, "settings": { "max_bitrate_kbps": 35_000, "stream_profile": { "family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone" } } });
+	assert_eq!(
+		browser.send("POST", path, &[], Some(&request.to_string())).await.status,
+		401
+	);
+	browser.sign_in(&server).await;
+	assert_eq!(
+		browser.send("POST", path, &[], Some(&request.to_string())).await.status,
+		403
+	);
+	assert_eq!(browser.post(path, request.clone()).await.status, 404);
+
+	server
+		.clients
+		.persistent_state()
+		.pair("client".into(), fingerprint)
+		.unwrap();
+	for (field, invalid) in [
+		("family", json!("unexpected")),
+		("device", json!("unexpected")),
+		("compatibility", json!(17)),
+		("auto_hdr_veto", json!("yes")),
+	] {
+		let mut bad = request.clone();
+		bad["settings"]["stream_profile"][field] = invalid;
+		let reply = browser.post(path, bad).await;
+		assert_eq!((reply.status, reply.kind().as_str()), (400, "invalid"));
+	}
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(reply.json()["clients"][0]["settings"]["stream_profile"], Value::Null);
+	assert_eq!(browser.post(path, request).await.status, 204);
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"],
+		json!({ "family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone" })
+	);
+	assert_eq!(reply.json()["clients"][0]["authorized_profile"], Value::Null);
+	let request = json!({
+		"fingerprint": "ab".repeat(32), "settings": { "max_bitrate_kbps": 35_000, "stream_profile": {
+			"family": "mac_enhanced", "compatibility": "foundation", "device": "smartphone", "auto_hdr_veto": true,
+			"luminance": { "min_nits": 0.001234, "max_nits": 650.25, "max_average_nits": 350 }
+		}}
+	});
+	assert_eq!(browser.post(path, request.clone()).await.status, 204);
+	let mut invalid = request.clone();
+	invalid["settings"]["stream_profile"]["luminance"]["max_average_nits"] = json!(1000);
+	let reply = browser.post(path, invalid).await;
+	assert_eq!((reply.status, reply.kind().as_str()), (400, "invalid"));
+	assert!(
+		reply.json()["error"]["message"]
+			.as_str()
+			.unwrap()
+			.contains("max_average_nits")
+	);
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]["luminance"]["max_nits"],
+		json!(650.25)
+	);
+	let mut clear = request;
+	clear["settings"]["stream_profile"]["luminance"] = Value::Null;
+
+	assert_eq!(browser.post(path, clear).await.status, 204);
+	let reply = browser.get("/api/v1/clients").await;
+	assert!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]
+			.get("luminance")
+			.is_none()
+	);
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]["auto_hdr_veto"],
+		true
+	);
+	assert_eq!(reply.json()["clients"][0]["settings"]["max_bitrate_kbps"], 35_000);
+	assert_eq!(
+		browser
+			.post(
+				path,
+				json!({ "fingerprint": "ab".repeat(32), "settings": { "max_bitrate_kbps": 30_000 } })
+			)
+			.await
+			.status,
+		204
+	);
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]["auto_hdr_veto"],
+		true
+	);
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["stream_profile"]["device"],
+		"smartphone"
+	);
+	assert_eq!(reply.json()["clients"][0]["settings"]["max_bitrate_kbps"], 30_000);
+}
+
+#[tokio::test]
 async fn desktop_controls_require_authentication_and_csrf_before_any_host_action() {
 	let server = start().await;
 	let mut browser = Browser::new(&server);
@@ -464,6 +566,10 @@ async fn a_backup_restores_the_settings_after_a_check() {
 		night_mode: Some(true),
 		profile: Some("alice".into()),
 		profile_choices: vec!["alice".into()],
+		stream_profile: Some(moonshine_management::dto::ClientProfile {
+			auto_hdr_veto: true,
+			..Default::default()
+		}),
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();
@@ -477,7 +583,16 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	values["name"] = json!("Renamed");
 	let save = json!({ "values": values, "revision": config["revision"] });
 	assert_eq!(browser.put("/api/v1/config", save).await.status, 200);
-	server.clients.set_settings(&fingerprint, &Default::default()).unwrap();
+	server
+		.clients
+		.set_settings(
+			&fingerprint,
+			&moonshine_management::dto::ClientSettings {
+				stream_profile: Some(Default::default()),
+				..Default::default()
+			},
+		)
+		.unwrap();
 	server.clients.set_client_label(&fingerprint, None).unwrap();
 
 	let plan = browser
@@ -527,6 +642,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 fn session_of(application: crate::session::application::ApplicationConfig) -> crate::session::SessionContext {
 	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 	crate::session::SessionContext {
+		output_luminance: None,
 		application,
 		application_id: 42,
 		launch_metadata: Default::default(),
@@ -617,6 +733,50 @@ async fn a_reset_does_not_wait_for_a_sync_with_the_authorization_gate() {
 		Err(moonshine_management::ManagementError::Conflict(_))
 	));
 	drop((server.management.turn_of_profiles().await, launch));
+}
+
+/// A launch holds the gate until its application has started. Saving a device's settings must
+/// not wait for that, because the requests of every other client would queue behind it.
+#[tokio::test]
+async fn a_settings_save_does_not_queue_behind_a_launch_for_long() {
+	let server = start().await;
+	let fingerprint = "ab".repeat(32);
+	let state = server.clients.persistent_state();
+	state
+		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
+		.unwrap();
+	let night = ClientSettings {
+		night_mode: Some(true),
+		..Default::default()
+	};
+	let launch = server.clients.authorization_gate.clone().read_owned().await;
+	let refused = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		server
+			.management
+			.op_set_client_settings(&fingerprint, night.clone(), "test"),
+	)
+	.await
+	.expect("the save waits for the launch");
+	assert!(matches!(
+		refused,
+		Err(moonshine_management::ManagementError::Conflict(_))
+	));
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
+	// Nothing is left waiting at the gate, and the save goes through once the launch is over.
+	let gate = server.clients.authorization_gate.clone();
+	drop(
+		tokio::time::timeout(std::time::Duration::from_millis(500), gate.read_owned())
+			.await
+			.unwrap(),
+	);
+	drop(launch);
+	server
+		.management
+		.op_set_client_settings(&fingerprint, night.clone(), "test")
+		.await
+		.unwrap();
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), night);
 }
 
 #[tokio::test]
@@ -1679,7 +1839,7 @@ async fn a_pairing_link_is_made_only_for_the_operator() {
 	browser.sign_in(&server).await;
 	assert_eq!(browser.send("POST", path, &[], Some("{}")).await.status, 403);
 	assert_eq!(browser.get(path).await.status, 405);
-	let made = browser.post(path, json!({})).await;
+	let made = browser.post(path, json!({"device": "smartphone"})).await;
 	assert_eq!(made.status, 200, "{}", made.body);
 	let made = made.json();
 	let link = made["link"].as_str().unwrap();
@@ -1716,6 +1876,7 @@ async fn pairing_is_approved_for_exactly_the_shown_request() {
 			approval_deadline: tokio::time::Instant::now() + Duration::from_secs(300),
 			name: None,
 			label: None,
+			profile: None,
 			approver: None,
 			key: None,
 			server_secret: None,

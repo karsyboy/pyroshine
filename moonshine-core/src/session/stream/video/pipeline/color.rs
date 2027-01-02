@@ -25,10 +25,11 @@ pub(super) fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 		.ok_or_else(|| format!("unsupported DRM fourcc 0x{fourcc:08x} for the conventional encoders"))
 }
 
-pub(super) fn color_description_for(format: NegotiatedVideoFormat) -> Result<ColorDescription, String> {
+pub(crate) fn color_description_for(format: NegotiatedVideoFormat) -> Result<ColorDescription, String> {
 	let description = match (format.primaries, format.transfer) {
 		(ColorPrimaries::Bt709, TransferFunction::Srgb) => sdr_description(format),
 		(ColorPrimaries::Bt2020, TransferFunction::Pq) => ColorDescription::bt2020_pq(),
+		(ColorPrimaries::Bt2020, TransferFunction::Hlg) => ColorDescription::bt2020_hlg(),
 		_ => return Err(format!("Unsupported color description: {format:?}")),
 	};
 	Ok(signaled(description, format))

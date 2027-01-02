@@ -153,6 +153,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.unwrap();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		foundation_probe_last: Default::default(),
 		video: Default::default(),
 		listening_choices: Default::default(),
 		name: "ProbeTest".into(),
@@ -170,6 +171,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		session_manager,
 		server_certs: host.cert.pem(),
 		supported_codecs: crate::healthcheck::CODEC_PYROWAVE,
+		packed_chroma_modes: 0,
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		network_paths: Default::default(),
 		hdr_supported: false,

@@ -3,7 +3,7 @@
 use crate::session::compositor::capture::PublishedCapture;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::Mode;
-use smithay::reexports::calloop::{RegistrationToken, timer};
+use smithay::reexports::calloop::{Idle, RegistrationToken, timer};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,7 @@ pub(crate) struct CapturePacer {
 	/// VRR: last flip, the reference for the idle heartbeat.
 	last_flip_at: Option<Instant>,
 	/// VRR: an idle callback will run the requested flip.
-	flip_scheduled: bool,
+	flip_idle: Option<Idle<'static>>,
 	/// VRR: a flip postponed by the limiter is waiting on this timer.
 	flip_timer: Option<RegistrationToken>,
 	/// VRR: when the oldest unserved flip was requested.
@@ -120,7 +120,7 @@ impl CapturePacer {
 			last_game_frame: None,
 			limiter: PresentationLimiter::new(refresh),
 			last_flip_at: None,
-			flip_scheduled: false,
+			flip_idle: None,
 			flip_timer: None,
 			flip_requested_at: None,
 			flip_pending: false,
@@ -257,10 +257,11 @@ impl MoonshineCompositor {
 		self.render_and_export(true);
 	}
 
-	/// Switch capture pacing for the next client epoch. Deferred slots, pending
-	/// flips and limiter phase belong to the previous pacing and are dropped.
+	/// Apply the output's pacing. Even a resume with identical VRR settings
+	/// needs a fresh limiter and cannot inherit an old pending flip.
 	pub(crate) fn set_capture_pacing(&mut self, pacing: CapturePacing) {
-		if pacing == self.pacing.mode {
+		let changed = pacing != self.pacing.mode;
+		if !changed && pacing == CapturePacing::Fixed {
 			return;
 		}
 		self.pacing.mode = pacing;
@@ -270,14 +271,20 @@ impl MoonshineCompositor {
 		self.release_phase_lock("capture pacing changed");
 		self.pacing.limiter.set_interval(self.refresh_interval());
 		self.pacing.last_flip_at = None;
+		self.pacing.content_changed_at = None;
 		self.pacing.flip_requested_at = None;
 		self.pacing.flip_pending = false;
+		if let Some(idle) = self.pacing.flip_idle.take() {
+			idle.cancel();
+		}
 		if let Some(timer) = self.pacing.flip_timer.take() {
 			self.handle.remove(timer);
 		}
 		// Whatever is on screen now is the first content of the new pacing.
 		self.screen_dirty = true;
-		tracing::info!(capture_pacing = pacing.as_str(), "Capture pacing changed");
+		if changed {
+			tracing::info!(capture_pacing = pacing.as_str(), "Capture pacing changed");
+		}
 	}
 
 	/// Applies a display phase lock update from the control stream.
@@ -356,17 +363,16 @@ impl MoonshineCompositor {
 			return;
 		}
 		self.pacing.flip_requested_at.get_or_insert(at);
-		if self.pacing.flip_scheduled || self.pacing.flip_timer.is_some() {
+		if self.pacing.flip_idle.is_some() || self.pacing.flip_timer.is_some() {
 			// Coalesced into the flip already scheduled.
 			return;
 		}
-		self.pacing.flip_scheduled = true;
 		// Run after the current dispatch, so every commit of this batch of
 		// client requests is latched before the scene is captured.
-		self.handle.insert_idle(|state| {
-			state.pacing.flip_scheduled = false;
+		self.pacing.flip_idle = Some(self.handle.insert_idle(|state| {
+			state.pacing.flip_idle = None;
 			state.vrr_flip(CaptureTrigger::Presentation);
-		});
+		}));
 	}
 
 	/// VRR pacing: a flip is one capture opportunity followed by frame
@@ -448,7 +454,7 @@ impl MoonshineCompositor {
 			self.pacing.next_refresh_at = quiet_from;
 			return self.pacing.next_refresh_at;
 		}
-		if self.pacing.flip_timer.is_none() && !self.pacing.flip_scheduled {
+		if self.pacing.flip_timer.is_none() && self.pacing.flip_idle.is_none() {
 			self.pacing.flip_requested_at.get_or_insert(now);
 			self.vrr_flip(CaptureTrigger::Heartbeat);
 		}

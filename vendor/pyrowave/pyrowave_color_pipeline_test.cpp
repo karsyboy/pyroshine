@@ -39,8 +39,15 @@ using namespace Vulkan;
 // reloads vkCreateInstance finds no driver. Each case still creates and
 // destroys its own PyroWave device, encoder and decoder.
 static void test_color_pipeline(Context &ctx, Device &device,
-                                bool hdr, bool ten, bool c444, int width, int height, int source_space = -1)
+                                bool hdr, bool ten, bool c444, int width, int height, int source_space = -1,
+                                VkColorSpaceKHR foundation_output = VK_COLOR_SPACE_MAX_ENUM_KHR,
+                                bool rescale = false)
 {
+    const bool hlg = foundation_output == VK_COLOR_SPACE_HDR10_HLG_EXT;
+    const bool bt709 = foundation_output == VK_COLOR_SPACE_BT709_NONLINEAR_EXT;
+    const double sdr_white = (hlg || bt709) ? 203.0 : 200.0;
+    const int input_width = rescale ? width * 2 : width;
+    const int input_height = rescale ? height * 2 : height;
     if (source_space < 0) source_space = hdr ? 1 : 0;
 
 	// Fill in a proxy instance create info.
@@ -103,6 +110,8 @@ static void test_color_pipeline(Context &ctx, Device &device,
     // is 10-bit packed UNORM for HDR and ten-bit SDR, eight-bit otherwise.
     const unsigned max = ten ? 1023 : 255;
     auto rgb_at = [=](int x, int y, int channel) -> float {
+        if (rescale)
+            return channel == 0 ? 0.18f : channel == 1 ? 0.4f : 0.7f;
         if (y < height / 3) {
             // Every texel differs; 4:4:4 must retain the chroma alternation.
             return (channel == 1 ? 0.4f : ((x & 1) == channel ? 0.8f : 0.2f));
@@ -110,18 +119,18 @@ static void test_color_pipeline(Context &ctx, Device &device,
         if (y < 2 * height / 3) return float(x) / (width - 1);
         return float((x * (channel + 1) + y * (channel + 2)) % (max + 1)) / max;
     };
-    std::vector<uint32_t> source(size_t(width) * height);
-    for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+    std::vector<uint32_t> source(size_t(input_width) * input_height);
+    for (int y = 0; y < input_height; y++) for (int x = 0; x < input_width; x++) {
         unsigned rgb[3];
         for (int c = 0; c < 3; c++) rgb[c] = unsigned(std::round(rgb_at(x,y,c) * max));
-        source[size_t(y) * width + x] = ten ? rgb[0] | (rgb[1] << 10) | (rgb[2] << 20) | (3u << 30)
+        source[size_t(y) * input_width + x] = ten ? rgb[0] | (rgb[1] << 10) | (rgb[2] << 20) | (3u << 30)
                                           : rgb[0] | (rgb[1] << 8) | (rgb[2] << 16) | (255u << 24);
     }
     std::vector<uint16_t> linear_source(source.size()*4);
-    if (source_space == 2) for (int y=0;y<height;y++) for (int x=0;x<width;x++)
-        for (int c=0;c<4;c++) linear_source[(size_t(y)*width+x)*4+c] =
+    if (source_space == 2) for (int y=0;y<input_height;y++) for (int x=0;x<input_width;x++)
+        for (int c=0;c<4;c++) linear_source[(size_t(y)*input_width+x)*4+c] =
             muglm::floatToHalf(c==3 ? 1.0f : rgb_at(x,y,c));
-    auto image_info = ImageCreateInfo::immutable_2d_image(width, height,
+    auto image_info = ImageCreateInfo::immutable_2d_image(input_width, input_height,
         source_space == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT :
         ten ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM);
     image_info.initial_layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -161,7 +170,8 @@ static void test_color_pipeline(Context &ctx, Device &device,
 	scaling.view = view;
 	scaling.input_color_space = source_space == 2 ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT :
         source_space == 1 ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    scaling.output_color_space = hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    scaling.output_color_space = hlg || bt709 ? foundation_output :
+        hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	scaling.ycbcr_chroma_midpoint = float(1u << (ten ? 9 : 7)) / max;
 	scaling.force_linear_filtering = false;
     scaling.skip_dither = true;
@@ -198,7 +208,8 @@ static void test_color_pipeline(Context &ctx, Device &device,
     }
     const auto *header = reinterpret_cast<const uint32_t *>(bitstream.get());
     ASSERT_THAT(((header[1] >> 26) & 1) == unsigned(c444));
-    ASSERT_THAT(((header[1] >> 27) & 7) == (hdr ? 7u : 0u));
+    ASSERT_THAT(((header[1] >> 24) & 3) == (hlg ? 1u : 0u));
+    ASSERT_THAT(((header[1] >> 27) & 7) == (hlg ? 5u : hdr ? 7u : 0u));
 	cmd = device.request_command_buffer();
 	// Redirect commands here.
 	pyrowave_device_set_command_buffer(pyro_device, cmd->get_command_buffer());
@@ -243,22 +254,33 @@ static void test_color_pipeline(Context &ctx, Device &device,
             for (int dy = 0; dy < factor; dy++) for (int dx = 0; dx < factor; dx++) {
                 float rgb[3]; auto packed = source[size_t(y*factor+dy)*width+x*factor+dx];
                 for (int k=0;k<3;k++) rgb[k] = float((packed >> (k*(ten?10:8))) & max) / max;
-                if (source_space != (hdr ? 1 : 0)) {
+                if (hlg || bt709 || source_space != (hdr ? 1 : 0)) {
                     double lin[3];
-                    for (int k=0;k<3;k++) lin[k] = source_space==0 ? 200*srgb_decode(rgb[k]) :
+                    for (int k=0;k<3;k++) lin[k] = source_space==0 ? sdr_white*srgb_decode(rgb[k]) :
                         source_space==1 ? pq_decode(rgb[k]) : 80*rgb_at(x*factor+dx,y*factor+dy,k);
                     double dest[3];
-                    if (source_space==1) {
+                    if (source_space==1 && !hdr) {
                         dest[0]=1.660491*lin[0]-0.587641*lin[1]-0.072850*lin[2];
                         dest[1]=-0.124550*lin[0]+1.132900*lin[1]-0.008349*lin[2];
                         dest[2]=-0.018151*lin[0]-0.100579*lin[1]+1.118730*lin[2];
-                    } else if (hdr) {
+                    } else if (source_space!=1 && hdr) {
                         dest[0]=0.627404*lin[0]+0.329283*lin[1]+0.043313*lin[2];
                         dest[1]=0.069097*lin[0]+0.919540*lin[1]+0.011362*lin[2];
                         dest[2]=0.016391*lin[0]+0.088013*lin[1]+0.895595*lin[2];
                     } else for (int k=0;k<3;k++) dest[k]=lin[k];
-                    for (int k=0;k<3;k++) rgb[k] = std::max(0.0,std::min(1.0,
-                        hdr ? pq_encode(dest[k]) : srgb_encode(std::max(0.0,dest[k])/200)));
+                    if (hlg) {
+                        for (double &v : dest) v = std::max(v, 0.0) / 1000;
+                        const double luma = 0.2627*dest[0] + 0.6780*dest[1] + 0.0593*dest[2];
+                        for (int k=0;k<3;k++) {
+                            const double scene = luma > 0 ? std::min(1.0,dest[k]*std::pow(luma,-1.0/6.0)) : 0.0;
+                            rgb[k] = scene <= 1.0/12.0 ? std::sqrt(3*scene) :
+                                0.17883277*std::log(12*scene-0.28466892)+0.55991073;
+                        }
+                    } else for (int k=0;k<3;k++) {
+                        const double linear = std::max(0.0,std::min(1.0,dest[k]/sdr_white));
+                        rgb[k] = bt709 ? (linear < 0.018 ? 4.5*linear : 1.099*std::pow(linear,0.45)-0.099) :
+                            std::max(0.0,std::min(1.0,hdr ? pq_encode(dest[k]) : srgb_encode(linear)));
+                    }
                 }
                 float yy = kr*rgb[0] + (1-kr-kb)*rgb[1] + kb*rgb[2];
                 float v = c == 0 ? yy : scaling.ycbcr_chroma_midpoint +
@@ -278,7 +300,7 @@ static void test_color_pipeline(Context &ctx, Device &device,
         ASSERT_THAT(worst[c] < (ten ? 8.0f/1023 : 3.0f/255));
     }
     printf("%dx%d %s %s %s max Y/Cb/Cr error %.7f %.7f %.7f\n",width,height,
-        hdr?"PQ2020":"SDR709",ten?"R16":"R8",c444?"444":"420",worst[0],worst[1],worst[2]);
+        hlg?"HLG2020":bt709?"BT709":hdr?"PQ2020":"SDR709",ten?"R16":"R8",c444?"444":"420",worst[0],worst[1],worst[2]);
 	pyrowave_encoder_destroy(encoder);
 	pyrowave_decoder_destroy(decoder);
 	pyrowave_device_destroy(pyro_device);
@@ -312,6 +334,12 @@ int main() {
         test_color_pipeline(ctx, device, true,true,c444,130,134,2); // scRGB -> PQ/2020
         test_color_pipeline(ctx, device, false,false,c444,130,134,1); // PQ -> SDR
         test_color_pipeline(ctx, device, false,false,c444,130,134,2); // scRGB -> SDR
+    }
+    for (bool rescale : {false,true}) {
+        test_color_pipeline(ctx, device, false,false,false,130,134,0,VK_COLOR_SPACE_BT709_NONLINEAR_EXT,rescale);
+        test_color_pipeline(ctx, device, true,true,false,130,134,0,VK_COLOR_SPACE_HDR10_HLG_EXT,rescale);
+        test_color_pipeline(ctx, device, true,true,false,130,134,1,VK_COLOR_SPACE_HDR10_HLG_EXT,rescale);
+        test_color_pipeline(ctx, device, true,true,false,130,134,2,VK_COLOR_SPACE_HDR10_HLG_EXT,rescale);
     }
     test_color_pipeline(ctx, device, false,false,true,131,133);
     test_color_pipeline(ctx, device, true,true,true,131,133);

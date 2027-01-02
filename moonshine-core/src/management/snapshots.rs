@@ -100,10 +100,16 @@ impl Management {
 
 	pub(super) fn clients_snapshot(&self) -> Result<ClientsSnapshot, StateError> {
 		let (clients, legacy_client_ids) = self.clients.paired_clients()?;
+		let status = self.sessions.subscribe_status();
+		let authorized = status.borrow().client_profile().cloned();
 		Ok(ClientsSnapshot {
 			clients: clients
 				.into_iter()
 				.map(|client| PairedClient {
+					authorized_profile: authorized
+						.as_ref()
+						.filter(|profile| *profile.fingerprint == client.credential.fingerprint)
+						.map(|profile| profile.effective),
 					fingerprint: client.credential.fingerprint,
 					client_ids: client.credential.client_ids,
 					label: client.credential.label,
@@ -112,6 +118,12 @@ impl Management {
 					last_address: client.last_seen.map(|(_, address)| display_address(address)),
 					permissions: client.credential.permissions,
 					settings: client.credential.settings,
+					legacy_moonlight_tvos_workaround: self
+						.running_config
+						.stream
+						.control
+						.gamepad
+						.moonlight_tvos_workaround,
 				})
 				.collect(),
 			legacy_client_ids,
@@ -239,12 +251,23 @@ fn session_details(
 				}
 				.into(),
 				codec_label: format.codec.to_string(),
-				chroma: format.chroma.to_string(),
+				chroma: if video.packed_chroma {
+					"4:4:4 (packed)".into()
+				} else {
+					format.chroma.to_string()
+				},
 				bit_depth: format.bit_depth.bits(),
-				dynamic_range: if format.hdr { "HDR10" } else { "SDR" }.into(),
+				dynamic_range: match format.transfer {
+					TransferFunction::Srgb | TransferFunction::Bt709 => "SDR",
+					TransferFunction::Pq => "HDR10",
+					TransferFunction::Hlg => "HLG",
+				}
+				.into(),
 				transfer: match format.transfer {
 					TransferFunction::Srgb => "sRGB",
+					TransferFunction::Bt709 => "BT.709",
 					TransferFunction::Pq => "PQ",
+					TransferFunction::Hlg => "HLG",
 				}
 				.into(),
 				primaries: match format.primaries {
@@ -272,7 +295,17 @@ fn session_details(
 					gpu,
 					desktop,
 					desktop_video,
+					video.packed_chroma,
 				),
+				pyrowave_dialect: video.pyrowave_dialect.map(|dialect| {
+					match dialect {
+						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed => {
+							"record_framed"
+						},
+						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::Foundation => "foundation",
+					}
+					.into()
+				}),
 				transport: Some(transport_details(&video, video_config)),
 			}
 		}),
@@ -318,6 +351,7 @@ fn session_encoder_details(
 	gpu: &str,
 	desktop: bool,
 	desktop_video: Option<&crate::session::capture::portal::DesktopVideoCapabilities>,
+	packed_chroma: bool,
 ) -> Option<EncoderDetails> {
 	let gpu = if desktop { desktop_video?.gpu_name.as_str() } else { gpu };
 	if format.codec == VideoCodec::PyroWave {
@@ -329,6 +363,8 @@ fn session_encoder_details(
 	}
 	let backend = if desktop {
 		desktop_video?.encoder_table.get(healthcheck::profile_bit(format)?)?
+	} else if packed_chroma {
+		EncoderBackend::Nvenc
 	} else {
 		conventional_backend(game.0, game.1, format)
 	};
@@ -380,6 +416,10 @@ fn audio_details(audio: AudioStreamContext) -> AudioDetails {
 			match audio.codec {
 				AudioCodec::Opus => "opus",
 				AudioCodec::Pcm(_) => "pcm",
+				AudioCodec::Dolby { codec, .. } => match codec {
+					crate::session::stream::audio::dolby::DolbyCodec::Ac3 => "ac3",
+					crate::session::stream::audio::dolby::DolbyCodec::Eac3 => "eac3",
+				},
 			}
 			.into(),
 		),
@@ -459,13 +499,13 @@ mod encoder_backend_tests {
 			encoder: EncoderPreference::Auto,
 			encoder_table: Default::default(),
 		};
-		assert!(session_encoder_details(game, h264, "NVIDIA", true, None).is_none());
-		assert!(session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop)).is_none());
+		assert!(session_encoder_details(game, h264, "NVIDIA", true, None, false).is_none());
+		assert!(session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop), false).is_none());
 		desktop.encoder_table.insert(bit, EncoderBackend::Vaapi);
-		let result = session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop)).unwrap();
+		let result = session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop), false).unwrap();
 		assert_eq!(result.gpu, "Intel P630");
 		assert_eq!(result.backend, "vaapi");
-		let game = session_encoder_details(game, h264, "NVIDIA", false, None).unwrap();
+		let game = session_encoder_details(game, h264, "NVIDIA", false, None, false).unwrap();
 		assert_eq!(game.gpu, "NVIDIA");
 		assert_eq!(game.backend, "nvenc");
 	}

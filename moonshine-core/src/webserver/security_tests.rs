@@ -63,6 +63,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let shutdown = ShutdownManager::new();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		foundation_probe_last: Default::default(),
 		video: Default::default(),
 		listening_choices: Default::default(),
 		name: "SecurityTest".into(),
@@ -82,6 +83,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		session_manager: SessionManager::for_test(shutdown.clone()),
 		server_certs: server_cert,
 		supported_codecs: 0,
+		packed_chroma_modes: 0,
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		network_paths: Default::default(),
 		hdr_supported: false,
@@ -348,6 +350,8 @@ async fn plain_http_revokes_no_client_whoever_asks() {
 /// same-user tray or `pyroshine pair`), which need the displayed request.
 #[tokio::test]
 async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
+	use moonshine_management::dto::{ClientDevice, ClientFamilyPreference, ClientProfile};
+
 	let Fixture {
 		server,
 		client_manager,
@@ -377,9 +381,15 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 			.is_err()
 	);
 	assert!(client_manager.register_pin(&client.unique_id, "12ab", &token).is_err());
+	let profile = ClientProfile {
+		device: Some(ClientDevice::Pc),
+		family: ClientFamilyPreference::QtVPlus,
+		..Default::default()
+	};
 	client_manager
-		.register_pin(&client.unique_id, &client.pin, &token)
+		.register_pin_with_profile(&client.unique_id, &client.pin, &token, None, Some(profile))
 		.unwrap();
+	assert!(client_manager.settings(&client.fingerprint()).stream_profile.is_none());
 	let (status, body) = tokio::time::timeout(Duration::from_secs(5), server_cert)
 		.await
 		.unwrap()
@@ -390,6 +400,10 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 	assert!(client.complete(&server).await);
 	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
+	assert_eq!(
+		client_manager.settings(&client.fingerprint()).stream_profile,
+		Some(profile)
+	);
 }
 
 /// A client with an RSA-4096 identity pairs (its larger signatures pass the pairing secret check)
@@ -1077,6 +1091,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: lan.ip(),
@@ -1095,8 +1110,13 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	let original = server.session_manager.session_view().await.unwrap();
 	for (corever, code) in [(None, 403), (Some("0"), 403), (Some("bad"), 400)] {
 		let params = launch_params(&[("appid", Some(&next)), ("corever", corever)]);
-		let launch = body_text(server.launch(params.clone(), None, wan, "client").await).await;
-		let resume = body_text(server.resume(params, None, wan, "client").await).await;
+		let launch = body_text(
+			server
+				.launch(params.clone(), None, wan, "client", Default::default())
+				.await,
+		)
+		.await;
+		let resume = body_text(server.resume(params, None, wan, "client", Default::default()).await).await;
 		let status = format!("status_code=\"{code}\"");
 		assert!(launch.contains(&status), "{corever:?}: {launch}");
 		assert!(resume.contains(&status), "{corever:?}: {resume}");
@@ -1109,16 +1129,26 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 		("rikey", Some(key_hex)),
 		("rikeyid", Some("2")),
 	]);
-	let resume = body_text(server.resume(params.clone(), None, wan, "client").await).await;
+	let resume = body_text(
+		server
+			.resume(params.clone(), None, wan, "client", Default::default())
+			.await,
+	)
+	.await;
 	assert!(
 		resume.contains("status_code=\"400\"") && resume.contains("fresh session key"),
 		"{resume}"
 	);
 	// An initial replacement prompt changes no session state; a confirmed
 	// launch using the old key is rejected before the existing app is stopped.
-	let prompt = body_text(server.launch(params.clone(), None, wan, "client").await).await;
+	let prompt = body_text(
+		server
+			.launch(params.clone(), None, wan, "client", Default::default())
+			.await,
+	)
+	.await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
-	let launch = body_text(server.launch(params, None, wan, "client").await).await;
+	let launch = body_text(server.launch(params, None, wan, "client", Default::default()).await).await;
 	assert!(
 		launch.contains("status_code=\"400\"") && launch.contains("fresh session key"),
 		"{launch}"
@@ -1128,7 +1158,12 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	// A fresh key is not consumed by the first replacement confirmation prompt.
 	let fresh = "08080808080808080808080808080808";
 	let params = launch_params(&[("appid", Some(&next)), ("corever", Some("1")), ("rikey", Some(fresh))]);
-	let prompt = body_text(server.launch(params, None, wan, "other-client").await).await;
+	let prompt = body_text(
+		server
+			.launch(params, None, wan, "other-client", Default::default())
+			.await,
+	)
+	.await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
 	let fresh = SessionKeyData::from_params(fresh, "3")
 		.unwrap()
@@ -1171,6 +1206,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client,
@@ -1194,7 +1230,13 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 	] {
 		let response = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.resume(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1224,6 +1266,7 @@ pub(super) fn session_context(client_ip: IpAddr) -> SessionContext {
 		refresh_rate: 60,
 		hdr: false,
 		hdr_mode: None,
+		output_luminance: None,
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 3,
 		client_ip,
@@ -1246,7 +1289,7 @@ async fn resume_without_a_running_session_leaves_the_key_for_a_launch() {
 	let peer: SocketAddr = REMOTE.parse().unwrap();
 	let resume = |key: &'static str| async move {
 		let params = launch_params(&[("corever", Some("1")), ("rikey", Some(key))]);
-		body_text(server.resume(params, None, peer, "client").await).await
+		body_text(server.resume(params, None, peer, "client", Default::default()).await).await
 	};
 	let encrypted = |key| {
 		SessionKeyData::from_params(key, "1")
@@ -1291,7 +1334,7 @@ async fn a_request_without_a_certificate_neither_starts_nor_takes_nor_ends_a_ses
 		.await;
 	for path in ["/launch", "/resume", "/cancel"] {
 		let response = server
-			.serve_paired(path, launch_params(&[]), &caller(peer, None, true))
+			.serve_paired(path, launch_params(&[]), &caller(peer, None, true), Default::default())
 			.await;
 		assert_eq!(response.status(), 401, "{path}");
 	}
@@ -1314,10 +1357,17 @@ async fn refused_resume_does_not_tell_whether_a_session_runs() {
 		let mut unpaired = caller(peer, None, true);
 		unpaired.fingerprint = Some("unpaired".into());
 		let params = launch_params(&[("corever", Some("1"))]);
-		let response = server.serve_paired("/resume", params, &unpaired).await;
+		let response = server
+			.serve_paired("/resume", params, &unpaired, Default::default())
+			.await;
 		assert_eq!(response.status(), 401);
 		let unpaired = body_text(response).await;
-		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, "client").await).await;
+		let unencrypted = body_text(
+			server
+				.resume(launch_params(&[]), None, peer, "client", Default::default())
+				.await,
+		)
+		.await;
 		assert!(unencrypted.contains("status_code=\"403\""), "{unencrypted}");
 		(unpaired, unencrypted)
 	};
@@ -1504,7 +1554,7 @@ async fn malformed_launch_metadata_does_not_refuse_the_launch() {
 		("appid", Some("987654")),
 		("corever", Some("1")),
 	]);
-	let launch = body_text(server.launch(params, None, peer, "client").await).await;
+	let launch = body_text(server.launch(params, None, peer, "client", Default::default()).await).await;
 	assert!(!launch.contains("Invalid launch request"), "{launch}");
 	assert!(launch.contains("find application"), "{launch}");
 }
@@ -1565,7 +1615,13 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	for (name, value) in malformed {
 		let launch = body_text(
 			server
-				.launch(launch_params(&[(name, value)]), None, peer, "client")
+				.launch(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1576,7 +1632,13 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		);
 		let resume = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.resume(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1605,14 +1667,26 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	] {
 		let launch = body_text(
 			server
-				.launch(launch_params(&[(name, value)]), None, peer, "client")
+				.launch(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
 		assert!(launch.contains("find application"), "{launch}");
 		let resume = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.resume(
+					launch_params(&[(name, value)]),
+					None,
+					peer,
+					"client",
+					Default::default(),
+				)
 				.await,
 		)
 		.await;
@@ -1958,6 +2032,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client,
@@ -2005,7 +2080,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 
 	// Clients are still told the game they launched is running.
 	let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-	let info = body_text(server.server_info(&caller(peer, None, false)).await).await;
+	let info = body_text(server.server_info(&caller(peer, None, false), Default::default()).await).await;
 	assert!(
 		info.contains(&format!("<currentgame>{}</currentgame>", entry.id)),
 		"{info}"
@@ -2087,6 +2162,7 @@ async fn session_view_reports_steam_game_state_with_the_running_game() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: "127.0.0.1".parse().unwrap(),
@@ -2207,6 +2283,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client.ip(),
@@ -2261,7 +2338,7 @@ async fn permissions_protect_another_clients_session() {
 			..caller(peer, None, true)
 		};
 		let params = launch_params(params);
-		async move { body_text(server.serve_paired(path, params, &caller).await).await }
+		async move { body_text(server.serve_paired(path, params, &caller, Default::default()).await).await }
 	};
 	let running = || async { server.session_manager.session_view().await.is_some() };
 	let run = || async {
@@ -2349,7 +2426,7 @@ async fn hardware_metrics_need_the_callers_own_stream() {
 			..caller(peer, None, true)
 		};
 		let response = server
-			.serve_paired("/api/hardware-metrics", Default::default(), &caller)
+			.serve_paired("/api/hardware-metrics", Default::default(), &caller, Default::default())
 			.await;
 		assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
 		assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -2382,7 +2459,12 @@ async fn hardware_metrics_need_the_callers_own_stream() {
 		..caller(peer, None, true)
 	};
 	let refused = server
-		.serve_paired("/api/hardware-metrics", Default::default(), &stranger)
+		.serve_paired(
+			"/api/hardware-metrics",
+			Default::default(),
+			&stranger,
+			Default::default(),
+		)
 		.await;
 	assert_eq!(refused.status(), 401);
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
@@ -2449,6 +2531,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: peer.ip(),
@@ -2467,7 +2550,13 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 
 	let prompt = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, "a")
+			.launch(
+				launch_params(&[("appid", Some(&steam))]),
+				None,
+				peer,
+				"a",
+				Default::default(),
+			)
 			.await,
 	)
 	.await;
@@ -2477,7 +2566,13 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 	// The running application itself keeps the previous answer.
 	let same = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&portal))]), None, peer, "a")
+			.launch(
+				launch_params(&[("appid", Some(&portal))]),
+				None,
+				peer,
+				"a",
+				Default::default(),
+			)
 			.await,
 	)
 	.await;
@@ -2716,4 +2811,377 @@ async fn missing_box_art_is_not_found_and_a_malformed_request_is_bad() {
 	assert_eq!(asset(Some(legacy_id("Missing").to_string())).await.status(), 404);
 	assert_eq!(asset(Some("cover".to_string())).await.status(), 400);
 	assert_eq!(asset(None).await.status(), 400);
+}
+
+#[tokio::test]
+async fn foundation_v1_requires_the_paired_opt_in_and_an_isolated_desktop_entry() {
+	use crate::app_scanner::Library;
+	use crate::session::application::{ApplicationConfig, SessionMode};
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile, ClientSettings};
+
+	let mut fixture = fixture(true, WebLimits::default());
+	let desktop = ApplicationConfig {
+		title: "Desktop".into(),
+		..Default::default()
+	};
+	let other_app = ApplicationConfig {
+		title: "Game".into(),
+		..Default::default()
+	};
+	fixture.server.library = Library::fixed(&[desktop.clone(), other_app.clone()]);
+	let mac = PairingClient::new("mac", "1234");
+	let standard = PairingClient::new("standard", "1234");
+	let state = fixture.client_manager.persistent_state();
+	for client in [&mac, &standard] {
+		state.pair(client.unique_id.clone(), client.fingerprint()).unwrap();
+	}
+	let settings = |compatibility| ClientSettings {
+		stream_profile: Some(ClientProfile {
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility,
+			..Default::default()
+		}),
+		..Default::default()
+	};
+	state
+		.set_client_settings(&mac.fingerprint(), &settings(ClientCompatibility::Auto))
+		.unwrap();
+	let fingerprint = mac.fingerprint();
+
+	for (catalog, expected, connect_title) in [
+		(vec![other_app.clone()], false, None),
+		(
+			vec![
+				desktop.clone(),
+				ApplicationConfig {
+					title: "桌面".into(),
+					..Default::default()
+				},
+			],
+			false,
+			None,
+		),
+		(
+			vec![
+				desktop.clone(),
+				ApplicationConfig {
+					mode: SessionMode::Desktop,
+					title: "Workstation".into(),
+					..other_app.clone()
+				},
+			],
+			false,
+			Some("Workstation"),
+		),
+		(vec![desktop, other_app], true, Some("Desktop")),
+	] {
+		fixture.server.library = Library::fixed(&catalog);
+		// Prefer the actual XML response and caching policy to just the catalog predicate.
+		let mut client = caller(REMOTE.parse().unwrap(), None, true);
+		client.fingerprint = Some(fingerprint.clone());
+		let response = fixture
+			.server
+			.serve_paired("/serverinfo", Default::default(), &client, FamilyHint::Unknown)
+			.await;
+		assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
+		let body = body_text(response).await;
+		assert_eq!(body.contains("<FsCapabilityVersion>1</FsCapabilityVersion>"), expected);
+		assert!(!body.contains("VddCapabilityVersion") && !body.contains("FsFeatures"));
+		let response = fixture
+			.server
+			.serve_paired("/applist", Default::default(), &client, FamilyHint::Unknown)
+			.await;
+		assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
+		let body = body_text(response).await;
+		for entry in fixture.server.library.catalog().offered() {
+			let title = &entry.application.title;
+			let role = if connect_title == Some(title.as_str()) {
+				"<FsKind>desktop</FsKind>"
+			} else if connect_title == Some("Workstation") {
+				"<FsKind>game</FsKind>"
+			} else {
+				""
+			};
+			assert!(body.contains(&format!(
+				"<AppTitle>{title}</AppTitle><ID>{}</ID>{role}</App>",
+				entry.id
+			)));
+		}
+	}
+	let address = serve_https(&fixture.server).await;
+	let mac_tls = tls_client_with_identity(Some(&mac));
+	let standard_tls = tls_client_with_identity(Some(&standard));
+	let (_, mac_info) = tls_request(address, &mac_tls, "/serverinfo").await;
+	assert!(mac_info.contains("<FsCapabilityVersion>1</FsCapabilityVersion>"));
+	let (_, mac_list) = tls_request(address, &mac_tls, "/applist").await;
+	assert_eq!(mac_list.matches("<FsKind>desktop</FsKind>").count(), 1);
+	let (_, standard_list) = tls_request(address, &standard_tls, "/applist").await;
+	assert!(!standard_list.contains("FsKind"));
+	let (_, standard_info) = tls_request(address, &standard_tls, "/serverinfo").await;
+	assert!(!standard_info.contains("FsCapabilityVersion"));
+	let (_, public_info) = http(&fixture.server, REMOTE, get("/serverinfo", "localhost")).await;
+	assert!(!public_info.contains("FsCapabilityVersion"));
+	let (_, no_output) = tls_request(address, &mac_tls, "/display-scale-options").await;
+	assert!(no_output.starts_with("HTTP/1.1 403"));
+	assert!(no_output.contains("permission_denied"));
+	let (_, topology) = tls_request(address, &mac_tls, "/displays").await;
+	assert!(topology.contains("\"displays\":[]"));
+	let (_, inaccessible) = tls_request(address, &standard_tls, "/display-scale-options").await;
+	assert!(inaccessible.starts_with("HTTP/1.1 404"));
+
+	let post = |body: &'static str| {
+		let mac_tls = &mac_tls;
+		async move {
+			let mut socket = connect_tls(address, mac_tls).await.unwrap();
+			let request = format!(
+				"POST /display-scale HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			);
+			socket.write_all(request.as_bytes()).await.unwrap();
+			let mut response = Vec::new();
+			socket.read_to_end(&mut response).await.unwrap();
+			String::from_utf8(response).unwrap()
+		}
+	};
+	assert!(
+		post(r#"{"scale_percent":150,"device_id":"foreign-display"}"#)
+			.await
+			.contains("display_not_found")
+	);
+	assert!(
+		post(r#"{"scale_percent":150,"scale_percent":100}"#)
+			.await
+			.contains("invalid_request")
+	);
+	assert!(post(r#"{"scale_percent":150}"#).await.contains("permission_denied"));
+	// A body that never comes holds no connection: not at all without the profile, briefly with it.
+	for (connector, expected) in [(&standard_tls, "HTTP/1.1 404"), (&mac_tls, "HTTP/1.1 408")] {
+		let mut socket = connect_tls(address, connector).await.unwrap();
+		let request = "POST /display-scale HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n";
+		socket.write_all(request.as_bytes()).await.unwrap();
+		let mut status = [0; 12];
+		tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut status))
+			.await
+			.expect("the host waits for the body")
+			.unwrap();
+		assert_eq!(std::str::from_utf8(&status).unwrap(), expected);
+	}
+	// A running Desktop can outlive a catalog update to Game Mode only.
+	let mut context = session_context(REMOTE.parse::<SocketAddr>().unwrap().ip());
+	context.application.mode = SessionMode::Desktop;
+	let _foreground = fixture.server.session_manager.reporting_session_for_test(context).await;
+	let (_, active_desktop) = tls_request(address, &mac_tls, "/serverinfo").await;
+	assert!(!active_desktop.contains("FsCapabilityVersion"));
+	let (_, no_desktop_scale) = tls_request(address, &mac_tls, "/display-scale-options").await;
+	assert!(no_desktop_scale.starts_with("HTTP/1.1 403"));
+	state
+		.set_client_settings(&fingerprint, &settings(ClientCompatibility::Standard))
+		.unwrap();
+	let (_, disabled) = tls_request(address, &mac_tls, "/serverinfo").await;
+	assert!(!disabled.contains("FsCapabilityVersion"));
+	fixture
+		.server
+		.shutdown
+		.trigger_shutdown(ShutdownReason::AppQuit)
+		.unwrap();
+}
+
+/// Clients poll `/serverinfo` to see whether the PC is there. A launch holds the gate until its
+/// application has started, and a revocation or a settings change queues behind it; new readers
+/// then wait, too. The poll must not be one of them.
+#[tokio::test]
+async fn server_info_answers_while_a_launch_holds_the_gate_and_a_change_waits_for_it() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	client_manager
+		.persistent_state()
+		.pair("A".into(), "cert-A".into())
+		.unwrap();
+	let mut paired = caller(REMOTE.parse().unwrap(), None, true);
+	paired.fingerprint = Some("cert-A".into());
+	let launch = client_manager.authorization_gate.clone().read_owned().await;
+	let change = tokio::spawn(client_manager.authorization_gate.clone().write_owned());
+	for _ in 0..10 {
+		tokio::task::yield_now().await;
+	}
+	assert!(!change.is_finished());
+	// The change is queued: another launch waits behind it.
+	let gate = client_manager.authorization_gate.clone();
+	assert!(
+		tokio::time::timeout(Duration::from_millis(200), gate.read_owned())
+			.await
+			.is_err()
+	);
+	let answer = server.serve_paired("/serverinfo", Default::default(), &paired, FamilyHint::Unknown);
+	let answer = tokio::time::timeout(Duration::from_secs(10), answer)
+		.await
+		.expect("/serverinfo waits for the authorization gate");
+	let body = body_text(answer).await;
+	assert!(body.contains("<PairStatus>1</PairStatus>"), "{body}");
+	drop(launch);
+	drop(change.await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let state = client_manager.persistent_state();
+	let peer: SocketAddr = "192.0.2.1:50000".parse().unwrap();
+	let other: SocketAddr = "192.0.2.2:50000".parse().unwrap();
+	let mut paired = caller(peer, None, true);
+	paired.fingerprint = Some("cert-A".into());
+	let clients = &server.client_manager;
+
+	let server_info = |agent| server.serve_paired("/serverinfo", Default::default(), &paired, agent);
+	let unpaired = body_text(server_info(FamilyHint::MacEnhanced).await).await;
+	assert!(unpaired.contains("status_code=\"401\""), "{unpaired}");
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+
+	state.pair("A".into(), "cert-A".into()).unwrap();
+	state.pair("B".into(), "cert-B".into()).unwrap();
+	let info = body_text(server_info(FamilyHint::MacEnhanced).await).await;
+	state
+		.set_client_settings(
+			"cert-A",
+			&moonshine_management::dto::ClientSettings {
+				stream_profile: Some(moonshine_management::dto::ClientProfile {
+					family: moonshine_management::dto::ClientFamilyPreference::MacEnhanced,
+					compatibility: moonshine_management::dto::ClientCompatibility::Foundation,
+					..Default::default()
+				}),
+				..Default::default()
+			},
+		)
+		.unwrap();
+	let repeated = body_text(server_info(FamilyHint::QtVPlus).await).await;
+	assert_eq!(info, repeated);
+	assert!(!repeated.contains("FsCapabilityVersion") && !repeated.contains("VddCapabilityVersion"));
+	assert!(info.contains("<PairStatus>1</PairStatus>"));
+	assert!(!info.contains("MacEnhanced"));
+	assert_eq!(clients.take_server_info("cert-B", peer.ip()), None);
+	assert_eq!(clients.take_server_info("cert-A", other.ip()), None);
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), Some(FamilyHint::QtVPlus));
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+
+	server_info(FamilyHint::MacEnhanced).await;
+	tokio::time::advance(Duration::from_secs(61)).await;
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+
+	paired.https = false;
+	let public = body_text(server.server_info(&paired, FamilyHint::VoidLink).await).await;
+	assert!(public.contains("<PairStatus>0</PairStatus>"));
+	assert!(!public.contains("FsCapabilityVersion") && !public.contains("VddCapabilityVersion"));
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+}
+
+/// Only the GameStream HTTPS listener serves the two Foundation contracts.
+#[tokio::test]
+async fn foundation_abr_and_probe_use_paired_https_and_bound_the_download() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let address = serve_https(&server).await;
+	let client = PairingClient::new("probe", "1234");
+	let connector = tls_client_with_identity(Some(&client));
+	let exchange = |request: String| {
+		let connector = connector.clone();
+		async move {
+			let mut stream = connect_tls(address, &connector).await.unwrap();
+			stream.write_all(request.as_bytes()).await.unwrap();
+			let mut response = Vec::new();
+			stream.read_to_end(&mut response).await.unwrap();
+			response
+		}
+	};
+	let status = |response: &[u8]| std::str::from_utf8(&response[9..12]).unwrap().parse::<u16>().unwrap();
+	let download = "/api/network/probe?bytes=65537&nonce=abcd-1234";
+	for (path, refusal) in [
+		(abr::CAPABILITIES, 401),
+		(foundation_probe::CAPABILITIES, 403),
+		(download, 403),
+	] {
+		assert_eq!(http(&server, REMOTE, get(path, "localhost")).await.0, 404);
+		assert_eq!(status(&exchange(get(path, "localhost")).await), refusal);
+	}
+	client_manager
+		.persistent_state()
+		.pair(client.unique_id.clone(), client.fingerprint())
+		.unwrap();
+	let (_, reply) = tls_request(address, &connector, abr::CAPABILITIES).await;
+	assert!(reply.contains(r#""supported":false"#));
+	assert_eq!(status(&exchange(get(abr::CONFIGURE, "localhost")).await), 405);
+	assert_eq!(status(&exchange(get(abr::FEEDBACK, "localhost")).await), 405);
+	assert_eq!(
+		status(&exchange(post(abr::CAPABILITIES, "localhost", "", "{}")).await),
+		405
+	);
+	assert_eq!(
+		status(&exchange(post(abr::CONFIGURE, "localhost", "", r#"{"enabled":true}"#)).await),
+		400
+	);
+	assert_eq!(status(&exchange(post(abr::FEEDBACK, "localhost", "", "{}")).await), 400);
+
+	let (_, caps) = tls_request(address, &connector, foundation_probe::CAPABILITIES).await;
+	assert!(caps.contains(r#""endpoint":"/api/network/probe""#));
+	assert!(caps.contains(r#""maxBytes":4194304"#));
+	assert_eq!(
+		status(&exchange(post(foundation_probe::PROBE, "localhost", "", "")).await),
+		405
+	);
+	for args in [
+		"bytes=65535&nonce=abc",
+		"bytes=4194305&nonce=abc",
+		"bytes=65536&nonce=",
+		"bytes=65536&nonce=a%20b",
+	] {
+		assert_eq!(
+			status(&exchange(get(&format!("/api/network/probe?{args}"), "localhost")).await),
+			400,
+			"{args}"
+		);
+	}
+	let range = get(download, "localhost").replace("Connection: close", "Range: bytes=0-31\r\nConnection: close");
+	assert_eq!(status(&exchange(range).await), 400);
+	let turn = server.session_manager.start_network_test().unwrap();
+	assert_eq!(
+		status(&exchange(get(download, "localhost")).await),
+		429,
+		"shares admission with UDP calibration"
+	);
+	drop(turn);
+	let permit = server.probe_slots.clone().try_acquire_owned().unwrap();
+	assert_eq!(
+		status(&exchange(get(download, "localhost")).await),
+		429,
+		"shares the HTTPS calibration slot"
+	);
+	drop(permit);
+	let result = exchange(get(download, "localhost")).await;
+	let offset = result.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+	let head = std::str::from_utf8(&result[..offset]).unwrap().to_ascii_lowercase();
+	assert_eq!(status(&result), 200);
+	assert!(head.contains("content-length: 65537"));
+	assert!(head.contains("x-bandwidth-probe-version: 1"));
+	assert!(head.contains("x-bandwidth-probe-nonce: abcd-1234"));
+	assert_eq!(result.len() - offset, 65537);
+	let (_, cooldown) = tls_request(address, &connector, download).await;
+	assert_eq!(status(cooldown.as_bytes()), 429);
+	assert!(cooldown.contains("retryAfterMs") && cooldown.contains("retry-after:"));
+
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(session_context([127, 0, 0, 1].into()))
+		.await;
+	assert_eq!(status(&exchange(get(download, "localhost")).await), 409);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }

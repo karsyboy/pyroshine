@@ -4,7 +4,9 @@
 //! request, and what it switches during a stream, still comes first; the bitrate limit always
 //! holds.
 
-use moonshine_management::dto::{ClientFrameLimit, ClientSettings, HOST_PROFILE, NO_PROFILE};
+use moonshine_management::dto::{ClientFrameLimit, ClientProfile, ClientSettings, HOST_PROFILE, NO_PROFILE};
+
+use crate::session::auto_hdr::AutoHdrConfig;
 
 use crate::profiles;
 use crate::session::frame_limit;
@@ -25,6 +27,13 @@ const NIGHTLY_NAMES: [&str; 2] = ["steam_profile", "profile_only"];
 /// Every name that says something about profiles.
 const ABOUT_PROFILES: [&str; 5] = [PROFILE, CHOICES, DESKTOP_MODE, NIGHTLY_NAMES[0], NIGHTLY_NAMES[1]];
 
+pub(crate) fn validate_profile(profile: &ClientProfile) -> Result<(), String> {
+	if let Some(tuning) = profile.auto_hdr_tuning {
+		AutoHdrConfig::from_tuning(tuning).validate_overrides("Client Auto HDR tuning")?;
+	}
+	Ok(())
+}
+
 /// Check what the settings say by themselves. Whether their profiles exist is up to
 /// [`crate::profiles`]: a backup may name ones that this PC gets later.
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
@@ -37,6 +46,9 @@ pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 			BITRATE_LIMITS.start(),
 			BITRATE_LIMITS.end()
 		));
+	}
+	if let Some(profile) = &settings.stream_profile {
+		validate_profile(profile)?;
 	}
 	if let Some(ClientFrameLimit::Fps(fps)) = settings.frame_limit {
 		frame_limit::validate_fps("The frame limit", fps)?;
@@ -65,6 +77,17 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	for name in [PROFILE, CHOICES].into_iter().chain(NIGHTLY_NAMES) {
 		current.remove(name);
 	}
+	let stream_profile = current
+		.remove("stream_profile")
+		.or_else(|| stored.get(PROFILE).filter(|value| value.is_table()).cloned())
+		.and_then(|value| {
+			value
+				.try_into::<ClientProfile>()
+				.map_err(|error| error.to_string())
+				.and_then(|profile| validate_profile(&profile).map(|()| profile))
+				.map_err(|error| tracing::warn!(%error, "Ignoring an unreadable client profile"))
+				.ok()
+		});
 	let settings = current
 		.try_into()
 		.map_err(|error: toml::de::Error| error.to_string())
@@ -84,6 +107,7 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 		..settings
 	};
 	settings.settle();
+	settings.stream_profile = stream_profile;
 	settings
 }
 
@@ -161,6 +185,36 @@ pub(crate) fn recover(stored: &mut toml::Table, saved: toml::Table) -> bool {
 	stored.len() > before
 }
 
+/// The paired client profile shared by Foundation live control and discovery.
+pub(crate) fn mac_foundation(settings: &ClientSettings) -> bool {
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference};
+	settings.stream_profile.is_some_and(|profile| {
+		profile.family == ClientFamilyPreference::MacEnhanced
+			&& profile.effective_compatibility() == ClientCompatibility::Foundation
+	})
+}
+
+/// Qt's cursor extension requires Foundation and a client-side cursor.
+pub(crate) fn qt_cursor_enabled(settings: &ClientSettings) -> bool {
+	use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference};
+	settings.stream_profile.is_some_and(|profile| {
+		!profile.cursor_in_video
+			&& profile.family == ClientFamilyPreference::QtVPlus
+			&& profile.effective_compatibility() == ClientCompatibility::Foundation
+	})
+}
+
+pub(crate) fn cursor_in_video(settings: &ClientSettings) -> bool {
+	settings.stream_profile.is_some_and(|profile| profile.cursor_in_video)
+}
+
+pub(crate) fn moonlight_tvos_workaround(settings: &ClientSettings) -> Option<bool> {
+	settings
+		.stream_profile
+		.and_then(|profile| profile.moonlight_tvos_workaround)
+}
+
+/// As much of `bitrate`, in bit/s, as the client may get.
 pub(crate) fn within_limit(settings: &ClientSettings, bitrate: usize) -> usize {
 	settings
 		.max_bitrate_kbps
@@ -188,6 +242,12 @@ mod tests {
 			profile: Some("alex".into()),
 			profile_choices: vec!["alex".into(), HOST_PROFILE.into()],
 			desktop_mode: false,
+			stream_profile: Some(ClientProfile {
+				auto_hdr_veto: true,
+				cursor_in_video: true,
+				moonlight_tvos_workaround: Some(false),
+				..Default::default()
+			}),
 		}
 	}
 
@@ -206,6 +266,36 @@ mod tests {
 		stored.insert("future".into(), true.into());
 		write(&mut stored, &ClientSettings::default()).unwrap();
 		assert_eq!(stored.keys().collect::<Vec<_>>(), ["future"]);
+	}
+
+	#[test]
+	fn the_controller_workaround_choice_applies_without_an_apple_profile() {
+		let mut settings = ClientSettings::default();
+		assert_eq!(moonlight_tvos_workaround(&settings), None);
+		for choice in [None, Some(true), Some(false)] {
+			settings.stream_profile = Some(ClientProfile {
+				moonlight_tvos_workaround: choice,
+				..Default::default()
+			});
+			assert_eq!(moonlight_tvos_workaround(&settings), choice);
+		}
+	}
+
+	#[test]
+	fn an_old_stream_profile_does_not_replace_the_game_assignment() {
+		let mut stored = toml::from_str("profile_choices = ['alex']\n[profile]\nauto_hdr_veto = true").unwrap();
+		let settings = read(Some(&stored));
+		assert_eq!(settings.profile.as_deref(), Some("alex"));
+		assert!(settings.stream_profile.unwrap().auto_hdr_veto);
+		write(&mut stored, &settings).unwrap();
+		assert_eq!(stored[PROFILE].as_str(), Some("alex"));
+		assert_eq!(stored["stream_profile"]["auto_hdr_veto"].as_bool(), Some(true));
+		assert_eq!(read(Some(&stored)), settings);
+
+		let unassigned = toml::from_str("[profile]\nauto_hdr_veto = true").unwrap();
+		let unassigned = read(Some(&unassigned));
+		assert!(unassigned.stream_profile.unwrap().auto_hdr_veto);
+		assert!(!unassigned.has_main_profile());
 	}
 
 	#[test]

@@ -9,6 +9,8 @@ use super::{
 	ChromaSiting, ColorSpace, ConversionQueueMode, ConvertFormat, ConverterConfig, InputConverter, Layout, Output,
 	SourceBinding, reference,
 };
+use crate::session::auto_hdr::AutoHdrConfig;
+use crate::session::capture::frame::FrameColorSpace;
 
 /// Frame and conversion extents of the self-check: one partial block in each
 /// direction, with edge padding in both directions for 4:2:0 and none for
@@ -58,16 +60,90 @@ impl std::fmt::Display for SelfCheckFailure {
 	}
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+	Buffer,
+	ExternalPlanes,
+	Packed,
+	PackedLuminance,
+}
+
 /// Convert the self-check pattern on `mode`'s queue and compare with
-/// [`reference`] (BT.709, limited range). Stream setup runs it for every
-/// converter; the health check runs it for every format a verified profile
-/// needs.
+/// [`reference`] for each requested color space and sample range. Stream
+/// setup checks its configured output; the health check covers the modes
+/// offered for the format.
 pub(crate) fn self_check(
 	context: &VideoContext,
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
+	colors: &[(ColorSpace, bool)],
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format, false).map_err(|detail| SelfCheckFailure { format, detail })
+	check(context, mode, format, colors, false)
+}
+
+pub(in crate::session::stream::video) fn check(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+	colors: &[(ColorSpace, bool)],
+	packed: bool,
+) -> Result<(), SelfCheckFailure> {
+	let target = if packed { Target::Packed } else { Target::Buffer };
+	self_check_inner(context, mode, format, colors, &[], target)
+		.map(|_| ())
+		.map_err(|detail| SelfCheckFailure { format, detail })
+}
+
+/// [`check`] of everything a stream of `config` can need. The inner result is
+/// that of inverse tone mapping, without which the stream still works.
+pub(super) fn check_stream(
+	context: &VideoContext,
+	config: ConverterConfig,
+	packed: bool,
+) -> Result<Result<(), String>, SelfCheckFailure> {
+	let target = if packed { Target::Packed } else { Target::Buffer };
+	let (colors, expansions) = stream_colors(config.color_space);
+	let with_range =
+		|colors: Vec<ColorSpace>| -> Vec<_> { colors.into_iter().map(|color| (color, config.full_range)).collect() };
+	self_check_inner(
+		context,
+		config.queue,
+		config.format,
+		&with_range(colors),
+		&with_range(expansions),
+		target,
+	)
+	.map_err(|detail| SelfCheckFailure {
+		format: config.format,
+		detail,
+	})
+}
+
+/// The conversions of a stream that starts with `initial`, and those that Auto
+/// HDR adds. An HDR10 stream carries SDR content as BT.709.
+pub(super) fn stream_colors(initial: ColorSpace) -> (Vec<ColorSpace>, Vec<ColorSpace>) {
+	let itm = AutoHdrConfig::default().parameters();
+	match initial {
+		ColorSpace::Bt2020 => (vec![initial, ColorSpace::Bt709], vec![ColorSpace::AutoHdr(itm)]),
+		ColorSpace::Hlg(_) => (vec![initial], vec![ColorSpace::AutoHdrHlg(itm, FrameColorSpace::Srgb)]),
+		_ => (vec![initial], Vec::new()),
+	}
+}
+
+pub(crate) fn check_packed_luminance(context: &VideoContext, mode: ConversionQueueMode) -> Result<(), String> {
+	self_check_inner(
+		context,
+		mode,
+		ConvertFormat::P010,
+		&[
+			(ColorSpace::Bt2020, false),
+			(ColorSpace::Bt709, false),
+			(ColorSpace::Bt2020, true),
+		],
+		&[],
+		Target::PackedLuminance,
+	)
+	.map(|_| ())
 }
 
 /// [`self_check`] of the shader that writes the planes of a VA-API surface, into
@@ -77,23 +153,35 @@ pub(super) fn self_check_external_planes(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), String> {
-	self_check_inner(context, mode, format, true).map_err(|detail| format!("{format:?} planes: {detail}"))
+	let mut colors = vec![(ColorSpace::Bt709, false)];
+	if format.bit_depth() == 10 {
+		colors.push((ColorSpace::AutoHdr(AutoHdrConfig::default().parameters()), false));
+	}
+	self_check_inner(context, mode, format, &colors, &[], Target::ExternalPlanes)
+		.map(|_| ())
+		.map_err(|detail| format!("{format:?} planes: {detail}"))
 }
 
+/// The outer result is that of `colors`, the inner one that of `optional`.
 fn self_check_inner(
 	context: &VideoContext,
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
-	external_planes: bool,
-) -> Result<(), String> {
+	colors: &[(ColorSpace, bool)],
+	optional: &[(ColorSpace, bool)],
+	target: Target,
+) -> Result<Result<(), String>, String> {
+	let packed = matches!(target, Target::Packed | Target::PackedLuminance);
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
-	let extent = if subsampled {
+	let extent = if packed {
+		crate::session::stream::video::packed_chroma::coded_extent(frame.0, frame.1).unwrap()
+	} else if subsampled {
 		(frame.0.next_multiple_of(2), frame.1.next_multiple_of(2))
 	} else {
 		frame
 	};
-	let mut converter = InputConverter::create(
+	let mut converter = InputConverter::create_inner(
 		context.clone(),
 		ConverterConfig {
 			queue: mode,
@@ -105,21 +193,29 @@ fn self_check_inner(
 			full_range: false,
 		},
 		true,
+		packed,
+		false,
 	)?;
+	if matches!(target, Target::PackedLuminance) {
+		converter.enable_luminance()?;
+	}
 	let pixels: Vec<u8> = (0..frame.1)
 		.flat_map(|y| (0..frame.0).flat_map(move |x| self_check_pixel(x, y)))
 		.collect();
 	let source = SelfCheckSource::new(context, frame, &pixels)?;
-	let planes = if external_planes {
+	let planes = if matches!(target, Target::ExternalPlanes) {
 		converter.external = Some(converter.create_external_pipeline()?);
 		Some(SelfCheckPlanes::new(context, converter.layout())?)
 	} else {
 		None
 	};
-	let checked = check_conversion(&mut converter, &source, planes.as_ref(), frame, extent);
+	let mut check =
+		|colors: &[_]| check_conversion(&mut converter, &source, planes.as_ref(), frame, extent, colors, packed);
+	let checked = check(colors).map(|()| if optional.is_empty() { Ok(()) } else { check(optional) });
 	if converter.stalled {
 		// The GPU may still use them (see `InputConverter::stalled`).
 		crate::kept::keep((source, planes));
+		return checked.and_then(|optional| optional.map(Ok));
 	}
 	checked
 }
@@ -132,6 +228,8 @@ fn check_conversion(
 	planes: Option<&SelfCheckPlanes>,
 	frame: (u32, u32),
 	extent: (u32, u32),
+	colors: &[(ColorSpace, bool)],
+	packed: bool,
 ) -> Result<(), String> {
 	source
 		.upload(converter, frame)
@@ -143,12 +241,16 @@ fn check_conversion(
 	};
 	// The encoder selects the chroma position by codec after creation;
 	// verify every position this format can use.
-	let sitings: &[ChromaSiting] = if format.subsampled() {
+	let sitings: &[ChromaSiting] = if format.subsampled() && !packed {
 		&[ChromaSiting::Center, ChromaSiting::Left]
 	} else {
 		&[ChromaSiting::Center]
 	};
-	for &siting in sitings {
+	for (&(space, full_range), &siting) in colors
+		.iter()
+		.flat_map(|color| sitings.iter().map(move |siting| (color, siting)))
+	{
+		converter.set_color(space, full_range, 203.0);
 		converter.set_chroma_siting(siting);
 		let source = SourceBinding {
 			image: source.image,
@@ -162,24 +264,92 @@ fn check_conversion(
 			Some(planes) => planes.convert_to_host(converter, &source),
 		}
 		.map_err(|e| format!("conversion failed: {e}"))?;
+		if converter.luminance.is_some() {
+			let sample = converter.completed_luminance(converter.pending_luminance);
+			if space == ColorSpace::Bt2020 {
+				check_pq_luminance(frame, &rgb, sample)?;
+			} else if sample.is_some() {
+				return Err("packed SDR returned a luminance sample".into());
+			}
+		}
 		let actual = converter.layout().read_planes(converter.readback())?;
-		let expected = reference::convert(
-			format,
-			reference::Color {
-				space: ColorSpace::Bt709,
-				full_range: false,
-				sdr_white_nits: 203.0,
-				siting,
-			},
-			frame,
-			extent,
-			&rgb,
-			&|_| true,
-		);
+		let color = reference::Color {
+			space,
+			full_range,
+			sdr_white_nits: 203.0,
+			siting,
+		};
+		let expected = if packed {
+			let logical = (extent.0, extent.1 / 2);
+			let full_chroma = if format == ConvertFormat::Nv12 {
+				ConvertFormat::Yuv444
+			} else {
+				ConvertFormat::Yuv444P10
+			};
+			pack_reference(reference::convert(full_chroma, color, frame, logical, &rgb, &|_| true))
+		} else {
+			reference::convert(format, color, frame, extent, &rgb, &|_| true)
+		};
 		reference::compare(&expected, &actual, 1, &|_| true)
-			.map_err(|detail| format!("{siting:?} chroma: {detail}"))?;
+			.map_err(|detail| format!("{space:?}, full range={full_range}, {siting:?} chroma: {detail}"))?;
 	}
 	Ok(())
+}
+
+fn check_pq_luminance(
+	(width, height): (u32, u32),
+	rgb: &impl Fn(u32, u32) -> [f32; 3],
+	sample: Option<super::LuminanceSample>,
+) -> Result<(), String> {
+	// Reading a sample also verifies both histogram totals against the visible extent.
+	let sample = sample.ok_or("invalid packed PQ luminance sample")?;
+	let mut peaks = [0.0_f64; 3];
+	let mut sum = 0.0;
+	for y in 0..height {
+		for x in 0..width {
+			let nits = rgb(x, y).map(|code| reference::pq_decode_nits(f64::from(code)));
+			for (peak, component) in peaks.iter_mut().zip(nits) {
+				*peak = peak.max(component);
+			}
+			let max_rgb = nits.into_iter().fold(0.0, f64::max);
+			sum += (max_rgb * 10.0).round() / 10.0;
+		}
+	}
+	let average = sum / (f64::from(width) * f64::from(height));
+	let close = |expected: f64, actual: f32| (expected - f64::from(actual)).abs() <= 0.11 + expected * 0.001;
+	if !peaks
+		.into_iter()
+		.zip(sample.channel_peaks)
+		.all(|(expected, actual)| close(expected, actual))
+		|| !close(average, sample.average_maxrgb_nits)
+	{
+		return Err(format!(
+			"packed PQ luminance: expected peaks {peaks:?} and mean MaxRGB {average}, got {:?} and {}",
+			sample.channel_peaks, sample.average_maxrgb_nits
+		));
+	}
+	Ok(())
+}
+
+/// Map individual source samples to their v1 coded positions. This walks
+/// source pixels rather than shader blocks, including the replicated edges.
+pub(super) fn pack_reference(source: reference::Planes) -> reference::Planes {
+	let (width, height) = source.extent;
+	let mut output = reference::Planes::new((width, 2 * height), (width / 2, height));
+	let width = width as usize;
+	let half = source.luma.len();
+	output.luma[..half].copy_from_slice(&source.luma);
+	for (i, chroma) in source.chroma.into_iter().enumerate() {
+		let col = i % width;
+		if col.is_multiple_of(2) {
+			output.chroma[i / 2] = chroma;
+		} else {
+			let cb = half + i - col + col / 2;
+			output.luma[cb] = chroma[0];
+			output.luma[cb + width / 2] = chroma[1];
+		}
+	}
+	output
 }
 
 /// The self-check's source image (RGBA8, GENERAL layout) and view, freed on

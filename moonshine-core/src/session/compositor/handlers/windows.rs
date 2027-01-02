@@ -323,6 +323,7 @@ impl MoonshineCompositor {
 			outdated_interactive_focus: false,
 			x11_window_id: Some(window_id),
 			pid,
+			auto_hdr_game_process: false,
 			steam_pid,
 			transient_for,
 			skip_taskbar: skip_taskbar || transient_popup,

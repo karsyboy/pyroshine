@@ -431,6 +431,16 @@ fn move_by(state: &mut MoonshineCompositor, dx: i16, dy: i16, time: InputTime) {
 	}
 }
 
+/// Keep the seat and the rendered cursor at the same position after a scale
+/// change, including when the next input is a click without a preceding move.
+pub(super) fn refresh_pointer_after_scale(state: &mut MoonshineCompositor) {
+	let mapping = state.pointer_scene_mapping();
+	clamp_cursor(state, &mapping);
+	let time = InputTime::from_millis(state.clock.now().as_millis());
+	let under = find_surface_under(state);
+	pointer_motion(state, under, time);
+}
+
 /// Tell `under` that the pointer is at the cursor position.
 fn pointer_motion(state: &mut MoonshineCompositor, under: SurfaceUnder, time: InputTime) {
 	let pointer = state.seat.get_pointer().expect("pointer should exist");

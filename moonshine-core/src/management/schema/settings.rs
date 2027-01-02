@@ -95,16 +95,41 @@ pub(super) fn sections() -> Vec<Section> {
 }
 
 fn video() -> Section {
+	let hdr = "compositor.hdr";
+	let auto_hdr_mode = "compositor.auto_hdr.auto_hdr_mode";
+	let mut picture = vec![
+		setting(
+			hdr,
+			"HDR",
+			"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
+			FieldKind::Bool,
+		),
+		setting(
+			"compositor.dolby_vision",
+			"Dolby Vision",
+			"Allow compatible Game Mode clients to negotiate Dolby Vision 8.1 or 8.4. Needs an NVIDIA GPU and \"H.264/HEVC/AV1 encoder\" set to NVENC; with another encoder the stream stays HDR10. Takes effect after a restart.",
+			FieldKind::Bool,
+		)
+		.applies_when(hdr, &[json!(true)]),
+	];
+	picture.extend(
+		auto_hdr_fields("video", "compositor.auto_hdr.")
+			.into_iter()
+			.map(|spec| {
+				let mut field = Field(spec).applies_when(hdr, &[json!(true)]);
+				if field.0.path != auto_hdr_mode {
+					field = field.applies_when(auto_hdr_mode, &[Value::Null, json!("auto"), json!("explicit_sdr")]);
+					field.0.applies_when_all = true;
+				}
+				field
+			}),
+	);
+
 	Section::new("video", "Streaming", "Video", "Picture, GPU and encoding.")
+		.part("Picture", picture)
 		.part(
-			"Picture",
+			"Capture and encoding",
 			vec![
-				setting(
-					"compositor.hdr",
-					"HDR",
-					"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
-					FieldKind::Bool,
-				),
 				setting(
 					"compositor.gpu",
 					"GPU",
@@ -113,11 +138,6 @@ fn video() -> Section {
 					text(true, Some("Automatic"), &["/dev/dri/renderD128", "/dev/dri/renderD129"]),
 				)
 				.caution("The capture GPU must be the GPU Vulkan encodes on, or startup fails."),
-			],
-		)
-		.part(
-			"Capture and encoding",
-			vec![
 				setting(
 					"stream.video.encoder",
 					"H.264/HEVC/AV1 encoder",
@@ -145,7 +165,7 @@ fn video() -> Section {
 				setting(
 					"compositor.vrr_capture",
 					"VRR capture",
-					"Presentation-driven capture for clients that request VRR presentation, such as Nightjar.",
+					"Presentation-driven capture on request, including host-controlled pacing for Qt V+ in Foundation compatibility.",
 					choices(&[VrrCapture::Auto, VrrCapture::Off], vrr_capture),
 				)
 				.advanced(),
@@ -260,12 +280,6 @@ fn input() -> Section {
 						.applies_when("application_override[].gamepad_emulation", &[json!("auto")])
 				}
 			})
-			.chain([setting(
-				"stream.control.gamepad.moonlight_tvos_workaround",
-				"Moonlight tvOS Share and Options workaround",
-				"For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
-				FieldKind::Bool,
-			)])
 			.collect(),
 	)
 	.part(
@@ -358,7 +372,11 @@ fn input() -> Section {
 				"XKB layout, for example us or de; empty uses the host's keyboard layout (localectl). client uses \
 				 the layout of the client's keyboard, which Nightjar on Windows and Linux tells; for others, the \
 				 host's.",
-				text(false, Some("host layout"), &["client", "us", "gb", "de", "fr", "es", "it", "jp"]),
+				text(
+					false,
+					Some("host layout"),
+					&["client", "us", "gb", "de", "fr", "es", "it", "jp"],
+				),
 			),
 			setting(
 				"compositor.keyboard.variant",

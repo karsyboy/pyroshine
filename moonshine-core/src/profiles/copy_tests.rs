@@ -153,7 +153,8 @@ impl Pc {
 
 fn open(root: &Path) -> Profiles {
 	let state = PersistentState::load(root.join("data/state.toml")).unwrap();
-	Profiles::open(&state, &Config::default())
+	// An inaccessible profile library falls back to the host's Steam layout.
+	Profiles::with(&state, &Config::default(), Some(root.join("host")))
 }
 
 fn write(path: &Path, content: &str) {

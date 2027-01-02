@@ -6,6 +6,7 @@
 //! its frames.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
@@ -45,23 +46,36 @@ impl CursorImage {
 pub(crate) enum CursorShape {
 	/// The arrow of the client's own desktop: the application set no image, or
 	/// one that cannot be sent.
-	Default,
+	Default(Option<Arc<CursorImage>>),
 	Image(Arc<CursorImage>),
 }
 
 impl PartialEq for CursorShape {
 	fn eq(&self, other: &Self) -> bool {
 		match (self, other) {
-			(Self::Default, Self::Default) => true,
+			(Self::Default(_), Self::Default(_)) => true,
 			(Self::Image(a), Self::Image(b)) => a.id == b.id,
 			_ => false,
 		}
 	}
 }
 
+/// Identifies one period of separation. Reports from the preceding peer may
+/// still arrive while the compositor processes a new request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SeparationId(u64);
+
+impl SeparationId {
+	pub(crate) fn new() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(1);
+		Self(NEXT.fetch_add(1, Ordering::Relaxed))
+	}
+}
+
 /// Positions are normalized to `0..=u16::MAX` across the stream's picture.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CursorView {
+	pub separation: SeparationId,
 	pub shape: CursorShape,
 	pub visible: bool,
 	/// The hotspot's place.
@@ -76,8 +90,8 @@ pub(crate) struct CursorView {
 
 /// The control stream's end of a backend that can separate its pointer.
 pub(crate) struct CursorEndpoint {
-	/// Whether the client draws the pointer from now on.
-	pub separate: calloop::channel::Sender<bool>,
+	/// Start a new separation or return the pointer to video.
+	pub separate: calloop::channel::Sender<Option<SeparationId>>,
 	/// `None` until the backend separated the pointer.
 	pub view: watch::Receiver<Option<CursorView>>,
 }
@@ -120,6 +134,21 @@ pub(crate) fn resize_premultiplied(pixels: &[u8], from: (u32, u32), to: (u32, u3
 		}
 	}
 	resized
+}
+
+/// Downsample a straight-alpha cursor without darkening its transparent edges.
+pub(crate) fn shrink_cursor(image: &CursorImage, to: (u32, u32)) -> Vec<u8> {
+	let mut pixels = image.rgba.to_vec();
+	for [red, green, blue, alpha] in pixels.as_chunks_mut::<4>().0 {
+		for channel in [red, green, blue] {
+			*channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
+		}
+	}
+	let mut shrunk = resize_premultiplied(&pixels, (image.width, image.height), to);
+	for pixel in shrunk.as_chunks_mut::<4>().0 {
+		*pixel = straight_alpha(*pixel);
+	}
+	shrunk
 }
 
 #[cfg(test)]

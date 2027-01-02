@@ -15,16 +15,21 @@ pub enum CaptureMode {
 	Composited,
 }
 
-/// Whether presentation-driven capture may be used for clients that request
-/// VRR presentation (Nightjar and other Moonlight forks send `clientVrrRequested`).
+/// Host policy for presentation-driven capture in Game Mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VrrCapture {
-	/// Follow the client's request; fixed refresh pacing otherwise.
+	/// Allow the client's explicit request to select it.
 	#[default]
 	Auto,
 	/// Always capture on the fixed refresh clock.
 	Off,
+}
+
+impl VrrCapture {
+	pub(crate) fn enabled(self) -> bool {
+		self == Self::Auto
+	}
 }
 
 /// Benchmark-only synthetic pointer, injected through the normal input path.
@@ -45,11 +50,17 @@ pub struct CompositorConfig {
 	/// Automatic direct export, or forced composition for compatibility diagnosis.
 	pub capture_mode: CaptureMode,
 
-	/// Presentation-driven capture for clients that request VRR presentation.
+	/// Whether Game Mode may capture on presentation.
 	pub vrr_capture: VrrCapture,
 
 	/// Whether to enable HDR mode in the compositor if the client supports it.
 	pub hdr: bool,
+
+	/// Allow matching clients to negotiate Dolby Vision in Game Mode.
+	pub dolby_vision: bool,
+
+	/// Auto HDR defaults for Game Mode applications.
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
 
 	/// Steam integration mode, equivalent to gamescope's `-e`: Steam names the
 	/// focused window, and only its windows are candidates while it has any.
@@ -80,6 +91,8 @@ impl Default for CompositorConfig {
 			capture_mode: CaptureMode::Auto,
 			vrr_capture: VrrCapture::Auto,
 			hdr: true,
+			dolby_vision: false,
+			auto_hdr: crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults(),
 			steam_mode: true,
 			keyboard: KeyboardConfig::default(),
 			detached_frame_rate: 0,

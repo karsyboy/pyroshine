@@ -38,6 +38,46 @@ A refusal changes nothing and does not consume the request's `rikey`.
 An unpaired one gets none: Nightjar takes the field as support for typing a
 one-time PIN, and Pyroshine has only [pairing links](#pairing).
 
+## Packed full chroma in Game Mode
+
+Nightjar can reconstruct full-resolution chroma from a 4:2:0 HEVC or AV1
+hardware decoder. Pyroshine offers version 1 for the NVENC modes that
+pass the encoder and compute-conversion probes. The table uses the same
+carrier codec and bit depth as an ordinary stream.
+
+| Mode bit | Carrier | Source colors |
+| --- | --- | --- |
+| 1 | HEVC Main (8 bit) | SDR |
+| 2 | HEVC Main10 | SDR or HDR10 |
+| 4 | AV1 Main (8 bit) | SDR |
+| 8 | AV1 Main (10 bit) | SDR or HDR10 |
+
+1. Read `Packed444Modes` from `/serverinfo` to see which modes the host can
+   offer in Game Mode. Zero means no packed carrier passed the probes, or that
+   a Desktop Mode session runs.
+2. Check `a=x-rl-video.packed444Version:1` and
+   `a=x-rl-video.packed444Modes:<mask>` in DESCRIBE for the selected session.
+3. In ANNOUNCE, request an offered carrier with ordinary 4:2:0 sampling and
+   `a=x-rl-video[0].chromaPacking:1`. The viewport is the displayed size.
+   The coded picture rounds width up to 64 and height up to 8, then doubles
+   the padded height. At 1920×1080 this gives a 1920×2160 carrier.
+
+The source uses the requested sample range and the usual SDR or PQ transfer.
+Packed HEVC or AV1 PQ uses the carrier's 10-bit 4:2:0 profile for
+[Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
+For HDR10+ on packed HEVC Main10 PQ, check
+`a=x-rl-video.packed444Hdr10Plus:1` in DESCRIBE and send
+`a=x-rl-video[0].packed444Hdr10Plus:1` with the packed ANNOUNCE.
+The offer requires NVENC carrier and luminance-conversion probes in Game Mode.
+The decoder can read the HEVC T.35 prefix SEI and use it to tone map the
+unpacked picture. Packed PQ uses static HDR10 if the client omits the opt-in
+or the selected carrier does not support packed HDR10+.
+
+A packed request outside the probed modes or coded size limits receives
+RTSP 400 with a packed-chroma reason phrase so Nightjar can retry with a
+conventional carrier. Changing packing or HDR10+ at resume creates a new
+encoder epoch that starts with an IDR.
+
 ## Confirmed frames
 
 After a loss the encoder predicts from the newest frame before it. A loss longer than
@@ -308,6 +348,47 @@ reconnect starts again at its negotiated bitrate.
 When the PC's own network interface is the bottleneck, sending waits instead of a queue
 growing, and the frame rate falls rather than the bitrate.
 
+## Foundation ABR and bandwidth probe
+
+Moonlight Enhanced and Moonlight Qt V+ can opt into host bitrate adaptation over
+the GameStream HTTPS listener with their paired TLS certificate. The ABR offer
+applies to the caller's active H.264, HEVC or AV1 Game Mode stream. The paired
+Standard compatibility profile keeps this offer off. An ABR write also requires
+an attached control peer for that authorization generation.
+
+| Method and path | Contract |
+| --- | --- |
+| `GET /api/abr/capabilities` | `supported`, `version` 1 and `hostMaxBitrate` in kbit/s. |
+| `POST /api/abr` | `enabled`, optional `minBitrate` and `maxBitrate` in kbit/s, optional `mode` set to `balanced`. Zero selects the default. Success reports `initialBitrate`, the effective range and `bitrateApplied`. |
+| `POST /api/abr/feedback` | `packetLoss` as a percentage (0–100), `rttMs` in milliseconds (0 when unavailable), `decodeFps`, `droppedFrames` and `currentBitrate` in kbit/s. Reports `reason`, `bitrateApplied` and, when needed, the encoder's applied `newBitrate` in kbit/s. |
+| `GET /api/network/capabilities` | Version 1 with the `bandwidth-probe-v1` download limits and cooldown. |
+| `GET /api/network/probe?bytes=4194304&nonce=...` | Exact requested length when complete. Returns `X-Bandwidth-Probe-Version` and echoes the nonce in `X-Bandwidth-Probe-Nonce`. |
+
+Foundation ABR caps the rate at the negotiated video budget, which already
+honors the paired device's limit. The automatic floor is 1 Mbit/s, or the ceiling
+when it is lower. The host reduces the bitrate on high loss or a rise in
+RTT and increases it in small steps after a clean interval. Decode FPS
+and drop counts are diagnostic because the two clients count drops differently.
+Sample spacing, the currently acknowledged bitrate and the pending encoder
+command bound how fast feedback can change the rate. Both clients' version 1
+requests omit a sequence number and a sender timestamp. A late report received
+after reconnect at the same rate can be indistinguishable from a fresh report
+once that certificate has opted into the new stream.
+
+An accepted ABR configuration takes ownership from packet-arrival adaptation.
+Disabling it holds the current rate. A manual HTTPS or Foundation control rate
+request takes priority for the rest of the authorization. Resume starts at the
+newly negotiated rate and requires fresh ABR configuration. A request still
+reading its body across that boundary cannot change the new stream.
+
+The download runs while the server is idle. It accepts 64 KiB to 4 MiB, at most
+one transfer at a time, with a five-second global cooldown and a three-second
+limit. It shares admission with the PyroWave calibration probes. Starting a
+session ends the download, and a busy host returns 409. A competing probe or
+cooldown returns 429 with `retryAfterMs`. The client measures TCP throughput
+from the received bytes. This API leaves the UDP pace and MTU calibration
+results untouched.
+
 ## Clipboard
 
 Game Mode shares the clipboard of its applications with a client that has the
@@ -359,6 +440,128 @@ define and their clients send:
 The refresh is rounded to whole hertz (59.94 Hz runs at 60 Hz, as it does for
 a client that sends `60`). Like Apollo, a value of 1000 or more is millihertz.
 
+## Game Mode client diagnostics
+
+Set `MOONSHINE_LOG=moonshine=info,moonshine_core::session::client_observation=debug`
+when starting the server to see the negotiation summary. Its process-local
+authorization generation changes whenever HTTPS launch or resume creates a grant.
+A recent paired HTTPS serverinfo contributes once, within 60 seconds, for the
+same verified certificate and peer address. Public discovery has no generation
+association. DESCRIBE records the host codec mask used to build the reply.
+ANNOUNCE records the client's explicit offer and the format accepted by the
+session manager, if any. An absent field, an explicit zero and invalid input
+appear separately.
+
+Family hints come from an allowlist of leading User-Agent products and the
+exact `clientname=VoidLink` value. Generic agents and names give an unknown
+family. Conflicting brand hints are shown as `Conflicting`, which leaves the
+family unresolved. Pairing status and requested capabilities appear separately
+from the hint. The summary contains only classified evidence and protocol
+fields from an allowlist, including numeric display limits in nits and the
+field name when a luminance report is unusable.
+The summary carries no raw headers, names, query strings, peer addresses, certificates,
+keys or SDP bodies. Identical RTSP retries reuse the current summary.
+
+Paired devices can set their family and compatibility mode in
+[Clients](MANAGEMENT.md#manage-clients). Each native Game Mode launch or
+resume snapshots the preferences of the verified certificate. A manual
+family takes precedence over HTTP hints. With Automatic, missing or conflicting
+hints leave the family unresolved. Later RTSP hints continue to appear in
+diagnostics and the snapshot stays fixed for that authorization.
+
+Automatic compatibility selects Foundation Sunshine for an explicitly selected
+Moonlight macOS Enhanced, Moonlight V+ for PC or VoidLink family. Standard
+compatibility uses ordinary format negotiation. Automatic and Foundation
+Sunshine accept explicit Game Mode dynamic HDR offers. The macOS Enhanced profile
+with Foundation Sunshine can also enable the
+[limited Game Mode announcement](#experimental-macos-live-controls).
+
+Selecting Nightjar uses its control HDR mode for an eligible record-framed
+PyroWave stream. The client still negotiates the codec, framing and HDR
+format with the host. Static HLG uses the stream's negotiated signal.
+
+### Experimental macOS live controls
+
+On the paired device, set **Family** to **Moonlight macOS Enhanced** and
+leave **Compatibility** on **Automatic** or choose **Foundation Sunshine**
+before launch or resume. An encrypted
+Game Mode control peer can use the live commands after `StartB`.
+
+| Opcode | Body (little-endian 32-bit words) |
+| --- | --- |
+| `0x5506` | `0, width, height` requests even dimensions from 256 to 8192, subject to encoder and stream limits. |
+| `0x5506` | `1, fps` requests a finite IEEE 754 float from 10 to 500. The host rounds to whole frames per second. |
+| `0x5506` | `2, kbps` requests 1–800,000 kbit/s, subject to the paired device's limit and encoder rate control. |
+| `0x5507` | `width, height` confirms the applied output size to the requesting peer. |
+
+The manager coalesces size and frame-rate changes. For a conventional stream,
+it prepares the replacement encoder, updates the compositor output and input
+mapping, and queues the reliable resolution confirmation before releasing the
+new encoder to send an IDR. An unsupported mode keeps the previous encoder
+configuration. If the output cannot take the new mode, it keeps the old one and
+the encoder scales its pictures to the confirmed size. Other subtypes, including
+retired subtype 9, are ignored. Bitrate requests use the existing encoder path
+shared with [live bitrate](#live-bitrate).
+
+The paired HTTPS `/serverinfo` advertises `FsCapabilityVersion=1` for this
+profile when the offered catalog contains exactly one Game Mode entry named
+`Desktop` or `桌面`, and all offered entries use Game Mode. Use an isolated
+launcher or desktop application for that entry. Enhanced uses it for the
+**Connect** button. The paired app list marks that entry with `FsKind=desktop`.
+When the catalog offers one actual Desktop Mode entry, it receives the role
+instead, keeping its configured title and application ID. Competing Game Mode
+entries with Desktop-like names stay in the app grid. When multiple Desktop
+Mode entries are offered, pick the intended entry in the app list.
+
+Enhanced decides whether to use its live controls from `/serverinfo` before
+selecting an application. Pyroshine omits the marker for a mixed catalog
+and while a Desktop Mode session is active. Both HTTPS discovery and the
+app list use `Cache-Control: no-store` for the opted-in device.
+
+After PLAY, the paired owner of a conventional Game Mode stream can read the
+isolated output's scale and choices with `GET /display-scale-options`.
+An attached control peer can apply a JSON `scale_percent` with
+`POST /display-scale`. Omit the target or
+use the virtual output ID or name returned by the host. Output scale changes
+the logical geometry and input mapping while preserving the stream pixel
+dimensions, frame rate and encoder. A game that needs a larger logical output
+can temporarily lower the effective scale. A resume restores the application's
+configured scale. Enhanced's `/displays` query reports an empty list of
+selectable monitors.
+
+## Foundation audio in Game Mode
+
+In Moonlight Enhanced, select PCM, AC-3 or E-AC-3 and choose stereo or 5.1.
+In Game Mode, any paired client can select Foundation audio with an explicit
+`x-ml-audio.codec` in ANNOUNCE when its compatibility profile permits
+extensions. The **Standard** profile disables Foundation audio. Opus also
+supports 7.1 and 7.1.4.
+
+| Codec | Audio in each packet | Payload |
+| --- | --- | --- |
+| Foundation PCM | 5 ms, 240 samples per channel | Interleaved 48 kHz signed 16-bit little-endian. Stereo is 960 bytes and 5.1 is 2,880 bytes. |
+| AC-3 | 32 ms, 1,536 samples per channel | One 48 kHz syncframe, up to 640 kbit/s. |
+| E-AC-3 | 32 ms, 1,536 samples per channel | One 48 kHz syncframe, up to 384 kbit/s. |
+
+All three use RTP payload type 97, a millisecond RTP clock, the negotiated
+audio encryption and two FEC repair packets per four data packets. A resume
+creates a fresh encoder and RTP/FEC block for its negotiated codec and layout.
+Datagrams can exceed the path MTU and need IP fragmentation and reassembly.
+Nightjar's negotiated PCM sizes and clocks are described under
+[Lossless sound](#lossless-sound).
+
+AC-3 and E-AC-3 require the host's FFmpeg encoders. Ubuntu 24.04 release builds
+can load `libavcodec.so.60` and `libavutil.so.58` from the distribution.
+For a host with a different FFmpeg major version, use a
+[local build](BUILDING.md#dependencies) against its development headers.
+Dolby codec bitrate requests are rounded down to a supported fixed frame size
+within the applicable range, starting at 96 kbit/s for stereo and 192 kbit/s
+for 5.1. The dashboard reports the effective bitrate.
+
+ANNOUNCE returns RTSP 415 for unavailable codecs or layouts. Enhanced builds
+with the AC-3 and E-AC-3 rejection dialog can choose Opus on their next attempt.
+If Enhanced cannot retry automatically, select **Opus** before reconnecting.
+
 ## Dynamic range and bit depth
 
 `/launch` and `/resume` take `hdrMode`; RTSP ANNOUNCE takes
@@ -367,17 +570,112 @@ a client that sends `60`). Like Apollo, a value of 1000 or more is millihertz.
 | `dynamicRangeMode` | Request's `hdrMode` | Stream |
 | --- | --- | --- |
 | `0` or absent | any | 8-bit SDR |
-| `1` | `1` or absent | HDR10 (10-bit, BT.2020/PQ) |
+| `1` | nonzero or absent | HDR10 (10-bit, BT.2020/PQ) |
 | `1` | `0` | 10-bit SDR (sRGB, BT.709 primaries), H.264/HEVC/AV1 only |
+| `2` | nonzero or absent | BT.2020 HLG, Game Mode with verified 10-bit HEVC or AV1 HLG in 4:2:0 or 4:4:4 |
+| `2` | `0` | Refused with `hlg_unsupported` |
+
+Rubylight clients can request static HLG with
+`a=x-rl-video[0].hdrFormat:2` and `dynamicRangeMode:1`. Game Mode advertises
+HLG in `HdrFormats` and `a=x-rl-video.hdrFormats` after the profile probe.
+Bit 2 is set when every advertised 10-bit HEVC and AV1 profile passed its HLG
+probe, or when the host has none and PyroWave has HLG. Bit 128 permits an
+explicit record PyroWave HLG request. Foundation PYRF
+selects HLG through its own capability flags and `dynamicRangeMode:2`.
+See [PyroWave Auto HDR](PYROWAVE.md#auto-hdr-in-game-mode).
 
 Moonlight clients send `hdrMode=1` with HDR and nothing otherwise. Sunshine
 reads `dynamicRangeMode=1` as 10-bit encoding and HDR as a separate launch
 choice, and Nightjar asks for 10-bit SDR that way: `hdrMode=0` outright, then
 `dynamicRangeMode=1` with HEVC or AV1 Main10. The request is the one that
-authorized the stream: the latest `/resume` that sent `hdrMode`, else the
-launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
-HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
-unverified profile is.
+authorized the stream. Native Game Mode uses that request's explicit value
+and records whether it was missing. A resume without the flag retains the
+launch hint for the same verified certificate. A different client uses its own
+offer. PyroWave's `dynamicRangeMode=1` stays HDR10. A codec the GPU cannot
+encode in the negotiated format is refused. Repeating `hdrMode` makes the HTTP
+request invalid, and repeating a numeric profile attribute makes ANNOUNCE invalid.
+
+Bit 0 of `x-nv-video[0].encoderCscMode` selects full YCbCr sample range
+when set and limited range when clear. Omission uses limited range.
+Malformed or repeated values receive 400. The sample range is independent
+of transfer, bit depth and chroma.
+
+macOS Enhanced sends `hdrMode=1` for HLG, while Qt clients can send
+`hdrMode=2`. Both select HLG with SDP mode 2. HTTP alone is a launch hint
+for the compositor. An unsupported HLG request gets RTSP 415 with
+`hlg_unsupported` during ANNOUNCE. HEVC VUI carries transfer 18
+(ARIB STD-B67), BT.2020 primaries and the BT.2020 non-constant-luminance
+matrix. Control message `0x010e` enables HDR with a zeroed static metadata
+block. A change between PQ and HLG opens a new video epoch.
+See [HLG output](NATIVE_PRESENTATION.md#hlg-output).
+
+### Dynamic HDR offers in Game Mode
+
+Clients may send the following session-level SDP attributes once per ANNOUNCE:
+
+| Attribute | Values |
+| --- | --- |
+| `x-ss-video[0].dynamicHdrCaps` | Unsigned decimal mask. Bits 0 through 4 offer HDR10+, HDR Vivid PQ, HDR Vivid HLG, Dolby Vision 8.1 and Dolby Vision 8.4 respectively. Higher bits are ignored. |
+| `x-ss-video[0].dynamicHdrPreference` | `0` automatic, `1` Dolby Vision, `2` HDR10+, `3` base only. |
+| `x-ss-video[0].dolbyVisionDirectSurface` | `0` unavailable or `1` available. |
+
+Missing capabilities offer no dynamic format. An explicit zero remains visible
+in the diagnostic summary. Duplicate or malformed extension fields result in
+400. The ordinary video profile is validated before selecting a metadata
+format. An HDR10+ preference on HLG selects the HLG base with
+`colorspace_unsupported`.
+
+A successful ANNOUNCE with any of these fields includes `X-SS-Dynamic-HDR`.
+
+| Value | Selection |
+| --- | --- |
+| `0` | Ordinary base, including a base-only preference or a profile selected on another backend. |
+| `1` | HDR10+ on 10-bit HEVC PQ with 4:2:0 or 4:4:4 probed through NVENC, or AV1 Main10 4:2:0 PQ when the selected Game Mode encoder passed its probe. |
+| `2`, `3` | Reserved for HDR Vivid on HEVC PQ and HLG respectively. Pyroshine does not select or emit either profile. |
+| `4` | Dolby Vision 8.1 on limited-range HEVC Main10 4:2:0 PQ, with NVENC, the [host Dolby Vision setting](CONFIGURATION.md#compositor), a matching offer and Direct Surface. |
+| `5` | Dolby Vision 8.4 on limited-range HEVC Main10 4:2:0 HLG, with NVENC probed for HLG, the same host setting, capability mask `16` and Direct Surface. |
+
+Pyroshine keeps the probed encoder choice. A Dolby Vision offer can fall
+back to HDR10+ when the client offered it, or to the ordinary base.
+Dolby Vision offers follow this fallback while the host setting is off.
+When applicable, `X-SS-Dynamic-HDR-Fallback` explains the choice using
+`codec_unsupported`, `colorspace_unsupported`, `client_caps_missing`,
+`direct_surface_missing`, `encoder_unsupported` or `preference`.
+The base uses the negotiated transfer, bit depth, chroma and sample range.
+With automatic selection, an offer containing only the matching Vivid
+capability keeps the PQ or HLG base and reports `encoder_unsupported`.
+Pyroshine selects at most one dynamic metadata format per negotiation.
+Static mastering and content light metadata can accompany that format on PQ.
+Without a verified AV1 Main10 encoder the host omits that profile from
+`ServerCodecModeSupport`, and an explicit AV1 Main10 request receives RTSP
+415. A client can negotiate a verified HEVC profile on the same host.
+A client offering both Dolby Vision profiles gives priority to 8.1. An
+HLG request should offer 8.4 alone among the Dolby Vision profiles.
+The Game Mode negotiation summary includes the accepted choice and reason.
+See [profile 8.1](NATIVE_PRESENTATION.md#dolby-vision-81) and
+[profile 8.4](NATIVE_PRESENTATION.md#dolby-vision-84) for frame
+eligibility and transitions.
+
+The host omits both headers when the client sends none of the attributes or
+the device uses Standard compatibility.
+An identical body replays the last accepted extension choice on the same
+authorization and peer address, including after PLAY. The CSeq follows the
+retry. A fresh launch or resume negotiates from that client's offer.
+
+## HDR display luminance
+
+Native Game Mode clients can send `minBrightness`, `maxBrightness` and
+`maxAverageBrightness` in cd/m² (nits) on launch or resume. Send all three
+once. Values must be finite, with minimum in 0–100, peak in 1–10000, and
+maximum average in 1–10000. Minimum ≤ maximum average ≤ peak.
+An incomplete, repeated or invalid report is ignored as a unit.
+
+The [Wayland output description](NATIVE_PRESENTATION.md#color-ownership) uses
+the saved manual profile first, then the current [Rubylight display
+report](#hdr-display-brightness), then the launch or resume triplet. Without a display
+report or manual limits, the PQ target range is 0–10000 nits and the average
+target is unspecified. The Clients page and debug summary show the Game Mode
+profile's resolved source for the authorization.
 
 ## Color range and SDR matrix
 
@@ -453,24 +751,51 @@ channels are then mixed into the speakers below them on the same side.
 
 ### Lossless sound
 
-`<AudioCodecs>3` in `/serverinfo` and `a=x-rl-audio.codecs:3` in DESCRIBE offer PCM
-beside Opus. `x-rl-audio.codec:2` in ANNOUNCE picks it: 48 kHz, 16 bits, little
-endian, interleaved in Moonlight's channel order, with the FEC and encryption of
-Opus packets. Two framings exist:
+The low two bits of `<AudioCodecs>` in `/serverinfo` and
+`a=x-rl-audio.codecs` in DESCRIBE offer PCM beside Opus. Select it with
+`x-rl-audio.codec:2` in ANNOUNCE for interleaved 48 kHz signed 16-bit
+little-endian audio in Moonlight's channel order, with the FEC and encryption
+of Opus packets. Two framings exist:
 
 | ANNOUNCE | Stereo | 5.1 | 7.1 | 7.1.4 | RTP timestamp counts |
 | --- | --- | --- | --- | --- | --- |
 | `x-rl-audio.codec:2` | 5 ms | 2 ms | 1 ms | 1 ms | milliseconds |
 | and `x-rl-audio.pcmFormat:48000,16` | 300 samples | 100 | 75 | 50 | samples of a channel |
 
-`48000,16` is the only format that `a=x-rl-audio.pcmFormats` offers. The client does
-not wait for an answer, so a codec or format that was not offered fails ANNOUNCE
-with 400. 16-bit sound reaches the client bit for bit while one application plays at
-full volume without night mode.
+`48000,16` is the only format that `a=x-rl-audio.pcmFormats` offers. ANNOUNCE
+returns 400 for an unsupported PCM format. 16-bit sound reaches the client
+bit for bit while one application plays at full volume without night mode.
 
 With parity and packet headers, stereo takes about 2.4 Mbit/s, 7.1 about
 9.6 Mbit/s and 7.1.4 about 14.2 Mbit/s. The video encoder gives up as much, but at most a fifth of the client's
 bitrate, as for Opus.
+
+### Rubylight Dolby audio
+
+In Game Mode, Nightjar and other Rubylight clients can request AC-3 or E-AC-3
+in stereo or 5.1. The host sets each encoder's bit in `<AudioCodecs>` when its
+FFmpeg encoder is available. The DESCRIBE offer for the session determines
+which bits the client can select.
+
+| Codec | Bit and ANNOUNCE value for `x-rl-audio.codec` | Stereo | 5.1 |
+| --- | --- | --- | --- |
+| AC-3 | 4 | 192 kbit/s | 640 kbit/s |
+| E-AC-3 | 8 | 256 kbit/s | 768 kbit/s |
+
+Each 32 ms syncframe goes out on RTP payload type 97 in chunks of 1,024 bytes.
+A four-byte Rubylight header carries the version, first/last flags and a
+wrapping 16-bit frame index. The final chunk is padded to the same size.
+Chunks of a frame share a millisecond RTP timestamp. Every packet advances
+the RTP sequence, and each set of four packets has two FEC repair packets.
+Audio uses CBC when encrypted. The sender repeats a chunk with the next
+frame during loss if the client requested repeats and the bitrate allows it.
+A resume starts a fresh frame index, RTP clock and FEC block.
+
+The FFmpeg requirements are shared with [Foundation audio](#foundation-audio-in-game-mode).
+The inspected Nightjar Android app can select Dolby on outputs that report
+direct support. The shared Nightjar desktop and Apple frontend selects PCM
+when audio passthrough is enabled. The inspected Qt V+, Moonlight iOS,
+VoidLink and tvOS-Buildable apps use Opus.
 
 ### Repeated audio packets
 
@@ -537,6 +862,12 @@ The features it unlocks, all served here:
 - `clientVrrRequested=1` at launch and resume, which selects VRR capture.
   Nightjar sends it, with its VRR setting on, only to a host that also reports
   a virtual display. Desktop Mode keeps the fixed refresh clock.
+- The Moonlight V+ build that follows Foundation Sunshine uses local
+  presentation settings and omits the VRR request. For its paired device,
+  select **Moonlight V+ for PC** with **Automatic** or **Foundation Sunshine**
+  compatibility for [host-controlled capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing).
+  An explicit `clientVrrRequested=0` keeps fixed pacing. The original host VRR
+  setting gates both client-requested and Foundation-compatible capture.
 - A virtual display request (`virtualDisplay=1&scaleFactor=`) is accepted and
   needs nothing further; the output scale comes from the application's
   configuration. Nightjar on Android then asks for the stream in its window's
@@ -570,7 +901,7 @@ them as follows:
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
-| `<AudioCodecs>3` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
+| `<AudioCodecs>` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound), [Rubylight Dolby audio](#rubylight-dolby-audio) and [repeated packets](#repeated-audio-packets) |
 | `<SessionCiphers>` in `/serverinfo`, `a=x-rl-cipher` in DESCRIBE | [ChaCha20-Poly1305](#session-cipher) instead of AES-128-GCM, and [authenticated audio and microphone packets](#authenticated-audio), for a client that asks for them |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
@@ -593,6 +924,11 @@ with `0x5540`. From then on frames carry no pointer, and the host sends:
 | --- | --- |
 | `0x5541`, reliable | Hide, the client's default arrow, or an image: RGBA at the size it has in the stream, shrunk to the edge the client takes (at most 127 pixels). An image goes once while it is among the last 32 |
 | `0x5542`, unreliable | The pointer's place, and for a client that asks for the state also whether it is visible and the area an application confines it to. A change of visibility or area also goes reliably, because the client switches between absolute and relative input on it |
+
+With [Cursor in video](MANAGEMENT.md#manage-clients) enabled for a paired
+client, DESCRIBE omits both cursor IDs and the Qt local cursor feature flag.
+The host leaves the pointer in the Game Mode picture. Nightjar's automatic
+mouse switching requires the omitted state messages.
 
 During downward live resizes, the Game Mode host limits separate cursor
 images relative to the output size at the start of the cursor request.
@@ -936,6 +1272,31 @@ since the previous one.
 repeated; Pyroshine ignores it, as hosts before Rubylight 8.1 do. Nightjar on
 Android sends the request only to a host that names itself Rubylight, so it
 shows no time on the PC for Pyroshine.
+
+## Moonlight Qt V+ local cursor in Game Mode
+
+For a paired Qt V+ device, select **Moonlight V+ for PC** under
+**Clients → Settings**. Set **Compatibility** to **Automatic** or
+**Foundation Sunshine**. On the next launch or resume, DESCRIBE adds `0x40` to
+`x-ss-general.featureFlags`. The client requests video or local cursor mode
+with the version 1 `0x5509` message on encrypted control.
+
+In an SDR stream, **Absolute + local cursor** lets Qt draw the pointer. The
+compositor stops drawing that pointer in video and sends its visible shape
+and hotspot as reliable BGRA updates. The image follows the host's output
+scale, fits within 256×256, and is rebuilt by Qt at its display scale where
+supported. Qt places the pointer from local mouse input. Games that draw a
+cursor into their own picture can hide the system pointer as usual. Cursor
+surfaces that the host cannot read use its default arrow. Selecting video
+cursor mode or leaving the stream releases the local cursor state.
+
+An HDR negotiation keeps the pointer in the video through SDR and HDR scenes,
+using the compositor's SDR reference white. If Qt requests local mode in this
+case, the host sends a hidden local cursor. For immediate video cursor
+presentation at HDR startup, select **Absolute + video cursor** in Qt. Qt
+can briefly show its default arrow while it waits for the host and applies the
+hide. Enhanced, standard Moonlight and Desktop Mode continue using video
+composition.
 
 ## Validation
 

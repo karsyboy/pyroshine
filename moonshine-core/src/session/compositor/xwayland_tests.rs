@@ -64,6 +64,9 @@ fn launch_in(width: u32, height: u32, hdr: bool, config: CompositorConfig) -> La
 			refresh_rate: 60,
 			hdr,
 			display_luminance: None,
+			output_luminance: None,
+			auto_hdr_game_executable: None,
+			auto_hdr: Default::default(),
 			output_scale: 1.0,
 			log_stats: false,
 		},
@@ -1005,7 +1008,7 @@ fn map_child(conn: &impl Connection, parent: u32) -> u32 {
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
 fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
-	let (stop, _handles, mut launched) = launch();
+	let (stop, handles, mut launched) = launch();
 	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
 	let root = conn.setup().roots[screen_num].root;
 	let size = |window| {
@@ -1025,10 +1028,11 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 	assert!(wait_until(|| size(windowed) == (640, 480)));
 	assert_eq!(size(big_picture), (WIDTH, HEIGHT));
 
-	let effective_hdr = tokio::runtime::Builder::new_current_thread()
-		.build()
-		.unwrap()
+	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	let effective_hdr = runtime
 		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
 			width: 1920,
 			height: 1080,
 			refresh_rate: 60,
@@ -1043,6 +1047,81 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 		size(big_picture)
 	);
 	assert_eq!(size(windowed), (640, 480));
+
+	use crate::session::authorization::StreamAuthorization;
+	use crate::session::display_scale::{ScaleError, ScalePeer};
+	use crate::session::ids::AuthorizationGeneration;
+	use crate::session::status::ClientPresence;
+	let generation = AuthorizationGeneration::new(1);
+	let grant = StreamAuthorization::new(generation, "127.0.0.1".parse().unwrap()).unwrap();
+	let (_auth, authorization) = tokio::sync::watch::channel(grant);
+	let (presence_tx, presence) = tokio::sync::watch::channel(ClientPresence {
+		generation,
+		attached: true,
+		..Default::default()
+	});
+	let scale = |percent| {
+		launched
+			.request_scale(
+				ScalePeer {
+					authorization: authorization.clone(),
+					presence: presence.clone(),
+					generation,
+				},
+				percent,
+			)
+			.unwrap()
+			.blocking_recv()
+			.unwrap()
+	};
+	let cursor = handles.cursor.as_ref().unwrap();
+	cursor
+		.separate
+		.send(Some(crate::session::capture::cursor::SeparationId::new()))
+		.unwrap();
+	let move_to = |x, y| {
+		handles
+			.input
+			.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
+				x,
+				y,
+				screen_width: 1920,
+				screen_height: 1080,
+			})
+			.unwrap();
+	};
+	let on_picture = |x: u16, y: u16| {
+		cursor
+			.view
+			.borrow()
+			.as_ref()
+			.is_some_and(|view| view.position.0.abs_diff(x) < 100 && view.position.1.abs_diff(y) < 100)
+	};
+	move_to(192, 108);
+	assert!(wait_until(|| on_picture(6554, 6554)));
+	move_to(960, 540);
+	assert!(wait_until(|| on_picture(32768, 32768)));
+
+	let applied = scale(Some(150)).unwrap();
+	assert_eq!(
+		(applied.previous, applied.current, applied.recommended),
+		(100, 150, 100)
+	);
+	assert!(wait_until(|| size(big_picture) == (1280, 720)));
+	assert_eq!(size(windowed), (640, 480));
+	// The rendered pointer stays at the center without a new client motion.
+	assert!(on_picture(32768, 32768));
+
+	// The client still sends positions in the stream's 1920x1080 space.
+	move_to(1125, 585);
+	assert!(wait_until(|| on_picture(38400, 35500)));
+
+	assert_eq!(scale(Some(151)), Err(ScaleError::Unsupported));
+	presence_tx.send_modify(|peer| peer.attached = false);
+	assert_eq!(scale(Some(200)), Err(ScaleError::NoStream));
+	assert_eq!(scale(None).unwrap().current, 150);
+	runtime.block_on(launched.reset_scale()).unwrap();
+	assert!(wait_until(|| size(big_picture) == (1920, 1080)));
 
 	drop(conn);
 	shut_down(stop);
@@ -1214,6 +1293,8 @@ fn fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped() {
 			.build()
 			.unwrap()
 			.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+				output_luminance: None,
+				auto_hdr_output: None,
 				width,
 				height,
 				refresh_rate: 60,
@@ -1320,6 +1401,8 @@ fn big_picture_created_above_the_stream_size_fills_the_stream() {
 					height: resumed.1.into(),
 					refresh_rate: 60,
 					hdr: false,
+					output_luminance: None,
+					auto_hdr_output: Default::default(),
 					capture_pacing: crate::session::capture::CapturePacing::Fixed,
 				}))
 				.expect("live reconfiguration");
@@ -1563,9 +1646,30 @@ fn destroyed_client_dmabufs_release_their_memory() {
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
 fn wine_wayland_swapchain_subsurface_is_exported_directly() {
+	wine_wayland_swapchain_subsurface(super::CaptureMode::Auto, false);
+}
+
+#[test]
+#[ignore = "needs a GPU render node with HDR capture support and Xwayland"]
+fn auto_hdr_wine_swapchain_keeps_the_curve_across_capture_paths() {
+	wine_wayland_swapchain_subsurface(super::CaptureMode::Auto, true);
+	wine_wayland_swapchain_subsurface(super::CaptureMode::Composited, true);
+}
+
+fn wine_wayland_swapchain_subsurface(capture_mode: super::CaptureMode, hdr: bool) {
+	use crate::session::auto_hdr::{AutoHdrConfig, AutoHdrMode, ClientPermission, SdrToHdr};
+	use crate::session::capture::{
+		CapturePacing, OutputMode,
+		admission::OverlayCaps,
+		frame::{CapturePath, FrameColorSpace},
+		input::CaptureInputEvent,
+	};
+	use crate::session::stream::video::{ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
 	use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 	use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier, dmabuf::AsDmabuf};
 	use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+	use std::sync::atomic::Ordering;
+	use std::time::{Duration, Instant};
 	use wayland_client::protocol::{
 		wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 	};
@@ -1641,20 +1745,46 @@ fn wine_wayland_swapchain_subsurface_is_exported_directly() {
 	let stop = async_shutdown::ShutdownManager::new();
 	let (foreground, _) = tokio::sync::watch::channel(None);
 	let (compositor, handles) = Compositor::new(
-		CompositorConfig::default(),
+		CompositorConfig {
+			capture_mode,
+			..Default::default()
+		},
 		CompositorContext {
 			width: WIDTH.into(),
 			height: HEIGHT.into(),
 			refresh_rate: 60,
-			hdr: false,
+			hdr,
 			display_luminance: None,
+			output_luminance: None,
+			auto_hdr_game_executable: None,
+			auto_hdr: AutoHdrConfig {
+				auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+				..Default::default()
+			},
 			output_scale: 1.0,
 			log_stats: false,
 		},
 		stop.clone(),
 		foreground,
 	);
-	let launched = compositor.launch().expect("compositor launch");
+	let mut launched = compositor.launch().expect("compositor launch");
+	let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+	let mut output = OutputMode {
+		width: WIDTH.into(),
+		height: HEIGHT.into(),
+		refresh_rate: 60,
+		hdr,
+		output_luminance: None,
+		auto_hdr_output: hdr.then_some((format, ClientPermission::Allow)),
+		capture_pacing: CapturePacing::Fixed,
+	};
+	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	if hdr {
+		assert!(runtime.block_on(launched.reconfigure(output)).unwrap());
+		handles
+			.frames
+			.set_overlay_caps(OverlayCaps::PIXELS.union(OverlayCaps::EXPANDED_SOURCE));
+	}
 	let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
 		.join(&launched.ready().display.wayland_display);
 	let wayland =
@@ -1758,30 +1888,71 @@ fn wine_wayland_swapchain_subsurface_is_exported_directly() {
 	subsurface.place_above(&toplevel_surface);
 	toplevel_surface.commit();
 
-	let mut origins = Vec::new();
-	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-	while std::time::Instant::now() < deadline {
-		// Fresh swapchain content each round, like a running game.
-		game_surface.attach(Some(&swapchain), 0, 0);
-		game_surface.damage_buffer(0, 0, width, height);
-		game_surface.commit();
-		queue.roundtrip(&mut client).unwrap();
-		if let Ok(frame) = handles.frames.recv_timeout(std::time::Duration::from_millis(100)) {
-			frame.consumed.store(true, std::sync::atomic::Ordering::Release);
-			let origin = frame.origin;
-			drop(frame);
-			origins.push(origin);
-			if origin.path == crate::session::capture::frame::CapturePath::Direct {
-				break;
+	let plain = if capture_mode == super::CaptureMode::Auto {
+		CapturePath::Direct
+	} else {
+		CapturePath::Composited
+	};
+	let parameters = AutoHdrConfig::default().parameters();
+	let itm = hdr.then_some(SdrToHdr::VulkanItm(parameters));
+	let mut await_frame = |path, conversion, late_cursor| {
+		let mut last = None;
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while Instant::now() < deadline {
+			game_surface.attach(Some(&swapchain), 0, 0);
+			game_surface.damage_buffer(0, 0, width, height);
+			game_surface.commit();
+			queue.roundtrip(&mut client).unwrap();
+			if let Ok(mut frame) = handles.frames.recv_timeout(Duration::from_millis(100)) {
+				frame.wait_ready(Duration::from_secs(1)).unwrap();
+				frame.consumed.store(true, Ordering::Release);
+				last = Some((frame.origin, frame.sdr_to_hdr, frame.overlays[1].is_some()));
+				if (frame.origin.path, frame.sdr_to_hdr, frame.overlays[1].is_some()) == (path, conversion, late_cursor)
+				{
+					assert_eq!(frame.color_space, FrameColorSpace::Srgb);
+					assert_eq!(frame.hdr_metadata, None);
+					return;
+				}
 			}
 		}
+		panic!(
+			"expected {path:?} {conversion:?} cursor={late_cursor}; last {last:?}, format {:?}",
+			dmabuf.format()
+		);
+	};
+	await_frame(plain, itm, false);
+	if hdr {
+		handles
+			.input
+			.send(CaptureInputEvent::MouseMoveAbsolute {
+				x: WIDTH as i16 / 2,
+				y: HEIGHT as i16 / 2,
+				screen_width: WIDTH as i16,
+				screen_height: HEIGHT as i16,
+			})
+			.unwrap();
+		let late = if plain == CapturePath::Direct {
+			CapturePath::DirectLate
+		} else {
+			plain
+		};
+		await_frame(late, itm, true);
+
+		// The compositor must keep PQ at the configured reference white
+		// when the visible cursor cannot be blended by the converter.
+		handles.frames.set_overlay_caps(OverlayCaps::NONE);
+		await_frame(
+			CapturePath::Composited,
+			Some(SdrToHdr::ReferenceWhite(parameters.sdr_white_nits)),
+			false,
+		);
+
+		output.hdr = false;
+		output.auto_hdr_output = None;
+		assert!(!runtime.block_on(launched.reconfigure(output)).unwrap());
+		handles.frames.reset();
+		await_frame(CapturePath::Composited, None, false);
 	}
-	assert_eq!(
-		origins.last().map(|origin| origin.path),
-		Some(crate::session::capture::frame::CapturePath::Direct),
-		"the swapchain subsurface ({:?}) was not exported directly: {origins:?}",
-		dmabuf.format()
-	);
 
 	drop((toplevel, subsurface, placeholder, pool, swapchain, params));
 	drop(wayland);
@@ -2125,6 +2296,8 @@ fn check_native_live_resize(modes: &[(i32, i32)]) {
 					refresh_rate: 60,
 					hdr: false,
 					capture_pacing: CapturePacing::Fixed,
+					auto_hdr_output: Default::default(),
+					output_luminance: None,
 				}))
 				.unwrap();
 			if layered && step > 0 {
@@ -2740,7 +2913,10 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 		.unwrap_or_else(|colors| panic!("the frames show another pointer: {colors:?}"));
 	assert_eq!(view(), None, "nobody asked");
 
-	endpoint.separate.send(true).unwrap();
+	endpoint
+		.separate
+		.send(Some(crate::session::capture::cursor::SeparationId::new()))
+		.unwrap();
 	let shows_red = |view: Option<CursorView>| {
 		view.is_some_and(|view| {
 			let CursorShape::Image(image) = &view.shape else {
@@ -2828,19 +3004,21 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 				refresh_rate: 60,
 				hdr: false,
 				capture_pacing: crate::session::capture::CapturePacing::Fixed,
+				auto_hdr_output: Default::default(),
+				output_luminance: None,
 			}))
 			.unwrap();
 	};
 	let cursor_size = || match view()?.shape {
 		CursorShape::Image(image) => Some((image.width, image.height)),
-		CursorShape::Default => None,
+		CursorShape::Default(_) => None,
 	};
 	resize(960, 540);
 	assert!(wait_until(|| cursor_size() == Some((12, 12))), "{:?}", cursor_size());
 	resize(WIDTH.into(), HEIGHT.into());
 	assert!(wait_until(|| cursor_size() == Some((16, 16))), "{:?}", cursor_size());
 
-	endpoint.separate.send(false).unwrap();
+	endpoint.separate.send(None).unwrap();
 	assert!(wait_until(|| view().is_none()));
 	move_to(640, 360);
 	FrameReader::new()
@@ -2908,6 +3086,8 @@ fn the_selection_of_a_profile_is_seen_steered_and_gives_way() {
 		.build()
 		.unwrap()
 		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
 			width: 1920,
 			height: 1080,
 			refresh_rate: 60,

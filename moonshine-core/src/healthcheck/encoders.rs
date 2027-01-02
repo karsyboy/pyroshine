@@ -3,19 +3,30 @@
 use crate::session::stream::video::encode_caps::{self, Av1Fault, RateMode};
 use crate::session::stream::video::pyrowave::{PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL};
 use crate::session::stream::video::{
-	BitDepth, ChromaFormat, ConversionQueueMode, EncoderBackend, EncoderPreference, VideoCodec, convert,
+	BitDepth, ChromaFormat, ColorRange, ConversionQueueMode, EncoderBackend, EncoderPreference, NegotiatedVideoFormat,
+	VideoCodec, color_description_for, convert,
 };
-use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, VideoContext};
+use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, Source, StreamColor, VideoContext};
 use std::time::Instant;
 
 use super::codecs::{
-	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_H264_HIGH_8444,
-	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444, CODEC_PROFILES, CODEC_PYROWAVE,
-	CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, codec_profile_labels,
+	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10,
+	CODEC_AV1_MAIN10_HLG, CODEC_H264, CODEC_H264_HIGH_8444, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG,
+	CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444, CODEC_HEVC_REXT_10444_HLG, CODEC_PROFILES, CODEC_PYROWAVE,
+	CODEC_PYROWAVE_444, CODEC_PYROWAVE_EXTENDED_COLOR, CODEC_PYROWAVE_HDR, HLG_PROFILES, codec_profile_labels,
+	hlg_base_bit,
 };
 use super::report::{HealthReport, ProfileProbe};
 
-pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoContext>, preference: EncoderPreference) {
+/// `hdr_queue` is the conversion queue that also checks the HLG conversion, or
+/// `None` for Desktop Mode, whose capture is SDR: no PQ or HLG variant is then
+/// probed.
+pub(super) fn check_codecs(
+	report: &mut HealthReport,
+	context: Option<&VideoContext>,
+	preference: EncoderPreference,
+	hdr_queue: Option<ConversionQueueMode>,
+) {
 	let start = Instant::now();
 	let Some(context) = context else {
 		report.add_failed(
@@ -27,10 +38,33 @@ pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoCont
 	};
 	report.gpu.probe_identity = Some((crate::gpu::device_uuid(context), preference));
 	let mut offer = Offer::default();
-	probe_conventional(report, &mut offer, context, preference);
+	probe_conventional(report, &mut offer, context, preference, hdr_queue);
 	probe_pyrowave(report, &mut offer, context, start);
 	report.supported_codecs = offer.profiles;
 	summarize(report, &offer, start);
+}
+
+pub(super) fn check_true_hdr_environment(report: &mut HealthReport, context: Option<&VideoContext>) {
+	let Some(environment) = convert::true_hdr_environment() else {
+		return;
+	};
+	let result = environment.and_then(|()| {
+		let Some(context) = context else {
+			return Err("The Vulkan capture GPU is unavailable".into());
+		};
+		if context.device_properties().vendor_id != 0x10de {
+			return Err("The capture GPU is not NVIDIA".into());
+		}
+		Ok(())
+	});
+	match result {
+		Ok(()) => report.add_passed(
+			"TrueHDR environment",
+			"Library is readable on an NVIDIA host. Runtime loads on eligible SDR capture.".into(),
+			0,
+		),
+		Err(error) => report.add_warn("TrueHDR environment", error, 0),
+	}
 }
 
 /// What the host can offer to clients.
@@ -47,12 +81,26 @@ fn probe_conventional(
 	offer: &mut Offer,
 	context: &VideoContext,
 	preference: EncoderPreference,
+	hdr_queue: Option<ConversionQueueMode>,
 ) {
 	let several = preference.candidates().len() > 1;
+	let mut hlg = HlgConversion::default();
 	for &(codec, chroma, depth, bit, label) in CONVENTIONAL_PROFILES {
+		let hlg_base = hlg_base_bit(bit);
+		if hlg_base.is_some_and(|base| hdr_queue.is_none() || offer.profiles & base == 0) {
+			continue;
+		}
 		let mut reasons = Vec::new();
 		let backend = preference.candidates().iter().copied().find(|&backend| {
-			let probe = probe_backend(context, backend, codec, chroma, depth);
+			let probe = match hdr_queue {
+				Some(queue) if hlg_base.is_some() => probe_backend(context, backend, &hlg_variants(codec, chroma))
+					.and_then(|()| hlg.check(context, queue, backend.convert_format(chroma, depth)?)),
+				_ => probe_backend(
+					context,
+					backend,
+					&profile_variants(codec, chroma, depth, hdr_queue.is_some()),
+				),
+			};
 			if let Err(error) = &probe {
 				tracing::debug!(label, backend = backend.label(), %error, "Video profile is not supported");
 				reasons.push(if several {
@@ -116,6 +164,9 @@ fn probe_pyrowave(report: &mut HealthReport, offer: &mut Offer, context: &VideoC
 		}
 		report.record_profile(bit, result.err());
 	}
+	if offer.profiles & CODEC_PYROWAVE != 0 && PyroWaveEncoder::extended_color_available() {
+		offer.profiles |= CODEC_PYROWAVE_EXTENDED_COLOR;
+	}
 	let source = format!("{SOURCE_URL} @ {SOURCE_REVISION} + {SOURCE_PATCHES}");
 	let elapsed = start.elapsed().as_millis() as u64;
 	if errors.is_empty() {
@@ -162,15 +213,19 @@ fn summarize(report: &mut HealthReport, offer: &Offer, start: Instant) {
 
 /// Every conventional profile bit (H.264/HEVC/AV1 on any encoder).
 pub(super) const CODEC_CONVENTIONAL_MASK: u32 = CODEC_H264
+	| CODEC_HEVC_MAIN10_HLG
 	| CODEC_H264_HIGH_8444
 	| CODEC_HEVC
 	| CODEC_HEVC_MAIN10
 	| CODEC_HEVC_REXT_8444
 	| CODEC_HEVC_REXT_10444
+	| CODEC_HEVC_REXT_10444_HLG
 	| CODEC_AV1_MAIN8
 	| CODEC_AV1_MAIN10
 	| CODEC_AV1_HIGH_8444
-	| CODEC_AV1_HIGH_10444;
+	| CODEC_AV1_HIGH_10444
+	| CODEC_AV1_MAIN10_HLG
+	| CODEC_AV1_HIGH_10444_HLG;
 
 /// Conventional profiles in probe order: codec, chroma, bit depth, capability
 /// bit, label.
@@ -205,6 +260,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 	),
 	(
 		VideoCodec::Hevc,
+		ChromaFormat::Yuv420,
+		BitDepth::Ten,
+		CODEC_HEVC_MAIN10_HLG,
+		"HEVC Main10 HLG",
+	),
+	(
+		VideoCodec::Hevc,
 		ChromaFormat::Yuv444,
 		BitDepth::Eight,
 		CODEC_HEVC_REXT_8444,
@@ -216,6 +278,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 		BitDepth::Ten,
 		CODEC_HEVC_REXT_10444,
 		"HEVC 4:4:4 10-bit",
+	),
+	(
+		VideoCodec::Hevc,
+		ChromaFormat::Yuv444,
+		BitDepth::Ten,
+		CODEC_HEVC_REXT_10444_HLG,
+		"HEVC 4:4:4 10-bit HLG",
 	),
 	(
 		VideoCodec::Av1,
@@ -233,6 +302,13 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 	),
 	(
 		VideoCodec::Av1,
+		ChromaFormat::Yuv420,
+		BitDepth::Ten,
+		CODEC_AV1_MAIN10_HLG,
+		"AV1 Main10 HLG",
+	),
+	(
+		VideoCodec::Av1,
 		ChromaFormat::Yuv444,
 		BitDepth::Eight,
 		CODEC_AV1_HIGH_8444,
@@ -245,23 +321,92 @@ pub(super) const CONVENTIONAL_PROFILES: &[(VideoCodec, ChromaFormat, BitDepth, u
 		CODEC_AV1_HIGH_10444,
 		"AV1 4:4:4 10-bit",
 	),
+	(
+		VideoCodec::Av1,
+		ChromaFormat::Yuv444,
+		BitDepth::Ten,
+		CODEC_AV1_HIGH_10444_HLG,
+		"AV1 4:4:4 10-bit HLG",
+	),
 ];
 
-/// Probe a conventional profile on one backend exactly as a stream would use
-/// it (an encoder instance with constant-bitrate rate control); returns the
-/// first reason it cannot be used.
-fn probe_backend(
-	ctx: &VideoContext,
-	backend: EncoderBackend,
+/// A color variant of a profile, and its name in a probe error.
+type ColorVariant = (&'static str, NegotiatedVideoFormat);
+
+/// The variants that must all work before a profile is advertised.
+///
+/// The protocol uses one profile bit for both sample ranges and, at 10 bits,
+/// both SDR and PQ. `pq` is off for a capture that only delivers SDR.
+pub(super) fn profile_variants(
 	codec: VideoCodec,
 	chroma: ChromaFormat,
 	depth: BitDepth,
-) -> Result<(), String> {
+	pq: bool,
+) -> Vec<ColorVariant> {
+	let sdr = |range| NegotiatedVideoFormat::sdr(codec, chroma, depth, range);
+	let hdr10 = |range| NegotiatedVideoFormat::hdr10(codec, chroma, range);
+	let mut variants = vec![("", sdr(ColorRange::Limited))];
+	if codec == VideoCodec::Hevc {
+		variants.push(("full-range SDR", sdr(ColorRange::Full)));
+	}
+	if pq && depth == BitDepth::Ten && matches!(codec, VideoCodec::Hevc | VideoCodec::Av1) {
+		variants.push(("Limited-range PQ", hdr10(ColorRange::Limited)));
+		variants.push(("Full-range PQ", hdr10(ColorRange::Full)));
+	}
+	variants
+}
+
+fn hlg_variants(codec: VideoCodec, chroma: ChromaFormat) -> [ColorVariant; 2] {
+	let hlg = |range| NegotiatedVideoFormat::hlg(codec, chroma, range);
+	[
+		("Limited-range HLG", hlg(ColorRange::Limited)),
+		("Full-range HLG", hlg(ColorRange::Full)),
+	]
+}
+
+/// The HLG self-check of each converter output, which HEVC and AV1 share.
+#[derive(Default)]
+struct HlgConversion(Vec<(convert::ConvertFormat, Result<(), String>)>);
+
+impl HlgConversion {
+	fn check(
+		&mut self,
+		ctx: &VideoContext,
+		queue: ConversionQueueMode,
+		format: convert::ConvertFormat,
+	) -> Result<(), String> {
+		use crate::session::capture::frame::FrameColorSpace::Srgb;
+		if let Some((_, result)) = self.0.iter().find(|(known, _)| *known == format) {
+			return result.clone();
+		}
+		let hlg = convert::ColorSpace::Hlg(Srgb);
+		let result =
+			convert::self_check(ctx, queue, format, &[(hlg, false), (hlg, true)]).map_err(|error| error.detail);
+		self.0.push((format, result.clone()));
+		result
+	}
+}
+
+/// Probe color variants of one profile on one backend exactly as a stream would
+/// use it (an encoder instance with constant-bitrate rate control); returns the
+/// first reason it cannot be used.
+fn probe_backend(ctx: &VideoContext, backend: EncoderBackend, variants: &[ColorVariant]) -> Result<(), String> {
 	use crate::session::stream::video::{nvenc, vaapi};
-	match backend {
-		EncoderBackend::Vulkan => probe_vulkan(ctx, codec, chroma, depth),
-		EncoderBackend::Vaapi => vaapi::probe(ctx, codec, chroma, depth),
-		EncoderBackend::Nvenc => nvenc::probe(ctx, codec, chroma, depth),
+	let probe = match backend {
+		EncoderBackend::Vulkan => return probe_vulkan_variants(ctx, variants),
+		EncoderBackend::Vaapi => vaapi::probe,
+		EncoderBackend::Nvenc => nvenc::probe,
+	};
+	variants
+		.iter()
+		.try_for_each(|&(name, format)| probe(ctx, format).map_err(|error| variant_error(name, error)))
+}
+
+fn variant_error(name: &str, error: String) -> String {
+	if name.is_empty() {
+		error
+	} else {
+		format!("{name}: {error}")
 	}
 }
 
@@ -315,12 +460,36 @@ pub(crate) fn probe_vulkan_capabilities(
 	encode_caps::target_bitrate(&caps, codec, mode, u64::from(PROBE_BITRATE)).map(drop)
 }
 
-fn probe_vulkan(ctx: &VideoContext, codec: VideoCodec, chroma: ChromaFormat, depth: BitDepth) -> Result<(), String> {
-	let (pixelforge_codec, _, config) = vulkan_probe_config(ctx, codec, chroma, depth)?;
-	probe_vulkan_capabilities(ctx, pixelforge_codec, chroma, depth)?;
-	Encoder::new(ctx.clone(), config)
-		.map(drop)
-		.map_err(|error| error.to_string())
+pub(crate) fn probe_vulkan(ctx: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
+	probe_vulkan_variants(ctx, &[("", format)])
+}
+
+/// Probe `variants` of one profile with one encoder. With a YUV source the
+/// color is only part of the stream's headers, so an encoder takes another one
+/// the way it does in a stream, without a new video session.
+fn probe_vulkan_variants(ctx: &VideoContext, variants: &[ColorVariant]) -> Result<(), String> {
+	let mut encoder: Option<Encoder> = None;
+	for &(name, format) in variants {
+		let color = StreamColor::Other(color_description_for(format)?);
+		let result = match &mut encoder {
+			Some(encoder) => encoder
+				.reconfigure(Source::Yuv, color)
+				.map_err(|error| error.to_string()),
+			None => vulkan_probe_encoder(ctx, format, color).map(|created| encoder = Some(created)),
+		};
+		result.map_err(|error| variant_error(name, error))?;
+	}
+	Ok(())
+}
+
+fn vulkan_probe_encoder(
+	ctx: &VideoContext,
+	format: NegotiatedVideoFormat,
+	color: StreamColor,
+) -> Result<Encoder, String> {
+	let (pixelforge_codec, _, config) = vulkan_probe_config(ctx, format.codec, format.chroma, format.bit_depth)?;
+	probe_vulkan_capabilities(ctx, pixelforge_codec, format.chroma, format.bit_depth)?;
+	Encoder::new(ctx.clone(), config.with_source(Source::Yuv).with_color(color)).map_err(|error| error.to_string())
 }
 
 /// Indented lines naming the unavailable profiles within `mask`, one line per
@@ -377,6 +546,76 @@ fn conversion_formats(report: &HealthReport) -> Vec<(convert::ConvertFormat, u32
 	formats
 }
 
+/// Probe packed chroma separately from the ordinary 4:2:0 carrier, whose
+/// availability must survive a failure of the larger coded picture or shader.
+pub(super) fn check_packed_chroma(
+	report: &mut HealthReport,
+	context: Option<&VideoContext>,
+	queue: ConversionQueueMode,
+) {
+	use crate::session::stream::video::{nvenc, packed_chroma};
+
+	let (Some(context), Some((_, preference))) = (context, report.gpu.probe_identity) else {
+		return;
+	};
+	if !preference.candidates().contains(&EncoderBackend::Nvenc) {
+		return;
+	}
+	let start = Instant::now();
+	let mut conversion = [None, None];
+	for (i, (codec, depth, bit)) in packed_chroma::PROFILES.into_iter().enumerate() {
+		if report.supported_codecs & bit == 0 {
+			continue;
+		}
+		let result = (|| {
+			// Probe the larger carrier for both SDR ranges and (for Main10)
+			// both PQ ranges. A single wire bit covers all four requests.
+			let limits = nvenc::probe_packed(
+				context,
+				NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, depth, ColorRange::Limited),
+			)?;
+			nvenc::probe_packed(
+				context,
+				NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, depth, ColorRange::Full),
+			)?;
+			if depth == BitDepth::Ten {
+				for range in [ColorRange::Limited, ColorRange::Full] {
+					nvenc::probe_packed(
+						context,
+						NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range),
+					)?;
+				}
+			}
+			// Last: compiling its shader takes much longer than finding out
+			// that the host has no NVENC.
+			let layout = EncoderBackend::Nvenc.convert_format(ChromaFormat::Yuv420, depth)?;
+			conversion[usize::from(depth == BitDepth::Ten)]
+				.get_or_insert_with(|| convert::check_packed_chroma(context, queue, layout))
+				.as_ref()
+				.map_err(|error| error.detail.clone())?;
+			Ok::<_, String>(limits)
+		})();
+		match result {
+			Ok(limits) => report.gpu.packed_chroma.0[i] = Some(limits),
+			Err(error) => tracing::debug!(%codec, ?depth, %error, "Packed full-chroma mode unavailable"),
+		}
+	}
+	let modes = report.gpu.packed_chroma.mask(report.supported_codecs);
+	if report.gpu.packed_chroma.offers_hevc_main10(report.supported_codecs) {
+		match convert::check_packed_luminance(context, queue) {
+			Ok(()) => report.gpu.packed_hdr10_plus = true,
+			Err(error) => tracing::debug!(%error, "Packed HDR10+ unavailable"),
+		}
+	}
+	if modes != 0 {
+		report.add_passed(
+			"Packed full chroma",
+			format!("Verified NVENC modes 0x{modes:x}"),
+			start.elapsed().as_millis() as u64,
+		);
+	}
+}
+
 /// Run the stream converter's known-answer self-check for every output format
 /// a verified profile needs, on the configured conversion queue.
 ///
@@ -396,7 +635,13 @@ pub(super) fn check_color_conversion(
 		return;
 	};
 	record_color_conversion(report, |format| {
-		convert::self_check(context, mode, format).map_err(|failure| failure.detail)
+		use convert::ColorSpace::{Bt709, Bt2020};
+		let colors: &[_] = if format.bit_depth() == 10 {
+			&[(Bt709, false), (Bt709, true), (Bt2020, false), (Bt2020, true)]
+		} else {
+			&[(Bt709, false), (Bt709, true)]
+		};
+		convert::self_check(context, mode, format, colors).map_err(|failure| failure.detail)
 	});
 }
 
@@ -428,6 +673,11 @@ pub(super) fn record_color_conversion(
 			);
 		}
 		return;
+	}
+	for (hlg, base) in HLG_PROFILES {
+		if withdrawn & base != 0 {
+			withdrawn |= report.supported_codecs & hlg;
+		}
 	}
 	report.supported_codecs &= !withdrawn;
 	for (bit, _, _) in CODEC_PROFILES.iter().filter(|(bit, _, _)| withdrawn & bit != 0) {

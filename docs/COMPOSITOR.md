@@ -194,6 +194,11 @@ it. XWayland holds a new image back until the callback of the previous one.
 `with_pointer_constraint` holds the surface's state lock. Read anything else of
 that surface before it; doing so inside blocks the compositor for good.
 
+Qt V+ uses the same capture endpoint for local cursors in SDR. The control
+stream sends images and visibility, and Qt places the pointer. SDR and HDR
+scenes within a negotiated HDR stream use the composited pointer throughout.
+See [Qt V+ cursor negotiation](CLIENT_INTEGRATION.md#moonlight-qt-v-local-cursor-in-game-mode).
+
 ### Late composition (cursor and Steam notifications)
 
 Two scene elements can be composited after capture instead of rendering the
@@ -228,6 +233,13 @@ unpremultiplied, converted at the 203 cd/m² SDR reference white, premultiplied
 again, then blended in PQ. PyroWave's scaler does not declare `PQ_SOURCE`, so
 an HDR scene with overlays is composed with color management there, as is any
 other source encoding. A clean HDR scene remains directly exportable.
+
+For [Auto HDR](NATIVE_PRESENTATION.md#auto-hdr-eligibility), the conventional
+converter, or PyroWave's Auto HDR pass, expands the SDR game base first and
+blends compatible layers at the configured white
+(`OverlayCaps::EXPANDED_SOURCE`). These layers can accompany a direct DMA-BUF
+or a GLES capture of the base. The base and notification DMA-BUF remain held through
+the same conversion completion.
 
 Every layer must be 1:1: one surface without subsurface content, buffer scale
 1, normal transform, no viewport crop or scale. A Steam notification must

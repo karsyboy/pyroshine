@@ -357,8 +357,8 @@ to 1,088,000 bits/s.
 [Source](../moonshine-core/src/session/stream/control/input/gamepad.rs).
 
 The `touchpad_*` settings apply only in Game Mode. Desktop Mode always forwards
-native touchpad input and disables the mode shortcut. The Moonlight tvOS
-button workaround applies to both modes.
+native touchpad input and disables the mode shortcut. The Apple GameController
+workaround applies to both modes.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
@@ -367,7 +367,6 @@ button workaround applies to both modes.
 | `xbox_fallback` | string, `"xbox"` | In Auto, select `xbox` (Xbox Wireless Controller) or `xbox_elite` (Xbox Elite Wireless Controller Series 2) for generic Xbox announcements. An explicit Elite announcement takes precedence. |
 | `playstation_fallback` | string, `"dualsense"` | In Auto, select `dualsense`, `dualshock4` or `dualsense_edge` for generic PlayStation announcements. An explicit DualSense Edge announcement, or a DualSense or DUALSHOCK 4 that Nightjar names, takes precedence. |
 | `motion_profile` | string, `"dualsense"` | In Auto, select `dualsense`, `dualsense_edge`, `dualshock4`, `switch_pro`, `steam_controller` (2026) or `off` (Xbox Wireless Controller) for an unknown controller with a gyroscope or accelerometer. Unknown controllers without motion use Xbox Wireless Controller. |
-| `moonlight_tvos_workaround` | boolean, `false` | Correct [Share and Options on PlayStation controllers](NATIVE_CONTROLLERS.md#playstation-options-at-connection) for Moonlight on Apple TV, which can report Share held from the start and send Options as Share and Home. It applies to every client whose controller matches that pattern, so turn it on only if you see the problem. |
 | `touchpad_mode` | string, `"native"` | Native controller input (`native`), mouse only (`mouse`), or both (`both`). See [using a touchpad as a mouse](NATIVE_CONTROLLERS.md#use-a-controller-touchpad-as-a-mouse). |
 | `touchpad_options_switch` | string, `"disabled"` | Select `disabled`, `share`, `options` or `l3_r3`. Hold the selected button or chord for 500 ms to advance through `native`, `mouse` and `both`, starting from the configured mode. Release the shortcut buttons before switching again. The selection persists for that controller slot across reconnects to the same session. Shortcut buttons keep their regular game actions. Existing `"off"` and `"on"` values mean `"disabled"` and `"options"`. |
 | `touchpad_scroll` | string, `"on"` | Move two fingers on the controller touchpad to scroll vertically or horizontally when mouse routing is active. Set to `"off"` to disable scrolling. |
@@ -379,6 +378,10 @@ button workaround applies to both modes.
 Existing configurations can still use `nintendo` for Nintendo Switch Pro
 Controller and `playstation` for DualSense with explicit Edge preservation.
 See [native controllers](NATIVE_CONTROLLERS.md) for what Auto can identify.
+
+Set the [Apple GameController workaround](NATIVE_CONTROLLERS.md#playstation-options-at-connection)
+in the paired client's settings. The old `moonlight_tvos_workaround` key in
+this table is deprecated and still supplies a default for existing configurations.
 
 ### `[stream.control.gamepad.home_button]`
 
@@ -426,7 +429,6 @@ xbox_fallback = "xbox"
 sony_transport = "bluetooth"
 playstation_fallback = "dualsense"
 motion_profile = "dualsense"
-moonlight_tvos_workaround = false
 
 [stream.control.gamepad.home_button]
 trigger = "back_start"
@@ -444,14 +446,26 @@ suppress_home = true
 | --- | --- | --- |
 | `gpu` | optional string, automatic selection | Select a DRM render node using an absolute path (such as `/dev/dri/renderD128`), render-node name, or case-insensitive substring of its device `uevent` information (such as a PCI identifier). `MOONSHINE_RENDER_NODE`, if set, overrides this. |
 | `capture_mode` | string, `"auto"` | `auto` directly exports a fullscreen DMA-BUF only when it represents the complete visible scene; `composited` forces GLES scene composition for compatibility diagnosis. |
-| `vrr_capture` | string, `"auto"` | `auto` captures each new frame as the application presents it, at up to the stream's frame rate, when the client requests VRR presentation (Nightjar with its VRR setting on sends `clientVrrRequested`); other clients keep the fixed refresh clock. `off` always uses the fixed refresh clock. See [capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing). |
+| `vrr_capture` | string, `"auto"` | `auto` uses presentation-driven capture in Game Mode when the client explicitly requests it, up to the stream's frame rate. A paired Qt V+ client in Foundation compatibility can also use it when the request field is absent. `off` uses the fixed refresh clock. Save and restart Pyroshine to apply this host setting. See [capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing). |
 | `detached_frame_rate` | integer, `0` | Frame callbacks per second while no client receives the stream (detached or reconnecting), which paces most games (FIFO presentation) to that rate to save power and GPU time while nobody watches. `0` keeps the stream's rate. A returning client gets the stream rate on the next refresh. Games that render without waiting for the compositor are unaffected, and games may treat the lower rate like a slow display. |
 | `late_frame_callbacks` | boolean, `false` | Experimental. Let a game that waits for the display (V-Sync) and finishes its frames early start each one later, so the picture shows newer input. A game whose frames suddenly take longer can miss a frame; Pyroshine then goes back to the normal timing for a while. See [late frame callbacks](PIPELINE_OPTIMIZATION.md#late-frame-callbacks). |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
+| `dolby_vision` | boolean, `false` | Allow Dolby Vision 8.1 and 8.4 in Game Mode when HDR is enabled. Needs a client that asks for it and shows the video directly, and [`encoder = "nvenc"`](#streamvideo) on an NVIDIA graphics card that encodes 10-bit HEVC. Save and restart Pyroshine to apply this host setting. See [setting up Dolby Vision](NATIVE_PRESENTATION.md#dolby-vision-81). |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |
 | `keyboard` | table | XKB keyboard configuration below. |
 
 See [compositor architecture](COMPOSITOR.md) for scene capture and Steam input behavior.
+
+To allow Dolby Vision, set these fields in the existing tables of `config.toml`
+and restart Pyroshine:
+
+```toml
+[compositor]
+dolby_vision = true
+
+[stream.video]
+encoder = "nvenc"
+```
 
 GPU selection is verified against the opened capture node before codecs are
 advertised and before a session becomes ready. Vulkan must expose the same DRM
@@ -619,6 +633,63 @@ launch_timeout_secs = 10
 ```
 
 Desktop sessions have [session and login-screen limitations](TIPS.md#run-a-desktop-environment-for-a-full-remote-desktop).
+
+### Auto HDR for a Game Mode application
+
+Auto HDR expands the picture of an SDR game to HDR when the device streams in HDR. It is on by default
+for games that Pyroshine recognizes, such as Steam games. Games with their own HDR stay as they are.
+
+To change it in the web interface:
+
+1. For every application, open **Settings → Video → Picture** and set **Auto HDR**. It is there while
+   **HDR** is on. The brightness and color values are advanced settings.
+   For one application, choose **Edit** beside it under **Applications** instead.
+2. Save and restart Pyroshine.
+3. Start the game from a device with HDR turned on and a 10-bit HEVC, 10-bit AV1 or
+   [PyroWave HDR](PYROWAVE.md#auto-hdr-in-game-mode) stream.
+4. Check **Home → Video → Auto HDR**: it says **Active** and which conversion is used.
+
+A single device can [block Auto HDR or use other values](MANAGEMENT.md#set-the-client-hdr-and-auto-hdr-of-a-device).
+
+In `config.toml`, the values for every application are under `[compositor.auto_hdr]`:
+
+```toml
+[compositor.auto_hdr]
+auto_hdr_mode = "auto"
+auto_hdr_peak_nits = 750
+```
+
+The same fields work in an `[[application]]` and in the `[[application_override]]` of a discovered game.
+What you leave out there follows `[compositor.auto_hdr]`.
+
+| Setting | Range or choices | Default |
+| --- | --- | --- |
+| `auto_hdr_mode` | `"off"`, `"auto"`, `"explicit_sdr"` | `"auto"` |
+| `auto_hdr_backend` | `"auto"`, `"vulkan_itm"`, `"true_hdr"` | `"auto"` |
+| `auto_hdr_peak_nits` | 100–10000 nit | 1000 |
+| `auto_hdr_sdr_white_nits` | 80–500 nit | 203 |
+| `auto_hdr_middle_gray_nits` | 1–200 nit | 36 |
+| `auto_hdr_intensity_percent` | 0–100% | 100 |
+| `auto_hdr_contrast_percent` | 50–200% | 100 |
+| `auto_hdr_saturation_percent` | 0–200% | 100 |
+
+Middle gray must be below SDR white, and SDR white below the peak. If the values of a device break this
+rule together with the others, Pyroshine uses the application's values and says so in the log.
+
+**Mode.** `"auto"` expands only recognized games. `"explicit_sdr"` also expands an application that
+Pyroshine does not recognize as a game, and is needed for a stream in HLG, where the peak is at most
+1000 nits. `"off"` turns Auto HDR off. For an SDR application that is not recognized:
+
+```toml
+auto_hdr_mode = "explicit_sdr"
+auto_hdr_peak_nits = 750
+```
+
+**Backend.** `"vulkan_itm"` is Pyroshine's own conversion and works on every supported graphics card.
+`"true_hdr"` is [NVIDIA TrueHDR](NATIVE_PRESENTATION.md#optional-nvidia-truehdr), which needs a runtime
+that you install yourself; a stream fails if it cannot be used. `"auto"` uses TrueHDR if you configured
+its runtime and the values are in its range, and Pyroshine's own conversion otherwise. If TrueHDR
+stops working during a stream, `"auto"` goes on with Pyroshine's own conversion.
 
 ## `[desktop]`
 

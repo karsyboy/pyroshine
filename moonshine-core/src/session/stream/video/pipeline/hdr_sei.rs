@@ -5,7 +5,13 @@
 //! - SEI NAL units for H.264 and H.265 bitstreams.
 //! - OBU metadata for AV1 bitstreams.
 //!
-//! Metadata is injected on key frames only, before the first VCL NAL unit.
+//! Static metadata is injected on key frames, before the first VCL NAL unit.
+
+mod hdr10_plus;
+
+pub(super) use hdr10_plus::{inject_av1_hdr10_plus, inject_hdr10_plus};
+
+use super::padding::leb128;
 
 use crate::session::capture::frame::Hdr10Metadata;
 use crate::session::stream::video::VideoFormat;
@@ -58,20 +64,24 @@ fn build_clli_sei_payload(m: &Hdr10Metadata) -> Vec<u8> {
 /// escaped as `00 00 03 XX` to avoid accidental start-code patterns in the RBSP.
 fn rbsp_escape(data: &[u8]) -> Vec<u8> {
 	let mut out = Vec::with_capacity(data.len());
+	escape_rbsp(data.iter().copied(), |byte| out.push(byte));
+	out
+}
+
+fn escape_rbsp(data: impl IntoIterator<Item = u8>, mut push: impl FnMut(u8)) {
 	let mut consecutive_zeros = 0u32;
-	for &byte in data {
+	for byte in data {
 		if consecutive_zeros >= 2 && byte <= 0x03 {
-			out.push(0x03);
+			push(0x03);
 			consecutive_zeros = 0;
 		}
-		out.push(byte);
+		push(byte);
 		if byte == 0x00 {
 			consecutive_zeros += 1;
 		} else {
 			consecutive_zeros = 0;
 		}
 	}
-	out
 }
 
 /// Wrap an SEI payload into a complete NAL unit (Annex B format with start code).
@@ -260,58 +270,49 @@ fn find_first_vcl_nal(data: &[u8], is_hevc: bool) -> usize {
 	data.len()
 }
 
-/// Find the position of the first frame OBU in an AV1 bitstream.
-///
-/// OBU_FRAME = 6, OBU_FRAME_HEADER = 3.
-/// Returns the byte offset of the first frame OBU, or the end of the data.
-fn find_first_frame_obu(data: &[u8]) -> usize {
-	let mut i = 0;
-	while i < data.len() {
-		let header = data[i];
-		let obu_type = (header >> 3) & 0x0F;
-		let has_size = (header >> 1) & 0x01;
-		let has_extension = (header >> 2) & 0x01;
-
-		if obu_type == 6 || obu_type == 3 {
-			return i; // OBU_FRAME or OBU_FRAME_HEADER
-		}
-
-		// Skip this OBU.
-		let mut offset = i + 1;
-		if has_extension == 1 {
-			offset += 1; // extension header byte
-		}
-		if offset > data.len() {
-			break; // Truncated OBU header.
-		}
-		if has_size == 1 {
-			// Read leb128 size.
-			let (size, bytes_read) = leb128_decode(&data[offset..]);
-			offset += bytes_read;
-			offset = offset.saturating_add(size as usize);
-		} else {
-			// Without size field, remaining data is this OBU.
-			return data.len();
-		}
-
-		i = offset;
-	}
-
-	data.len()
+/// Parse an OBU from the low-overhead AV1 bitstream emitted by the encoders.
+struct Obu<'a> {
+	kind: u8,
+	extension: Option<u8>,
+	payload: &'a [u8],
+	remaining: &'a [u8],
 }
 
-/// Decode an unsigned LEB128 value. Returns (value, bytes consumed).
-fn leb128_decode(data: &[u8]) -> (u64, usize) {
-	let mut value: u64 = 0;
-	let mut shift = 0;
-	for (i, &byte) in data.iter().enumerate() {
-		value |= ((byte & 0x7F) as u64) << shift;
-		shift += 7;
-		if byte & 0x80 == 0 {
-			return (value, i + 1);
+impl<'a> Obu<'a> {
+	fn parse(data: &'a [u8]) -> Option<Self> {
+		let (&header, mut bytes) = data.split_first()?;
+		if header & 0x81 != 0 {
+			return None;
 		}
+		let extension = if header & 0x04 != 0 {
+			let (&extension, rest) = bytes.split_first()?;
+			if extension & 7 != 0 {
+				return None;
+			}
+			bytes = rest;
+			Some(extension)
+		} else {
+			None
+		};
+		let (payload, remaining) = if header & 0x02 != 0 {
+			let (size, width) = leb128(bytes)?;
+			// AV1 limits the decoded value to 32 bits, including padded encodings.
+			let size = u32::try_from(size).ok()? as usize;
+			bytes[width..].split_at_checked(size)?
+		} else {
+			(bytes, &[][..])
+		};
+		Some(Self {
+			kind: (header >> 3) & 0x0f,
+			extension,
+			payload,
+			remaining,
+		})
 	}
-	(value, data.len())
+
+	fn starts_frame(&self) -> bool {
+		matches!(self.kind, 3 | 6) && !self.payload.is_empty()
+	}
 }
 
 /// Schedules the key frame that carries changed HDR metadata.
@@ -416,10 +417,18 @@ fn inject_h265_sei(data: &[u8], m: &Hdr10Metadata) -> Vec<u8> {
 }
 
 fn inject_av1_metadata(data: &[u8], m: &Hdr10Metadata) -> Vec<u8> {
+	let mut remaining = data;
+	let insert_pos = loop {
+		let Some(obu) = Obu::parse(remaining) else {
+			return data.to_vec();
+		};
+		if obu.starts_frame() {
+			break data.len() - remaining.len();
+		}
+		remaining = obu.remaining;
+	};
 	let cll_obu = build_av1_cll_obu(m);
 	let mdcv_obu = build_av1_mdcv_obu(m);
-
-	let insert_pos = find_first_frame_obu(data);
 
 	let mut result = Vec::with_capacity(data.len() + cll_obu.len() + mdcv_obu.len());
 	result.extend_from_slice(&data[..insert_pos]);
@@ -433,7 +442,7 @@ fn inject_av1_metadata(data: &[u8], m: &Hdr10Metadata) -> Vec<u8> {
 mod tests {
 	use super::*;
 
-	fn test_metadata() -> Hdr10Metadata {
+	pub(super) fn test_metadata() -> Hdr10Metadata {
 		Hdr10Metadata {
 			mastering: crate::session::capture::frame::MasteringDisplay {
 				display_primaries: [
@@ -591,11 +600,11 @@ mod tests {
 		leb128_encode(&mut buf, 128);
 		assert_eq!(buf, vec![0x80, 0x01]);
 
-		let (val, consumed) = leb128_decode(&[127]);
+		let (val, consumed) = leb128(&[127]).unwrap();
 		assert_eq!(val, 127);
 		assert_eq!(consumed, 1);
 
-		let (val, consumed) = leb128_decode(&[0x80, 0x01]);
+		let (val, consumed) = leb128(&[0x80, 0x01]).unwrap();
 		assert_eq!(val, 128);
 		assert_eq!(consumed, 2);
 	}
@@ -675,7 +684,7 @@ mod tests {
 	fn test_av1_obu_size_matches_payload() {
 		let m = test_metadata();
 		for obu in [build_av1_cll_obu(&m), build_av1_mdcv_obu(&m)] {
-			let (size, size_bytes) = leb128_decode(&obu[1..]);
+			let (size, size_bytes) = leb128(&obu[1..]).unwrap();
 			assert_eq!(size as usize, obu.len() - 1 - size_bytes);
 		}
 	}
@@ -711,8 +720,6 @@ mod tests {
 		data.extend_from_slice(&[0x7A, 0x03, 0xAA, 0xAA, 0xAA]); // padding, size 3
 		let frame_pos = data.len();
 		data.extend_from_slice(&[0x32, 0x02, 0xAA, 0xBB]); // frame, size 2
-
-		assert_eq!(find_first_frame_obu(&data), frame_pos);
 
 		// The metadata lands after the padding and before the frame, so the
 		// leading OBUs reach the decoder unchanged.

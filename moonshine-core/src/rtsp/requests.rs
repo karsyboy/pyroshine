@@ -1,6 +1,7 @@
 //! OPTIONS, DESCRIBE, SETUP and PLAY.
 
 use crate::session::authorization::{MediaStream, StreamAuthorization};
+use crate::session::client_observation::{DescribeObservation, FamilyHint, RtspObservation};
 use crate::session::error::{SessionError, StreamError};
 use crate::session::failure::SEE_SERVICE_LOG;
 use crate::session::stream::video::transport::packet_size;
@@ -39,13 +40,33 @@ impl RtspServer {
 			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 		};
 		let surround_params = self.session_manager.requested_surround_params().await;
-		let offers = self.session_manager.offers().await;
+		let mut offers = self.session_manager.offers().await;
+		offers.cursor_in_video = crate::clients::settings::cursor_in_video(&grant.options().settings);
+		offers.qt_cursor =
+			crate::clients::settings::qt_cursor_enabled(&grant.options().settings) && grant.browser().is_none();
 		let peer = grant.client_ip();
 		let mut description = self.description_for_codecs(peer, supported_codecs, surround_params, offers);
+		if offers.game_mode
+			&& self.packed_hdr10_plus
+			&& self.packed_chroma.offers_hevc_main10(supported_codecs)
+			&& self.session_manager.allows_dynamic_hdr(grant).await
+		{
+			let attribute = crate::session::stream::video::packed_chroma::HDR10_PLUS_DESCRIBE_ATTRIBUTE;
+			description += &format!("a={attribute}:1\r\n");
+		}
 		if let Some(size) = packet_size::offer(peer, self.video_config.max_packet_size) {
 			description += &format!("a=x-rl-max-packet-size:{size}\r\n");
 		}
 		tracing::debug!("SDP session data: \n{}", description.trim());
+		self.session_manager
+			.observe_rtsp(
+				grant,
+				RtspObservation::Describe(DescribeObservation {
+					agent: client_product(request),
+					host_codec_mask: supported_codecs,
+				}),
+			)
+			.await;
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
 			.build(description.into_bytes())
@@ -164,4 +185,10 @@ impl RtspServer {
 			.header(headers::CSEQ, cseq.to_string())
 			.build(Vec::new())
 	}
+}
+
+pub(super) fn client_product(request: &rtsp_types::Request<Vec<u8>>) -> FamilyHint {
+	request
+		.header(&headers::USER_AGENT)
+		.map_or(FamilyHint::Unknown, |value| FamilyHint::product(value.as_str()))
 }

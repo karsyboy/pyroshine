@@ -109,6 +109,10 @@ impl VideoStream {
 				},
 		} = self;
 
+		if context.format.transfer == super::TransferFunction::Hlg {
+			hdr_metadata_tx.send_replace(HdrModeState::hlg());
+		}
+
 		// Apply QoS to UDP socket.
 		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
 
@@ -172,6 +176,7 @@ impl VideoStream {
 			config,
 			encoder_table,
 			capture_sdr_only,
+			generation,
 			context,
 			keys: keys_rx,
 			authorization: authorization_rx,

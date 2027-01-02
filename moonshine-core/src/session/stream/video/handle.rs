@@ -59,6 +59,7 @@ pub(in crate::session::stream) enum ReferenceReport {
 }
 
 pub(in crate::session::stream) struct VideoReconfigureCommand {
+	pub gate: Option<pipeline::EncoderGate>,
 	pub context: VideoStreamContext,
 	/// The authorization generation the reconfigured epoch is activated for.
 	pub generation: AuthorizationGeneration,
@@ -66,6 +67,18 @@ pub(in crate::session::stream) struct VideoReconfigureCommand {
 	/// comes back if there is none for `context`.
 	pub continues: bool,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
+}
+
+pub(crate) struct PreparedMode {
+	release: tokio::sync::oneshot::Sender<()>,
+	applied: tokio::sync::oneshot::Receiver<Result<(), ()>>,
+}
+
+impl PreparedMode {
+	pub(crate) async fn activate(self) -> Result<(), StreamError> {
+		self.release.send(()).map_err(|_| STOPPED)?;
+		self.applied.await.map_err(|_| STOPPED)?.map_err(|_| STOPPED)
+	}
 }
 
 impl VideoStreamHandle {
@@ -108,7 +121,11 @@ impl VideoStreamHandle {
 	pub async fn request_reset(&self, generation: AuthorizationGeneration) -> Result<(), StreamError> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reset_tx
-			.send(pipeline::EpochActivation { generation, applied })
+			.send(pipeline::EpochActivation {
+				generation,
+				applied,
+				gate: None,
+			})
 			.map_err(|_| STOPPED)?;
 		self.demand.wake();
 		match waiting.await {
@@ -160,6 +177,46 @@ impl VideoStreamHandle {
 		generation: AuthorizationGeneration,
 		continues: bool,
 	) -> Result<bool, StreamError> {
+		self.queue_encoder(context, generation, continues, None)?
+			.await
+			.map(|applied| applied.is_ok())
+			.map_err(|_| STOPPED)
+	}
+
+	/// Prepare an encoder without activating delivery. Dropping the release
+	/// sender cancels activation if the host cannot commit the output.
+	pub(crate) async fn prepare_mode(
+		&self,
+		context: VideoStreamContext,
+		generation: AuthorizationGeneration,
+	) -> Result<Option<PreparedMode>, StreamError> {
+		let (prepared, ready) = tokio::sync::oneshot::channel();
+		let (release, gate) = tokio::sync::oneshot::channel();
+		let applied = self.queue_encoder(
+			context,
+			generation,
+			true,
+			Some(pipeline::EncoderGate {
+				prepared,
+				release: gate,
+			}),
+		)?;
+		if ready.await.is_ok() {
+			return Ok(Some(PreparedMode { release, applied }));
+		}
+		match applied.await {
+			Ok(Err(())) => Ok(None),
+			_ => Err(STOPPED),
+		}
+	}
+
+	fn queue_encoder(
+		&self,
+		context: VideoStreamContext,
+		generation: AuthorizationGeneration,
+		continues: bool,
+		gate: Option<pipeline::EncoderGate>,
+	) -> Result<tokio::sync::oneshot::Receiver<Result<(), ()>>, StreamError> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(VideoReconfigureCommand {
@@ -167,10 +224,11 @@ impl VideoStreamHandle {
 				generation,
 				continues,
 				applied,
+				gate,
 			})
 			.map_err(|_| STOPPED)?;
 		self.demand.wake();
-		waiting.await.map(|applied| applied.is_ok()).map_err(|_| STOPPED)
+		Ok(waiting)
 	}
 
 	/// The stream's event counts, for management telemetry.

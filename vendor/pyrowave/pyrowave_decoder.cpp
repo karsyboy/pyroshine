@@ -589,7 +589,7 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 				last_seq = header->sequence;
 			}
 
-			if (seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
+			if (seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME || seq->code == BITSTREAM_EXTENDED_CODE_HLG)
 			{
 				if (seq->width_minus_1 + 1 != width || seq->height_minus_1 + 1 != height)
 				{

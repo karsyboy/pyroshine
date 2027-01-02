@@ -9,6 +9,7 @@
 use ash::vk;
 use pixelforge::VideoContext;
 
+use super::format::TransferFunction;
 use super::format::{BitDepth, ChromaFormat, NegotiatedVideoFormat};
 use crate::session::capture::frame::FrameColorSpace;
 
@@ -26,6 +27,7 @@ mod timings;
 use self::codec::Codec;
 use self::device::Device;
 pub use self::device::PyroWaveQueueMode;
+pub(super) use self::device::SharedRgbInput;
 use self::encode::{BudgetWatch, FrameImports, LastMapped};
 use self::ffi::Api;
 #[cfg(test)]
@@ -41,7 +43,7 @@ pub(crate) const SOURCE_REVISION: &str = "a32b05e03d70826b19d4d11ff74fe166ed7437
 /// Where the local changes on top of [`SOURCE_REVISION`] live.
 pub(crate) const SOURCE_PATCHES: &str = "vendor/pyrowave-patches";
 /// Clients cap a reassembled PyroWave frame at 3 MiB.
-const PYROWAVE_MAX_FRAME_BYTES: usize = 3 * 1024 * 1024;
+pub(super) const PYROWAVE_MAX_FRAME_BYTES: usize = 3 * 1024 * 1024;
 const QUALITY_REFERENCE_4K_420_SDR_BYTES: u64 = 400_000;
 
 /// Quality-oriented tuning seed shared with the client default model. This is
@@ -110,6 +112,10 @@ pub(crate) fn encodes_as_hdr(format_hdr: bool, sdr_content_as_sdr: bool, color_s
 }
 
 impl PyroWaveEncoder {
+	pub(crate) fn extended_color_available() -> bool {
+		Api::load().is_ok_and(|api| api.extended_color)
+	}
+
 	pub(crate) fn is_available(
 		context: &VideoContext,
 		chroma: ChromaFormat,
@@ -151,7 +157,11 @@ impl PyroWaveEncoder {
 				& !3;
 			format!("PyroWave frame budget {bytes} is outside PyroWave's range (1 KiB to 3 MiB)")
 		})?;
-		let device = Device::for_video_context(Api::load()?, context, queue_mode, true)?;
+		let api = Api::load()?;
+		if matches!(format.transfer, TransferFunction::Bt709 | TransferFunction::Hlg) && !api.extended_color {
+			return Err("BT.709 and HLG require PyroWave 1.1.1".into());
+		}
+		let device = Device::for_video_context(api, context, queue_mode, true)?;
 		let mut codec = Codec::create(device, width, height, format.chroma)?;
 		codec.set_color_metadata(&format)?;
 		Ok(Self {
@@ -182,7 +192,7 @@ impl PyroWaveEncoder {
 	/// sits at the 203-nit reference white and looks dim beside the device's
 	/// SDR brightness.
 	pub(crate) fn set_sdr_content_as_sdr(&mut self, enabled: bool) {
-		self.sdr_content_as_sdr = enabled;
+		self.sdr_content_as_sdr = enabled && self.format.transfer == TransferFunction::Pq;
 	}
 
 	/// Whether `color_space` frames are encoded as HDR10 by this encoder.
@@ -266,7 +276,7 @@ mod tests {
 		assert_eq!(SOURCE_URL, "https://github.com/Themaister/pyrowave");
 		assert_eq!(SOURCE_REVISION.len(), 40);
 		assert!(SOURCE_REVISION.chars().all(|c| c.is_ascii_hexdigit()));
-		assert_eq!(API_VERSION, (1, 1, 0));
+		assert_eq!(API_VERSION, (1, 1, 1));
 		let base = include_str!("../../../../../vendor/pyrowave-patches/UPSTREAM");
 		assert!(base.lines().any(|line| line == format!("commit {SOURCE_REVISION}")));
 		let nix_dependency = include_str!("../../../../../nix/pyrowave.nix");
@@ -320,7 +330,11 @@ mod tests {
 		);
 		let library = std::env::var_os("MOONSHINE_PYROWAVE_LIBRARY")
 			.expect("set MOONSHINE_PYROWAVE_LIBRARY to the pinned library under test");
-		Api::load().expect("the packaged authoritative PyroWave library must expose the pinned ABI");
+		let api = Api::load().expect("the packaged authoritative PyroWave library must expose the pinned ABI");
+		assert!(
+			api.extended_color,
+			"the current pinned build must provide BT.709 and HLG"
+		);
 		eprintln!("pyrowave-ffi: loaded {}", std::path::Path::new(&library).display());
 	}
 

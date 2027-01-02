@@ -8,11 +8,12 @@ use std::sync::mpsc;
 // `super::super::frame` and `super::super::admission`.
 use super::admission::{CaptureSender, capture_channel};
 use crate::session::capture::clipboard::{Clipboard, ClipboardRequest, Copied};
-use crate::session::capture::cursor::{CursorEndpoint, CursorView};
+use crate::session::capture::cursor::{CursorEndpoint, CursorView, SeparationId};
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{ApplicationDisplay, CaptureCapabilities, CapturePacing, OutputMode};
 use crate::session::display_luminance::DisplayLuminance;
+use crate::session::display_scale::{DisplayScale, ScaleError, ScalePeer};
 use crate::session::manager::SessionShutdownReason;
 
 use super::config::CompositorConfig;
@@ -41,6 +42,9 @@ pub(crate) struct CompositorContext {
 	pub hdr: bool,
 	/// How bright the client's HDR display is, when it knows.
 	pub display_luminance: Option<DisplayLuminance>,
+	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
+	pub auto_hdr_game_executable: Option<String>,
 	pub output_scale: f64,
 	pub log_stats: bool,
 }
@@ -54,16 +58,24 @@ pub(crate) struct CompositorReady {
 /// How long the compositor may take from thread start to XWayland readiness.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(super) struct CompositorReconfigure {
-	pub(super) mode: OutputMode,
-	pub(super) applied: tokio::sync::oneshot::Sender<Result<bool, String>>,
+pub(super) enum CompositorReconfigure {
+	Mode {
+		mode: OutputMode,
+		applied: tokio::sync::oneshot::Sender<Result<bool, String>>,
+	},
+	Scale {
+		peer: ScalePeer,
+		percent: Option<u16>,
+		applied: tokio::sync::oneshot::Sender<Result<DisplayScale, ScaleError>>,
+	},
+	ResetScale(tokio::sync::oneshot::Sender<()>),
 }
 
 /// What the session sends the compositor thread while it runs.
 pub(super) struct CompositorRequests {
 	pub(super) input: calloop::channel::Channel<CaptureInputEvent>,
 	pub(super) phase_lock: calloop::channel::Channel<PhaseLockUpdate>,
-	pub(super) separate_cursor: calloop::channel::Channel<bool>,
+	pub(super) separate_cursor: calloop::channel::Channel<Option<SeparationId>>,
 	pub(super) clipboard: calloop::channel::Channel<ClipboardRequest>,
 	pub(super) reconfigure: calloop::channel::Channel<CompositorReconfigure>,
 }
@@ -116,6 +128,9 @@ impl CompositorContext {
 			refresh_rate: ctx.refresh_rate,
 			hdr: ctx.hdr,
 			display_luminance: ctx.options.display_luminance,
+			output_luminance: ctx.output_luminance,
+			auto_hdr: ctx.application.auto_hdr,
+			auto_hdr_game_executable: ctx.application.auto_hdr_game_executable.clone(),
 			output_scale,
 			log_stats,
 		}
@@ -197,6 +212,8 @@ impl Compositor {
 			height: context.height,
 			refresh_rate: context.refresh_rate,
 			hdr: context.hdr,
+			output_luminance: context.output_luminance,
+			auto_hdr_output: None,
 			capture_pacing: CapturePacing::Fixed,
 		};
 		// The capture device outlives the compositor thread, EGL thread-local
@@ -259,17 +276,17 @@ impl LaunchedCompositor {
 	}
 	/// Apply `mode` to the live output and return the effective HDR state.
 	///
-	/// An unchanged mode is not sent to the compositor: resetting the output,
-	/// its damage tracking or the clients' advertised wl_output state for a
-	/// media-only reconnect (codec, bitrate, chroma, FEC, ...) has no purpose.
+	/// An unchanged fixed mode can keep its clock. Variable pacing is
+	/// reapplied at PLAY so a new client generation starts with fresh flip
+	/// state even when the output size, rate and HDR mode stay the same.
 	pub async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, StreamError> {
-		if mode == self.mode {
+		if mode == self.mode && mode.capture_pacing == CapturePacing::Fixed {
 			tracing::debug!(?mode, "Reconnect keeps the live compositor output mode");
 			return Ok(self.mode.hdr);
 		}
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
-			.send(CompositorReconfigure { mode, applied })
+			.send(CompositorReconfigure::Mode { mode, applied })
 			.map_err(|_| StreamError::OutputMode)?;
 		let hdr = waiting.await.map_err(|_| StreamError::OutputMode)?.map_err(|error| {
 			tracing::warn!(%error, "Compositor reconfiguration failed");
@@ -277,6 +294,26 @@ impl LaunchedCompositor {
 		})?;
 		self.mode = OutputMode { hdr, ..mode };
 		Ok(hdr)
+	}
+
+	pub(crate) fn request_scale(
+		&self,
+		peer: ScalePeer,
+		percent: Option<u16>,
+	) -> Result<tokio::sync::oneshot::Receiver<Result<DisplayScale, ScaleError>>, ScaleError> {
+		let (applied, waiting) = tokio::sync::oneshot::channel();
+		self.reconfigure_tx
+			.send(CompositorReconfigure::Scale { peer, percent, applied })
+			.map_err(|_| ScaleError::Stopped)?;
+		Ok(waiting)
+	}
+
+	pub(crate) async fn reset_scale(&self) -> Result<(), StreamError> {
+		let (applied, waiting) = tokio::sync::oneshot::channel();
+		self.reconfigure_tx
+			.send(CompositorReconfigure::ResetScale(applied))
+			.map_err(|_| StreamError::OutputMode)?;
+		waiting.await.map_err(|_| StreamError::OutputMode)
 	}
 }
 
@@ -300,20 +337,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod reconfigure_tests {
-	use super::{CapturePacing, CompositorReady, LaunchedCompositor, OutputMode};
-
-	#[tokio::test]
-	async fn only_output_mode_changes_reach_the_live_compositor() {
+impl LaunchedCompositor {
+	/// A handle whose requests arrive at the returned channel.
+	fn for_test(mode: OutputMode) -> (Self, calloop::channel::Channel<CompositorReconfigure>) {
 		let (reconfigure_tx, requests) = calloop::channel::channel();
-		let mode = OutputMode {
-			width: 2880,
-			height: 1920,
-			refresh_rate: 120,
-			hdr: false,
-			capture_pacing: CapturePacing::Fixed,
-		};
-		let mut compositor = LaunchedCompositor {
+		let compositor = Self {
 			ready: CompositorReady {
 				display: crate::session::capture::ApplicationDisplay {
 					xdisplay: 0,
@@ -331,15 +359,40 @@ mod reconfigure_tests {
 			scaling_fit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			mode,
 		};
+		(compositor, requests)
+	}
+
+	/// An output in `mode` that takes no other.
+	pub(crate) fn refusing_modes_for_test(mode: OutputMode) -> Self {
+		Self::for_test(mode).0
+	}
+}
+
+#[cfg(test)]
+mod reconfigure_tests {
+	use super::{CapturePacing, LaunchedCompositor, OutputMode};
+
+	#[tokio::test]
+	async fn identical_variable_mode_reaches_the_compositor_to_reset_pacing() {
+		let mode = OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
+			width: 2880,
+			height: 1920,
+			refresh_rate: 120,
+			hdr: false,
+			capture_pacing: CapturePacing::Fixed,
+		};
+		let (mut compositor, requests) = LaunchedCompositor::for_test(mode);
 		// A codec/bitrate/chroma-only reconnect keeps the output untouched.
 		assert_eq!(compositor.reconfigure(mode).await, Ok(false));
 		assert!(requests.try_recv().is_err());
 
 		let responder = std::thread::spawn(move || {
 			let mut applied = Vec::new();
-			while let Ok(request) = requests.recv() {
-				applied.push(request.mode);
-				let _ = request.applied.send(Ok(request.mode.hdr));
+			while let Ok(super::CompositorReconfigure::Mode { mode, applied: reply }) = requests.recv() {
+				applied.push(mode);
+				let _ = reply.send(Ok(mode.hdr));
 			}
 			applied
 		});
@@ -363,10 +416,11 @@ mod reconfigure_tests {
 		];
 		for change in changes {
 			assert_eq!(compositor.reconfigure(change).await, Ok(change.hdr));
-			// Repeating the now-applied mode is again a no-op.
 			assert_eq!(compositor.reconfigure(change).await, Ok(change.hdr));
 		}
 		drop(compositor);
-		assert_eq!(responder.join().unwrap(), changes);
+		let mut expected = changes.to_vec();
+		expected.push(changes[3]);
+		assert_eq!(responder.join().unwrap(), expected);
 	}
 }

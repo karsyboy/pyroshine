@@ -2,6 +2,8 @@
 // Pyroshine server (`/api/v1/`).
 
 import type {
+  ClientDevice,
+  ClientFamilyPreference,
   ClientPermissions,
   ClientSettings,
   RestorePlan,
@@ -85,9 +87,9 @@ export interface Backend {
   restoreDesktop(): Promise<DesktopStatus>;
   /// Shut down normally and start again; ends a running session.
   restart(): Promise<void>;
-  approvePairing(clientId: string, request: string, pin: string, label: string): Promise<void>;
+  approvePairing(clientId: string, request: string, pin: string, label: string, device?: ClientDevice | null, family?: ClientFamilyPreference): Promise<void>;
   rejectPairing(clientId: string, request: string): Promise<void>;
-  createPairingLink(): Promise<PairingLink>;
+  createPairingLink(device?: ClientDevice | null): Promise<PairingLink>;
   withdrawPairingLink(): Promise<void>;
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;

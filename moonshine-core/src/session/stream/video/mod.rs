@@ -15,6 +15,7 @@ mod context;
 mod diagnostics;
 mod format;
 mod handle;
+pub(crate) mod packed_chroma;
 pub(crate) mod path_test;
 mod pipeline;
 pub(crate) mod pipeline_rates;
@@ -29,7 +30,7 @@ pub(crate) mod transport;
 mod tests;
 
 pub use self::config::{VideoStreamConfig, video_bitrate_within};
-pub use self::context::VideoStreamContext;
+pub use self::context::{DolbyVisionProfile, VideoStreamContext};
 pub use self::format::{
 	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
 	VideoChromaSampling, VideoCodec, VideoDynamicRange, VideoFormat,
@@ -37,7 +38,7 @@ pub use self::format::{
 pub(crate) use self::handle::VideoStreamHandle;
 pub(crate) use self::pipeline::KcmpProbe;
 pub use self::pipeline::{ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable};
-pub(crate) use self::pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
+pub(crate) use self::pipeline::{color_description_for, convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use self::pyrowave::PyroWaveQueueMode;
 pub(crate) use self::stats::ClientTelemetry;
 pub use self::stats::FrameStats;

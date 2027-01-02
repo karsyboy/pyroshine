@@ -79,11 +79,12 @@ fn copied_bytes(layout: &Layout) -> Vec<std::ops::Range<u64>> {
 	ranges
 }
 
-const FORMATS: [ConvertFormat; 4] = [
+const FORMATS: [ConvertFormat; 5] = [
 	ConvertFormat::Nv12,
 	ConvertFormat::P010,
 	ConvertFormat::Yuv444,
 	ConvertFormat::Yuv444P10,
+	ConvertFormat::Yuv444Planar10,
 ];
 
 /// The multi-planar Vulkan image format of a 2-plane conversion format.
@@ -93,7 +94,7 @@ fn vulkan_format(format: ConvertFormat) -> vk::Format {
 		ConvertFormat::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
 		ConvertFormat::Yuv444 => vk::Format::G8_B8R8_2PLANE_444_UNORM,
 		ConvertFormat::Yuv444P10 => vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
-		ConvertFormat::Xyuv | ConvertFormat::Y410 => vk::Format::UNDEFINED,
+		ConvertFormat::Xyuv | ConvertFormat::Y410 | ConvertFormat::Yuv444Planar10 => vk::Format::UNDEFINED,
 	}
 }
 
@@ -235,7 +236,10 @@ fn every_copied_byte_has_exactly_one_writer() {
 		seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
 		extents.push((1 + (seed >> 33) as u32 % 700, 1 + (seed >> 13) as u32 % 300));
 	}
-	for format in FORMATS {
+	for format in FORMATS
+		.into_iter()
+		.filter(|&format| vulkan_format(format) != vk::Format::UNDEFINED)
+	{
 		for &frame in &extents {
 			let extent = tight_extent(format, frame);
 			let layout = Layout::new(format, extent).unwrap();
@@ -260,6 +264,35 @@ fn every_copied_byte_has_exactly_one_writer() {
 			assert!(y.buffer_row_length >= y.image_extent.width && c.buffer_row_length >= c.image_extent.width);
 		}
 	}
+}
+
+#[test]
+fn nvenc_planar_444_layout_preserves_pitch_plane_order_and_odd_edges() {
+	let layout = Layout::aligned(ConvertFormat::Yuv444Planar10, (5, 3), 256).unwrap();
+	assert_eq!(layout.plane_count(), 3);
+	assert_eq!(layout.row_pitch_bytes(), 256);
+	assert_eq!(layout.luma_rows(), 4);
+	assert_eq!(layout.chroma_pitch, layout.luma_pitch);
+	assert_eq!(layout.chroma_offset * 4, 1024);
+	assert_eq!(layout.cr_offset().unwrap() * 4, 2048);
+	assert_eq!(layout.size, 3072);
+
+	let mut bytes = vec![0xff; layout.size as usize];
+	for (plane, level) in [120u16, 343, 781].into_iter().enumerate() {
+		for y in 0..3 {
+			for x in 0..5 {
+				let offset = plane * 1024 + y * 256 + x * 2;
+				let code = level + (y * 5 + x) as u16;
+				bytes[offset..offset + 2].copy_from_slice(&(code << 6).to_le_bytes());
+			}
+		}
+	}
+	let planes = layout.read_planes(&bytes).unwrap();
+	assert_eq!(planes.luma, (120..135).collect::<Vec<_>>());
+	assert_eq!(
+		planes.chroma,
+		(0..15).map(|offset| [343 + offset, 781 + offset]).collect::<Vec<_>>()
+	);
 }
 
 #[test]
@@ -413,8 +446,8 @@ fn bt601_is_a_bit_of_the_sdr_color_codes() {
 		(ColorSpace::Gamma22ToSrgb, ColorSpace::Gamma22ToSrgbBt601),
 		(ColorSpace::Bt1886ToSrgb, ColorSpace::Bt1886ToSrgbBt601),
 	] {
-		assert!(color_space_code(space) < 8);
-		assert_eq!(color_space_code(bt601), color_space_code(space) | 8);
+		assert!(color_space_code(space) < 16);
+		assert_eq!(color_space_code(bt601), color_space_code(space) | 16);
 	}
 	for space in [
 		ColorSpace::Bt2020,
@@ -422,6 +455,15 @@ fn bt601_is_a_bit_of_the_sdr_color_codes() {
 		ColorSpace::Bt709LinearToBt2020Pq,
 	] {
 		assert!((1..=3).contains(&color_space_code(space)));
+	}
+	for source in [
+		FrameColorSpace::Srgb,
+		FrameColorSpace::Bt2020Pq,
+		FrameColorSpace::ScrgbLinear,
+		FrameColorSpace::Gamma22,
+		FrameColorSpace::Bt1886,
+	] {
+		assert!((8..=12).contains(&color_space_code(ColorSpace::Hlg(source))));
 	}
 }
 
@@ -619,6 +661,132 @@ fn converter_matches_reference_on_gpu() {
 	gpu::reference_matrix();
 }
 
+#[test]
+fn auto_hdr_reference_preserves_anchors_and_bounds() {
+	use crate::session::auto_hdr::{AutoHdrConfig, AutoHdrParameters};
+
+	let normal = AutoHdrConfig::default().parameters();
+	assert_eq!(reference::inverse_tone_map([0.0; 3], normal), [0.0; 3]);
+	for (input, nits) in [(0.18, 36.0), (0.75, 203.0), (1.0, 1000.0)] {
+		assert!(
+			reference::inverse_tone_map([input; 3], normal)
+				.iter()
+				.all(|v| (v - nits).abs() < 1e-8)
+		);
+	}
+	let fixed = AutoHdrParameters {
+		intensity_percent: 0,
+		..normal
+	};
+	assert_eq!(reference::inverse_tone_map([1.0; 3], fixed), [203.0; 3]);
+	assert_eq!(
+		reference::inverse_tone_map([0.0, 0.25, 1.0], fixed),
+		[0.0, 50.75, 203.0]
+	);
+	assert_eq!(fixed.mastering().mastering.unwrap().max_luminance, 2_030_000);
+	assert!(normal.mastering().max_cll.is_none());
+	assert!(normal.mastering().max_fall.is_none());
+
+	for contrast_percent in [50, 100, 200] {
+		for saturation_percent in [0, 100, 200] {
+			let extreme = AutoHdrParameters {
+				peak_nits: 10_000,
+				sdr_white_nits: 500,
+				middle_gray_nits: 1,
+				contrast_percent,
+				saturation_percent,
+				..normal
+			};
+			let mut last = 0.0;
+			for i in 0..=4096 {
+				let x = f64::from(i) / 4096.0;
+				let [y, ..] = reference::inverse_tone_map([x; 3], extreme);
+				assert!(y.is_finite() && y >= last && y <= 10_000.0, "{x}: {y} after {last}");
+				last = y;
+				for rgb in [[x, 1.0, 0.0], [0.0, x, 1.0], [1.0, 0.0, x]] {
+					assert!(
+						reference::inverse_tone_map(rgb, extreme)
+							.iter()
+							.all(|v| (0.0..=10_000.0).contains(v))
+					);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+#[ignore = "needs a Vulkan HEVC GPU: MOONSHINE_TEST_GPU=1"]
+fn hdr_luminance_matches_reference_on_gpu() {
+	gpu::require();
+	gpu::hdr_luminance();
+}
+
+#[test]
+#[ignore = "needs a HEVC Main10 Vulkan Video GPU and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn auto_hdr_converter_and_hevc_on_gpu() {
+	gpu::require();
+	gpu::auto_hdr();
+}
+
+#[test]
+#[ignore = "needs NVIDIA TrueHDR, Vulkan Video HEVC and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn true_hdr_converter_and_hevc_across_epochs_on_gpu() {
+	gpu::require();
+	gpu::true_hdr();
+}
+
+/// TrueHDR fails in the middle of a stream: the frame is converted with ITM and
+/// the stream goes on. The NVIDIA runtime and CUDA are stand-ins, the Vulkan
+/// side is real.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core true_hdr_failure -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Vulkan HEVC Main10 GPU: MOONSHINE_TEST_GPU=1"]
+fn true_hdr_failure_continues_with_itm_on_gpu() {
+	gpu::require();
+	gpu::true_hdr_failure();
+}
+
+#[test]
+fn a_stream_checks_every_conversion_it_can_need() {
+	use crate::session::auto_hdr::{AutoHdrConfig, SdrToHdr};
+	use crate::session::capture::frame::FrameColorSpace;
+	use crate::session::stream::video::TransferFunction;
+
+	let itm = AutoHdrConfig::default().parameters();
+	let hlg = ColorSpace::Hlg(FrameColorSpace::Srgb);
+	for (initial, colors, expansions) in [
+		(
+			ColorSpace::Bt2020,
+			vec![ColorSpace::Bt2020, ColorSpace::Bt709],
+			vec![ColorSpace::AutoHdr(itm)],
+		),
+		(hlg, vec![hlg], vec![ColorSpace::AutoHdrHlg(itm, FrameColorSpace::Srgb)]),
+		(ColorSpace::Bt709, vec![ColorSpace::Bt709], vec![]),
+		(ColorSpace::Bt601, vec![ColorSpace::Bt601], vec![]),
+	] {
+		assert_eq!(super::self_check::stream_colors(initial), (colors, expansions));
+	}
+
+	// Without a correct ITM, its frames stay SDR and the others keep their path.
+	let itm_frame = Some(SdrToHdr::VulkanItm(itm));
+	let reference_white = Some(SdrToHdr::ReferenceWhite(203));
+	assert_eq!(super::usable_expansion(itm_frame, true), itm_frame);
+	assert_eq!(super::usable_expansion(itm_frame, false), None);
+	assert_eq!(super::usable_expansion(reference_white, false), reference_white);
+
+	// What a frame that TrueHDR fails on is converted with.
+	let source = FrameColorSpace::Gamma22;
+	assert_eq!(
+		super::itm_color(itm, TransferFunction::Pq, source),
+		ColorSpace::AutoHdr(itm)
+	);
+	assert_eq!(
+		super::itm_color(itm, TransferFunction::Hlg, source),
+		ColorSpace::AutoHdrHlg(itm, source)
+	);
+}
+
 /// End to end through the encoders: convert, encode, decode with `ffmpeg`
 /// and compare with the reference for every codec, chroma format and bit
 /// depth the GPU encodes, at aligned and unaligned extents.
@@ -698,6 +866,13 @@ fn vaapi_bt601_stream_decodes_to_its_source_on_gpu() {
 fn nvenc_bt601_stream_decodes_to_its_source_on_gpu() {
 	gpu::require();
 	gpu::bt601_streams(EncoderBackend::Nvenc);
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU with NVENC and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn packed_chroma_encode_decode_on_gpu() {
+	gpu::require();
+	gpu::packed_chroma_encode_decode();
 }
 
 /// Drop three distinct moving pictures, including the first recovery AU.
@@ -1226,7 +1401,14 @@ mod gpu {
 
 	/// Late composition in the source encoding, as GLES blends it.
 	fn composite(rgb: [f32; 3], (x, y): (u32, u32), layers: &[TestLayer], color: Color) -> [f32; 3] {
-		let mut dst = rgb.map(f64::from);
+		let mut dst = match color.space {
+			ColorSpace::AutoHdr(itm) => reference::auto_hdr_signal(rgb.map(f64::from), itm),
+			ColorSpace::AutoHdrHlg(itm, source) => reference::hlg_itm_display(rgb.map(f64::from), itm, source),
+			ColorSpace::Hlg(source) => {
+				reference::hlg_source_display(rgb.map(f64::from), source, f64::from(color.sdr_white_nits))
+			},
+			_ => rgb.map(f64::from),
+		};
 		for layer in layers {
 			let (rx, ry) = (x as i32 - layer.x, y as i32 - layer.y);
 			if rx < 0 || ry < 0 || rx >= layer.width as i32 || ry >= layer.height as i32 {
@@ -1240,6 +1422,9 @@ mod gpu {
 			for c in 0..3 {
 				dst[c] = o[c] + dst[c] * (1.0 - o[3]);
 			}
+		}
+		if matches!(color.space, ColorSpace::AutoHdrHlg(..) | ColorSpace::Hlg(_)) {
+			dst = reference::display_to_hlg(dst);
 		}
 		dst.map(|c| c as f32)
 	}
@@ -1272,28 +1457,14 @@ mod gpu {
 		}
 	}
 
-	/// Convert `source` (bytes of `case.source_format`) with `layers` and
-	/// compare the output buffer with the reference. The buffer is filled
-	/// with a sentinel first, so unwritten samples fail.
-	fn check(
+	/// Convert into a buffer primed with a sentinel so unwritten samples fail.
+	fn converted_planes(
 		context: &VideoContext,
 		case: &Case,
 		source: &DmaBufImport,
-		bytes: &[u8],
-		layers: (&Layers<'_>, &[TestLayer]),
-	) -> Result<reference::Agreement, String> {
-		check_use(context, case, source, bytes, layers, false)
-	}
-
-	/// [`check`]; with `first_use`, `source` is a DMA-BUF its producer released.
-	fn check_use(
-		context: &VideoContext,
-		case: &Case,
-		source: &DmaBufImport,
-		bytes: &[u8],
-		layers: (&Layers<'_>, &[TestLayer]),
+		layers: &Layers<'_>,
 		first_use: bool,
-	) -> Result<reference::Agreement, String> {
+	) -> Result<reference::Planes, String> {
 		let mut converter = InputConverter::create(
 			context.clone(),
 			ConverterConfig {
@@ -1321,10 +1492,31 @@ mod gpu {
 					scaled: false,
 					first_use,
 				},
-				layers.0,
+				layers,
 			)
 			.map_err(|e| format!("dispatch: {e}"))?;
-		let actual = converter.layout.read_planes(converter.readback())?;
+		converter.layout.read_planes(converter.readback())
+	}
+
+	fn check(
+		context: &VideoContext,
+		case: &Case,
+		source: &DmaBufImport,
+		bytes: &[u8],
+		layers: (&Layers<'_>, &[TestLayer]),
+	) -> Result<reference::Agreement, String> {
+		check_use(context, case, source, bytes, layers, false)
+	}
+
+	fn check_use(
+		context: &VideoContext,
+		case: &Case,
+		source: &DmaBufImport,
+		bytes: &[u8],
+		layers: (&Layers<'_>, &[TestLayer]),
+		first_use: bool,
+	) -> Result<reference::Agreement, String> {
+		let actual = converted_planes(context, case, source, layers.0, first_use)?;
 		let texel_size = texel_bytes(case.source_format);
 		let (sw, sh) = case.source_extent;
 		let rgb = |x: u32, y: u32| {
@@ -1338,7 +1530,18 @@ mod gpu {
 			)
 		};
 		let row = rows(case.extent);
-		let expected = reference::convert(case.format, case.color, case.frame, case.extent, &rgb, &row);
+		let comparison = if matches!(
+			case.color.space,
+			ColorSpace::AutoHdr(_) | ColorSpace::AutoHdrHlg(..) | ColorSpace::Hlg(_)
+		) {
+			Color {
+				space: ColorSpace::Bt2020,
+				..case.color
+			}
+		} else {
+			case.color
+		};
+		let expected = reference::convert(case.format, comparison, case.frame, case.extent, &rgb, &row);
 		reference::compare(&expected, &actual, 1, &row)
 	}
 
@@ -1638,7 +1841,12 @@ mod gpu {
 			let create = started.elapsed();
 			drop(created);
 			let started = std::time::Instant::now();
-			let checked = self_check(&context, ConversionQueueMode::Auto, format);
+			let checked = self_check(
+				&context,
+				ConversionQueueMode::Auto,
+				format,
+				&[(ColorSpace::Bt709, false)],
+			);
 			eprintln!(
 				"{format:?}: converter creation {:.2} ms, self-check {:.2} ms",
 				create.as_secs_f64() * 1e3,
@@ -1646,6 +1854,32 @@ mod gpu {
 			);
 			if let Err(e) = checked {
 				failures.push(format!("{format:?} self-check: {e}"));
+			}
+			if format.bit_depth() == 10 {
+				// What a stream adds for SDR content and Auto HDR, next to its
+				// own conversion.
+				let config = ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame: (1365, 767),
+					extent,
+					format,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt2020,
+					full_range: false,
+				};
+				let started = std::time::Instant::now();
+				let base = self_check(&context, config.queue, format, &[(config.color_space, false)]);
+				let base_time = started.elapsed();
+				let started = std::time::Instant::now();
+				let stream = super::super::self_check::check_stream(&context, config, false);
+				eprintln!(
+					"{format:?}: HDR10 self-check {:.2} ms, with SDR and Auto HDR {:.2} ms",
+					base_time.as_secs_f64() * 1e3,
+					started.elapsed().as_secs_f64() * 1e3
+				);
+				if base.is_err() || !matches!(stream, Ok(Ok(()))) {
+					failures.push(format!("{format:?} HDR10 self-check: {base:?} {stream:?}"));
+				}
 			}
 			if let Err(e) = InputConverter::new(
 				context.clone(),
@@ -1786,6 +2020,37 @@ mod gpu {
 				check(&context, &case, &image, &source, (&[None, None], &[])),
 				&mut failures,
 			);
+		}
+
+		use crate::session::capture::frame::FrameColorSpace::*;
+		for (transfer, source_format) in [
+			(Srgb, vk::Format::R8G8B8A8_UNORM),
+			(Gamma22, vk::Format::R8G8B8A8_UNORM),
+			(Bt1886, vk::Format::R8G8B8A8_UNORM),
+			(Bt2020Pq, vk::Format::A2B10G10R10_UNORM_PACK32),
+			(ScrgbLinear, vk::Format::R16G16B16A16_SFLOAT),
+		] {
+			let source = pattern(&mut rng, source_format, frame);
+			let image = source_image(&context, frame, source_format, &source);
+			for full_range in [false, true] {
+				let case = Case {
+					format: ConvertFormat::P010,
+					frame,
+					extent: tight_extent(ConvertFormat::P010, frame),
+					color: Color {
+						space: ColorSpace::Hlg(transfer),
+						full_range,
+						..BT709_LIMITED
+					},
+					source_format,
+					source_extent: frame,
+				};
+				assert_agreement(
+					&format!("HLG from {transfer:?} full={full_range}"),
+					check(&context, &case, &image, &source, (&[None, None], &[])),
+					&mut failures,
+				);
+			}
 		}
 
 		layers_at_frame_edges(&context, &mut rng, &mut failures);
@@ -2820,6 +3085,922 @@ mod gpu {
 		}
 	}
 
+	/// Compare the measured signal before YCbCr packing to an f64 CPU
+	/// reference. Alternating sources with one reused readback slot make
+	/// previous-frame contamination visible.
+	pub(super) fn hdr_luminance() {
+		let context = pixelforge::VideoContextBuilder::new()
+			.require_encode(Codec::H265)
+			.build()
+			.expect("a Vulkan HEVC encoder");
+		eprintln!("HDR luminance on {}", device_name(&context));
+		let rgba = vk::Format::R8G8B8A8_UNORM;
+		let pq = Color {
+			space: ColorSpace::Bt2020,
+			..BT709_LIMITED
+		};
+		let itm = crate::session::auto_hdr::AutoHdrConfig::default().parameters();
+		let auto_hdr = Color {
+			space: ColorSpace::AutoHdr(itm),
+			..pq
+		};
+		let mut histogram_cases = 0;
+		let mut direct_cases = 0;
+		for (frame, format, full_range, packed) in [
+			((67u32, 33u32), ConvertFormat::P010, false, false),
+			((59, 27), ConvertFormat::P010, false, false),
+			((67, 33), ConvertFormat::Yuv444Planar10, false, false),
+			((59, 27), ConvertFormat::Yuv444Planar10, true, false),
+			((67, 33), ConvertFormat::P010, false, true),
+			((59, 27), ConvertFormat::P010, true, true),
+		] {
+			let pq = Color { full_range, ..pq };
+			let auto_hdr = Color { full_range, ..auto_hdr };
+			let extent = if packed {
+				crate::session::stream::video::packed_chroma::coded_extent(frame.0, frame.1).unwrap()
+			} else {
+				(frame.0.next_multiple_of(16), frame.1.next_multiple_of(16))
+			};
+			let config = ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent,
+				format,
+				row_alignment: 4,
+				color_space: pq.space,
+				full_range: pq.full_range,
+			};
+			let make_converter = || InputConverter::create_inner(context.clone(), config, true, packed, false).unwrap();
+			let mut reference = make_converter();
+			let mut analysis = make_converter();
+			analysis.enable_luminance().unwrap();
+			let direct_target = if format == ConvertFormat::P010 && !packed {
+				luminance_target(&context, extent, true)
+			} else {
+				None
+			};
+			let mut direct = direct_target.as_ref().map(|_| {
+				let mut converter = InputConverter::create(context.clone(), config, false).unwrap();
+				converter.enable_luminance().unwrap();
+				converter
+			});
+			for site in [ChromaSiting::Center, ChromaSiting::Left] {
+				reference.set_chroma_siting(site);
+				analysis.set_chroma_siting(site);
+				if let Some(direct) = &mut direct {
+					direct.set_chroma_siting(site);
+				}
+				use crate::session::capture::frame::FrameColorSpace;
+				let hlg = |source| Color {
+					space: ColorSpace::Hlg(source),
+					..pq
+				};
+				for (index, color, overlay) in [
+					(0, pq, false),
+					(1, pq, false),
+					(0, pq, false),
+					(2, pq, true),
+					(3, auto_hdr, true),
+					(4, BT709_LIMITED, false),
+					(5, pq, false),
+					(0, hlg(FrameColorSpace::Bt2020Pq), false),
+					(8, hlg(FrameColorSpace::Bt2020Pq), false),
+					(7, hlg(FrameColorSpace::Srgb), false),
+					(
+						6,
+						Color {
+							space: ColorSpace::AutoHdrHlg(itm, FrameColorSpace::Srgb),
+							..pq
+						},
+						true,
+					),
+				] {
+					let rgb = |x, y| {
+						if index == 0 || (x != frame.0 - 1 && y < frame.1 / 2) {
+							[0, 0, 0]
+						} else {
+							[96 + 18 * index, 87 + 9 * index, 112 + index]
+						}
+					};
+					let bytes = (0..frame.1)
+						.flat_map(|y| (0..frame.0).flat_map(move |x| rgb(x, y).into_iter().chain([255])))
+						.collect::<Vec<_>>();
+					let source = source_image(&context, frame, rgba, &bytes);
+					let cursor = OverlayImage {
+						generation: 1,
+						width: 5,
+						height: 3,
+						format: OverlayFormat::Rgba8,
+						pixels: [96, 128, 77, 128].repeat(15).into_boxed_slice(),
+					};
+					let layers = [
+						None,
+						overlay.then_some(Layer {
+							input: LayerInput::Pixels(&cursor),
+							x: 2,
+							y: 1,
+							width: 5,
+							height: 3,
+							opacity: 0.75,
+						}),
+					];
+					let cpu_layers = overlay.then(|| TestLayer {
+						x: 2,
+						y: 1,
+						width: 5,
+						height: 3,
+						opacity: 0.75,
+						opaque: false,
+						texel: Box::new(|_, _| [96.0 / 255.0, 128.0 / 255.0, 77.0 / 255.0, 128.0 / 255.0]),
+					});
+					for converter in [&mut reference, &mut analysis] {
+						converter.set_color(color.space, color.full_range, color.sdr_white_nits);
+						luminance_to_host(converter, &source, rgba, &layers);
+					}
+					assert_eq!(
+						analysis.readback(),
+						reference.readback(),
+						"case {index} changed encoder input"
+					);
+					let measured = std::mem::take(&mut analysis.pending_luminance);
+					let actual = analysis.completed_luminance(measured);
+					if let (Some(direct), Some(target)) = (&mut direct, &direct_target) {
+						direct.set_color(color.space, color.full_range, color.sdr_white_nits);
+						let measured = direct
+							.convert(&source, rgba, false, false, &layers, luminance_image(target))
+							.unwrap()
+							.luminance;
+						assert_eq!(measured, actual, "direct-storage measurement differs");
+						let readback = host_buffer(&context, direct.layout.size, vk::BufferUsageFlags::TRANSFER_DST);
+						submit(&context, |cmd| unsafe {
+							context.device().cmd_copy_image_to_buffer(
+								cmd,
+								target.image,
+								vk::ImageLayout::GENERAL,
+								readback.0,
+								&direct.layout.copy_regions(),
+							);
+						});
+						// SAFETY: the copy completed and the mapping covers the converter layout.
+						let bytes = unsafe { std::slice::from_raw_parts(readback.2, direct.layout.size as usize) };
+						let actual_planes = direct.layout.read_planes(bytes).unwrap();
+						let expected_planes = reference.layout.read_planes(reference.readback()).unwrap();
+						assert_eq!(actual_planes.luma, expected_planes.luma);
+						assert_eq!(actual_planes.chroma, expected_planes.chroma);
+						free_buffer(&context, readback);
+						direct_cases += 1;
+					}
+					if index == 4 {
+						assert!(actual.is_none(), "SDR inherited an HDR sample");
+						continue;
+					}
+					let actual = actual.expect("complete HDR histogram");
+					let mut expected = [0; 128];
+					let mut peak = 0.0_f64;
+					let mut channel_peaks = [0.0_f64; 3];
+					let mut maxrgb_sum = 0.0;
+					let mut maxrgb_sorted = Vec::new();
+					let mut sorted = Vec::new();
+					for y in 0..frame.1 {
+						for x in 0..frame.0 {
+							let signal = composite(
+								rgb(x, y).map(|c| f32::from(c) / 255.0),
+								(x, y),
+								cpu_layers.as_slice(),
+								color,
+							);
+							let [r, g, b] = if matches!(color.space, ColorSpace::Hlg(_) | ColorSpace::AutoHdrHlg(..)) {
+								let scene = signal.map(f64::from).map(|v| {
+									if v <= 0.5 {
+										v * v / 3.0
+									} else {
+										(((v - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+									}
+								});
+								let y = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
+								scene.map(|v| v * 1000.0 * y.powf(0.2))
+							} else {
+								signal.map(|v| reference::pq_decode_nits(f64::from(v)))
+							};
+							let nits = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+							peak = peak.max(nits);
+							for (peak, component) in channel_peaks.iter_mut().zip([r, g, b]) {
+								*peak = peak.max(component);
+							}
+							let maxrgb = r.max(g).max(b);
+							maxrgb_sum += maxrgb;
+							maxrgb_sorted.push(maxrgb);
+							let bin = if nits < 0.25 {
+								0
+							} else {
+								1 + ((nits * 4.0).log2() * 8.0) as usize
+							};
+							expected[bin] += 1;
+							sorted.push(nits);
+						}
+					}
+					assert_eq!(actual.histogram(), &expected, "HDR histogram case {index} at {frame:?}");
+					for (measured, expected) in actual
+						.channel_peaks
+						.into_iter()
+						.zip(channel_peaks)
+						.chain([(actual.peak_nits, peak)])
+					{
+						assert!(
+							(f64::from(measured) - expected).abs() <= 0.02 + expected * 0.001,
+							"peak case {index}: {measured} vs {expected}"
+						);
+					}
+					let mean = maxrgb_sum / maxrgb_sorted.len() as f64;
+					assert!((f64::from(actual.average_maxrgb_nits) - mean).abs() <= 0.05 + mean * 0.001);
+					maxrgb_sorted.sort_unstable_by(f64::total_cmp);
+					for percentile in [1, 25, 50, 75, 90, 95, 99] {
+						let rank = (maxrgb_sorted.len() * percentile as usize).div_ceil(100);
+						let nits = maxrgb_sorted[rank - 1];
+						let estimate = f64::from(actual.maxrgb_percentile_nits(percentile));
+						assert!((estimate - nits).abs() <= 0.125_f64.max(nits * 0.045));
+					}
+					sorted.sort_unstable_by(f64::total_cmp);
+					for percentile in [50, 95, 99] {
+						let rank = (sorted.len() * percentile as usize).div_ceil(100);
+						let nits = sorted[rank - 1];
+						let estimate = f64::from(actual.percentile_nits(percentile));
+						assert!((estimate - nits).abs() <= 0.125_f64.max(nits * 0.045));
+					}
+					histogram_cases += 1;
+				}
+			}
+		}
+		eprintln!("{histogram_cases} exact CPU/GPU histograms with matched peaks and percentiles");
+		eprintln!("{direct_cases} matching direct-storage cases (zero means unsupported)");
+		for frame in [(1920, 1080), (3840, 2160)] {
+			let config = ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent: frame,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: pq.space,
+				full_range: pq.full_range,
+			};
+			let target = luminance_target(&context, frame, false).expect("P010 conversion target");
+			for (label, bytes) in [
+				("black", [0, 0, 0, 255].repeat((frame.0 * frame.1) as usize)),
+				("mixed", pattern(&mut Rng(0x51a7), rgba, frame)),
+			] {
+				let source = source_image(&context, frame, rgba, &bytes);
+				for enabled in [false, true, true, false] {
+					let mut converter = InputConverter::create(context.clone(), config, false).unwrap();
+					if enabled {
+						converter.enable_luminance().unwrap();
+					}
+					let mut ns = Vec::new();
+					for i in 0..96 {
+						converter.conversions = 0;
+						let outcome = converter
+							.convert(&source, rgba, false, false, &[None, None], luminance_image(&target))
+							.unwrap();
+						if let Some(sample) = outcome.luminance {
+							std::hint::black_box(sample);
+						}
+						if i >= 16 {
+							ns.push(outcome.gpu_ns.expect("GPU timestamps"));
+						}
+					}
+					ns.sort_unstable();
+					let quantile = |percentile: usize| ns[(ns.len() * percentile).div_ceil(100) - 1] / 1000;
+					eprintln!(
+						"{frame:?} {label} analysis={enabled}: {} samples p50/p95/p99={}/{}/{} us",
+						ns.len(),
+						quantile(50),
+						quantile(95),
+						quantile(99)
+					);
+				}
+			}
+		}
+	}
+
+	fn luminance_target(context: &VideoContext, extent: (u32, u32), storage: bool) -> Option<PlanarImage> {
+		let target = planar_image(context, extent, vulkan_format(ConvertFormat::P010), storage)?;
+		submit(context, |cmd| {
+			barrier(
+				context,
+				cmd,
+				&[image_barrier(
+					target.image,
+					vk::ImageLayout::UNDEFINED,
+					vk::ImageLayout::GENERAL,
+					vk::ImageAspectFlags::COLOR,
+				)],
+			);
+		});
+		Some(target)
+	}
+
+	fn luminance_image(target: &PlanarImage) -> Target {
+		Target::Image {
+			image: target.image,
+			layout: vk::ImageLayout::GENERAL,
+			storage_views: target.storage_views,
+		}
+	}
+
+	fn luminance_to_host(
+		converter: &mut InputConverter,
+		source: &DmaBufImport,
+		format: vk::Format,
+		layers: &Layers<'_>,
+	) {
+		let view = converter.source_view(source, format).unwrap();
+		converter
+			.convert_to_host(
+				&SourceBinding {
+					image: source.image(),
+					view,
+					extent: source.extent(),
+					scaled: false,
+					first_use: false,
+				},
+				layers,
+			)
+			.unwrap();
+	}
+
+	pub(super) fn auto_hdr() {
+		use crate::session::auto_hdr::AutoHdrConfig;
+		use crate::session::capture::frame::Hdr10Metadata;
+		use crate::session::stream::video::pipeline::hdr_sei;
+
+		// This fixture owns its Vulkan source images and needs no DRM capture node.
+		let context = pixelforge::VideoContextBuilder::new()
+			.require_encode(Codec::H265)
+			.build()
+			.expect("a Vulkan HEVC encoder");
+		eprintln!("Auto HDR on {}", device_name(&context));
+		let case = CODEC_CASES[3];
+		let frame = (1920, 1080);
+		let extent = conversion_extent(case.codec, frame.0, frame.1).unwrap();
+		let sample = |x: u32, y: u32| -> [u8; 3] {
+			if y < frame.1 / 2 {
+				[(x * 255 / (frame.0 - 1)) as u8; 3]
+			} else {
+				[
+					[255, 0, 0],
+					[255, 255, 0],
+					[0, 255, 0],
+					[0, 255, 255],
+					[0, 0, 255],
+					[255, 0, 255],
+				][(x / (frame.0 / 6)) as usize]
+			}
+		};
+		let bytes = (0..frame.1)
+			.flat_map(|y| (0..frame.0).flat_map(move |x| sample(x, y).into_iter().chain([255])))
+			.collect::<Vec<_>>();
+		let rgba = vk::Format::R8G8B8A8_UNORM;
+		let source = source_image(&context, frame, rgba, &bytes);
+		let standard = AutoHdrConfig::default().parameters();
+		let lower_peak = crate::session::auto_hdr::AutoHdrParameters {
+			peak_nits: 600,
+			..standard
+		};
+		let cases = [
+			(
+				"fixed",
+				crate::session::auto_hdr::AutoHdrParameters {
+					intensity_percent: 0,
+					..standard
+				},
+			),
+			("600", lower_peak),
+			("1000", standard),
+			(
+				"extreme",
+				crate::session::auto_hdr::AutoHdrParameters {
+					peak_nits: 10_000,
+					middle_gray_nits: 1,
+					sdr_white_nits: 80,
+					contrast_percent: 50,
+					saturation_percent: 200,
+					..standard
+				},
+			),
+		];
+		let cursor = OverlayImage {
+			generation: 1,
+			width: 64,
+			height: 32,
+			format: OverlayFormat::Rgba8,
+			pixels: [128, 128, 128, 128].repeat(64 * 32).into_boxed_slice(),
+		};
+		// Put a premultiplied notification under the cursor. The overlap
+		// checks order as well as texture alpha and window opacity.
+		let notification = source_image(&context, (32, 32), rgba, &[64, 0, 0, 96].repeat(32 * 32));
+		let layers = [
+			Some(Layer {
+				input: LayerInput::Imported {
+					import: &notification,
+					format: rgba,
+					first_use: false,
+					opaque: false,
+				},
+				x: 1800,
+				y: 80,
+				width: 32,
+				height: 32,
+				opacity: 0.75,
+			}),
+			Some(Layer {
+				input: LayerInput::Pixels(&cursor),
+				x: 1800,
+				y: 80,
+				width: 64,
+				height: 32,
+				opacity: 1.0,
+			}),
+		];
+		let cpu_layers = [
+			TestLayer {
+				x: 1800,
+				y: 80,
+				width: 32,
+				height: 32,
+				opacity: 0.75,
+				opaque: false,
+				texel: Box::new(|_, _| [64.0 / 255.0, 0.0, 0.0, 96.0 / 255.0]),
+			},
+			TestLayer {
+				x: 1800,
+				y: 80,
+				width: 64,
+				height: 32,
+				opacity: 1.0,
+				opaque: false,
+				texel: Box::new(|_, _| [128.0 / 255.0; 4]),
+			},
+		];
+		for (label, itm) in cases {
+			let color = Color {
+				space: ColorSpace::AutoHdr(itm),
+				sdr_white_nits: f32::from(itm.sdr_white_nits),
+				..BT709_LIMITED
+			};
+			let agreement = check(
+				&context,
+				&Case {
+					format: case.output,
+					frame,
+					extent,
+					color,
+					source_format: rgba,
+					source_extent: frame,
+				},
+				&source,
+				&bytes,
+				(&layers, &cpu_layers),
+			)
+			.unwrap();
+			eprintln!(
+				"Auto HDR {label}: {} of {} samples differ by one",
+				agreement.differing, agreement.compared
+			);
+			assert!(agreement.differing * 200 <= agreement.compared, "{label}");
+		}
+		use crate::session::capture::frame::FrameColorSpace;
+		for output in [ConvertFormat::P010, ConvertFormat::Yuv444P10] {
+			for full_range in [false, true] {
+				for (source_transfer, itm) in [
+					(FrameColorSpace::Srgb, standard),
+					(FrameColorSpace::Gamma22, lower_peak),
+					(FrameColorSpace::Bt1886, cases[3].1),
+				] {
+					let color = Color {
+						space: ColorSpace::AutoHdrHlg(itm, source_transfer),
+						sdr_white_nits: f32::from(itm.sdr_white_nits),
+						full_range,
+						..BT709_LIMITED
+					};
+					let agreement = check(
+						&context,
+						&Case {
+							format: output,
+							frame,
+							extent: tight_extent(output, frame),
+							color,
+							source_format: rgba,
+							source_extent: frame,
+						},
+						&source,
+						&bytes,
+						(&layers, &cpu_layers),
+					)
+					.unwrap();
+					eprintln!("HLG ITM {output:?} full={full_range} {source_transfer:?}: {agreement:?}");
+				}
+			}
+		}
+		for full_range in [false, true] {
+			for output in [ConvertFormat::Yuv444P10, ConvertFormat::Yuv444Planar10] {
+				let color = Color {
+					space: ColorSpace::AutoHdr(standard),
+					sdr_white_nits: f32::from(standard.sdr_white_nits),
+					full_range,
+					..BT709_LIMITED
+				};
+				let agreement = check(
+					&context,
+					&Case {
+						format: output,
+						frame,
+						extent: tight_extent(output, frame),
+						color,
+						source_format: rgba,
+						source_extent: frame,
+					},
+					&source,
+					&bytes,
+					(&layers, &cpu_layers),
+				)
+				.unwrap();
+				eprintln!("PQ ITM {output:?} full={full_range}: {agreement:?}");
+				assert!(agreement.differing * 200 <= agreement.compared);
+			}
+		}
+
+		// The compositor's HDR capture target can be RGB10 instead of the
+		// game's RGB8. Compare the same pattern with that intermediate rounding.
+		let packed = vk::Format::A2B10G10R10_UNORM_PACK32;
+		let packed_bytes: Vec<u8> = bytes
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.flat_map(|t| {
+				let code = |i: usize| (u32::from(t[i]) * 1023 + 127) / 255;
+				(code(0) | (code(1) << 10) | (code(2) << 20) | (3 << 30)).to_le_bytes()
+			})
+			.collect();
+		let packed_source = source_image(&context, frame, packed, &packed_bytes);
+		let mut parity = Case {
+			format: case.output,
+			frame,
+			extent,
+			color: Color {
+				space: ColorSpace::AutoHdr(standard),
+				sdr_white_nits: f32::from(standard.sdr_white_nits),
+				..BT709_LIMITED
+			},
+			source_format: rgba,
+			source_extent: frame,
+		};
+		let clean = converted_planes(&context, &parity, &source, &[None, None], false).unwrap();
+		let late = converted_planes(&context, &parity, &source, &layers, false).unwrap();
+		let outside_overlay = |y| !(80..112).contains(&y);
+		let unchanged = reference::compare(&clean, &late, 0, &outside_overlay).unwrap();
+		eprintln!(
+			"Auto HDR late layers: {} unchanged samples outside their rows",
+			unchanged.compared
+		);
+		assert!(unchanged.compared > 0);
+		parity.source_format = packed;
+		let composed = converted_planes(&context, &parity, &packed_source, &layers, false).unwrap();
+		let agreement = reference::compare(&late, &composed, 1, &|_| true).unwrap();
+		eprintln!(
+			"Auto HDR RGB8/RGB10 parity: {} of {} samples differ by one",
+			agreement.differing, agreement.compared
+		);
+		let description =
+			pixelforge::ColorDescription::bt2020_pq().with_chroma_location(pixelforge::ChromaLocation::Center);
+		let encoder = Encoder::new(
+			context.clone(),
+			encoder_config(case, frame, false).with_color(StreamColor::Other(description)),
+		)
+		.unwrap();
+		let mut encoder = ConventionalEncoder::Vulkan(VulkanEncoder::new(encoder));
+		let mut converter = InputConverter::new(
+			context,
+			ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent,
+				format: case.output,
+				row_alignment: 4,
+				color_space: ColorSpace::SrgbToBt2020Pq,
+				full_range: false,
+			},
+		)
+		.unwrap();
+		for (label, space) in [
+			("reference-white", ColorSpace::SrgbToBt2020Pq),
+			("600", ColorSpace::AutoHdr(lower_peak)),
+			("1000", ColorSpace::AutoHdr(standard)),
+		] {
+			converter.set_color(space, false, 203.0);
+			let mut timings = Vec::new();
+			let target = encoder.input_target().unwrap();
+			// Compare the same input and encoder slot on the same queue.
+			for i in 0..816 {
+				let outcome = converter
+					.convert(&source, rgba, false, false, &[None, None], target)
+					.unwrap();
+				if i >= 16 {
+					timings.extend(outcome.gpu_ns);
+				}
+			}
+			encoder.request_idr();
+			let packet = block_on(encoder.encode(target).unwrap()).unwrap();
+			assert!(packet.is_key_frame);
+			let metadata = match space {
+				ColorSpace::AutoHdr(itm) => Hdr10Metadata::for_stream(Some(&itm.mastering())),
+				_ => Hdr10Metadata::for_stream(None),
+			};
+			let stream = hdr_sei::inject_hdr_metadata(&packet.data, &metadata, video_format(case.codec));
+			timings.sort_unstable();
+			assert!(!timings.is_empty(), "conversion queue has no timestamps");
+			eprintln!(
+				"{label} compute+copy ns, n={}: p50={} p95={} p99={}",
+				timings.len(),
+				timings[timings.len() / 2],
+				timings[(timings.len() - 1) * 95 / 100],
+				timings[(timings.len() - 1) * 99 / 100]
+			);
+			if let Some(dir) = std::env::var_os("MOONSHINE_TEST_E2E_SAVE_DIR") {
+				std::fs::write(
+					std::path::Path::new(&dir).join(format!("auto-hdr-{label}.hevc")),
+					&stream,
+				)
+				.unwrap();
+			}
+			let (w, h, decoded) = decode(&stream, case).unwrap();
+			assert_eq!((w, h, decoded.len()), (frame.0, frame.1, 1));
+			let cpu = |x, y| sample(x, y).map(|c| f32::from(c) / 255.0);
+			let expected = reference::convert(
+				case.output,
+				Color { space, ..BT709_LIMITED },
+				frame,
+				frame,
+				&cpu,
+				&|_| true,
+			);
+			let mut failures = Vec::new();
+			compare_decoded(label, &expected, &decoded, frame, true, &mut failures);
+			assert!(failures.is_empty(), "{failures:?}");
+		}
+	}
+
+	pub(super) fn true_hdr() {
+		use crate::session::auto_hdr::AutoHdrConfig;
+		use crate::session::capture::frame::{FrameColorSpace, Hdr10Metadata};
+		use crate::session::stream::video::pipeline::hdr_sei;
+		use std::time::Instant;
+
+		let context = pixelforge::VideoContextBuilder::new()
+			.require_encode(Codec::H265)
+			.build()
+			.expect("a Vulkan HEVC encoder");
+		let params = AutoHdrConfig::default().parameters();
+		let rgba = vk::Format::R8G8B8A8_UNORM;
+		let levels = [0, 16, 48, 96, 144, 192, 224, 255];
+		let mut first = None;
+		let count_eventfds = || {
+			std::fs::read_dir("/proc/self/fd")
+				.unwrap()
+				.filter_map(Result::ok)
+				.filter(|entry| {
+					std::fs::read_link(entry.path())
+						.is_ok_and(|path| path == std::path::Path::new("anon_inode:[eventfd]"))
+				})
+				.count()
+		};
+		let mut previous_fds = None;
+		for (frame, case, full_range) in [
+			((1920, 1080), CODEC_CASES[3], false),
+			((960, 540), CODEC_CASES[3], false),
+			((1920, 1080), CODEC_CASES[5], false),
+			((1920, 1080), CODEC_CASES[5], true),
+			((1920, 1080), CODEC_CASES[3], false),
+		] {
+			let encode_config = encoder_config(case, frame, false);
+			if case.pixel_format == PixelFormat::Yuv444 && EncoderCapabilities::query(&context, &encode_config).is_err()
+			{
+				eprintln!("HEVC 4:4:4 10-bit unavailable on this Vulkan device");
+				continue;
+			}
+			let extent = conversion_extent(case.codec, frame.0, frame.1).unwrap();
+			let bytes = (0..frame.1)
+				.flat_map(|_| (0..frame.0).flat_map(|x| [levels[(x * 8 / frame.0) as usize]; 4]))
+				.collect::<Vec<_>>();
+			let source = source_image(&context, frame, rgba, &bytes);
+			let description = pixelforge::ColorDescription::bt2020_pq()
+				.with_full_range(full_range)
+				.with_chroma_location(pixelforge::ChromaLocation::Center);
+			let encoder = Encoder::new(
+				context.clone(),
+				encode_config.with_color(StreamColor::Other(description)),
+			)
+			.unwrap();
+			let mut encoder = ConventionalEncoder::Vulkan(VulkanEncoder::new(encoder));
+			let mut converter = InputConverter::new(
+				context.clone(),
+				ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame,
+					extent,
+					format: case.output,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt2020,
+					full_range,
+				},
+			)
+			.unwrap();
+			let target = encoder.input_target().unwrap();
+			for backend in ["Vulkan ITM", "NVIDIA TrueHDR"] {
+				if backend == "Vulkan ITM" {
+					converter.set_color(ColorSpace::AutoHdr(params), full_range, 203.0);
+				} else {
+					converter.enable_true_hdr(params, FrameColorSpace::Gamma22).unwrap();
+					converter.set_color(ColorSpace::Bt2020, full_range, 203.0);
+				}
+				let mut times = Vec::new();
+				for index in 0..66 {
+					let before = Instant::now();
+					converter
+						.convert(&source, rgba, false, false, &[None, None], target)
+						.unwrap();
+					if index >= 16 {
+						times.push(before.elapsed().as_micros());
+					}
+				}
+				times.sort_unstable();
+				eprintln!(
+					"{backend} {frame:?} {:?} full={full_range} wall-us p50={} p95={} p99={}",
+					case.pixel_format, times[25], times[47], times[49]
+				);
+			}
+			encoder.request_idr();
+			let packet = block_on(encoder.encode(target).unwrap()).unwrap();
+			assert!(packet.is_key_frame);
+			let metadata = Hdr10Metadata::for_stream(Some(&params.mastering()));
+			let stream = hdr_sei::inject_hdr_metadata(&packet.data, &metadata, video_format(case.codec));
+			let (w, h, decoded) = decode(&stream, case).unwrap();
+			assert_eq!((w, h, decoded.len()), (frame.0, frame.1, 1));
+			let luma = &decoded[0][0];
+			let samples =
+				std::array::from_fn::<_, 8, _>(|i| luma[(w * (h / 2) + (2 * i as u32 + 1) * w / 16) as usize]);
+			eprintln!(
+				"TrueHDR {frame:?} {:?} full={full_range} decoded Y {samples:?}",
+				case.pixel_format
+			);
+			let (black, peak, reference_white) = if full_range { (0, 769, 594) } else { (64, 722, 573) };
+			assert!(samples[0].abs_diff(black) <= 4 && samples[7].abs_diff(peak) <= 8);
+			for plane in &decoded[0][1..] {
+				assert!(plane.iter().all(|sample| sample.abs_diff(512) <= 4));
+			}
+			assert!(samples.windows(2).all(|pair| pair[0] <= pair[1]));
+			if frame == (1920, 1080) && case.pixel_format == PixelFormat::Yuv420 {
+				if let Some(previous) = first {
+					assert_eq!(samples, previous);
+				}
+				first = Some(samples);
+			}
+			let white = OverlayImage {
+				generation: 1,
+				width: 64,
+				height: 64,
+				format: OverlayFormat::Rgba8,
+				pixels: vec![255; 64 * 64 * 4].into_boxed_slice(),
+			};
+			let overlay = Some(Layer {
+				input: LayerInput::Pixels(&white),
+				x: 16,
+				y: 16,
+				width: 64,
+				height: 64,
+				opacity: 1.0,
+			});
+			let target = encoder.input_target().unwrap();
+			converter
+				.convert(&source, rgba, false, false, &[overlay, None], target)
+				.unwrap();
+			encoder.request_idr();
+			let packet = block_on(encoder.encode(target).unwrap()).unwrap();
+			let (w, _, decorated) = decode(&packet.data, case).unwrap();
+			let y = &decorated[0][0];
+			let overlay_y = y[(w * 48 + 48) as usize];
+			eprintln!("Overlay reference white code {overlay_y}");
+			assert!(
+				overlay_y.abs_diff(reference_white) <= 13,
+				"overlay white should be about 203 nit: {overlay_y}"
+			);
+			assert!(y[(w * 96 + 48) as usize].abs_diff(black) <= 8);
+			drop(converter);
+			drop(encoder);
+			drop(source);
+			let eventfds = count_eventfds();
+			eprintln!("TrueHDR after epoch teardown: {eventfds} eventfds");
+			if let Some(previous) = previous_fds {
+				assert_eq!(eventfds, previous, "TrueHDR reloaded across epochs");
+			}
+			previous_fds = Some(eventfds);
+		}
+	}
+
+	pub(super) fn true_hdr_failure() {
+		use crate::session::auto_hdr::{AutoHdrConfig, SdrToHdr};
+		use crate::session::capture::frame::{ExportedFrame, FrameColorSpace};
+		use crate::session::stream::video::pipeline::stall_tests::{Stream, read, until};
+		use crate::session::stream::video::pipeline::{EncoderPreference, nvenc::sys::*};
+		use crate::session::stream::video::{ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
+		use moonshine_management::dto::AutoHdrStatus;
+		use std::sync::atomic::Ordering::SeqCst;
+		use std::time::Duration;
+		use true_hdr::fake;
+
+		let parameters = AutoHdrConfig::default().parameters();
+		let true_hdr = |fallback| Some(SdrToHdr::TrueHdr { parameters, fallback });
+		let context = context();
+		let itm = ColorSpace::AutoHdr(parameters);
+
+		// The frame the effect fails on has the pixels of one that ITM converted.
+		let mut rng = Rng(0x7d4);
+		let (frame, rgba) = ((640, 360), vk::Format::R8G8B8A8_UNORM);
+		let source = source_image(&context, frame, rgba, &pattern(&mut rng, rgba, frame));
+		let planes = |fail: bool| {
+			fake::install(&context);
+			fake::RUN.store(-1, SeqCst);
+			let config = ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent: frame,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: itm,
+				full_range: false,
+			};
+			let mut converter = InputConverter::create(context.clone(), config, true).unwrap();
+			if fail {
+				converter.enable_true_hdr(parameters, FrameColorSpace::Srgb).unwrap();
+				converter.true_hdr_fallback = Some(itm);
+				converter.set_color(ColorSpace::Bt2020, false, 203.0);
+			}
+			let view = converter.source_view(&source, rgba).unwrap();
+			let binding = SourceBinding {
+				image: source.image(),
+				view,
+				extent: frame,
+				scaled: false,
+				first_use: false,
+			};
+			converter.convert_to_host(&binding, &[None, None]).unwrap();
+			assert_eq!(converter.true_hdr_error.is_some(), fail);
+			converter.layout.read_planes(converter.readback()).unwrap()
+		};
+		assert!(planes(false) == planes(true), "the redone frame differs from ITM");
+
+		let runtime = tokio::runtime::Runtime::new().unwrap();
+		let _runtime = runtime.enter();
+		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+		// The effect refuses the frame, or CUDA stops with work in flight. Only
+		// the first leaves an effect that another stream may use.
+		for (run, query, returned) in [(-1, CUDA_SUCCESS, true), (0, CUDA_ERROR_UNKNOWN, false)] {
+			fake::install(&context);
+			fake::RUN.store(run, SeqCst);
+			fake::QUERY.store(query, SeqCst);
+			fake::RUNS.store(0, SeqCst);
+			let mut stream = Stream::start_format(&context, EncoderPreference::Vulkan, format, || ());
+			for index in 0..3 {
+				let expand = |frame: &mut ExportedFrame| frame.sdr_to_hdr = true_hdr(true);
+				assert!(read(&stream.send_changed(expand)), "frame {index} is converted");
+				let stats = until(Duration::from_secs(5), || stream.stats.try_recv().ok());
+				let status = stats.unwrap_or_else(|| panic!("frame {index} is sent")).auto_hdr;
+				assert_eq!(status, Some(AutoHdrStatus::VulkanItm), "frame {index}");
+			}
+			assert_eq!(fake::RUNS.load(SeqCst), 1, "the effect is not tried on every frame");
+			assert!(stream.ended.try_recv().is_err(), "the stream goes on");
+			let _ = stream
+				.stop
+				.trigger_shutdown(crate::session::manager::SessionShutdownReason::VideoEncoderStopped);
+			let ended = stream.ended.recv_timeout(Duration::from_secs(5)).expect("a clean end");
+			assert!(ended.cause.is_none());
+			assert_eq!(fake::returned(&context), returned);
+		}
+
+		// An explicitly requested backend has no fallback, and names the reason.
+		fake::install(&context);
+		fake::RUN.store(-1, SeqCst);
+		fake::QUERY.store(CUDA_SUCCESS, SeqCst);
+		let stream = Stream::start_format(&context, EncoderPreference::Vulkan, format, || ());
+		for _ in 0..2 {
+			stream.send_changed(|frame| frame.sdr_to_hdr = true_hdr(false));
+		}
+		let ended = stream
+			.ended
+			.recv_timeout(Duration::from_secs(5))
+			.expect("the stream ends");
+		let cause = ended.cause.expect("the stream names its cause").detail;
+		assert!(cause.contains("Requested TrueHDR is unavailable: NvVFX_Run"), "{cause}");
+	}
+
 	pub(super) fn encode_decode_matrix(stream_config: bool) {
 		let mut failures = Vec::new();
 		let mut checked = 0;
@@ -3091,13 +4272,141 @@ mod gpu {
 		assert_eq!(frames.len(), 3 * PART);
 	}
 
+	pub(super) fn packed_chroma_encode_decode() {
+		use crate::session::stream::video::pipeline::backend::NativeFormat;
+		use crate::session::stream::video::{
+			BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, nvenc, packed_chroma,
+		};
+
+		let context = context();
+		let frame = (1920, 1080);
+		let coded = packed_chroma::coded_extent(frame.0, frame.1).unwrap();
+		let rgb = smooth(frame);
+		let bytes: Vec<u8> = (0..frame.1)
+			.flat_map(|y| (0..frame.0).map(move |x| (x, y)))
+			.flat_map(|(x, y)| rgb(x, y).map(|c| (c * 255.0).round() as u8).into_iter().chain([255]))
+			.collect();
+		let source = source_image(&context, frame, vk::Format::R8G8B8A8_UNORM, &bytes);
+		let rgb = |x, y| {
+			let offset = (y as usize * frame.0 as usize + x as usize) * 4;
+			decode_texel(vk::Format::R8G8B8A8_UNORM, &bytes[offset..offset + 4])
+		};
+		let mut failures = Vec::new();
+		for (codec, depth, _) in packed_chroma::PROFILES {
+			let base = NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, depth, ColorRange::Limited);
+			if let Err(error) = nvenc::probe_packed(&context, base) {
+				assert_eq!(codec, VideoCodec::Av1, "{codec} {depth:?}: {error}");
+				eprintln!("{codec} {depth:?}: {error}");
+				continue;
+			}
+			let output = EncoderBackend::Nvenc
+				.convert_format(ChromaFormat::Yuv420, depth)
+				.unwrap();
+			super::check_packed_chroma(&context, ConversionQueueMode::Auto, output).unwrap();
+			if codec == VideoCodec::Hevc && depth == BitDepth::Ten {
+				super::check_packed_luminance(&context, ConversionQueueMode::Auto).unwrap();
+			}
+			let case = CODEC_CASES
+				.into_iter()
+				.find(|case| {
+					video_format(case.codec) == codec
+						&& case.pixel_format == PixelFormat::Yuv420
+						&& case.output == output
+				})
+				.unwrap();
+			for range in [ColorRange::Limited, ColorRange::Full] {
+				let sdr = NegotiatedVideoFormat { range, ..base };
+				let pq = NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range);
+				for (format, hdr10_plus) in [
+					Some((sdr, false)),
+					(depth == BitDepth::Ten).then_some((pq, false)),
+					(depth == BitDepth::Ten && codec == VideoCodec::Hevc).then_some((pq, true)),
+				]
+				.into_iter()
+				.flatten()
+				{
+					let mut native = NativeFormat::for_probe(format).unwrap();
+					(native.width, native.height) = coded;
+					native.bitrate = 50_000_000;
+					let mut encoder = nvenc::NvencEncoder::new(&context, native).unwrap();
+					let (_, extent, row_alignment) = encoder.conversion();
+					let space = if format.hdr {
+						ColorSpace::Bt2020
+					} else {
+						ColorSpace::Bt709
+					};
+					let full_range = range == ColorRange::Full;
+					let mut converter = InputConverter::new_with_packing(
+						context.clone(),
+						ConverterConfig {
+							queue: ConversionQueueMode::Auto,
+							frame,
+							extent,
+							format: output,
+							row_alignment,
+							color_space: space,
+							full_range,
+						},
+						true,
+					)
+					.unwrap();
+					if hdr10_plus {
+						converter.enable_luminance().unwrap();
+					}
+					let target = encoder.input_target().unwrap();
+					let outcome = converter
+						.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+						.unwrap();
+					let mut packet = block_on(encoder.encode(target).unwrap()).unwrap();
+					assert_eq!(outcome.luminance.is_some(), hdr10_plus);
+					if let Some(sample) = outcome.luminance {
+						assert!(crate::session::stream::video::pipeline::hdr_sei::inject_hdr10_plus(
+							&mut packet.data,
+							&sample
+						));
+						assert!(!crate::session::stream::video::pipeline::hdr_sei::inject_hdr10_plus(
+							&mut packet.data,
+							&sample
+						));
+					}
+					assert!(packet.is_key_frame);
+					let (width, height, decoded) = decode(&packet.data, case).unwrap();
+					assert_eq!((width, height), coded);
+					assert_eq!(decoded.len(), 1);
+					let full_chroma = if depth == BitDepth::Ten {
+						ConvertFormat::Yuv444P10
+					} else {
+						ConvertFormat::Yuv444
+					};
+					let color = Color {
+						space,
+						full_range,
+						..BT709_LIMITED
+					};
+					let expected = reference::convert(full_chroma, color, frame, (width, height / 2), &rgb, &|_| true);
+					let expected = super::super::self_check::pack_reference(expected);
+					let label = format!("{codec} {depth:?} {range:?} {:?} HDR10+={hdr10_plus}", format.transfer);
+					compare_decoded(
+						&label,
+						&expected,
+						&decoded,
+						coded,
+						depth == BitDepth::Ten,
+						&mut failures,
+					);
+				}
+			}
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
+	}
+
 	/// Native (VA-API or NVENC) counterpart of [`encode_decode_matrix`] with
 	/// the stream configuration: CBR, full range, one IDR request at frame 4
 	/// and a reference invalidation at frame 8.
 	pub(super) fn native_encode_decode_matrix(backend: EncoderBackend, loss_injection: bool) {
 		use crate::session::stream::video::pipeline::backend::{ConventionalEncoder, EncoderInput, NativeFormat};
 		use crate::session::stream::video::pipeline::{nvenc, vaapi};
-		use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+		use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
 
 		let frame_count = std::env::var("MOONSHINE_TEST_RFI_FRAMES")
 			.ok()
@@ -3140,9 +4449,10 @@ mod gpu {
 			(VideoCodec::Av1, ChromaFormat::Yuv420, BitDepth::Ten),
 		];
 		for (codec, chroma, depth) in profiles {
+			let format = NegotiatedVideoFormat::sdr(codec, chroma, depth, ColorRange::Full);
 			let probe = match backend {
-				EncoderBackend::Vaapi => vaapi::probe(&capture_context, codec, chroma, depth),
-				EncoderBackend::Nvenc => nvenc::probe(&capture_context, codec, chroma, depth),
+				EncoderBackend::Vaapi => vaapi::probe(&capture_context, format),
+				EncoderBackend::Nvenc => nvenc::probe(&capture_context, format),
 				EncoderBackend::Vulkan => unreachable!("covered by encode_decode_matrix"),
 			};
 			let profile = format!("{} {codec:?} {chroma:?} {depth:?}", backend.label());
@@ -3538,14 +4848,14 @@ mod gpu {
 							color: description,
 						};
 						if backend == EncoderBackend::Vaapi {
-							vaapi::probe(&capture_context, codec, native.chroma, native.bit_depth)
+							vaapi::probe(&capture_context, format)
 								.and_then(|()| vaapi::VaapiEncoder::new(&capture_context, native))
 								.map(|encoder| {
 									let (format, extent) = encoder.conversion();
 									(ConventionalEncoder::Vaapi(encoder), format, extent, 4)
 								})
 						} else {
-							nvenc::probe(&capture_context, codec, native.chroma, native.bit_depth)
+							nvenc::probe(&capture_context, format)
 								.and_then(|()| nvenc::NvencEncoder::new(&capture_context, native))
 								.map(|encoder| {
 									let (format, extent, alignment) = encoder.conversion();

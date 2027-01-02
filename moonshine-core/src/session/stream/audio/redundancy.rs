@@ -114,8 +114,13 @@ pub(super) struct Repeater {
 }
 
 impl Repeater {
+	#[cfg(test)]
 	pub fn new(packet_us: u32) -> Self {
-		let distance = REPEAT_DELAY_US.div_ceil(packet_us.max(1));
+		Self::with_minimum_distance(packet_us, 1)
+	}
+
+	pub fn with_minimum_distance(packet_us: u32, minimum: usize) -> Self {
+		let distance = (REPEAT_DELAY_US.div_ceil(packet_us.max(1)) as usize).max(minimum);
 		let room = || Vec::with_capacity(MAX_SHARD_SIZE);
 		Self {
 			recent: (0..distance).map(|_| room()).collect(),

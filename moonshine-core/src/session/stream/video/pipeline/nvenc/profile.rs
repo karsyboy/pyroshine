@@ -143,6 +143,13 @@ pub(super) fn profile(codec: VideoCodec, chroma: ChromaFormat, depth: BitDepth) 
 			ConvertFormat::Xyuv,
 			"HEVC Main 4:4:4",
 		),
+		(VideoCodec::Hevc, Yuv444, Ten) => profile(
+			CODEC_HEVC,
+			HEVC_FREXT,
+			NV_ENC_BUFFER_FORMAT_YUV444_10BIT,
+			ConvertFormat::Yuv444Planar10,
+			"HEVC Main 4:4:4 10",
+		),
 		(VideoCodec::Av1, Yuv420, Eight) => profile(
 			CODEC_AV1,
 			AV1_MAIN,
@@ -157,7 +164,6 @@ pub(super) fn profile(codec: VideoCodec, chroma: ChromaFormat, depth: BitDepth) 
 			ConvertFormat::P010,
 			"AV1 Main 10",
 		),
-		(_, Yuv444, Ten) => return Err("NVENC 4:4:4 10-bit input is not implemented".into()),
 		(VideoCodec::Av1, Yuv444, _) => return Err("NVENC encodes AV1 4:2:0 only".into()),
 		(VideoCodec::H264, _, Ten) => return Err("H.264 is encoded at 8 bits".into()),
 		(VideoCodec::PyroWave, ..) => return Err("PyroWave is not an NVENC codec".into()),

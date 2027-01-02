@@ -60,7 +60,7 @@ mod negotiation_domains {
 		let request = rtsp_types::Request::builder(Method::Announce, rtsp_types::Version::V1_0)
 			.header(headers::CSEQ, "6")
 			.build(body.into_bytes());
-		let response = server.handle_announce_request(&request, 6, grant).await;
+		let response = server.handle_announce_request(&request, 6, grant).await.response;
 		(
 			response.status().into(),
 			String::from_utf8_lossy(response.body()).into_owned(),
@@ -198,6 +198,232 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
+	async fn packed_chroma_offers_and_refusals_match_nightjar() {
+		use crate::extensions::SessionOffers;
+		use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10};
+		use crate::session::stream::video::packed_chroma::{CodedLimits, ProbedModes, REQUEST_ATTRIBUTE};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10;
+		let limit = |max| {
+			Some(CodedLimits {
+				min: (128, 128),
+				max: (max, max),
+			})
+		};
+		server.packed_chroma = ProbedModes([limit(4096), limit(4096), None, limit(8192)]);
+		let game = SessionOffers {
+			game_mode: true,
+			..Default::default()
+		};
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		assert!(describe.contains("a=x-rl-video.packed444Version:1\r\n"));
+		assert!(describe.contains("a=x-rl-video.packed444Modes:11\r\n"));
+		assert!(
+			!server
+				.description_for_codecs(peer, server.supported_codecs, None, SessionOffers::default())
+				.contains("packed444Version")
+		);
+		assert!(
+			server
+				.description_for_codecs(peer, CODEC_HEVC, None, game)
+				.contains("packed444Modes:1")
+		);
+
+		let valid = [
+			("x-nv-video[0].clientViewportWd", "1920"),
+			("x-nv-video[0].clientViewportHt", "1080"),
+			(REQUEST_ATTRIBUTE, "1"),
+		];
+		let mut wrong_version = valid;
+		wrong_version[2].1 = "2";
+		let mut too_tall = valid;
+		too_tall[1].1 = "2160"; // Coded height 4320 exceeds the HEVC limit.
+		for body in [
+			sdp(&wrong_version),
+			sdp(&too_tall),
+			sdp(&valid) + "a=x-ss-video[0].chromaSamplingType:1\r\n",
+			sdp(&valid) + "a=x-rl-video[0].chromaPacking:1\r\n",
+		] {
+			let request =
+				rtsp_types::Request::builder(Method::Announce, rtsp_types::Version::V1_0).build(body.into_bytes());
+			let response = server.handle_announce_request(&request, 6, &grant).await.response;
+			assert_eq!(response.status(), rtsp_types::StatusCode::BadRequest);
+			assert!(response.reason_phrase().to_ascii_lowercase().contains("packed"));
+		}
+		// With the bare RTSP test authorization, a valid request reaches the
+		// session manager, which has no running app to apply that request to.
+		assert_eq!(announce(&server, &grant, sdp(&valid)).await.0, 500);
+		assert_eq!(announce(&server, &grant, sdp(&valid[..2])).await.0, 500);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn packed_hdr10_plus_requires_pq_main10_probe_and_nightjar_opt_in() {
+		use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10};
+		use crate::session::stream::video::packed_chroma::{CodedLimits, ProbedModes};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		let limit = Some(CodedLimits {
+			min: (128, 128),
+			max: (8192, 8192),
+		});
+		server.packed_chroma = ProbedModes([limit, limit, None, limit]);
+		let describe = rtsp_types::Request::builder(Method::Describe, rtsp_types::Version::V1_0).build(Vec::new());
+		let base = [
+			("x-nv-video[0].clientViewportWd", "1920"),
+			("x-nv-video[0].clientViewportHt", "1080"),
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-rl-video[0].chromaPacking", "1"),
+		];
+		let opt_in = ("x-rl-video[0].packed444Hdr10Plus", "1");
+		let body = sdp(&[base.as_slice(), &[opt_in]].concat());
+		for (codecs, probe, offered) in [
+			(CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10, false, false),
+			(CODEC_AV1_MAIN10, true, false),
+			(CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10, true, true),
+		] {
+			server.supported_codecs = CODEC_HEVC | codecs;
+			server.packed_hdr10_plus = probe;
+			let response = server.handle_describe_request(&describe, 2, &grant).await;
+			let description = std::str::from_utf8(response.body()).unwrap();
+			assert_eq!(description.contains("a=x-rl-video.packed444Hdr10Plus:1\r\n"), offered);
+			if codecs & CODEC_HEVC_MAIN10 != 0 {
+				let video = server.video_for_test(&body, &grant).await;
+				assert!(video.packed_chroma && video.format.hdr);
+				assert_eq!(video.hdr10_plus, offered);
+				assert!(video.validate().is_ok());
+			}
+		}
+
+		for body in [
+			sdp(&base),
+			sdp(&[base.as_slice(), &[("x-ss-video[0].dynamicHdrCaps", "1")]].concat()),
+			sdp(&[base.as_slice(), &[(opt_in.0, "0")]].concat()),
+			sdp(&[base.as_slice(), &[opt_in]].concat()) + "a=x-rl-video[0].packed444Hdr10Plus:1\r\n",
+			sdp(&[&base[..3], &[opt_in]].concat()),
+			sdp(&[base.as_slice(), &[opt_in, ("x-nv-vqos[0].bitStreamFormat", "2")]].concat()),
+			sdp(&[base.as_slice(), &[opt_in, ("x-nv-video[0].dynamicRangeMode", "0")]].concat()),
+		] {
+			assert!(!server.video_for_test(&body, &grant).await.hdr10_plus, "{body}");
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn client_observation_deduplicates_retries_and_ignores_stale_grants() {
+		use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let http = HttpObservation {
+			phase: HttpPhase::Launch,
+			paired: true,
+			profile: None,
+			server_info_agent: Some(FamilyHint::MacEnhanced),
+			agent: FamilyHint::Unknown,
+			client_name: FamilyHint::Unknown,
+			hdr_mode: Field::Value(1),
+			vrr: Field::Absent,
+			luminance_triplet: Default::default(),
+			display_report: None,
+			sdr_white: Field::Absent,
+		};
+		let mac = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_observed_client_for_test(mac, http).await;
+		let mut server = RtspServer::for_test(manager.clone(), RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		let describe = rtsp_types::Request::builder(Method::Describe, rtsp_types::Version::V1_0)
+			.header(headers::CSEQ, "2")
+			.header(headers::USER_AGENT, "MoonlightEnhanced/private-build-marker")
+			.build(Vec::new());
+		let response = server.handle_describe_request(&describe, 2, &grant).await;
+		assert_eq!(response.status(), rtsp_types::StatusCode::Ok);
+		let mut expected = server.description_for_codecs(
+			mac,
+			CODEC_HEVC,
+			manager.requested_surround_params().await,
+			manager.offers().await,
+		);
+		if let Some(size) =
+			crate::session::stream::video::transport::packet_size::offer(mac, server.video_config.max_packet_size)
+		{
+			expected += &format!("a=x-rl-max-packet-size:{size}\r\n");
+		}
+		assert_eq!(response.body(), expected.as_bytes());
+
+		let body = sdp(&[
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-ss-video[0].dynamicHdrCaps", "9"),
+			("x-ss-video[0].dynamicHdrPreference", "0"),
+			("x-ss-video[0].dolbyVisionDirectSurface", "1"),
+		]) + "a=x-moonshine-video[0].bitDepth:10\r\na=x-moonshine-video[0].bitDepth:8\r\na=unknown:private-sdp-value\r\n";
+		let refused = announce(&server, &grant, body.clone()).await;
+		// The retired bit-depth field is observable. This host refuses the unsupported HDR profile.
+		assert_eq!(refused.0, 415);
+		let summary = manager.client_observation_for_test().await.unwrap();
+		assert_eq!(summary.family(), FamilyHint::MacEnhanced);
+		assert_eq!(summary.describe.unwrap().host_codec_mask, CODEC_HEVC);
+		let announce_summary = summary.announce.unwrap();
+		assert_eq!(announce_summary.accepted, None);
+		let offer = announce_summary.offer.unwrap();
+		assert_eq!(offer.dynamic_range, Field::Value(1));
+		assert_eq!(offer.dynamic_hdr_caps, Field::Value(9));
+		assert_eq!(offer.dynamic_hdr_preference, Field::Value(0));
+		assert_eq!(offer.direct_surface, Field::Value(1));
+		assert_eq!(offer.chroma, Field::Absent);
+		assert_eq!(offer.bit_depth, Field::Invalid);
+		assert!(!format!("{summary:?}").contains("private-"));
+		assert_eq!(announce(&server, &grant, body).await, refused);
+		assert_eq!(manager.client_observation_for_test().await, Some(summary));
+
+		let hlg = sdp(&[("x-nv-video[0].dynamicRangeMode", "2")]);
+		assert_eq!(
+			announce(&server, &grant, hlg).await,
+			(
+				415,
+				"HLG requires Game Mode, HDR enabled and a verified 10-bit HDR profile for the requested codec and chroma".into()
+			)
+		);
+		let rejected = manager.client_observation_for_test().await.unwrap().announce.unwrap();
+		assert_eq!(rejected.offer.unwrap().dynamic_range, Field::Value(2));
+		assert!(rejected.accepted.is_none());
+
+		let second_peer = "127.0.0.2".parse().unwrap();
+		let second = manager
+			.authorize_observed_client_for_test(
+				second_peer,
+				HttpObservation {
+					phase: HttpPhase::Resume,
+					server_info_agent: None,
+					hdr_mode: Field::Absent,
+					..http
+				},
+			)
+			.await;
+		assert_ne!(second.generation(), grant.generation());
+		assert!(manager.authorize_stream(mac).await.is_none());
+		assert_eq!(
+			server.handle_describe_request(&describe, 2, &grant).await.status(),
+			rtsp_types::StatusCode::BadRequest
+		);
+		announce(&server, &grant, sdp(&[])).await;
+		let latest = manager.client_observation_for_test().await.unwrap();
+		assert_eq!(latest.family(), FamilyHint::Unknown);
+		assert_eq!(latest.describe, None);
+		assert_eq!(latest.announce, None);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
 	async fn mandatory_policy_requires_audio_and_video_on_announce() {
 		let shutdown = ShutdownManager::new();
 		let manager = SessionManager::for_test(shutdown.clone());
@@ -287,6 +513,40 @@ mod negotiation_domains {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
+	#[tokio::test]
+	async fn hevc_hdr_444_rejects_ambiguous_range_and_missing_profile() {
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_10444};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		let request = |range| {
+			sdp(&[
+				("x-nv-video[0].dynamicRangeMode", "1"),
+				("x-ss-video[0].chromaSamplingType", "1"),
+				("x-nv-video[0].encoderCscMode", range),
+			])
+		};
+		server.supported_codecs = CODEC_HEVC_MAIN10;
+		assert_eq!(announce(&server, &grant, request("3")).await.0, 415);
+
+		server.supported_codecs |= CODEC_HEVC_REXT_10444;
+		for value in ["2", "3"] {
+			// The profile passed negotiation and reached the manager without a running session.
+			assert_eq!(announce(&server, &grant, request(value)).await.0, 500);
+		}
+		for body in [
+			request(""),
+			request("-1"),
+			request("4294967296"),
+			request("3") + "a=x-nv-video[0].encoderCscMode:2\r\n",
+		] {
+			assert_eq!(announce(&server, &grant, body).await.0, 400);
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
 	/// Frames carry capture times only for a client that says it reads them.
 	#[test]
 	fn capture_times_need_the_clients_opt_in() {
@@ -342,6 +602,266 @@ mod negotiation_domains {
 				assert_eq!(announce(&server, &grant, sdp(&overrides)).await.0, 400, "{format}");
 			}
 		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn foundation_pyrowave_offer_and_refusals_are_independent_of_records() {
+		use crate::extensions::SessionOffers;
+		use crate::healthcheck::{
+			CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_EXTENDED_COLOR, CODEC_PYROWAVE_HDR,
+		};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_PYROWAVE | CODEC_PYROWAVE_HDR;
+		let game = SessionOffers {
+			game_mode: true,
+			..Default::default()
+		};
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		for attribute in [
+			"protocolVersion:2",
+			"bitstreamVersion:2",
+			"payloadVersion:3",
+			"capabilityFlags:875",
+			"maxPacketSize:65536",
+		] {
+			assert!(
+				describe.contains(&format!("a=x-ss-pyrowave.{attribute}\r\n")),
+				"{attribute}"
+			);
+		}
+		assert!(describe.contains("a=x-ss-pyrowave.bitstream:186f0393\r\n"));
+		assert!(!describe.contains("a=x-ss-pyrowave.chroma444:"));
+		assert!(!server.description().contains("x-ss-pyrowave.protocolVersion"));
+		assert!(
+			!server
+				.description_for_codecs(peer, CODEC_PYROWAVE, None, game)
+				.contains("x-ss-pyrowave.protocolVersion")
+		);
+
+		assert!(!describe.contains("a=x-rl-video.hdrFormats:"));
+		let record_hlg = [
+			("x-nv-vqos[0].bitStreamFormat", "3"),
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-ss-video[0].pyrowaveFeatures", "1"),
+			("x-rl-video[0].hdrFormat", "2"),
+		];
+		assert_eq!(announce(&server, &grant, sdp(&record_hlg)).await.0, 415);
+
+		let offer = [
+			("x-nv-vqos[0].bitStreamFormat", "65536"),
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-nv-video[0].encoderCscMode", "5"),
+			("x-ml-pyrowave.protocolVersion", "2"),
+			("x-ml-pyrowave.bitstreamVersion", "2"),
+			("x-ml-pyrowave.payloadVersion", "3"),
+			("x-ml-pyrowave.capabilityFlags", "635"),
+			("x-ml-pyrowave.maxPacketSize", "1200"),
+		];
+		// 500 is the bare test manager, reached only after RTSP negotiation.
+		assert_eq!(announce(&server, &grant, sdp(&offer)).await.0, 500);
+		for (attribute, value, status) in [
+			("x-nv-vqos[0].bitStreamFormat", "3", 400),
+			("x-nv-video[0].dynamicRangeMode", "0", 415),
+			("x-nv-video[0].dynamicRangeMode", "2", 400),
+			("x-nv-video[0].encoderCscMode", "4", 400),
+			("x-ss-video[0].chromaSamplingType", "1", 415),
+			("x-ss-video[0].chromaSamplingType", "2", 400),
+			("x-ml-pyrowave.capabilityFlags", "859", 400),
+			("x-ml-pyrowave.protocolVersion", "65538", 400),
+			("x-ml-pyrowave.bitstreamVersion", "1", 400),
+			("x-ml-pyrowave.payloadVersion", "2", 400),
+			("x-ml-pyrowave.capabilityFlags", "587", 400),
+			("x-ml-pyrowave.maxPacketSize", "64", 400),
+			("x-ml-pyrowave.maxPacketSize", "65537", 400),
+		] {
+			let mut invalid = offer.to_vec();
+			invalid.push((attribute, value));
+			assert_eq!(
+				announce(&server, &grant, sdp(&invalid)).await.0,
+				status,
+				"{attribute}:{value}"
+			);
+		}
+		let mut hlg = offer;
+		hlg[1].1 = "2";
+		hlg[6].1 = "699";
+		assert_eq!(announce(&server, &grant, sdp(&hlg)).await.0, 415);
+		server.supported_codecs |= CODEC_PYROWAVE_EXTENDED_COLOR;
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		assert!(describe.contains("a=x-ss-pyrowave.capabilityFlags:1019\r\n"));
+		// HEVC Main10 passed no HLG probe here, so only PyroWave's flag is set.
+		assert!(describe.contains("a=x-rl-video.hdrFormats:129\r\n"));
+		assert!(!server.description().contains("a=x-rl-video.hdrFormats:"));
+		assert_eq!(announce(&server, &grant, sdp(&record_hlg)).await.0, 500);
+		let sdr_mask = CODEC_PYROWAVE | CODEC_PYROWAVE_EXTENDED_COLOR;
+		assert!(
+			server
+				.description_for_codecs(peer, sdr_mask, None, game)
+				.contains("a=x-ss-pyrowave.capabilityFlags:827\r\n")
+		);
+		assert_eq!(announce(&server, &grant, sdp(&hlg)).await.0, 500);
+		let mut sdr = offer;
+		sdr[1].1 = "0";
+		sdr[2].1 = "3";
+		sdr[6].1 = "571";
+		assert_eq!(announce(&server, &grant, sdp(&sdr)).await.0, 500);
+		assert_eq!(announce(&server, &grant, sdp(&offer)).await.0, 500);
+
+		server.supported_codecs |= CODEC_PYROWAVE_444;
+		let describe = server.description_for_codecs(peer, server.supported_codecs, None, game);
+		assert!(describe.contains("a=x-ss-pyrowave.chroma444:1\r\n"));
+		assert!(!server.description().contains("a=x-ss-pyrowave.chroma444:"));
+		for (mut profile, limited_csc, limited_flags) in [(sdr, "2", "795"), (offer, "4", "843"), (hlg, "4", "923")] {
+			for chroma in ["0", "1"] {
+				let mut attributes = profile.to_vec();
+				attributes.push(("x-ss-video[0].chromaSamplingType", chroma));
+				assert_eq!(announce(&server, &grant, sdp(&attributes)).await.0, 500);
+			}
+			profile[2].1 = limited_csc;
+			profile[6].1 = limited_flags;
+			for chroma in ["0", "1"] {
+				let mut attributes = profile.to_vec();
+				attributes.push(("x-ss-video[0].chromaSamplingType", chroma));
+				assert_eq!(announce(&server, &grant, sdp(&attributes)).await.0, 500);
+			}
+			profile[2].1 = if limited_csc == "2" { "3" } else { "5" };
+			assert_eq!(announce(&server, &grant, sdp(&profile)).await.0, 400);
+			let without_csc = profile
+				.into_iter()
+				.filter(|(key, _)| *key != "x-nv-video[0].encoderCscMode")
+				.collect::<Vec<_>>();
+			assert_eq!(announce(&server, &grant, sdp(&without_csc)).await.0, 400);
+		}
+
+		let duplicate = sdp(&offer) + "a=x-ml-pyrowave.protocolVersion:2\r\n";
+		assert_eq!(announce(&server, &grant, duplicate).await.0, 400);
+		assert_eq!(announce(&server, &grant, sdp(&offer[..3])).await.0, 400);
+		// Qt can keep its capabilities in a conventional codec ANNOUNCE.
+		let mut hevc = offer;
+		hevc[0].1 = "1";
+		assert_eq!(announce(&server, &grant, sdp(&hevc)).await.0, 500);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn foundation_announce_checks_audio_before_streaming() {
+		use crate::session::stream::audio::dolby::{self, DolbyCodec};
+		use moonshine_management::dto::{ClientCompatibility, ClientFamilyPreference, ClientProfile};
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut options = grant.options().clone();
+		options.settings.stream_profile = Some(ClientProfile {
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility: ClientCompatibility::Foundation,
+			..Default::default()
+		});
+		let grant = grant.with_options(options);
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		server.encryption_policy = EncryptionPolicy::new(1, 1);
+		let codec = "x-ml-audio.codec";
+		let duration = "x-nv-aqos.packetDuration";
+		let channels = "x-nv-audio.surround.numChannels";
+		let bitrate = "x-ml-audio.bitrate";
+		for (name, available, packet_ms) in [
+			("pcm", true, "5"),
+			("pcm_s16", true, "5"),
+			("s16", true, "5"),
+			("ac3", dolby::available(DolbyCodec::Ac3), "32"),
+			("eac3", dolby::available(DolbyCodec::Eac3), "32"),
+			("mat-live", false, "1"),
+		] {
+			for channel_count in ["2", "6", "8", "12"] {
+				let offer = sdp(&[(codec, name), (duration, packet_ms), (channels, channel_count)]);
+				let (status, body) = announce(&server, &grant, offer).await;
+				let expected = if available && matches!(channel_count, "2" | "6") {
+					500
+				} else {
+					415
+				};
+				assert_eq!(status, expected, "{name} {channel_count}: {body}");
+			}
+		}
+		for malformed in [
+			sdp(&[(codec, "")]),
+			sdp(&[(codec, "opus")]) + "a=x-ml-audio.codec:ac3\r\n",
+			sdp(&[(codec, "eac3"), (bitrate, "fast")]),
+			sdp(&[(codec, "ac3"), (bitrate, "384000")]) + "a=x-ml-audio.bitrate:192000\r\n",
+			sdp(&[(codec, "pcm"), ("x-rl-audio.codec", "2")]),
+			sdp(&[(codec, "opus"), (duration, "32")]),
+		] {
+			let (status, body) = announce(&server, &grant, malformed).await;
+			assert_eq!(status, 400, "{body}");
+		}
+		// With Opus the fixture reaches stream setup, which has no production backend.
+		for opus in [vec![], vec![(codec, "opus")]] {
+			assert_eq!(announce(&server, &grant, sdp(&opus)).await.0, 500);
+		}
+		// The requests are explicit and use the same contract with no family override.
+		let ordinary = grant.clone().with_options(Default::default());
+		assert_eq!(announce(&server, &ordinary, sdp(&[(codec, "pcm")])).await.0, 500);
+		let mut standard = grant.options().clone();
+		standard.settings.stream_profile.as_mut().unwrap().compatibility = ClientCompatibility::Standard;
+		let standard = grant.clone().with_options(standard);
+		assert_eq!(announce(&server, &standard, sdp(&[(codec, "pcm")])).await.0, 415);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn rubylight_dolby_follows_the_describe_offer_and_cbc_contract() {
+		use crate::session::stream::audio::dolby::{self, DolbyCodec};
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let peer = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_client_for_test(peer).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		server.encryption_policy = EncryptionPolicy::new(1, 1);
+		let codec = "x-rl-audio.codec";
+		let channels = "x-nv-audio.surround.numChannels";
+		let game = crate::extensions::SessionOffers {
+			game_mode: true,
+			..Default::default()
+		};
+		let game_describe = server.description_for_codecs(peer, CODEC_HEVC, None, game);
+		let desktop_describe = server.description_for_codecs(peer, CODEC_HEVC, None, Default::default());
+		let mask = 3 | dolby::rubylight_codecs();
+		assert!(game_describe.contains(&format!("a=x-rl-audio.codecs:{mask}\r\n")));
+		assert!(
+			crate::extensions::serverinfo_fields(Default::default())
+				.contains(&format!("<AudioCodecs>{mask}</AudioCodecs>"))
+		);
+		assert!(desktop_describe.contains("a=x-rl-audio.codecs:3\r\n"));
+
+		for (bit, available) in [
+			("4", dolby::available(DolbyCodec::Ac3)),
+			("8", dolby::available(DolbyCodec::Eac3)),
+		] {
+			for layout in ["2", "6", "8", "12"] {
+				// Nightjar still sends the Opus QoS duration and opts into
+				// redundancy through the PCM format offer, even for Dolby.
+				let body = sdp(&[(codec, bit), (channels, layout), ("x-rl-audio.redundancy", "1")]);
+				let (status, body) = announce(&server, &grant, body).await;
+				let expected = if available && matches!(layout, "2" | "6") {
+					500
+				} else {
+					415
+				};
+				assert_eq!(status, expected, "{bit} {layout}: {body}");
+			}
+			let aead = sdp(&[(codec, bit), ("x-rl-audio.aead", "1")]);
+			assert_eq!(announce(&server, &grant, aead).await.0, 415);
+			let pcm = sdp(&[(codec, bit), ("x-rl-audio.pcmFormat", "48000,16")]);
+			assert_eq!(announce(&server, &grant, pcm).await.0, 400);
+		}
+		assert_eq!(announce(&server, &grant, sdp(&[(codec, "2")])).await.0, 500);
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
@@ -404,7 +924,7 @@ mod negotiation_domains {
 			(&[("x-ml-video.configuredBitrateKbps", "0")][..], "bitrate"),
 			(&[("x-ml-video.configuredBitrateKbps", "5000000")][..], "32-bit"),
 			(&[("x-nv-aqos.packetDuration", "20")][..], "audio packet duration"),
-			(&[("x-rl-audio.codec", "4")][..], "audio codec"),
+			(&[("x-rl-audio.codec", "16")][..], "audio codec"),
 			(
 				&[("x-rl-audio.codec", "2"), ("x-rl-audio.pcmFormat", "96000,24")][..],
 				"PCM format",
@@ -486,6 +1006,7 @@ mod negotiation_domains {
 			let status: u16 = server
 				.handle_announce_request(&request, 6, &grant)
 				.await
+				.response
 				.status()
 				.into();
 			// 400 invalid, 415 unsupported combination, 500 no session.
@@ -1050,16 +1571,20 @@ fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 		let session = sdp_types::Session::parse(attributes.as_bytes()).unwrap();
 		check_pyrowave_client(codec, &session).unwrap();
 		assert_eq!(
-			negotiated_pyrowave_sdr_as_sdr(codec, &session),
+			negotiated_pyrowave_sdr_as_sdr(codec, &session, false),
 			expected,
 			"{codec:?} {attributes}"
+		);
+		assert_eq!(
+			negotiated_pyrowave_sdr_as_sdr(codec, &session, true),
+			codec == VideoCodec::PyroWave,
 		);
 	}
 }
 
 #[test]
 fn profile_axes_follow_dynamic_range_and_chroma() {
-	for (hdr, depth) in [(0, BitDepth::Eight), (1, BitDepth::Ten)] {
+	for (hdr, depth) in [(0, BitDepth::Eight), (1, BitDepth::Ten), (2, BitDepth::Ten)] {
 		for chroma in [0, 1] {
 			// A retired client's bit-depth attribute changes nothing.
 			let data = format!(
@@ -1067,7 +1592,7 @@ fn profile_axes_follow_dynamic_range_and_chroma() {
 			);
 			let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
 			assert_eq!(
-				negotiated_video_axes(&session, VideoCodec::Hevc, None).unwrap(),
+				negotiated_video_axes(&session, VideoCodec::Hevc, None, None).unwrap(),
 				(
 					VideoDynamicRange::try_from(hdr).unwrap(),
 					VideoChromaSampling::try_from(chroma).unwrap(),
@@ -1083,18 +1608,18 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
 	let session = sdp_types::Session::parse(base.as_bytes()).unwrap();
 	assert_eq!(
-		negotiated_video_axes(&session, VideoCodec::Hevc, None).unwrap(),
+		negotiated_video_axes(&session, VideoCodec::Hevc, None, None).unwrap(),
 		(VideoDynamicRange::Sdr, VideoChromaSampling::Yuv420, BitDepth::Eight)
 	);
 	for (attribute, value) in [
-		("x-nv-video[0].dynamicRangeMode", "2"),
+		("x-nv-video[0].dynamicRangeMode", "3"),
 		("x-ss-video[0].chromaSamplingType", "2"),
 		("x-nv-video[0].dynamicRangeMode", "hdr"),
 		("x-ss-video[0].chromaSamplingType", "444"),
 	] {
 		let data = format!("{base}a={attribute}:{value}\r\n");
 		let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-		assert!(negotiated_video_axes(&session, VideoCodec::Hevc, None).is_err());
+		assert!(negotiated_video_axes(&session, VideoCodec::Hevc, None, None).is_err());
 	}
 }
 
@@ -1105,7 +1630,7 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 fn explicit_sdr_launch_turns_ten_bit_dynamic_range_into_sdr() {
 	let data = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=x-nv-video[0].dynamicRangeMode:1\r\n";
 	let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-	let axes = |codec, hdr_mode| negotiated_video_axes(&session, codec, hdr_mode).unwrap();
+	let axes = |codec, hdr_mode| negotiated_video_axes(&session, codec, hdr_mode, None).unwrap();
 	for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
 		assert_eq!(
 			axes(codec, Some(false)),
@@ -1286,6 +1811,79 @@ async fn describe_lists_seven_one_four_where_other_clients_skip_it() {
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 
+#[tokio::test]
+async fn qt_cursor_feature_flag_is_specific_to_opted_in_game_mode() {
+	use super::*;
+	let shutdown = ShutdownManager::new();
+	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
+	let peer = std::net::Ipv4Addr::LOCALHOST.into();
+	for (game_mode, qt_cursor, flags) in [(true, true, 67), (true, false, 3), (false, true, 3)] {
+		let offers = crate::extensions::SessionOffers {
+			game_mode,
+			qt_cursor,
+			..Default::default()
+		};
+		let description = server.description_for_codecs(peer, server.supported_codecs, None, offers);
+		assert!(description.contains(&format!("a=x-ss-general.featureFlags:{flags}\r\n")));
+		assert!(!description.contains("0x5509"), "Qt uses the Sunshine feature flag");
+	}
+	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+}
+
+#[tokio::test]
+async fn describe_omits_local_cursor_capabilities_when_the_client_prefers_video() {
+	use super::*;
+	use moonshine_management::dto::{ClientDevice, ClientFamilyPreference, ClientProfile};
+
+	let shutdown = ShutdownManager::new();
+	let manager = SessionManager::for_test(shutdown.clone());
+	let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+	let server = RtspServer::for_test(manager, RtspLimits::default());
+	let describe = rtsp_types::Request::builder(Method::Describe, rtsp_types::Version::V1_0).build(Vec::new());
+	for (family, device, cursor_in_video, flags) in [
+		(
+			ClientFamilyPreference::Nightjar,
+			Some(ClientDevice::Smartphone),
+			true,
+			3,
+		),
+		(ClientFamilyPreference::Auto, None, true, 3),
+		(ClientFamilyPreference::Auto, None, false, 3),
+		(ClientFamilyPreference::QtVPlus, Some(ClientDevice::Pc), true, 3),
+		(ClientFamilyPreference::QtVPlus, Some(ClientDevice::Pc), false, 67),
+	] {
+		let mut options = grant.options().clone();
+		options.settings.stream_profile = Some(ClientProfile {
+			family,
+			device,
+			cursor_in_video,
+			..Default::default()
+		});
+		let response = server
+			.handle_describe_request(&describe, 2, &grant.clone().with_options(options))
+			.await;
+		assert_eq!(response.status(), rtsp_types::StatusCode::Ok);
+		let sdp = std::str::from_utf8(response.body()).unwrap();
+		assert!(
+			sdp.lines()
+				.any(|line| line == format!("a=x-ss-general.featureFlags:{flags}"))
+		);
+		let control = sdp
+			.lines()
+			.find_map(|line| line.strip_prefix("a=x-rl-control:"))
+			.unwrap();
+		for cursor_message in ["0x5540", "0x5542"] {
+			assert_eq!(
+				control.split(',').any(|id| id == cursor_message),
+				!cursor_in_video,
+				"{family:?} {device:?}"
+			);
+		}
+		assert!(control.split(',').any(|id| id == "0x5530"));
+	}
+	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+}
+
 /// `a=x-rl-control` lists Nightjar's messages in the hex form it parses: the
 /// statistics overlay's in both modes, phase lock and the pointer in Game Mode only.
 #[tokio::test]
@@ -1297,6 +1895,8 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	let control = |game_mode, pause| {
 		let offers = crate::extensions::SessionOffers {
 			game_mode,
+			cursor_in_video: false,
+			qt_cursor: false,
 			pause,
 			launch_curtain: false,
 			client_keyboard: false,
