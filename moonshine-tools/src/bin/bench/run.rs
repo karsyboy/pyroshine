@@ -69,6 +69,9 @@ impl Workload {
 			"bit_depth": format.map(|format| format.bit_depth.bits()),
 			"range": format.map(|format| format!("{:?}", format.range).to_lowercase()),
 			"hdr": args.hdr,
+			"auto_hdr_backend": args.auto_hdr_backend,
+			"hdr10_plus": args.hdr10_plus,
+			"dolby_vision81": args.dolby_vision81,
 			"encoder": if self.codec == "pyrowave" { "pyrowave".to_string() } else { args.encoder.clone() },
 			"capture_mode": if args.composited { "composited" } else { "auto" },
 			"vrr": args.vrr,
@@ -230,6 +233,19 @@ fn manager_config(args: &Args, capabilities: Option<&Capabilities>) -> Result<Se
 }
 
 fn session_context(args: &Args, workload: &Workload, resolution: (u32, u32)) -> SessionContext {
+	use moonshine_core::session::auto_hdr::{AutoHdrBackend, AutoHdrConfig, AutoHdrMode};
+	let auto_hdr = args
+		.auto_hdr_backend
+		.as_deref()
+		.map_or_else(AutoHdrConfig::default, |choice| AutoHdrConfig {
+			auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+			auto_hdr_backend: Some(match choice {
+				"true_hdr" => AutoHdrBackend::TrueHdr,
+				"vulkan_itm" => AutoHdrBackend::VulkanItm,
+				_ => AutoHdrBackend::Auto,
+			}),
+			..Default::default()
+		});
 	SessionContext {
 		application: ApplicationConfig {
 			title: "bench".to_string(),
@@ -240,6 +256,7 @@ fn session_context(args: &Args, workload: &Workload, resolution: (u32, u32)) -> 
 			},
 			command: args.command.clone(),
 			profile: args.profile.clone(),
+			auto_hdr,
 			..Default::default()
 		},
 		application_id: 1,
@@ -254,6 +271,7 @@ fn session_context(args: &Args, workload: &Workload, resolution: (u32, u32)) -> 
 		audio_channel_mask: 0x3,
 		hdr: args.hdr,
 		hdr_mode: None,
+		output_luminance: None,
 		// The benchmark is the local client: it discovers the video endpoint
 		// with a legacy PING from loopback.
 		client_ip: Ipv4Addr::LOCALHOST.into(),
@@ -271,9 +289,22 @@ fn video_context(
 ) -> VideoStreamContext {
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	let mut context = VideoStreamContext {
+		packed_chroma: false,
+		hdr10_plus: args.hdr10_plus,
+		dolby_vision: args
+			.dolby_vision81
+			.then_some(moonshine_core::session::stream::video::DolbyVisionProfile::Pq),
+		output_luminance: None,
+		auto_hdr_permission: if args.auto_hdr_backend.is_some() {
+			moonshine_core::session::auto_hdr::ClientPermission::Allow
+		} else {
+			Default::default()
+		},
 		// PyroWave is framed as Nightjar negotiates it: records, with SDR frames of
 		// an HDR stream sent as SDR.
 		pyrowave_sdr_as_sdr: pyrowave,
+		pyrowave_dialect: pyrowave
+			.then_some(moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed),
 		width,
 		height,
 		fps: workload.fps,

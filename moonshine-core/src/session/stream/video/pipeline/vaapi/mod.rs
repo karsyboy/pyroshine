@@ -40,10 +40,10 @@ use std::time::Duration;
 use pixelforge::{ColorDescription, VideoContext};
 use sys::*;
 
-use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
+use super::backend::{EncodeError, NativeFormat, PacketFuture};
 use super::convert::{ConvertFormat, Target};
 use super::encode_caps::{Av1Fault, RateMode};
-use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+use crate::session::stream::video::{ChromaFormat, NegotiatedVideoFormat};
 
 mod buffers;
 mod capabilities;
@@ -225,7 +225,7 @@ impl VaapiEncoder {
 		let display = Arc::new(Display::open(&node)?);
 		let order = entrypoint_order(
 			&listed_entrypoints(&display, profile.profile),
-			verified_entrypoint(&node, profile.profile),
+			verified_entrypoint(&node, profile.profile, format.color),
 		);
 		if order.is_empty() {
 			return Err(format!("{} has no VA-API {} encoder", display.vendor, profile.label));
@@ -818,28 +818,13 @@ impl Drop for VaapiEncoder {
 	}
 }
 
-/// Create an encoder for `codec`/`chroma`/`depth` on the capture GPU and
-/// encode one frame: the startup probe of a VA-API profile.
-pub(crate) fn probe(
-	context: &VideoContext,
-	codec: VideoCodec,
-	chroma: ChromaFormat,
-	depth: BitDepth,
-) -> Result<(), String> {
-	profile(codec, chroma, depth)?;
-	let format = NativeFormat {
-		codec,
-		chroma,
-		bit_depth: depth,
-		width: PROBE_EXTENT.0,
-		height: PROBE_EXTENT.1,
-		fps: 60,
-		bitrate: 10_000_000,
-		color: ColorDescription::srgb(),
-	};
+/// Create an encoder for this stream format on the capture GPU and encode
+/// one frame: the startup probe of a VA-API profile.
+pub(crate) fn probe(context: &VideoContext, format: NegotiatedVideoFormat) -> Result<(), String> {
 	// Each entry point must encode a frame; streams then use the one that did.
+	let format = NativeFormat::for_probe(format)?;
 	let encoder = VaapiEncoder::create(context, format, encode_key_frame)?;
-	remember_verified(&encoder.node, encoder.profile, encoder.entrypoint);
+	remember_verified(&encoder.node, encoder.profile, format.color, encoder.entrypoint);
 	Ok(())
 }
 

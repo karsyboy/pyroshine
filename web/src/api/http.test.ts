@@ -66,13 +66,13 @@ describe("HTTP backend", () => {
     const calls = server([json(signedIn), json({}), new Response(null, { status: 204 })]);
     await http.auth();
     await http.overview();
-    await http.approvePairing("client", "request", "1234", "Laptop");
+    await http.approvePairing("client", "request", "1234", "Laptop", "pc", "qt_v_plus");
     const headers = (call: Call) => call.init.headers as Record<string, string>;
     expect(headers(calls[1])["X-CSRF-Token"]).toBeUndefined();
     expect(calls[2].url).toBe("/api/v1/pairing/approve");
     expect(calls[2].init.method).toBe("POST");
     expect(headers(calls[2])["X-CSRF-Token"]).toBe("c".repeat(64));
-    expect(JSON.parse(calls[2].init.body as string)).toEqual({ client_id: "client", request: "request", pin: "1234", label: "Laptop" });
+    expect(JSON.parse(calls[2].init.body as string)).toEqual({ client_id: "client", request: "request", pin: "1234", label: "Laptop", device: "pc", family: "qt_v_plus" });
     expect(calls.every((call) => call.init.credentials === "same-origin")).toBe(true);
   });
 

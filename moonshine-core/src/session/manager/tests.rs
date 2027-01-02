@@ -7,9 +7,15 @@ use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, Negotiat
 
 fn video(codec: VideoCodec) -> VideoStreamContext {
 	VideoStreamContext {
+		packed_chroma: false,
+		pyrowave_dialect: None,
+		hdr10_plus: false,
+		dolby_vision: None,
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
+		output_luminance: None,
+		auto_hdr_permission: Default::default(),
 		pyrowave_sdr_as_sdr: false,
 		width: 1920,
 		height: 1080,
@@ -101,6 +107,72 @@ async fn stream_grants_are_bound_to_client_and_generation() {
 	let third = manager.authorize_client_for_test(other).await;
 	assert!(manager.authorize_stream(client).await.is_none());
 	assert_eq!(manager.authorize_stream(other).await, Some(third));
+}
+
+#[test]
+fn hdr10_plus_changes_require_a_new_video_epoch() {
+	let base = VideoStreamContext {
+		format: NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited),
+		..video(VideoCodec::Hevc)
+	};
+	let plus = VideoStreamContext {
+		hdr10_plus: true,
+		dolby_vision: None,
+		..base.clone()
+	};
+	assert!(plus.validate().is_ok());
+	assert_video_reconfigure(&base, &plus);
+	assert_video_reconfigure(&plus, &base);
+	assert_eq!(
+		reconnect_decision(&plus, &plus, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+	let mut packed = plus.clone();
+	packed.packed_chroma = true;
+	assert!(packed.validate().is_ok());
+	let mut packed_static = packed.clone();
+	packed_static.hdr10_plus = false;
+	assert_video_reconfigure(&packed_static, &packed);
+	assert_video_reconfigure(&packed, &packed_static);
+	assert_eq!(
+		reconnect_decision(&packed, &packed, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+
+	let mut plus_444 = plus.clone();
+	plus_444.format.chroma = ChromaFormat::Yuv444;
+	assert!(plus_444.validate().is_ok());
+	assert_video_reconfigure(&plus, &plus_444);
+	assert_video_reconfigure(&plus_444, &plus);
+	let mut base_444 = plus_444.clone();
+	base_444.hdr10_plus = false;
+	assert_video_reconfigure(&plus_444, &base_444);
+	assert_video_reconfigure(&base_444, &plus_444);
+	let mut av1_plus = plus.clone();
+	av1_plus.format.codec = VideoCodec::Av1;
+	assert!(av1_plus.validate().is_ok());
+	assert_video_reconfigure(&plus, &av1_plus);
+	assert_video_reconfigure(&av1_plus, &plus);
+	let mut av1_base = av1_plus.clone();
+	av1_base.hdr10_plus = false;
+	assert_video_reconfigure(&av1_base, &av1_plus);
+	assert_video_reconfigure(&av1_plus, &av1_base);
+	assert_eq!(
+		reconnect_decision(&av1_plus, &av1_plus, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+	av1_plus.packed_chroma = true;
+	assert!(av1_plus.validate().is_err());
+	av1_plus.packed_chroma = false;
+	av1_plus.format.chroma = ChromaFormat::Yuv444;
+	assert!(av1_plus.validate().is_err());
+
+	let sdr = VideoStreamContext {
+		hdr10_plus: true,
+		dolby_vision: None,
+		..video(VideoCodec::Hevc)
+	};
+	assert!(sdr.validate().is_err());
 }
 
 #[test]

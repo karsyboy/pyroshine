@@ -9,14 +9,14 @@ use crate::session::authorization::ClientMover;
 use crate::session::browser::BrowserCommand;
 use crate::session::browser::BrowserEndpoint;
 use crate::session::browser::BrowserEvent;
-use crate::session::capture::cursor::CursorEndpoint;
+use crate::session::capture::cursor::{CursorEndpoint, SeparationId};
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
 use crate::session::capture::phase_lock::{PhaseLockMessage, PhaseLockUpdate};
 use crate::session::display_luminance::DisplayLuminance;
 use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
-use crate::session::live_mode::NewestRequest;
+use crate::session::live_mode::{DynamicParameter, FoundationMode, ModeChange, ModeRequests, ResolutionNotice};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::{GamePause, Paused};
 use crate::session::status::ClientPresence;
@@ -45,6 +45,7 @@ use super::pause::{Operation, PauseRequest, state_message};
 use super::pc_commands::PcCommands;
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
+use super::qt_cursor;
 
 /// Encrypt and send a host-originated message. Its envelope sequence number
 /// is the GCM nonce counter, so it is allocated from the key's control nonce
@@ -74,6 +75,11 @@ fn send_to_peer(
 			.send(0, Packet::new(packet, mode))
 			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
 	}
+}
+
+enum SeparatePointer {
+	Nightjar(ClientPointer),
+	Qt(qt_cursor::Pointer),
 }
 
 /// The control stream of one session.
@@ -109,7 +115,7 @@ struct ControlLoop {
 	/// The backend's pointer; `None` when its frames always show it.
 	cursor: Option<CursorEndpoint>,
 	/// The pointer as the client draws it, while it does.
-	client_pointer: Option<ClientPointer>,
+	client_pointer: Option<(SeparationId, SeparatePointer)>,
 	/// Pauses the application; `None` when the session launched none.
 	pause: Option<PauseControl>,
 	/// How far the application's start is, for a client that asked.
@@ -117,7 +123,9 @@ struct ControlLoop {
 	commands: PcCommands,
 	clipboard: Option<ClipboardSync>,
 	network: NetworkAdaptation,
-	mode_requests: watch::Sender<NewestRequest>,
+	mode_requests: ModeRequests,
+	game_mode: bool,
+	foundation: Option<FoundationControl>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -166,6 +174,21 @@ enum Wake {
 	Stop,
 }
 
+/// A notification channel lives exactly as long as the peer that sent StartB.
+struct FoundationControl {
+	tx: mpsc::Sender<ResolutionNotice>,
+	rx: mpsc::Receiver<ResolutionNotice>,
+}
+
+async fn resolution_notice(control: &mut Option<FoundationControl>) -> ResolutionNotice {
+	if let Some(control) = control
+		&& let Some(notice) = control.rx.recv().await
+	{
+		return notice;
+	}
+	std::future::pending().await
+}
+
 /// What the control stream starts and steers for its client.
 pub(super) struct ClientMedia {
 	pub video: VideoStreamHandle,
@@ -181,12 +204,13 @@ pub(super) struct ClientMedia {
 pub(super) async fn run_control_loop(
 	stream_timeout: Duration,
 	(host, socket): (Host, ControlSocket),
-	input: InputHandler,
+	mut input: InputHandler,
 	media: ClientMedia,
 	context: ControlStreamContext,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	let ControlStreamContext {
+		game_mode,
 		keys_rx,
 		mut authorization_rx,
 		mover,
@@ -197,6 +221,9 @@ pub(super) async fn run_control_loop(
 		pause,
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
+	input.set_moonlight_tvos_workaround(crate::clients::settings::moonlight_tvos_workaround(
+		&authorization_rx.borrow().options().settings,
+	));
 	let mut launch_curtain = LaunchCurtain::new(launch);
 	launch_curtain.begin(authorization_rx.borrow().options().launch_curtain, Instant::now());
 	// Read again on the first pass, which applies the permissions.
@@ -236,6 +263,8 @@ pub(super) async fn run_control_loop(
 		clipboard: media.clipboard,
 		network,
 		mode_requests,
+		game_mode,
+		foundation: None,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -378,6 +407,7 @@ impl ControlLoop {
 		);
 		self.send_queued_feedback().await;
 		self.send_due_reports().await;
+		self.send_due_pointer().await;
 
 		let event = match self.wait_for_traffic().await? {
 			Wake::Enet(event) => event,
@@ -425,11 +455,16 @@ impl ControlLoop {
 			timeout.min(deadline.saturating_duration_since(Instant::now()))
 		});
 		let curtain = self.launch_curtain.due_at().filter(|_| attached);
+		let pointer = match &self.client_pointer {
+			Some((_, SeparatePointer::Qt(pointer))) => pointer.due_at(),
+			_ => None,
+		};
 		let timeout = self
 			.reports
 			.due_at()
 			.into_iter()
 			.chain(curtain)
+			.chain(pointer)
 			.min()
 			.map_or(timeout, |due| {
 				timeout.min(due.saturating_duration_since(Instant::now()))
@@ -452,6 +487,20 @@ impl ControlLoop {
 						self.send_feedback(more);
 					}
 					self.host.flush().await;
+				}
+				Ok(Wake::Served)
+			},
+			notice = resolution_notice(&mut self.foundation) => {
+				let current = {
+					let grant = self.authorization_rx.borrow();
+					grant.generation() == self.peers.generation() && !grant.dismissed()
+				};
+				if current {
+					self.send_to_client(&notice.packet(), "resolution change");
+					self.host.flush().await;
+				}
+				if let Some(sent) = notice.sent {
+					let _ = sent.send(());
 				}
 				Ok(Wake::Served)
 			},
@@ -499,6 +548,10 @@ impl ControlLoop {
 			self.input.set_permissions(permissions).await?;
 			if self.authorization_rx.borrow().dismissed() {
 				self.dismiss_client().await?;
+			} else if matches!(self.client_pointer, Some((_, SeparatePointer::Qt(_))))
+				&& self.authorization_rx.borrow().qt_cursor_hdr() == Some(true)
+			{
+				self.keep_qt_cursor_in_video().await;
 			}
 			return Ok(());
 		}
@@ -521,6 +574,10 @@ impl ControlLoop {
 		if had_owner {
 			self.input.reset().await?;
 		}
+		self.input
+			.set_moonlight_tvos_workaround(crate::clients::settings::moonlight_tvos_workaround(
+				&self.authorization_rx.borrow().options().settings,
+			));
 		let choice = self.authorization_rx.borrow().options().gamepad;
 		self.input.choose_gamepad(choice).await?;
 		self.input.set_permissions(permissions).await?;
@@ -551,6 +608,16 @@ impl ControlLoop {
 
 	/// Drop everything the client asked for or is still to be sent.
 	async fn forget_client(&mut self) -> Result<(), ControlEnded> {
+		if self.foundation.take().is_some() {
+			self.mode_requests.send_if_modified(|pending| {
+				if matches!(pending, Some((_, ModeChange::Foundation(_)))) {
+					*pending = None;
+					true
+				} else {
+					false
+				}
+			});
+		}
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		self.reports = ClientReports::default();
 		self.launch_curtain.begin(false, Instant::now());
@@ -621,20 +688,70 @@ impl ControlLoop {
 	/// The client starts or stops drawing the pointer. Every start is a new
 	/// session: the client has forgotten what it was sent before.
 	async fn follow_cursor_request(&mut self, request: CursorRequest) {
-		let Some(cursor) = &mut self.cursor else {
+		{
+			let grant = self.authorization_rx.borrow();
+			if grant.generation() != self.peers.generation()
+				|| crate::clients::settings::cursor_in_video(&grant.options().settings)
+			{
+				return;
+			}
+		}
+		let Some(cursor) = self
+			.cursor
+			.as_mut()
+			.filter(|_| !matches!(self.client_pointer, Some((_, SeparatePointer::Qt(_)))))
+		else {
 			return;
 		};
 		match request {
 			CursorRequest::Draw { max_edge, place } => {
-				self.client_pointer = Some(ClientPointer::new(max_edge, place));
-				// A compositor that stopped takes no more; the session is ending.
-				let _ = cursor.separate.send(true);
-				// At once when the pointer is separate already, else with the
-				// compositor's first report.
-				self.send_pointer().await;
+				let previous = self.client_pointer.as_ref().map(|(id, _)| *id);
+				let id = previous.unwrap_or_else(SeparationId::new);
+				if cursor.separate.send(Some(id)).is_ok() {
+					self.client_pointer = Some((id, SeparatePointer::Nightjar(ClientPointer::new(max_edge, place))));
+					if previous.is_some() {
+						self.send_pointer().await;
+					}
+				}
 			},
 			CursorRequest::Stop => self.stop_client_pointer(),
 		}
+	}
+
+	/// Qt requests the mode over the encrypted control connection. Keep an
+	/// HDR-capable epoch composited even while its scene is SDR, so the
+	/// pointer uses the same reference white as the rest of the picture.
+	async fn follow_qt_cursor_mode(&mut self, mode: qt_cursor::Mode) {
+		let hdr = {
+			let grant = self.authorization_rx.borrow();
+			if !self.game_mode
+				|| self.cursor.is_none()
+				|| matches!(self.client_pointer, Some((_, SeparatePointer::Nightjar(_))))
+				|| grant.generation() != self.peers.generation()
+			{
+				return;
+			}
+			let Some(hdr) = grant.qt_cursor_hdr() else { return };
+			hdr
+		};
+		match mode {
+			qt_cursor::Mode::Video => self.stop_client_pointer(),
+			qt_cursor::Mode::Local if hdr => self.keep_qt_cursor_in_video().await,
+			qt_cursor::Mode::Local if self.client_pointer.is_none() => {
+				let cursor = self.cursor.as_mut().expect("Game Mode cursor");
+				let id = SeparationId::new();
+				if cursor.separate.send(Some(id)).is_ok() {
+					self.client_pointer = Some((id, SeparatePointer::Qt(qt_cursor::Pointer::default())));
+				}
+			},
+			qt_cursor::Mode::Local => {},
+		}
+	}
+
+	async fn keep_qt_cursor_in_video(&mut self) {
+		self.send_to_client(&qt_cursor::hidden().as_packet(), "Qt cursor hidden for HDR");
+		self.host.flush().await;
+		self.stop_client_pointer();
 	}
 
 	/// Carry out a pause or resume off this loop, which keeps the connection
@@ -677,27 +794,56 @@ impl ControlLoop {
 		if self.client_pointer.take().is_some()
 			&& let Some(cursor) = &self.cursor
 		{
-			let _ = cursor.separate.send(false);
+			let _ = cursor.separate.send(None);
 		}
 	}
 
 	async fn send_pointer(&mut self) {
-		let (Some(cursor), Some(pointer)) = (&mut self.cursor, &mut self.client_pointer) else {
+		let Some(cursor) = &mut self.cursor else {
 			return;
 		};
 		let Some(view) = cursor.view.borrow_and_update().clone() else {
 			return;
 		};
-		let messages = pointer.update(&view, &mut self.pointer_sequence);
-		for (message, delivery) in &messages {
-			let mode = match delivery {
-				Delivery::Reliable => PacketMode::ReliableSequenced,
-				Delivery::Unreliable => PacketMode::Unsequenced,
-			};
-			self.send_to_client_as(&message.as_packet(), mode, "pointer");
+		let Some((id, pointer)) = &mut self.client_pointer else {
+			return;
+		};
+		// Only the compositor's report for this separation can reach the
+		// peer. It may have published another old report before switching over.
+		if view.separation != *id {
+			return;
 		}
-		if !messages.is_empty() {
+		let sent = match pointer {
+			SeparatePointer::Qt(pointer) => {
+				let messages = pointer.update(&view, Instant::now());
+				for message in &messages {
+					self.send_to_client(&message.as_packet(), "Qt cursor");
+				}
+				!messages.is_empty()
+			},
+			SeparatePointer::Nightjar(pointer) => {
+				let messages = pointer.update(&view, &mut self.pointer_sequence);
+				for (message, delivery) in &messages {
+					let mode = match delivery {
+						Delivery::Reliable => PacketMode::ReliableSequenced,
+						Delivery::Unreliable => PacketMode::Unsequenced,
+					};
+					self.send_to_client_as(&message.as_packet(), mode, "pointer");
+				}
+				!messages.is_empty()
+			},
+		};
+		if sent {
 			self.host.flush().await;
+		}
+	}
+
+	/// Send the pointer image that waited for its turn, if that came.
+	async fn send_due_pointer(&mut self) {
+		if let Some((_, SeparatePointer::Qt(pointer))) = &mut self.client_pointer
+			&& pointer.take_due(Instant::now())
+		{
+			self.send_pointer().await;
 		}
 	}
 
@@ -799,7 +945,7 @@ impl ControlLoop {
 			return;
 		}
 		let state = self.hdr_metadata_rx.borrow_and_update().clone();
-		let metadata = state.enabled.then(|| {
+		let metadata = (state.enabled && !state.hlg).then(|| {
 			let declared = state.metadata.filter(|metadata| !metadata.assumed);
 			Hdr10Metadata::for_stream(declared.or(self.display.map(DisplayLuminance::hdr_metadata)).as_ref())
 		});
@@ -942,6 +1088,53 @@ impl ControlLoop {
 		}
 	}
 
+	fn enable_foundation_control(&mut self) {
+		let grant = self.authorization_rx.borrow();
+		let eligible = self.game_mode
+			&& grant.generation() == self.peers.generation()
+			&& crate::clients::settings::mac_foundation(&grant.options().settings);
+		if eligible && self.foundation.is_none() {
+			let (tx, rx) = mpsc::channel(1);
+			self.foundation = Some(FoundationControl { tx, rx });
+		}
+	}
+
+	fn change_foundation_parameter(&mut self, parameter: DynamicParameter) {
+		let Some(control) = &self.foundation else {
+			return;
+		};
+		let generation = self.peers.generation();
+		let grant = self.authorization_rx.borrow();
+		if grant.generation() != generation || grant.dismissed() {
+			return;
+		}
+		if let DynamicParameter::Bitrate(bitrate) = parameter {
+			let bitrate = crate::clients::settings::within_limit(&grant.options().settings, bitrate as usize);
+			if let Err(error) = self.video.rate_control.request_by_client(generation, bitrate as u32) {
+				tracing::debug!(%error, "Cannot stage the client's live bitrate");
+			}
+			return;
+		}
+		drop(grant);
+		self.send_phase_lock(PhaseLockUpdate::Release);
+		self.mode_requests.send_modify(|pending| {
+			let mut mode = match pending.take() {
+				Some((owner, ModeChange::Foundation(mode))) if owner == generation => mode,
+				_ => FoundationMode {
+					size: None,
+					fps: None,
+					notices: control.tx.clone(),
+				},
+			};
+			match parameter {
+				DynamicParameter::Resolution(width, height) => mode.size = Some((width, height)),
+				DynamicParameter::FrameRate(fps) => mode.fps = Some(fps),
+				DynamicParameter::Bitrate(_) => unreachable!("staged above"),
+			}
+			*pending = Some((generation, ModeChange::Foundation(mode)));
+		});
+	}
+
 	/// Authenticate and dispatch a packet; true when it started the streams.
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
 		let received = Instant::now();
@@ -994,6 +1187,7 @@ impl ControlLoop {
 				// when it replaced the previous peer without a detach.
 				self.send_phase_lock(PhaseLockUpdate::Release);
 				self.start_streams();
+				self.enable_foundation_control();
 				return true;
 			},
 			ControlMessage::Ping => {
@@ -1027,11 +1221,13 @@ impl ControlLoop {
 				// The lock belongs to the old rate; its next reports lock again.
 				self.send_phase_lock(PhaseLockUpdate::Release);
 				self.mode_requests
-					.send_replace(Some((self.peers.generation(), request)));
+					.send_replace(Some((self.peers.generation(), ModeChange::Full(request))));
 			},
 			ControlMessage::ModeRequest(None) => {
 				tracing::debug!("Ignoring an unusable mode request");
 			},
+			ControlMessage::DynamicParameter(Some(parameter)) => self.change_foundation_parameter(parameter),
+			ControlMessage::DynamicParameter(None) => {},
 			ControlMessage::ArrivalReport(Some(report)) => {
 				let generation = self.peers.generation();
 				self.network.follow(&report, generation, received);
@@ -1058,6 +1254,7 @@ impl ControlLoop {
 				tracing::debug!(?request, "The client asks for the pointer");
 				self.follow_cursor_request(request).await;
 			},
+			ControlMessage::QtCursorMode(Some(mode)) => self.follow_qt_cursor_mode(mode).await,
 			ControlMessage::PauseRequest(Some(request)) => {
 				tracing::debug!(?request, "The client's request about pausing the game");
 				if let Some(pause) = &mut self.pause {

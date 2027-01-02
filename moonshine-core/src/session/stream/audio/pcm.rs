@@ -1,7 +1,8 @@
 //! Lossless PCM audio for Nightjar, and the choice of the audio codec at ANNOUNCE.
 //!
-//! The host offers PCM beside Opus (`AudioCodecs` 3 in `/serverinfo`, `a=x-rl-audio.codecs:3` in
-//! DESCRIBE), and 48 kHz 16-bit as its largest PCM format (`AudioHiResPcmVersion` 1,
+//! The host offers PCM beside Opus (bits 2 and 1 of `AudioCodecs` in `/serverinfo` and
+//! `a=x-rl-audio.codecs` in DESCRIBE), and 48 kHz 16-bit as its largest PCM format
+//! (`AudioHiResPcmVersion` 1,
 //! `a=x-rl-audio.pcmFormats:48000,16`). A client picks PCM with `x-rl-audio.codec:2`. PCM packets
 //! are 48 kHz s16le, interleaved in the sink's channel order (Moonlight's order), on RTP payload
 //! type 97 with the same audio FEC and encryption as Opus. Two framings exist:
@@ -19,14 +20,15 @@
 
 use std::fmt;
 
+use super::dolby::{DolbyCodec, DolbyFraming};
 use super::{AudioChannels, CAPTURE_SAMPLE_RATE};
 
 /// Bits of `AudioCodecs` and `x-rl-audio.codecs`.
 const CODEC_OPUS: u8 = 1;
 const CODEC_PCM: u8 = 2;
 
-/// The codecs the host offers: Opus and PCM. Not AC3 or E-AC3.
-pub(crate) const OFFERED_CODECS: u8 = CODEC_OPUS | CODEC_PCM;
+/// Rubylight codecs available in every mode.
+pub(crate) const BASE_CODECS: u8 = CODEC_OPUS | CODEC_PCM;
 
 /// The largest (and only) PCM format the host offers, as `rate,bits`.
 pub(crate) const OFFERED_PCM_FORMAT: &str = "48000,16";
@@ -47,12 +49,16 @@ const PCM_RATE: u32 = CAPTURE_SAMPLE_RATE;
 
 /// Milliseconds captured at a time for PCM, whatever Opus packet the client names.
 pub(crate) const CAPTURE_MS: u32 = 5;
+const FOUNDATION_PCM_MS: u32 = 5;
+pub(super) const MAX_FOUNDATION_PAYLOAD_BYTES: usize = 6 * 2 * PCM_RATE as usize * FOUNDATION_PCM_MS as usize / 1000;
 
 /// How PCM samples are cut into packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcmFraming {
 	/// A whole number of milliseconds per packet; the timestamp counts milliseconds.
 	Milliseconds,
+	/// Foundation LPCM uses 5 ms for all its layouts, including 5.1.
+	Foundation,
 	/// As many sample frames as [`MAX_PCM_PAYLOAD`] holds; the timestamp counts sample frames.
 	Frames,
 }
@@ -70,6 +76,7 @@ impl PcmFraming {
 				};
 				PCM_RATE as usize / 1000 * ms
 			},
+			Self::Foundation => PCM_RATE as usize / 1000 * FOUNDATION_PCM_MS as usize,
 			Self::Frames => MAX_PCM_PAYLOAD / (channels * 2),
 		}
 	}
@@ -88,7 +95,7 @@ impl PcmFraming {
 	pub fn timestamp_step(self, channels: AudioChannels) -> u32 {
 		let frames = self.frames_per_packet(channels) as u32;
 		match self {
-			Self::Milliseconds => frames * 1000 / PCM_RATE,
+			Self::Milliseconds | Self::Foundation => frames * 1000 / PCM_RATE,
 			Self::Frames => frames,
 		}
 	}
@@ -106,6 +113,11 @@ pub enum AudioCodec {
 	#[default]
 	Opus,
 	Pcm(PcmFraming),
+	Dolby {
+		codec: DolbyCodec,
+		bitrate: u32,
+		framing: DolbyFraming,
+	},
 }
 
 impl fmt::Display for AudioCodec {
@@ -113,6 +125,8 @@ impl fmt::Display for AudioCodec {
 		match self {
 			Self::Opus => f.write_str("Opus"),
 			Self::Pcm(PcmFraming::Milliseconds) => f.write_str("PCM 48 kHz 16-bit"),
+			Self::Pcm(PcmFraming::Foundation) => f.write_str("Foundation PCM 48 kHz 16-bit"),
+			Self::Dolby { codec, .. } => codec.fmt(f),
 			Self::Pcm(PcmFraming::Frames) => f.write_str("PCM 48 kHz 16-bit (pcmFormat framing)"),
 		}
 	}
@@ -242,7 +256,7 @@ mod tests {
 
 	#[test]
 	fn announce_refuses_what_is_not_offered() {
-		// AC3, E-AC3 and unknown codecs.
+		// The RTSP layer handles Dolby separately from Opus and PCM.
 		for codec in ["4", "8", "3", "x", "256"] {
 			assert!(negotiate(Some(codec), None, None).is_err(), "{codec}");
 		}

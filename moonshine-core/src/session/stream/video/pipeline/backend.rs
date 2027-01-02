@@ -13,13 +13,16 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, RateControl, Source, StreamColor};
 
 use super::convert::{ConversionQueueMode, ConvertFormat, InputConverter, Target};
 use super::encode_caps::RateMode;
-use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+use crate::session::stream::video::{
+	BitDepth, ChromaFormat, NegotiatedVideoFormat, VideoCodec, packed_chroma::ProbedModes,
+};
 
 /// Which encoder implementations may encode conventional profiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -85,11 +88,7 @@ impl EncoderBackend {
 			(Self::Vulkan, ChromaFormat::Yuv444, BitDepth::Ten) => ConvertFormat::Yuv444P10,
 			(Self::Vaapi | Self::Nvenc, ChromaFormat::Yuv444, BitDepth::Eight) => ConvertFormat::Xyuv,
 			(Self::Vaapi, ChromaFormat::Yuv444, BitDepth::Ten) => ConvertFormat::Y410,
-			// NVENC takes 10-bit 4:4:4 only as three 16-bit planes, which the
-			// converter does not produce.
-			(Self::Nvenc, ChromaFormat::Yuv444, BitDepth::Ten) => {
-				return Err("NVENC 4:4:4 10-bit input is not implemented");
-			},
+			(Self::Nvenc, ChromaFormat::Yuv444, BitDepth::Ten) => ConvertFormat::Yuv444Planar10,
 		})
 	}
 }
@@ -99,6 +98,8 @@ impl EncoderBackend {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncoderTable {
 	profiles: Vec<(u32, EncoderBackend)>,
+	packed_chroma: Option<Arc<ProbedModes>>,
+	pub(crate) packed_hdr10_plus: bool,
 	identity: Option<([u8; 16], EncoderPreference)>,
 }
 
@@ -113,6 +114,14 @@ impl EncoderTable {
 			.iter()
 			.find(|(b, _)| *b == bit)
 			.map(|(_, backend)| *backend)
+	}
+
+	pub(crate) fn set_packed_chroma(&mut self, modes: ProbedModes) {
+		self.packed_chroma = modes.0.iter().any(Option::is_some).then(|| Arc::new(modes));
+	}
+
+	pub(crate) fn packed_chroma(&self) -> ProbedModes {
+		self.packed_chroma.as_deref().copied().unwrap_or_default()
 	}
 
 	pub fn is_empty(&self) -> bool {
@@ -148,7 +157,7 @@ impl EncoderTable {
 
 /// Frame extent of a native backend's startup probe: a small stream size
 /// above every encoder's minimum (AMD VCN 5 encodes HEVC from 384 columns).
-pub(crate) const PROBE_EXTENT: (u32, u32) = (1280, 720);
+const PROBE_EXTENT: (u32, u32) = (1280, 720);
 
 /// What a native (VA-API, NVENC) encoder encodes: one stream epoch's format.
 #[derive(Clone, Copy, Debug)]
@@ -162,6 +171,21 @@ pub(crate) struct NativeFormat {
 	/// The stream's bitrate in bits per second.
 	pub bitrate: u32,
 	pub color: ColorDescription,
+}
+
+impl NativeFormat {
+	pub(super) fn for_probe(format: NegotiatedVideoFormat) -> Result<Self, String> {
+		Ok(Self {
+			codec: format.codec,
+			chroma: format.chroma,
+			bit_depth: format.bit_depth,
+			width: PROBE_EXTENT.0,
+			height: PROBE_EXTENT.1,
+			fps: 60,
+			bitrate: 10_000_000,
+			color: super::color::color_description_for(format)?,
+		})
+	}
 }
 
 /// An encoded frame of any backend, in Annex B (H.264/HEVC) or low-overhead
@@ -533,7 +557,10 @@ mod tests {
 			EncoderBackend::Nvenc.convert_format(Yuv444, Eight),
 			Ok(ConvertFormat::Xyuv)
 		);
-		assert!(EncoderBackend::Nvenc.convert_format(Yuv444, Ten).is_err());
+		assert_eq!(
+			EncoderBackend::Nvenc.convert_format(Yuv444, Ten),
+			Ok(ConvertFormat::Yuv444Planar10)
+		);
 	}
 
 	#[test]

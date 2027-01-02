@@ -32,6 +32,7 @@
 #   pad-access           a user in the pyroshine group, which may open the virtual pads' nodes
 #   nvidia-gpu           an NVIDIA GPU (sets MOONSHINE_TEST_NVML to its PCI address)
 #   pyrowave-library     the pinned PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)
+#   truehdr-library      an absolute MOONSHINE_TRUEHDR_LIBRARY path for NVIDIA Maxine VFX
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
 
 [[test]]
@@ -299,6 +300,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::color_management::tests::preferred_luminance_follows_pq_output_across_reconfigure"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::color_render::tests::native_color_draw_preserves_pq_and_scales_linear_light"
 requires = ["render-node"]
 timeout = 120
@@ -477,6 +483,11 @@ requires = ["render-node", "xwayland"]
 timeout = 60
 
 [[test]]
+name = "session::compositor::xwayland_tests::auto_hdr_wine_swapchain_keeps_the_curve_across_capture_paths"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
 requires = ["render-node", "xwayland"]
 timeout = 120
@@ -619,6 +630,11 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::packed_chroma_encode_decode_on_gpu"
+requires = ["render-node", "nvenc", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::dmabuf::tests::gpu_import_after_source_owner_teardown_and_fd_reuse"
 requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
@@ -726,3 +742,24 @@ name = "untrusted::tests::nothing_that_is_mounted_is_removed"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::auto_hdr_converter_and_hevc_on_gpu"
+requires = ["vulkan-video-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::true_hdr_converter_and_hevc_across_epochs_on_gpu"
+requires = ["nvidia-gpu", "vulkan-video-encode", "ffmpeg", "truehdr-library"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::true_hdr_failure_continues_with_itm_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::hdr_luminance_matches_reference_on_gpu"
+requires = ["vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 90

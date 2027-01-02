@@ -157,6 +157,9 @@ pub(crate) struct WindowMetadata {
 	/// unknown).
 	pub pid: u32,
 
+	/// The native Wayland client matches the game's Lutris executable.
+	pub auto_hdr_game_process: bool,
+
 	/// The same process's PID as it and Steam see it: in the application
 	/// sandbox's PID namespace it differs from `pid`. Published to Steam in
 	/// `GAMESCOPE_FOCUSABLE_WINDOWS`; 0 when unknown (then `pid` is published).

@@ -75,9 +75,9 @@ Negotiation invariants:
   disappeared before `StartB` can be resumed (unchanged or changed mode).
 - **Audio follows the same barrier.** Every reconnect, including unchanged
   settings, runs Pause → producer reset → begin epoch for audio as for video.
-  Opus and RTP/FEC state are recreated and Pulse discards queued PCM before
-  activation. Pulse client connections survive; a layout change rebuilds output
-  converters without closing application sockets.
+  The audio encoder, partial payload and RTP/FEC state are recreated. Pulse
+  discards queued PCM before activation. Pulse client connections stay open
+  during layout changes while the server rebuilds the output converters.
 
 ## Authorization and keys
 
@@ -120,6 +120,16 @@ Negotiation invariants:
   the key continues the same counters. An encrypted video epoch encrypts every
   shard or emits none; nonce exhaustion retires the key. Audio uses the
   protocol's AES-CBC IV (`rikeyid` plus RTP sequence).
+
+For native Game Mode clients the manager also owns a redacted diagnostic
+summary for the current authorization generation. HTTP seeds the summary at
+rotation. DESCRIBE and ANNOUNCE update it only while their grant is current. The
+current authorization also keeps the last accepted dynamic HDR ANNOUNCE
+response and its body digest. Publishing it shares the commit point of the
+stream contexts. A byte-identical retry from the same authorized address
+returns the response without pausing or publishing another epoch.
+Teardown drops it. The diagnostic fields have no role in authorization or stream
+selection. See [Game Mode client diagnostics](CLIENT_INTEGRATION.md#game-mode-client-diagnostics).
 
 ## Input ownership across reconnects
 
@@ -213,6 +223,13 @@ result commits only if the session epoch and transition id are still current
 and the session is not stopping. A failed transition never leaves half-applied
 state: it starts a full teardown. Duplicate, premature or stale requests are
 rejected without touching the retained application or streams.
+
+The experimental [macOS live controls](CLIENT_INTEGRATION.md#experimental-macos-live-controls)
+hold the replacement conventional encoder until the Game Mode compositor has
+applied or refused the output and the control worker has queued the resolution confirmation.
+Pointer coordinates use the compositor's updated output. A detach during the
+transition closes that peer's notification channel and leaves video delivery
+paused until reconnect. Encoder setup refusal preserves the old mode.
 
 The application's launch environment is created once, from the context that the session has when the application starts,
 including the catalog identity and authenticated client metadata. A browser's

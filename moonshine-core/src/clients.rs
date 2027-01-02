@@ -1,3 +1,4 @@
+use crate::session::client_observation::FamilyHint;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256;
 use aws_lc_rs::signature::RSA_PKCS1_SHA256;
 use aws_lc_rs::signature::RsaKeyPair;
-use moonshine_management::dto::{ClientPermissions, ClientSettings, PairingOutcome};
+use moonshine_management::dto::{ClientDevice, ClientPermissions, ClientProfile, ClientSettings, PairingOutcome};
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +99,7 @@ pub(crate) struct PendingClient {
 
 	/// Name the operator gave the client while approving it.
 	pub(crate) label: Option<String>,
+	pub(crate) profile: Option<ClientProfile>,
 
 	/// The paired client that let it in, instead of the operator.
 	pub(crate) approver: Option<String>,
@@ -243,6 +245,15 @@ fn random<const N: usize>() -> Result<[u8; N], PairingError> {
 	Ok(bytes)
 }
 
+const SERVER_INFO_OBSERVATION_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct LastSeen {
+	at: SystemTime,
+	address: IpAddr,
+	server_info: Option<(Instant, FamilyHint)>,
+}
+
 type PendingClients<'a> = RwLockWriteGuard<'a, BTreeMap<String, PendingClient>>;
 
 /// Manages client pairing state and operations.
@@ -259,7 +270,7 @@ pub struct ClientManager {
 	server_private_key_pem: String,
 	events: broadcast::Sender<PairingEvent>,
 	/// Last authenticated request per paired certificate; memory only.
-	last_seen: Arc<Mutex<HashMap<String, (SystemTime, IpAddr)>>>,
+	last_seen: Arc<Mutex<HashMap<String, LastSeen>>>,
 	/// The desktop tray is running and notifies the operator itself.
 	operator_ui: Arc<AtomicBool>,
 	/// Where the operator approves pairing: the web interface's pairing page.
@@ -361,8 +372,38 @@ impl ClientManager {
 	/// Record an authenticated request from a paired certificate.
 	pub(crate) fn record_seen(&self, fingerprint: &str, address: IpAddr) {
 		if let Ok(mut seen) = self.last_seen.lock() {
-			seen.insert(fingerprint.to_string(), (SystemTime::now(), address));
+			let record = seen.entry(fingerprint.to_string()).or_insert(LastSeen {
+				at: SystemTime::now(),
+				address,
+				server_info: None,
+			});
+			record.at = SystemTime::now();
+			if record.address.to_canonical() != address.to_canonical() {
+				record.server_info = None;
+			}
+			record.address = address;
 		}
+	}
+
+	/// Attach only the classified product to the existing paired-client
+	/// activity entry. Public discovery has no trustworthy correlation key.
+	pub(crate) fn record_server_info(&self, fingerprint: &str, address: IpAddr, agent: FamilyHint) {
+		if let Ok(mut seen) = self.last_seen.lock()
+			&& let Some(record) = seen.get_mut(fingerprint)
+			&& record.address.to_canonical() == address.to_canonical()
+		{
+			record.server_info = Some((Instant::now(), agent));
+		}
+	}
+
+	pub(crate) fn take_server_info(&self, fingerprint: &str, address: IpAddr) -> Option<FamilyHint> {
+		let mut seen = self.last_seen.lock().ok()?;
+		let record = seen.get_mut(fingerprint)?;
+		if record.address.to_canonical() != address.to_canonical() {
+			return None;
+		}
+		let (at, agent) = record.server_info.take()?;
+		(at.elapsed() < SERVER_INFO_OBSERVATION_TTL).then_some(agent)
 	}
 
 	/// Every pending request the operator can still act on, oldest first.
@@ -387,7 +428,7 @@ impl ClientManager {
 		let clients = credentials
 			.into_iter()
 			.map(|credential| PairedClientView {
-				last_seen: seen.get(&credential.fingerprint).copied(),
+				last_seen: seen.get(&credential.fingerprint).map(|seen| (seen.at, seen.address)),
 				credential,
 			})
 			.collect();
@@ -444,7 +485,10 @@ impl ClientManager {
 
 	/// Store them for the client's next launch or resume.
 	pub(crate) fn set_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<(), StateError> {
-		self.change_settings(fingerprint, |current| current.clone_from(settings))
+		if self.state.set_client_settings(fingerprint, settings)? {
+			self.emit(PairingEvent::TrustChanged);
+		}
+		Ok(())
 	}
 
 	/// Change some of them, for example its profile, and leave the others as they are.
@@ -694,8 +738,8 @@ impl ClientManager {
 	}
 
 	/// A secret for a pairing link, instead of the one that waits.
-	pub(crate) fn invite(&self) -> Result<InvitationSecret, PairingError> {
-		self.invitations.create(Instant::now())
+	pub(crate) fn invite(&self, device: Option<ClientDevice>) -> Result<InvitationSecret, PairingError> {
+		self.invitations.create(Instant::now(), device)
 	}
 
 	pub(crate) fn withdraw_invitation(&self) {
@@ -703,7 +747,7 @@ impl ClientManager {
 	}
 
 	/// The PIN of the pairing link that the client with `salt` proves to have.
-	pub(crate) fn redeem_invitation(&self, salt: &[u8], proof: &str) -> Option<String> {
+	pub(crate) fn redeem_invitation(&self, salt: &[u8], proof: &str) -> Option<(String, Option<ClientDevice>)> {
 		self.invitations.redeem(salt, proof, Instant::now())
 	}
 
@@ -722,20 +766,21 @@ impl ClientManager {
 	/// Apply the operator's PIN to the pending request identified by `approval`.
 	#[cfg(test)]
 	pub(crate) fn register_pin(&self, id: &str, pin: &str, approval: &str) -> Result<(), PairingError> {
-		self.register_pin_with_label(id, pin, approval, None)
+		self.register_pin_with_profile(id, pin, approval, None, None)
 	}
 
 	/// Apply the operator's PIN to the pending request identified by `approval`,
 	/// and record the operator's name for the client, which is stored once (and
 	/// only if) pairing completes.
-	pub(crate) fn register_pin_with_label(
+	pub(crate) fn register_pin_with_profile(
 		&self,
 		id: &str,
 		pin: &str,
 		approval: &str,
 		label: Option<String>,
+		profile: Option<ClientProfile>,
 	) -> Result<(), PairingError> {
-		self.register_approval(id, pin, approval, label, None)
+		self.register_approval(id, pin, approval, label, profile, None)
 	}
 
 	fn register_approval(
@@ -744,6 +789,7 @@ impl ClientManager {
 		pin: &str,
 		approval: &str,
 		label: Option<String>,
+		profile: Option<ClientProfile>,
 		approver: Option<&str>,
 	) -> Result<(), PairingError> {
 		if pin.is_empty() || pin.len() > 16 || !pin.bytes().all(|b| b.is_ascii_digit()) {
@@ -767,6 +813,7 @@ impl ClientManager {
 			},
 		}
 		client.label = label.or_else(|| client.name.clone());
+		client.profile = profile;
 		client.approver = approver.map(str::to_owned);
 		client.pin_notify.notify_one();
 		self.emit(PairingEvent::Approved {
@@ -866,7 +913,7 @@ impl ClientManager {
 			.map(|approver| self.handed_on(approver))
 			.transpose()?;
 		self.state
-			.pair_with(id, fingerprint, client.label.clone(), permissions)?;
+			.pair_with(id, fingerprint, client.label.clone(), permissions, client.profile)?;
 		Ok(())
 	}
 }
@@ -1023,6 +1070,7 @@ mod pairing_lifecycle_tests {
 			approval_deadline: Instant::now() + Duration::from_secs(seconds),
 			name: None,
 			label: None,
+			profile: None,
 			approver: None,
 			deadline: Instant::now() + Duration::from_secs(seconds),
 			key: None,

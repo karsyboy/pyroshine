@@ -1,3 +1,4 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #define CONVERT_10BIT 1
 #include "convert_image.glsl"

@@ -452,9 +452,9 @@ mod ownership_tests {
 		};
 		app.gamepad.touchpad_mode = Some(TouchpadMode::Mouse);
 		app.gamepad.touchpad_options_switch = Some(TouchpadToggle::Options);
-		for enabled in [true, false] {
+		for legacy in [true, false] {
 			let mut config = GamepadConfig {
-				moonlight_tvos_workaround: enabled,
+				moonlight_tvos_workaround: legacy,
 				..Default::default()
 			};
 			config.touchpad.touchpad_mode = TouchpadMode::Both;
@@ -463,6 +463,8 @@ mod ownership_tests {
 			let mut h = Harness::new(config);
 			assert!(h.handler.touchpad.is_none());
 			for initial in [true, false] {
+				let choice = (!initial).then_some(!legacy);
+				h.handler.set_moonlight_tvos_workaround(choice);
 				let (owner, _rx) = mpsc::channel(10);
 				let info = GamepadInfo::from_bytes(&[0, 2, 0xea, 0, 0xff, 0xf3, 0x10, 0]).unwrap();
 				h.send(InputEvent::GamepadInfo(info), &owner).await;
@@ -470,7 +472,7 @@ mod ownership_tests {
 					assert_eq!(h.settle(1).await, ["create 0 index 0"]);
 				}
 				h.send(update(0, 1, (BACK | HOME) as u16), &owner).await;
-				let expected = if enabled { START } else { BACK | HOME };
+				let expected = if choice.unwrap_or(legacy) { START } else { BACK | HOME };
 				assert_eq!(h.settle(1).await, [format!("pressed 0 {expected:#x}")]);
 				assert!(h.handler.touchpad_deadline().is_none());
 				for (kind, x) in [(PointerEventKind::Down, 0.1_f32), (PointerEventKind::Move, 0.5)] {

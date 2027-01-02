@@ -84,8 +84,7 @@ pub(crate) enum CapturePacing {
 	/// The refresh tick at the negotiated rate is the only capture clock.
 	#[default]
 	Fixed,
-	/// Presentation-driven capture for a client that paces playback itself
-	/// (it requested VRR presentation). Each latched commit opens a capture
+	/// Presentation-driven capture. Each latched commit opens a capture
 	/// opportunity at once, limited to the negotiated rate on average; frame
 	/// callbacks follow those "flips" like a VRR panel whose maximum refresh
 	/// is the stream rate. Frames are stamped with the time their newest
@@ -111,7 +110,12 @@ pub(crate) struct OutputMode {
 	pub height: u32,
 	pub refresh_rate: u32,
 	pub hdr: bool,
-	/// Capture pacing the current client asked for; the backend may restrict
+	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
+	pub auto_hdr_output: Option<(
+		crate::session::stream::video::NegotiatedVideoFormat,
+		crate::session::auto_hdr::ClientPermission,
+	)>,
+	/// Capture pacing selected for the current client; the backend may restrict
 	/// it (see [`CaptureCapabilities::presentation_pacing`]).
 	pub capture_pacing: CapturePacing,
 }

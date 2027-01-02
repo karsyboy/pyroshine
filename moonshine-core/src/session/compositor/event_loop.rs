@@ -173,7 +173,7 @@ fn follow_phase_lock(
 /// A client starts or stops drawing the pointer itself.
 fn separate_cursor(
 	handle: &LoopHandle<'static, MoonshineCompositor>,
-	requests: Channel<bool>,
+	requests: Channel<Option<crate::session::capture::cursor::SeparationId>>,
 ) -> Result<RegistrationToken, String> {
 	handle
 		.insert_source(requests, |event, _, state: &mut MoonshineCompositor| {
@@ -215,13 +215,32 @@ fn apply_reconfigurations(
 			let channel::Event::Msg(request) = event else {
 				return;
 			};
+			let (mode, applied) = match request {
+				CompositorReconfigure::Mode { mode, applied } => (mode, applied),
+				CompositorReconfigure::Scale { peer, percent, applied } => {
+					if !applied.is_closed() {
+						let result = peer
+							.apply(percent.is_some(), || state.remote_display_scale(percent))
+							.and_then(|result| result);
+						let _ = applied.send(result);
+					}
+					return;
+				},
+				CompositorReconfigure::ResetScale(applied) => {
+					state.reset_remote_display_scale();
+					let _ = applied.send(());
+					return;
+				},
+			};
 			let OutputMode {
 				width,
 				height,
 				refresh_rate,
 				hdr,
+				output_luminance,
+				auto_hdr_output,
 				capture_pacing,
-			} = request.mode;
+			} = mode;
 			// A pacing-only change (another client, or VRR toggled) keeps
 			// the output, its damage tracking and the clients' wl_output.
 			let result = if state.output_mode_matches(width, height, refresh_rate, hdr) {
@@ -230,6 +249,12 @@ fn apply_reconfigurations(
 				state.reconfigure_output(width, height, refresh_rate, hdr)
 			};
 			if result.is_ok() {
+				if state.auto_hdr.configure(auto_hdr_output) {
+					state.redraw_output();
+				}
+				if let Some(cm) = &mut state.color_management {
+					cm.reconfigure(state.hdr, output_luminance);
+				}
 				current_refresh_rate.store(refresh_rate.max(1), Ordering::Release);
 				state.set_capture_pacing(match vrr_capture {
 					VrrCapture::Auto => capture_pacing,
@@ -237,7 +262,7 @@ fn apply_reconfigurations(
 				});
 			}
 			let effective_hdr = result.map(|()| state.hdr);
-			let _ = request.applied.send(effective_hdr);
+			let _ = applied.send(effective_hdr);
 		})
 		.map_err(|e| format!("Failed to insert compositor reconfiguration channel: {e}"))
 }

@@ -56,7 +56,7 @@ impl Sharing {
 /// How long a reset or delete waits for a sync of a profile, which gives way where it can.
 const TURN_PATIENCE: Duration = Duration::from_secs(20);
 /// How long it then waits for the requests of clients. They wait, too, meanwhile.
-const GATE_PATIENCE: Duration = Duration::from_secs(2);
+pub(super) const GATE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// How often followers hear how a copy goes.
 const COPY_STEP: Duration = Duration::from_secs(1);

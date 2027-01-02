@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::stream::video::vaapi::readback::coded_segments;
 use crate::session::stream::video::vaapi::surface::layer_formats;
+use crate::session::stream::video::{BitDepth, VideoCodec};
 use ash::vk;
 
 #[test]

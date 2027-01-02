@@ -30,6 +30,15 @@ describe("settings menu", () => {
 });
 
 describe("settings that depend on another", () => {
+  it("offers Dolby Vision in Video with HDR on and starts with Dolby Vision off", () => {
+    const dolbyVision = field("compositor.dolby_vision");
+    const compositor = defaults.compositor as Record<string, unknown>;
+    expect(dolbyVision.section).toBe("video");
+    expect(compositor.dolby_vision).toBe(false);
+    expect(applies(dolbyVision, defaults)).toBe(true);
+    expect(applies(dolbyVision, setPath(defaults, "compositor.hdr", false))).toBe(false);
+  });
+
   it("apply with the value they belong to", () => {
     const parity = (mode: string) => applies(field("stream.video.fec_max_percentage"), setPath(defaults, "stream.video.fec_mode", mode));
     expect([parity("off"), parity("fixed"), parity("auto")]).toEqual([false, false, true]);
@@ -81,15 +90,6 @@ describe("settings that depend on another", () => {
     expect(applies(playstation, setPath(forced, "application", [{ gamepad_emulation: "auto" }]))).toBe(true);
   });
 
-  it("keeps the tvOS workaround available with a forced controller and native touchpad", () => {
-    const path = "stream.control.gamepad.moonlight_tvos_workaround";
-    const workaround = field(path);
-    expect(workaround.kind.type).toBe("bool");
-    expect(fixture.defaults.stream.control.gamepad.moonlight_tvos_workaround).toBe(false);
-    expect(applies(workaround, setPath(defaults, "stream.control.gamepad.emulation", "xbox"))).toBe(true);
-    expect(found("tvOS")).toContain(path);
-  });
-
   it("shows the shortcut in all modes and gestures when Native can cycle", () => {
     const prefix = "stream.control.gamepad";
     const mode = field(`${prefix}.touchpad_mode`);
@@ -107,6 +107,26 @@ describe("settings that depend on another", () => {
     const both = setPath(defaults, `${prefix}.touchpad_mode`, "both");
     expect(applies(modifier, both)).toBe(true);
     expect(applies(scroll, both)).toBe(true);
+  });
+
+  it("shows host Auto HDR controls under Picture only while their modes apply", () => {
+    const hdr = field("compositor.hdr");
+    const mode = field("compositor.auto_hdr.auto_hdr_mode");
+    const backend = field("compositor.auto_hdr.auto_hdr_backend");
+    const gpu = field("compositor.gpu");
+    const hdrOn = setPath(defaults, hdr.path, true);
+    expect([hdr, mode, backend].map(({ heading }) => heading)).toEqual(["Picture", "Picture", "Picture"]);
+    expect(gpu.heading).toBe("Capture and encoding");
+    expect([hdr, mode, backend, gpu].map((item) => schema.fields.indexOf(item))).toEqual(
+      [hdr, mode, backend, gpu].map((item) => schema.fields.indexOf(item)).sort((a, b) => a - b),
+    );
+    expect(applies(mode, hdrOn)).toBe(true);
+    expect(applies(backend, setPath(hdrOn, mode.path, null))).toBe(true);
+    expect(applies(backend, setPath(hdrOn, mode.path, "explicit_sdr"))).toBe(true);
+    expect(applies(backend, setPath(hdrOn, mode.path, "off"))).toBe(false);
+    const hdrOff = setPath(hdrOn, hdr.path, false);
+    expect(applies(mode, hdrOff)).toBe(false);
+    expect(applies(backend, hdrOff)).toBe(false);
   });
 
   it("say what makes them apply", () => {

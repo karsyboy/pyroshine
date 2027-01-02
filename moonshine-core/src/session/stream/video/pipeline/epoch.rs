@@ -17,8 +17,15 @@ use super::io::PipelineIo;
 /// it is for and the acknowledgment the session manager awaits. The packet
 /// handler delivers that epoch only while its generation is current.
 pub(crate) struct EpochActivation {
+	pub gate: Option<EncoderGate>,
 	pub generation: AuthorizationGeneration,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
+}
+
+/// A live change prepares the encoder before the host changes the output.
+pub(crate) struct EncoderGate {
+	pub prepared: tokio::sync::oneshot::Sender<()>,
+	pub release: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// How an encoding loop ended.
@@ -57,6 +64,7 @@ pub(super) fn wait_for_epoch_activation(
 			return Some(EpochActivation {
 				generation: command.generation,
 				applied: command.applied,
+				gate: command.gate,
 			});
 		}
 		if let Ok(activation) = reset.try_recv() {
@@ -72,17 +80,35 @@ impl VideoPipelineInner {
 	/// and acknowledge it to the session manager.
 	pub(super) fn activate_reconfigured_epoch(
 		&self,
-		io: &PipelineIo,
+		io: &mut PipelineIo,
 		activation: Option<EpochActivation>,
 	) -> Result<(), String> {
-		let Some(EpochActivation { generation, applied }) = activation else {
+		let Some(EpochActivation {
+			generation,
+			applied,
+			gate,
+		}) = activation
+		else {
 			return Ok(());
 		};
+		let preserve_pause = gate.is_some();
+		if let Some(gate) = gate {
+			let _ = gate.prepared.send(());
+			io.runtime
+				.block_on(io.stop.wrap_cancel(gate.release))
+				.ok()
+				.and_then(Result::ok)
+				.ok_or_else(|| "live output change was cancelled".to_string())?;
+			// Captures produced while the compositor still had the old mode
+			// must not be used for the first picture announced at the new size.
+			io.frames.reset();
+		}
 		io.commands.rate.activate(generation);
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		io.packets
 			.blocking_send(VideoPacketMessage::BeginEpoch {
 				context: self.context.clone(),
+				preserve_pause,
 				generation,
 				ready,
 			})
@@ -91,6 +117,7 @@ impl VideoPipelineInner {
 			let _ = applied.send(Err(()));
 			return Err("video packet handler stopped during reconfiguration".to_string());
 		}
+		io.generation = generation;
 		let _ = applied.send(Ok(()));
 		Ok(())
 	}

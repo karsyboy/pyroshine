@@ -11,12 +11,15 @@ pub(super) const NR_PARITY_SHARDS: usize = 2;
 pub(super) const AUDIO_PARITY: [[u8; NR_DATA_SHARDS]; NR_PARITY_SHARDS] =
 	[[0x77, 0x40, 0x38, 0x0e], [0xc7, 0xa7, 0x0d, 0x6c]];
 // Moonlight AudioStream.c receives at most 1400 bytes, including RTP/FEC.
-pub(super) const MAX_PACKET_SIZE: usize = 1400;
+pub(super) const LEGACY_MAX_PACKET_SIZE: usize = 1400;
+// Enhanced can receive up to 4096 bytes including the FEC header. Its largest
+// supported frame is 5.1 PCM, plus a full CBC padding block or an AEAD tag.
+const MAX_PACKET_SIZE: usize = super::pcm::MAX_FOUNDATION_PAYLOAD_BYTES + RTP_HEADER_SIZE + FEC_HEADER_SIZE + 16;
 const RTP_HEADER_SIZE: usize = 12;
 const FEC_HEADER_SIZE: usize = 12;
 pub(super) const MAX_SHARD_SIZE: usize = MAX_PACKET_SIZE - FEC_HEADER_SIZE;
 /// Leaves a full block for CBC padding, or as much for the tag of an authenticated packet.
-pub(super) const MAX_OPUS_PAYLOAD_SIZE: usize = MAX_SHARD_SIZE - RTP_HEADER_SIZE - 16;
+pub(super) const MAX_OPUS_PAYLOAD_SIZE: usize = LEGACY_MAX_PACKET_SIZE - FEC_HEADER_SIZE - RTP_HEADER_SIZE - 16;
 
 /// Moonlight's audio FEC reconstructs timestamps by adding the negotiated
 /// packet duration (in milliseconds, or in sample frames for PCM in Nightjar's
@@ -129,9 +132,13 @@ impl RtpPacketizer {
 	}
 
 	/// Complete the packet whose payload is the first `payload_len` bytes of
-	/// [`Self::payload`]. Only this advances the timestamp and sequence.
-	pub fn finish(&mut self, payload_len: usize) -> &[u8] {
-		let timestamp = self.clock.next_timestamp();
+	/// [`Self::payload`]. Every packet advances the sequence, and the last of a frame advances the clock.
+	pub fn finish(&mut self, payload_len: usize, ends_audio_frame: bool) -> &[u8] {
+		let timestamp = if ends_audio_frame {
+			self.clock.next_timestamp()
+		} else {
+			self.clock.next_timestamp
+		};
 		let column = usize::from(self.sequence_number) % NR_DATA_SHARDS;
 		if column == 0 {
 			self.base_timestamp = timestamp;

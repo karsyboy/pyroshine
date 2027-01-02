@@ -105,6 +105,13 @@ pub struct ApplicationConfig {
 	#[serde(flatten)]
 	pub frame_limit: crate::session::frame_limit::FrameLimitOverride,
 
+	#[serde(flatten)]
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
+
+	/// Discovered Windows executable for Automatic Auto HDR window identification.
+	#[serde(skip)]
+	pub auto_hdr_game_executable: Option<String>,
+
 	/// Controller settings resolved when a new session starts.
 	#[serde(flatten)]
 	pub gamepad: crate::session::stream::control::GamepadOverride,
@@ -155,6 +162,8 @@ impl Default for ApplicationConfig {
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
 			frame_limit: Default::default(),
+			auto_hdr: Default::default(),
+			auto_hdr_game_executable: None,
 			gamepad: Default::default(),
 			env: BTreeMap::new(),
 			profile: None,

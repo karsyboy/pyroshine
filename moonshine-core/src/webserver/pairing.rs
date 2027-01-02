@@ -1,3 +1,4 @@
+use moonshine_management::dto::{ClientDevice, ClientFamilyPreference, ClientProfile};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration, time::SystemTime};
 
 use async_shutdown::ShutdownManager;
@@ -155,7 +156,7 @@ pub(super) struct Wish {
 	pub salt: [u8; 16],
 	pub pake: Option<crate::clients::pake::Request>,
 	/// The PIN of the pairing link that the client proved to have.
-	pub invited: Option<String>,
+	pub invited: Option<(String, Option<ClientDevice>)>,
 }
 
 /// What pairing needs from the server.
@@ -296,6 +297,7 @@ impl Pairing<'_> {
 				approval_deadline: Instant::now() + self.approval_timeout,
 				name,
 				label: None,
+				profile: None,
 				approver: None,
 				key: None,
 				server_secret: None,
@@ -310,9 +312,14 @@ impl Pairing<'_> {
 			approval: &approval,
 			approved: false,
 		};
-		if let Some(pin) = invited {
+		if let Some((pin, device)) = invited {
+			let profile = ClientProfile {
+				device,
+				family: ClientFamilyPreference::Nightjar,
+				..Default::default()
+			};
 			self.clients
-				.register_pin_with_label(&id, &pin, &approval, None)
+				.register_pin_with_profile(&id, &pin, &approval, None, Some(profile))
 				.map_err(NotAdmitted::Failed)?;
 			tracing::info!(requester = %self.peer_address, "Pairing a client that has the pairing link");
 		} else if self.local_address.is_some() {

@@ -161,14 +161,22 @@ pub(crate) fn usable_link_bps(link_mbps: u64) -> u64 {
 /// per-frame budget every later frame would then queue behind it for the rest
 /// of the stream. `None` when the link is unknown.
 pub(crate) fn max_video_bitrate(link_mbps: u64, packet_size: usize, fec_percent: u8) -> Option<u64> {
+	let payload = packet_size.checked_sub(NV_HEADER_BYTES as usize)?;
+	max_video_bitrate_for_payload(link_mbps, packet_size, payload, fec_percent)
+}
+
+pub(in crate::session::stream::video) fn max_video_bitrate_for_payload(
+	link_mbps: u64,
+	packet_size: usize,
+	payload: usize,
+	fec_percent: u8,
+) -> Option<u64> {
 	let usable = usable_link_bps(link_mbps);
-	let packet = packet_size as u64;
-	if usable == 0 || packet <= NV_HEADER_BYTES {
+	if usable == 0 || payload == 0 {
 		return None;
 	}
-	let payload = packet - NV_HEADER_BYTES;
-	let frame = packet + IP_UDP_HEADER_BYTES + ETHERNET_FRAMING_BYTES;
-	let shard_bps = u128::from(usable) * u128::from(payload) / u128::from(frame)
+	let frame = packet_size as u64 + IP_UDP_HEADER_BYTES + ETHERNET_FRAMING_BYTES;
+	let shard_bps = u128::from(usable) * payload as u128 / u128::from(frame)
 		* u128::from(super::gso_socket::LATE_FRAME_SLOT_TENTHS)
 		/ 10;
 	let video_bps = shard_bps * 100 / (100 + u128::from(fec_percent));

@@ -7,12 +7,12 @@ use ash::vk;
 use pixelforge::VideoContext;
 use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
-use std::os::fd::{BorrowedFd, IntoRawFd};
+use std::os::fd::{BorrowedFd, IntoRawFd, OwnedFd};
 use std::ptr;
 use std::rc::Rc;
 
 use super::ffi::{
-	Api, DeviceHandle, GpuSyncOperation, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS,
+	Api, DeviceHandle, ExternalImage, GpuSyncOperation, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS,
 	SyncObjectCreateInfo, SyncObjectHandle, Uuid, check, check_frame,
 };
 
@@ -239,6 +239,22 @@ pub(super) struct ImportedImage {
 	handle: ImageHandle,
 }
 
+impl ImportedImage {
+	pub(super) fn external(&self) -> ExternalImage {
+		ExternalImage {
+			image: self.handle,
+			queue_family_index: vk::QUEUE_FAMILY_EXTERNAL,
+		}
+	}
+}
+
+/// The persistent import of a Vulkan RGB conversion target. Unlike capture
+/// imports, this allocation belongs to the stream and has no game-side users.
+pub(crate) struct SharedRgbInput {
+	pub(super) image: ImportedImage,
+	pub(super) view: ImageView,
+}
+
 impl Drop for ImportedImage {
 	fn drop(&mut self) {
 		// SAFETY: the image handle is owned by this wrapper and is dropped only
@@ -415,12 +431,30 @@ impl Device {
 		// PyroWave adds VkExternalMemoryImageCreateInfo from handle_type;
 		// supplying it here too duplicates an sType in the final chain.
 		vk_info.p_next = (&mut modifier as *mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'_>).cast();
+		self.import_image(imported_fd, vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, &vk_info)
+	}
+
+	pub(super) fn import_rgb(
+		self: &Rc<Self>,
+		fd: OwnedFd,
+		info: &vk::ImageCreateInfo<'_>,
+	) -> Result<SharedRgbInput, EncodeFailure> {
+		let (image, view) = self.import_image(fd.into_raw_fd(), vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD, info)?;
+		Ok(SharedRgbInput { image, view })
+	}
+
+	fn import_image(
+		self: &Rc<Self>,
+		imported_fd: i32,
+		handle_type: vk::ExternalMemoryHandleTypeFlags,
+		vk_info: &vk::ImageCreateInfo<'_>,
+	) -> Result<(ImportedImage, ImageView), EncodeFailure> {
 		let info = ImageCreateInfo {
 			device: self.handle,
 			external_handle: imported_fd as usize,
-			handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+			handle_type,
 			// The C call consumes this structure synchronously.
-			image_create_info: (&vk_info as *const vk::ImageCreateInfo<'_>).cast(),
+			image_create_info: (vk_info as *const vk::ImageCreateInfo<'_>).cast(),
 		};
 		let mut handle = ptr::null_mut();
 		// SAFETY: the entire pNext chain and plane layout slice remain alive for
@@ -433,11 +467,16 @@ impl Device {
 				result,
 				EncodeStage::Import,
 				SourceAccess::NotSubmitted,
-				"importing compositor DMA-BUF into PyroWave",
+				"importing external Vulkan image into PyroWave",
 			)?;
 		}
 		if handle.is_null() {
-			return Err(rejected("PyroWave returned a null imported image".to_string()));
+			return Err(EncodeFailure::new(
+				EncodeStage::Import,
+				Recovery::DropFrame,
+				SourceAccess::NotSubmitted,
+				"PyroWave returned a null imported image",
+			));
 		}
 		let image = ImportedImage {
 			device: Rc::clone(self),
@@ -458,7 +497,7 @@ impl Device {
 			},
 			EncodeStage::Import,
 			SourceAccess::NotSubmitted,
-			"creating the PyroWave DMA-BUF image view",
+			"creating the PyroWave imported image view",
 		)?;
 		Ok((image, view))
 	}

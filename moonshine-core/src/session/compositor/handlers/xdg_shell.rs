@@ -1,5 +1,7 @@
 //! Native Wayland toplevels, popups and activation requests.
 
+use std::io::Read;
+
 use crate::session::compositor::focus::WindowMetadata;
 use crate::session::compositor::state::MoonshineCompositor;
 use smithay::desktop::Window;
@@ -28,6 +30,23 @@ fn is_profile_choice(surface: &WlSurface) -> bool {
 			attributes.lock().unwrap().app_id.as_deref() == Some(crate::session::profile_choice::APP_ID)
 		})
 	})
+}
+
+fn matches_game_executable(cmdline: &[u8], expected: &str) -> bool {
+	let Some(end) = cmdline.iter().position(|&byte| byte == 0) else {
+		return false;
+	};
+	std::str::from_utf8(&cmdline[..end])
+		.is_ok_and(|program| crate::session::auto_hdr::windows_basename(program).eq_ignore_ascii_case(expected))
+}
+
+fn is_game_process(pid: u32, expected: &str) -> bool {
+	let mut cmdline = Vec::new();
+	pid != 0
+		&& std::fs::File::open(format!("/proc/{pid}/cmdline"))
+			.and_then(|file| file.take(4096).read_to_end(&mut cmdline))
+			.is_ok()
+		&& matches_game_executable(&cmdline, expected)
 }
 
 // -- XDG Shell Handler --
@@ -63,6 +82,11 @@ impl XdgShellHandler for MoonshineCompositor {
 			.map_or(0, |creds| creds.pid as u32);
 		let app_id = if pid != 0 { get_appid_from_pid(pid) } else { 0 };
 		let steam_pid = if pid != 0 { pid_in_own_namespace(pid) } else { 0 };
+		let auto_hdr_game_process = app_id == 0
+			&& self
+				.auto_hdr_game_executable
+				.as_deref()
+				.is_some_and(|expected| is_game_process(pid, expected));
 
 		// Read fullscreen state before surface is consumed by new_wayland_window.
 		let fullscreen = surface.with_committed_state(|state| {
@@ -82,6 +106,7 @@ impl XdgShellHandler for MoonshineCompositor {
 		let meta = WindowMetadata {
 			app_id,
 			pid,
+			auto_hdr_game_process,
 			steam_pid,
 			map_sequence: self.map_sequence_counter,
 			geometry: self.output_rect(),
@@ -234,5 +259,26 @@ impl XdgActivationHandler for MoonshineCompositor {
 		);
 		self.focus.state.set_requested_focus_surface(surface);
 		self.reevaluate_focus();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::matches_game_executable;
+
+	#[test]
+	fn identifies_the_wayland_process_by_argv0() {
+		let expected = "GenshinImpact.exe";
+		assert!(matches_game_executable(
+			b"C:\\Program Files\\HoYoPlay\\games\\Genshin Impact game\\GENSHINImpact.exe\0",
+			expected,
+		));
+		assert!(matches_game_executable(
+			b"/prefix/drive_c/Game/GenshinImpact.exe\0",
+			expected
+		));
+		assert!(!matches_game_executable(b"launcher.exe\0GenshinImpact.exe\0", expected));
+		assert!(!matches_game_executable(b"GenshinImpact.exe.bak\0", expected));
+		assert!(!matches_game_executable(b"GenshinImpact.exe", expected));
 	}
 }

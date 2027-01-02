@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::config::RuntimeConfig;
+use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444};
 use crate::ingress::{Ingress, Listener};
 use crate::session::authorization::canonical_ip;
 use crate::session::failure::Problem;
@@ -17,8 +18,8 @@ use crate::session::manager::SessionManager;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
-use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::transport::link_budget::HostRoute;
+use crate::session::stream::video::{EncoderBackend, EncoderTable, VideoStreamConfig};
 
 mod secure;
 
@@ -67,9 +68,23 @@ pub struct RtspServer {
 	control_config: ControlStreamConfig,
 	session_manager: SessionManager,
 	supported_codecs: u32,
+	dynamic_hdr_profiles: u32,
+	dolby_vision: bool,
+	packed_hdr10_plus: bool,
+	packed_chroma: crate::session::stream::video::packed_chroma::ProbedModes,
 	limits: RtspLimits,
 	/// Looks up the route to a client; replaced in tests.
 	route_to: fn(IpAddr) -> HostRoute,
+}
+
+fn dynamic_hdr_profiles(encoders: &EncoderTable) -> u32 {
+	// AV1 T.35 OBUs are written after encode on every backend. HEVC dynamic
+	// metadata remains limited to the exact profiles probed through NVENC.
+	let av1 = encoders.get(CODEC_AV1_MAIN10).map_or(0, |_| CODEC_AV1_MAIN10);
+	[CODEC_HEVC_MAIN10, CODEC_HEVC_MAIN10_HLG, CODEC_HEVC_REXT_10444]
+		.into_iter()
+		.filter(|&bit| encoders.get(bit) == Some(EncoderBackend::Nvenc))
+		.fold(av1, |mask, bit| mask | bit)
 }
 
 impl RtspServer {
@@ -89,6 +104,10 @@ impl RtspServer {
 			control_config: settings.stream.control.clone(),
 			session_manager,
 			supported_codecs: runtime.host.supported_codecs,
+			dynamic_hdr_profiles: dynamic_hdr_profiles(&runtime.host.encoder_table),
+			dolby_vision: settings.compositor.hdr && settings.compositor.dolby_vision,
+			packed_hdr10_plus: runtime.host.encoder_table.packed_hdr10_plus,
+			packed_chroma: runtime.host.encoder_table.packed_chroma(),
 			limits: RtspLimits::default(),
 			route_to: HostRoute::to,
 		};
@@ -127,6 +146,10 @@ impl RtspServer {
 			control_config: Default::default(),
 			session_manager,
 			supported_codecs: 0,
+			dynamic_hdr_profiles: 0,
+			dolby_vision: false,
+			packed_hdr10_plus: false,
+			packed_chroma: Default::default(),
 			limits,
 			route_to: HostRoute::to,
 		}
@@ -202,27 +225,26 @@ impl RtspServer {
 
 				match request.method() {
 					Method::Announce => self.handle_announce_request(request, cseq, &grant).await,
-					Method::Describe => self.handle_describe_request(request, cseq, &grant).await,
-					Method::Options => self.handle_options_request(request, cseq),
-					Method::Setup => self.handle_setup_request(request, cseq, &grant),
-					Method::Play => self.handle_play_request(request, cseq, &grant).await,
+					Method::Describe => self.handle_describe_request(request, cseq, &grant).await.into(),
+					Method::Options => self.handle_options_request(request, cseq).into(),
+					Method::Setup => self.handle_setup_request(request, cseq, &grant).into(),
+					Method::Play => self.handle_play_request(request, cseq, &grant).await.into(),
 					method => {
 						tracing::warn!("Received request with unsupported method {:?}", method);
-						rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest)
+						rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest).into()
 					},
 				}
 			},
 			_ => {
 				tracing::warn!("Unknown RTSP message type received");
-				rtsp_response(0, rtsp_types::Version::V2_0, rtsp_types::StatusCode::BadRequest)
+				rtsp_response(0, rtsp_types::Version::V2_0, rtsp_types::StatusCode::BadRequest).into()
 			},
 		};
 
 		tracing::debug!(encrypted = rtsp_keys.is_some(), "Sending RTSP response");
 
-		let mut buffer = Vec::new();
-		response
-			.write(&mut buffer)
+		let mut buffer = response
+			.serialize()
 			.map_err(|e| format!("the response cannot be serialized ({e})"))?;
 
 		if let Some(keys) = &rtsp_keys {

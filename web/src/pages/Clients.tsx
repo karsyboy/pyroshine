@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useReducer, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -12,10 +12,14 @@ import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
 import Link from "@mui/material/Link";
 import LinearProgress from "@mui/material/LinearProgress";
+import ListItemIcon from "@mui/material/ListItemIcon";
+import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
 import TextField from "@mui/material/TextField";
+import ToggleButton from "@mui/material/ToggleButton";
+import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import Check from "@mui/icons-material/Check";
@@ -26,14 +30,20 @@ import LockOutlined from "@mui/icons-material/LockOutlined";
 import TuneOutlined from "@mui/icons-material/TuneOutlined";
 import Fingerprint from "@mui/icons-material/Fingerprint";
 import Devices from "@mui/icons-material/Devices";
+import DesktopWindowsOutlined from "@mui/icons-material/DesktopWindowsOutlined";
+import SmartphoneOutlined from "@mui/icons-material/SmartphoneOutlined";
+import TabletOutlined from "@mui/icons-material/TabletOutlined";
+import TvOutlined from "@mui/icons-material/TvOutlined";
+import SportsEsportsOutlined from "@mui/icons-material/SportsEsportsOutlined";
 import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, ClientSettings, Profile, ProfilesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientDevice, ClientFamilyPreference, ClientPermissions, ClientProfile, DisplayLuminance, EffectiveClientProfile, Profile, ProfilesSnapshot, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { ProfileBadge } from "../components/ProfileParts";
 import { comesWithMain, profilesOf, faceOf, hasMainProfile, hasNothing, list, MAIN_PROFILE, namedProfilesOf } from "../state/profiles";
+import { ClientSettingsQueue, type SettingsChange } from "../state/clientSettings";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
 
@@ -57,6 +67,8 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
   const now = useNow();
   const [pin, setPin] = useState("");
   const [label, setLabel] = useState("");
+  const [device, setDevice] = useState<ClientDevice | null>(null);
+  const [family, setFamily] = useState<ClientFamilyPreference>("auto");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const remaining = Math.max(0, deadline - now);
@@ -67,7 +79,7 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
     setBusy(true);
     setError(null);
     try {
-      await api.approvePairing(request.client_id, request.request, pin, label);
+      await api.approvePairing(request.client_id, request.request, pin, label, device, family);
     } catch (e) {
       setError(errorMessage(e));
       if (errorKind(e) === "not_found") daemon.notify("warning", errorMessage(e));
@@ -140,6 +152,8 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
                   onChange={(event) => setLabel(event.target.value.slice(0, 64))}
                   placeholder={request.name ?? "Living room TV"}
                 />
+                <DevicePicker device={device} disabled={busy} onChange={setDevice} />
+                <FamilyField family={family} disabled={busy} onChange={setFamily} />
                 <Stack direction="row" sx={{ gap: 1 }}>
                   <Button variant="contained" startIcon={<Check />} disabled={!pinValid || busy} onClick={() => void approve()} sx={{ flex: 1 }}>
                     Pair
@@ -240,13 +254,14 @@ export function PermissionsPanel({ client }: { client: PairedClient }) {
 
 type SwitchedSetting = "adaptive_bitrate" | "night_mode" | "headphone_surround";
 
-const SWITCHED_SETTINGS: { key: SwitchedSetting; label: string; help: string }[] = [
-  { key: "adaptive_bitrate", label: "Adapt the bitrate to the network", help: "For Nightjar. Lowers the bitrate while the connection cannot keep up." },
-  { key: "night_mode", label: "Night mode", help: "Brings quiet sounds up and loud ones down." },
-  { key: "headphone_surround", label: "Headphone surround", help: "For stereo streams: places a game's 7.1 sound around the listener." },
-];
+const SWITCHED_SETTINGS: Record<SwitchedSetting, { label: string; help: string }> = {
+  adaptive_bitrate: { label: "Adapt the bitrate to the network", help: "For Nightjar. Lowers the bitrate while the connection cannot keep up." },
+  night_mode: { label: "Night mode", help: "Brings quiet sounds up and loud ones down." },
+  headphone_surround: { label: "Headphone surround", help: "For stereo streams: places a game's 7.1 sound around the listener." },
+};
 
 /// A number that is saved when the field is left or Enter is pressed. Empty is `null`.
+/// It keeps what is typed until that is saved.
 function NumberSetting({
   label,
   help,
@@ -254,42 +269,46 @@ function NumberSetting({
   value,
   bounds,
   optional,
+  placeholder = "No limit",
+  size,
   disabled,
   onSave,
 }: {
   label: string;
-  help: string;
+  help?: string;
   unit: string;
   value: number | null;
   bounds: [number, number];
   optional?: boolean;
-  disabled: boolean;
-  onSave: (value: number | null) => void;
+  placeholder?: string;
+  size?: "small";
+  disabled?: boolean;
+  onSave: (value: number | null) => Promise<boolean>;
 }) {
-  const [text, setText] = useState(value === null ? "" : String(value));
-  const [saved, setSaved] = useState(value);
-  if (value !== saved) {
-    setSaved(value);
-    setText(value === null ? "" : String(value));
-  }
+  const [typed, setTyped] = useState<string | null>(null);
+  if (disabled && typed !== null) setTyped(null);
+  const text = typed ?? (value === null ? "" : String(value));
   const parsed = text.trim() === "" ? null : Number(text);
   const invalid = parsed === null ? !optional : !(parsed >= bounds[0] && parsed <= bounds[1]);
-  const save = () => {
-    if (!invalid && parsed !== value) onSave(parsed);
+  const save = async () => {
+    if (disabled || invalid) return;
+    // Typing may have gone on during the save.
+    if (parsed === value || (await onSave(parsed))) setTyped((current) => (current === text ? null : current));
   };
   return (
     <TextField
       type="number"
+      size={size}
       label={label}
       value={text}
       disabled={disabled}
       error={invalid}
-      placeholder={optional ? "No limit" : undefined}
+      placeholder={optional ? placeholder : undefined}
       helperText={invalid ? `Between ${bounds[0]} and ${bounds[1]}` : help}
-      onChange={(event) => setText(event.target.value)}
-      onBlur={save}
+      onChange={(event) => setTyped(event.target.value)}
+      onBlur={() => void save()}
       onKeyDown={(event) => {
-        if (event.key === "Enter") save();
+        if (event.key === "Enter") void save();
       }}
       slotProps={{
         inputLabel: { shrink: true },
@@ -300,30 +319,311 @@ function NumberSetting({
   );
 }
 
-/// How one client's streams differ from the settings. Each change saves at once.
-export function ClientSettingsPanel({ client }: { client: PairedClient }) {
-  const daemon = useDaemon();
-  const [busy, setBusy] = useState(false);
-  const { settings } = client;
-  const limit = settings.frame_limit;
+const familyLabels = {
+  auto: "Automatic",
+  mac_enhanced: "Moonlight macOS Enhanced",
+  qt_v_plus: "Moonlight V+ for PC",
+  moonlight_apple: "Moonlight iOS/tvOS",
+  void_link: "VoidLink",
+  nightjar: "Nightjar",
+} satisfies Record<ClientProfile["family"], string>;
 
-  const change = async (changes: Partial<ClientSettings>) => {
-    setBusy(true);
-    try {
-      await api.setClientSettings(client.fingerprint, { ...settings, ...changes });
-    } catch (e) {
-      daemon.notify("error", errorMessage(e));
-    } finally {
-      setBusy(false);
+const compatibilityLabels = {
+  auto: "Automatic",
+  standard: "Standard",
+  foundation: "Foundation Sunshine",
+} satisfies Record<ClientProfile["compatibility"], string>;
+
+const sourceLabels = {
+  manual: "manual",
+  detected: "detected at authorization",
+  unknown: "no family hint",
+  conflicting: "conflicting family hints",
+} satisfies Record<EffectiveClientProfile["family_source"], string>;
+
+const autoHdrFields = [
+  ["peak_nits", "Peak", 100, 10000, "nit"],
+  ["sdr_white_nits", "SDR white", 80, 500, "nit"],
+  ["middle_gray_nits", "Middle gray", 1, 200, "nit"],
+  ["intensity_percent", "Intensity", 0, 100, "%"],
+  ["contrast_percent", "Contrast", 50, 200, "%"],
+  ["saturation_percent", "Saturation", 0, 200, "%"],
+] as const;
+
+const luminanceFields = [
+  ["min_nits", "Minimum"],
+  ["max_nits", "Peak"],
+  ["max_average_nits", "Max average"],
+] as const;
+
+const luminanceSources = { manual: "Manual", client: "Client", host: "Host reference" };
+
+function describeLuminance(limits: DisplayLuminance) {
+  return `${limits.min_nits}–${limits.max_nits} nit · ${limits.max_average_nits} nit max average`;
+}
+
+// Generic is the display choice for profiles without a saved device type.
+const defaultProfile: ClientProfile = { family: "auto", compatibility: "auto" };
+const devices = {
+  generic: { label: "Generic", Icon: Devices },
+  pc: { label: "PC", Icon: DesktopWindowsOutlined },
+  smartphone: { label: "Smartphone", Icon: SmartphoneOutlined },
+  tablet: { label: "Tablet", Icon: TabletOutlined },
+  console: { label: "Console", Icon: SportsEsportsOutlined },
+  tv: { label: "TV", Icon: TvOutlined },
+} satisfies Record<ClientDevice | "generic", { label: string; Icon: typeof Devices }>;
+
+function DevicePicker({ device, disabled, onChange }: {
+  device: ClientDevice | null;
+  disabled: boolean;
+  onChange: (device: ClientDevice | null) => void;
+}) {
+  return (
+    <Stack sx={{ gap: 0.5, alignItems: "flex-start" }}>
+      <Typography variant="caption" color="text.secondary">Device type</Typography>
+      <ToggleButtonGroup size="small" exclusive value={device ?? "generic"} disabled={disabled}
+        sx={{
+          display: "grid",
+          gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
+          "@media (max-width: 375px)": { gridTemplateColumns: "repeat(3, minmax(0, 1fr))" },
+        }}
+        onChange={(_, value: ClientDevice | "generic" | null) => {
+          if (value !== null) onChange(value === "generic" ? null : value);
+        }} aria-label="Device type">
+        {Object.entries(devices).map(([value, { label, Icon }]) => (
+          <ToggleButton key={value} value={value} aria-label={label} title={label}>
+            <Icon fontSize="small" />
+          </ToggleButton>
+        ))}
+      </ToggleButtonGroup>
+    </Stack>
+  );
+}
+
+function FamilyField({ family, disabled, onChange }: {
+  family: ClientFamilyPreference;
+  disabled?: boolean;
+  onChange: (family: ClientFamilyPreference) => void;
+}) {
+  return (
+    <TextField
+      select
+      label="Family"
+      value={family}
+      disabled={disabled}
+      helperText="Automatic uses client hints when starting or resuming a Game Mode session. Select the family explicitly if you know it so its compatibility defaults can apply."
+      onChange={(event) => onChange(event.target.value as ClientFamilyPreference)}
+    >
+      {Object.entries(familyLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+    </TextField>
+  );
+}
+
+const numericOverrideGrid = {
+  display: "grid",
+  gridTemplateColumns: { xs: "repeat(2, minmax(0, 1fr))", lg: "repeat(3, minmax(0, 1fr))" },
+  gap: 1.5,
+};
+
+function luminanceProblem(limits: DisplayLuminance): string | null {
+  if (!(limits.min_nits >= 0 && limits.min_nits <= 100)) return "Minimum must be between 0 and 100 nit.";
+  if (!(limits.max_nits >= 1 && limits.max_nits <= 10000)) return "Peak must be between 1 and 10,000 nit.";
+  if (!(limits.max_average_nits >= Math.max(1, limits.min_nits) && limits.max_average_nits <= limits.max_nits)) {
+    return "Max average must be at least 1 nit and between minimum and peak.";
+  }
+  return null;
+}
+
+function LuminanceFields({ luminance, save }: {
+  luminance?: DisplayLuminance | null;
+  save: (limits: DisplayLuminance | null) => Promise<boolean>;
+}) {
+  const values = {
+    min_nits: luminance?.min_nits.toString() ?? "",
+    max_nits: luminance?.max_nits.toString() ?? "",
+    max_average_nits: luminance?.max_average_nits.toString() ?? "",
+  };
+  const [choosing, setChoosing] = useState(false);
+  const manual = choosing || Boolean(luminance);
+  const [typed, setTyped] = useState<typeof values | null>(null);
+  const limits = typed ?? values;
+  const [checked, setChecked] = useState(false);
+  const helpId = useId();
+  const dirty = luminanceFields.some(([key]) => limits[key] !== values[key]);
+  const nits = {
+    min_nits: Number(limits.min_nits),
+    max_nits: Number(limits.max_nits),
+    max_average_nits: Number(limits.max_average_nits),
+  };
+  const incomplete = luminanceFields.some(([key]) => limits[key] === "");
+  const problem = incomplete ? "Enter all three values." : luminanceProblem(nits);
+  const error = manual && checked && dirty ? problem : null;
+
+  const saveLimits = async () => {
+    if (!manual) return;
+    if (!dirty) return setTyped(null);
+    if (problem) {
+      setChecked(true);
+      return;
     }
+    const same = luminance && luminanceFields.every(([key]) => nits[key] === luminance[key]);
+    if (!same && !(await save(nits))) return;
+    setChoosing(false);
+    // Typing may have gone on during the save.
+    setTyped((current) => (current === typed ? null : current));
   };
 
   return (
-    <Box sx={{ pt: 2, pl: { md: 5 } }}>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2.5 }}>
+    <Stack sx={{ gap: 1.5 }}>
+      <TextField
+        select
+        label="HDR display luminance"
+        value={manual ? "manual" : "auto"}
+        onChange={(event) => {
+          setChoosing(event.target.value === "manual");
+          if (event.target.value === "manual") return;
+          setChecked(false);
+          setTyped(null);
+          if (luminance) void save(null);
+        }}
+        helperText="Applies to Game Mode PQ on next launch or resume."
+      >
+        <MenuItem value="auto">Automatic</MenuItem>
+        <MenuItem value="manual">Manual</MenuItem>
+      </TextField>
+      <Box
+        role="group"
+        aria-label="Manual display luminance"
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) void saveLimits();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            void saveLimits();
+          }
+        }}
+        sx={{ ...numericOverrideGrid, "& > :last-child": { gridColumn: { xs: "1 / -1", lg: "auto" } } }}
+      >
+        {luminanceFields.map(([key, label]) => (
+          <TextField
+            key={key}
+            label={label}
+            type="number"
+            size="small"
+            required={manual}
+            value={limits[key]}
+            disabled={!manual}
+            onChange={(event) => setTyped({ ...limits, [key]: event.target.value })}
+            slotProps={{
+              inputLabel: { shrink: true },
+              htmlInput: { step: "any", "aria-describedby": helpId },
+              input: { endAdornment: <InputAdornment position="end">nit</InputAdornment> },
+            }}
+          />
+        ))}
+      </Box>
+      <Typography id={helpId} variant="caption" color={error ? "error" : "text.secondary"} aria-live="polite">
+        {error ?? "A valid set of values saves when you leave these fields or press Enter."}
+      </Typography>
+    </Stack>
+  );
+}
+
+const settingsGrid = {
+  display: "grid",
+  gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "repeat(2, minmax(0, 1fr))" },
+  gap: { xs: 2, sm: 2.5 },
+  alignItems: "start",
+};
+
+function ClientWorkaround({ label, help, checked, onChange }: {
+  label: string;
+  help: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const helpId = useId();
+  return (
+    <Stack component="label" direction="row" sx={{ alignItems: "center", gap: 2 }}>
+      <Box component="span" sx={{ flex: 1, minWidth: 0 }}>
+        <Typography component="span" variant="subtitle2" sx={{ display: "block" }}>{label}</Typography>
+        <Typography component="span" id={helpId} variant="body2" color="text.secondary" sx={{ display: "block", mt: 0.25 }}>
+          {help}
+        </Typography>
+      </Box>
+      <Switch
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+        slotProps={{ input: { "aria-label": label, "aria-describedby": helpId } }}
+        sx={{ flexShrink: 0 }}
+      />
+    </Stack>
+  );
+}
+
+/// How one client's streams differ from the settings. Each change saves at once. The fields stay enabled
+/// during a save: disabling them would take the keyboard from the one that was just entered.
+export function ClientSettingsPanel({ client, change }: {
+  client: PairedClient;
+  change: (change: SettingsChange) => Promise<boolean>;
+}) {
+  const { settings } = client;
+  const limit = settings.frame_limit;
+  const fixedFps = typeof limit === "object" ? limit?.fps : undefined;
+  const profile = settings.stream_profile ?? defaultProfile;
+  const changeProfile = (changes: (profile: ClientProfile) => Partial<ClientProfile>) =>
+    change(({ stream_profile }) => {
+      const current = stream_profile ?? defaultProfile;
+      return { stream_profile: { ...current, ...changes(current) } };
+    });
+
+  const switchedSetting = (key: SwitchedSetting) => (
+    <TextField
+      key={key}
+      select
+      label={SWITCHED_SETTINGS[key].label}
+      helperText={SWITCHED_SETTINGS[key].help}
+      value={settings[key] === null ? "default" : settings[key] ? "on" : "off"}
+      onChange={(event) => void change(() => ({ [key]: event.target.value === "default" ? null : event.target.value === "on" }))}
+    >
+      <MenuItem value="default">PC default</MenuItem>
+      <MenuItem value="on">On</MenuItem>
+      <MenuItem value="off">Off</MenuItem>
+    </TextField>
+  );
+
+  return (
+    <Stack sx={{ pt: 2.5, pl: { md: 5 }, gap: 2.5 }}>
+      <Typography variant="body2" color="text.secondary">
         These apply from the next connection. What the device itself chooses comes first, except above the highest bitrate.
       </Typography>
-      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, columnGap: 3, rowGap: 2.5 }}>
+      <Box sx={settingsGrid}>
+        <FamilyField family={profile.family} onChange={(family) => void changeProfile(() => ({ family }))} />
+        <TextField
+          select
+          label="Compatibility"
+          value={profile.compatibility}
+          helperText="Automatic uses Foundation Sunshine for Moonlight macOS Enhanced, Moonlight V+ for PC and VoidLink when selected as the family."
+          onChange={(event) => void changeProfile(() => ({ compatibility: event.target.value as ClientProfile["compatibility"] }))}
+        >
+          {Object.entries(compatibilityLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+        </TextField>
+        <ClientWorkaround
+          label="Cursor in video"
+          help="Game Mode draws the pointer in the stream. Nightjar's Automatic mouse mode becomes unavailable."
+          checked={Boolean(profile.cursor_in_video)}
+          onChange={(checked) => void changeProfile(() => ({ cursor_in_video: checked }))}
+        />
+        <ClientWorkaround
+          label="Apple GameController Share and Options workaround"
+          help="For PlayStation controllers when Share seems stuck or Options opens the Home menu."
+          checked={profile.moonlight_tvos_workaround ?? client.legacy_moonlight_tvos_workaround ?? false}
+          onChange={(checked) => void changeProfile(() => ({ moonlight_tvos_workaround: checked }))}
+        />
+      </Box>
+      <Divider />
+      <Box sx={settingsGrid}>
         <NumberSetting
           label="Highest bitrate"
           help="Leave empty for no limit. PyroWave needs a high one."
@@ -331,33 +631,17 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
           value={settings.max_bitrate_kbps === null ? null : settings.max_bitrate_kbps / 1000}
           bounds={[0.5, 4000]}
           optional
-          disabled={busy}
-          onSave={(value) => void change({ max_bitrate_kbps: value === null ? null : Math.round(value * 1000) })}
+          onSave={(value) => change(() => ({ max_bitrate_kbps: value === null ? null : Math.round(value * 1000) }))}
         />
-        {SWITCHED_SETTINGS.map(({ key, label, help }) => (
-          <TextField
-            key={key}
-            select
-            label={label}
-            helperText={help}
-            disabled={busy}
-            value={settings[key] === null ? "default" : settings[key] ? "on" : "off"}
-            onChange={(event) => void change({ [key]: event.target.value === "default" ? null : event.target.value === "on" })}
-          >
-            <MenuItem value="default">PC default</MenuItem>
-            <MenuItem value="on">On</MenuItem>
-            <MenuItem value="off">Off</MenuItem>
-          </TextField>
-        ))}
+        {switchedSetting("adaptive_bitrate")}
         <TextField
           select
           label="Frame limit"
           helperText="For games it starts, unless the game has a limit of its own."
-          disabled={busy}
           value={limit === null ? "default" : typeof limit === "string" ? limit : "fps"}
           onChange={(event) => {
             const value = event.target.value;
-            void change({ frame_limit: value === "default" ? null : value === "fps" ? { fps: 60 } : (value as "off" | "stream") });
+            void change(() => ({ frame_limit: value === "default" ? null : value === "fps" ? { fps: 60 } : (value as "off" | "stream") }));
           }}
         >
           <MenuItem value="default">PC default</MenuItem>
@@ -365,19 +649,61 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
           <MenuItem value="stream">The stream's frame rate</MenuItem>
           <MenuItem value="fps">A fixed frame rate</MenuItem>
         </TextField>
-        {limit !== null && typeof limit === "object" && (
-          <NumberSetting
-            label="Frames per second"
-            help="The most that the game draws."
-            unit="FPS"
-            value={limit.fps}
-            bounds={[10, 1000]}
-            disabled={busy}
-            onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
-          />
-        )}
+        <NumberSetting
+          label="Frames per second"
+          help="Available with a fixed frame rate."
+          unit="FPS"
+          value={fixedFps ?? null}
+          bounds={[10, 1000]}
+          optional={fixedFps === undefined}
+          placeholder=""
+          disabled={fixedFps === undefined}
+          onSave={async (fps) => fps !== null && change(() => ({ frame_limit: { fps: Math.round(fps) } }))}
+        />
+        {switchedSetting("night_mode")}
+        {switchedSetting("headphone_surround")}
       </Box>
-    </Box>
+      <Divider />
+      <Box sx={settingsGrid}>
+        <LuminanceFields luminance={profile.luminance} save={(luminance) => changeProfile(() => ({ luminance }))} />
+        <Stack sx={{ gap: 1.5 }}>
+          <TextField
+            select
+            label="Auto HDR permission"
+            value={profile.auto_hdr_veto ? "block" : "allow"}
+            onChange={(event) => void changeProfile(() => ({ auto_hdr_veto: event.target.value === "block" }))}
+            helperText="Applies at next launch or resume."
+          >
+            <MenuItem value="allow">Follow application setting</MenuItem>
+            <MenuItem value="block">Block SDR expansion</MenuItem>
+          </TextField>
+          <Box role="group" aria-label="Auto HDR overrides" sx={numericOverrideGrid}>
+            {autoHdrFields.map(([key, label, min, max, unit]) => (
+              <NumberSetting
+                key={key}
+                label={label}
+                unit={unit}
+                value={profile.auto_hdr_tuning?.[key] ?? null}
+                bounds={[min, max]}
+                size="small"
+                optional
+                placeholder="Inherit"
+                disabled={Boolean(profile.auto_hdr_veto)}
+                onSave={(value) => changeProfile(({ auto_hdr_tuning }) => {
+                  const tuning = { ...auto_hdr_tuning };
+                  if (value === null) delete tuning[key];
+                  else tuning[key] = Math.round(value);
+                  return { auto_hdr_tuning: Object.keys(tuning).length ? tuning : null };
+                })}
+              />
+            ))}
+          </Box>
+          <Typography variant="caption" color="text.secondary">
+            Leave an override blank to inherit the application or global value.
+          </Typography>
+        </Stack>
+      </Box>
+    </Stack>
   );
 }
 
@@ -433,14 +759,43 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState<"permissions" | "settings" | null>(opened ? "settings" : null);
   const row = useRef<HTMLDivElement>(null);
+  const [deviceMenu, setDeviceMenu] = useState<HTMLElement | null>(null);
+  const deviceMenuId = useId();
+  const [, settingsChanged] = useReducer((count: number) => count + 1, 0);
+  const [queue] = useState(() => new ClientSettingsQueue(client.settings, async (value) => {
+    try {
+      await api.setClientSettings(client.fingerprint, value);
+      return true;
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+      return false;
+    }
+  }, settingsChanged));
+  queue.receive(client.settings);
+  const settings = queue.settings;
   useEffect(() => {
     if (!opened) return;
     setExpanded("settings");
     row.current?.scrollIntoView({ block: "start" });
   }, [opened]);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const { profile: _last, profile_choices: _profiles, desktop_mode: _desktop, ...streams } = client.settings;
-  const changed = Object.values(streams).filter((value) => value !== null).length;
+  const { profile: _last, profile_choices: _profiles, desktop_mode: _desktop, stream_profile: savedProfile, ...streams } = settings;
+  const profile = savedProfile ?? defaultProfile;
+  const authorized = client.authorized_profile;
+  const device = profile.device ?? "generic";
+  const { Icon: DeviceIcon, label: deviceLabel } = devices[device];
+  const family = familyLabels[profile.family];
+  const controllerDefault = client.legacy_moonlight_tvos_workaround ?? false;
+  const changed = [
+    ...Object.values(streams).map((value) => value != null),
+    profile.family !== defaultProfile.family,
+    profile.compatibility !== defaultProfile.compatibility,
+    profile.cursor_in_video,
+    (profile.moonlight_tvos_workaround ?? controllerDefault) !== controllerDefault,
+    profile.luminance != null,
+    profile.auto_hdr_veto,
+    ...autoHdrFields.map(([key]) => profile.auto_hdr_tuning?.[key] != null),
+  ].filter(Boolean).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const profiles = daemon.profiles?.profiles ?? [];
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
@@ -469,7 +824,45 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
   return (
     <Box ref={row} sx={{ py: 2, px: 3 }}>
       <Stack direction="row" sx={{ alignItems: "center", gap: 2, flexWrap: "wrap" }}>
-        <Devices color="action" />
+        <Tooltip title={`Change device type: ${deviceLabel}`}>
+          <IconButton
+            id={`${deviceMenuId}-button`}
+            aria-label={`Change device type: ${deviceLabel}`}
+            aria-haspopup="menu"
+            aria-expanded={deviceMenu !== null}
+            aria-controls={deviceMenu ? deviceMenuId : undefined}
+            onClick={(event) => setDeviceMenu(event.currentTarget)}
+          >
+            <DeviceIcon />
+          </IconButton>
+        </Tooltip>
+        <Menu
+          anchorEl={deviceMenu}
+          anchorOrigin={{ vertical: "bottom", horizontal: "left" }}
+          open={deviceMenu !== null}
+          onClose={() => setDeviceMenu(null)}
+          slotProps={{ list: { id: deviceMenuId, "aria-labelledby": `${deviceMenuId}-button` } }}
+        >
+          {Object.entries(devices).map(([value, { Icon, label: option }]) => (
+            <MenuItem
+              key={value}
+              role="menuitemradio"
+              aria-checked={device === value}
+              selected={device === value}
+              onClick={() => {
+                setDeviceMenu(null);
+                if (device !== value) {
+                  void queue.change(({ stream_profile }) => ({
+                    stream_profile: { ...(stream_profile ?? defaultProfile), device: value === "generic" ? null : value as ClientDevice },
+                  }));
+                }
+              }}
+            >
+              <ListItemIcon><Icon fontSize="small" /></ListItemIcon>
+              {option}
+            </MenuItem>
+          ))}
+        </Menu>
         <Box sx={{ flex: "1 1 260px", minWidth: 0 }}>
           {editing ? (
             <Stack direction="row" sx={{ gap: 1, alignItems: "center", maxWidth: 420 }}>
@@ -507,6 +900,12 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               </Tooltip>
             </Stack>
           )}
+          {profile.family !== "auto" && (
+            <Typography variant="body2" color="text.secondary">Family: {family}</Typography>
+          )}
+          {profile.compatibility !== "auto" && (
+            <Typography variant="body2" color="text.secondary">Compatibility: {compatibilityLabels[profile.compatibility]}</Typography>
+          )}
           <Tooltip title={client.fingerprint}>
             <Typography variant="body2" color="text.secondary" sx={{ fontFamily: "monospace" }}>
               {fingerprint(client.fingerprint)}
@@ -518,6 +917,13 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
               ? `Last seen ${relative(client.last_seen_ms, now)} from ${client.last_address}`
               : "Not seen since Pyroshine started"}
           </Typography>
+          {authorized && (
+            <Typography component="div" variant="caption" color="text.secondary">
+              Active profile: {authorized.family ? familyLabels[authorized.family] : "Unknown"} ({sourceLabels[authorized.family_source]})
+              {` · ${compatibilityLabels[authorized.compatibility]}`}
+              {authorized.luminance && ` · ${luminanceSources[authorized.luminance.source]}: ${describeLuminance(authorized.luminance.limits)}`}
+            </Typography>
+          )}
           <ClientProfiles client={client} snapshot={daemon.profiles} />
         </Box>
         <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>
@@ -528,7 +934,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
             aria-expanded={expanded === "settings"}
             onClick={() => toggle("settings")}
           >
-            {changed > 0 ? `Stream settings (${changed})` : "Stream settings"}
+            {changed > 0 ? `Settings (${changed})` : "Settings"}
           </Button>
           <Button
             color="inherit"
@@ -545,7 +951,7 @@ function ClientRow({ client, opened }: { client: PairedClient; opened: boolean }
         </Stack>
       </Stack>
       <Collapse in={expanded === "settings"} unmountOnExit>
-        <ClientSettingsPanel client={client} />
+        <ClientSettingsPanel client={{ ...client, settings }} change={(change) => queue.change(change)} />
       </Collapse>
       <Collapse in={expanded === "permissions"} unmountOnExit>
         <PermissionsPanel client={client} />
@@ -585,6 +991,7 @@ function PairingLinkCard({ clients }: { clients: PairedClient[] }) {
   const [shown, setShown] = useState<{ link: PairingLink; until: number; before: Set<string> } | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [device, setDevice] = useState<ClientDevice | null>(null);
   const now = useNow();
   const remaining = shown ? shown.until - now : 0;
   const joined = shown && clients.find((client) => !shown.before.has(client.fingerprint));
@@ -599,7 +1006,7 @@ function PairingLinkCard({ clients }: { clients: PairedClient[] }) {
     setBusy(true);
     setCopied(false);
     try {
-      const link = await api.createPairingLink();
+      const link = await api.createPairingLink(device);
       setShown({ link, until: Date.now() + link.expires_in_ms, before: new Set(clients.map((client) => client.fingerprint)) });
     } catch (e) {
       daemon.notify("error", errorMessage(e));
@@ -664,6 +1071,9 @@ function PairingLinkCard({ clients }: { clients: PairedClient[] }) {
               <Typography variant="body2" color="text.secondary">
                 Show a code that Nightjar scans, or a link to open on the device. Moonlight needs the PIN.
               </Typography>
+              <Box sx={{ mt: 1.5 }}>
+                <DevicePicker device={device} disabled={busy} onChange={setDevice} />
+              </Box>
             </Box>
             <Button variant="outlined" startIcon={<QrCode2 />} disabled={busy} onClick={() => void create()}>
               Show code

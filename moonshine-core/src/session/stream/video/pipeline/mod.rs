@@ -17,6 +17,7 @@ pub(crate) mod convert;
 mod credits;
 mod demand;
 pub(crate) mod dmabuf;
+mod dolby_vision;
 pub(crate) mod encode_caps;
 mod epoch;
 mod error;
@@ -57,6 +58,7 @@ use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::error::StreamSetupError;
 use crate::session::failure::StopCauseSlot;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
@@ -68,9 +70,10 @@ use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoCodec, Vid
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 pub use self::backend::{EncoderBackend, EncoderPreference, EncoderTable};
+pub(crate) use self::color::color_description_for;
 pub use self::convert::ConversionQueueMode;
 pub(crate) use self::dmabuf::KcmpProbe;
-pub(crate) use self::epoch::EpochActivation;
+pub(crate) use self::epoch::{EncoderGate, EpochActivation};
 pub(crate) use self::io::EncoderCommands;
 
 /// Longest wait for the compositor's render of a composited capture
@@ -84,6 +87,7 @@ pub(crate) struct VideoPipeline {
 	/// The startup probe's backend for each profile; may be empty.
 	pub encoder_table: EncoderTable,
 	pub capture_sdr_only: bool,
+	pub generation: AuthorizationGeneration,
 	pub context: VideoStreamContext,
 	pub keys: SessionKeysReceiver,
 	/// Frames for a browser's generation are handed over encoded instead of
@@ -146,6 +150,7 @@ impl VideoPipeline {
 			jumbo: self.jumbo,
 		};
 		let io = PipelineIo {
+			generation: self.generation,
 			runtime,
 			frames: self.frames,
 			commands: self.commands,
@@ -208,7 +213,7 @@ struct VideoPipelineInner {
 impl VideoPipelineInner {
 	fn run(mut self, mut io: PipelineIo, start: StartWaiter) {
 		tracing::debug!("Starting video pipeline.");
-		if self.wait_for_start(&io, &start) {
+		if self.wait_for_start(&mut io, &start) {
 			self.run_epochs(&mut io);
 		}
 		tracing::debug!("Video pipeline stopped.");
@@ -220,7 +225,7 @@ impl VideoPipelineInner {
 	/// complete PLAY and disappear before sending it. Nothing has been produced
 	/// yet, so a reset or reconfiguration only records the context and activates
 	/// the transport epoch for its generation.
-	fn wait_for_start(&mut self, io: &PipelineIo, start: &StartWaiter) -> bool {
+	fn wait_for_start(&mut self, io: &mut PipelineIo, start: &StartWaiter) -> bool {
 		loop {
 			let wakes = self.demand.wakes();
 			if io.stop.is_shutdown_triggered() {
@@ -236,6 +241,7 @@ impl VideoPipelineInner {
 				activations.push(EpochActivation {
 					generation: command.generation,
 					applied: command.applied,
+					gate: command.gate,
 				});
 			}
 			activations.extend(std::iter::from_fn(|| io.commands.reset.try_recv().ok()));
@@ -329,6 +335,7 @@ impl VideoPipelineInner {
 		EpochActivation {
 			generation: command.generation,
 			applied: command.applied,
+			gate: command.gate,
 		}
 	}
 

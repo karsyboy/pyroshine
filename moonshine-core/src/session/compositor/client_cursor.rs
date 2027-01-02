@@ -20,9 +20,12 @@ use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_cons
 use tokio::sync::watch;
 
 use super::cursor::shm_overlay_pixels;
+use super::frame::OverlayImage;
 use super::input::find_surface_under;
 use super::state::MoonshineCompositor;
-use crate::session::capture::cursor::{CursorImage, CursorShape, CursorView, resize_premultiplied, straight_alpha};
+use crate::session::capture::cursor::{
+	CursorImage, CursorShape, CursorView, SeparationId, resize_premultiplied, straight_alpha,
+};
 
 /// What the application's pointer surface was last converted from.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +39,8 @@ struct ImageSource {
 
 pub(super) struct ClientCursor {
 	view: watch::Sender<Option<CursorView>>,
-	separate: bool,
+	separation: Option<SeparationId>,
+	default_image: Option<Arc<CursorImage>>,
 	/// Stream extent when this client began drawing the pointer.
 	reference_extent: (u32, u32),
 	/// `None` as a shape is an image without a visible pixel.
@@ -46,10 +50,19 @@ pub(super) struct ClientCursor {
 }
 
 impl ClientCursor {
-	pub(super) fn new(view: watch::Sender<Option<CursorView>>) -> Self {
+	pub(super) fn new(view: watch::Sender<Option<CursorView>>, default_cursor: &OverlayImage) -> Self {
+		let pixels = default_cursor
+			.pixels
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.flat_map(|pixel| straight_alpha(*pixel))
+			.collect();
+		let default_image = CursorImage::new(default_cursor.width, default_cursor.height, (0, 0), pixels).map(Arc::new);
 		Self {
 			view,
-			separate: false,
+			separation: None,
+			default_image,
 			reference_extent: (1, 1),
 			shape: None,
 			warps: 0,
@@ -58,7 +71,7 @@ impl ClientCursor {
 
 	/// Whether the client draws the pointer, so frames must not show it.
 	pub(super) fn separate(&self) -> bool {
-		self.separate
+		self.separation.is_some()
 	}
 
 	/// The application moved the pointer.
@@ -68,14 +81,14 @@ impl ClientCursor {
 }
 
 impl MoonshineCompositor {
-	pub(super) fn separate_cursor(&mut self, separate: bool) {
-		if self.client_cursor.separate == separate {
+	pub(super) fn separate_cursor(&mut self, separation: Option<SeparationId>) {
+		if self.client_cursor.separation == separation {
 			return;
 		}
-		tracing::info!(separate, "The client draws the pointer itself");
-		self.client_cursor.separate = separate;
+		tracing::info!(separate = separation.is_some(), "The client draws the pointer itself");
+		self.client_cursor.separation = separation;
 		self.screen_dirty = true;
-		if separate {
+		if separation.is_some() {
 			self.client_cursor.reference_extent = (self.width, self.height);
 		} else {
 			self.client_cursor.shape = None;
@@ -85,30 +98,31 @@ impl MoonshineCompositor {
 
 	/// Whether `surface` is the image of a pointer that the client draws.
 	pub(super) fn is_separate_cursor(&self, surface: &WlSurface) -> bool {
-		self.client_cursor.separate
+		self.client_cursor.separate()
 			&& matches!(&self.cursor.image, CursorImageStatus::Surface(image) if image == surface)
 	}
 
 	/// The pointer moved or looks different: that is a new picture only while
 	/// frames show it.
 	pub(super) fn cursor_changed(&mut self) {
-		self.screen_dirty |= !self.client_cursor.separate;
+		self.screen_dirty |= !self.client_cursor.separate();
 	}
 
 	pub(super) fn report_cursor(&mut self) {
-		if !self.client_cursor.separate {
+		let Some(separation) = self.client_cursor.separation else {
 			return;
-		}
+		};
 		let presented = self.cursor.presented(Instant::now()).cloned();
 		let shape = match &presented {
 			None => None,
 			Some(CursorImageStatus::Surface(surface)) => self.surface_shape(surface),
-			Some(_) => Some(CursorShape::Default),
+			Some(_) => Some(CursorShape::Default(self.client_cursor.default_image.clone())),
 		};
 		let visible = shape.is_some();
 		let output = self.output_rect().size;
 		let view = CursorView {
-			shape: shape.unwrap_or(CursorShape::Default),
+			separation,
+			shape: shape.unwrap_or(CursorShape::Default(self.client_cursor.default_image.clone())),
 			visible,
 			position: normalize(self.scene_to_output(self.cursor_position), output),
 			clip: visible.then(|| self.cursor_clip(output)).flatten(),
@@ -128,7 +142,7 @@ impl MoonshineCompositor {
 	/// their pointer.
 	fn surface_shape(&mut self, surface: &WlSurface) -> Option<CursorShape> {
 		let Some(source) = self.image_source(surface) else {
-			return Some(CursorShape::Default);
+			return Some(CursorShape::Default(self.client_cursor.default_image.clone()));
 		};
 		if let Some((cached, shape)) = &self.client_cursor.shape
 			&& *cached == source
@@ -148,7 +162,7 @@ impl MoonshineCompositor {
 					?source,
 					"The client shows its own arrow for a pointer image that cannot be sent"
 				);
-				Some(CursorShape::Default)
+				Some(CursorShape::Default(self.client_cursor.default_image.clone()))
 			},
 		};
 		self.client_cursor.shape = Some((source, shape.clone()));

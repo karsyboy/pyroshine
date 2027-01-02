@@ -31,7 +31,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "pyrowave-pyroshine";
-  version = "1.1.0-${builtins.substring 0 8 upstreamRevision}";
+  version = "1.1.1-${builtins.substring 0 8 upstreamRevision}";
   src = ../vendor/pyrowave;
 
   # The Granite patches checkout_granite.sh applies, in its order; Nix
@@ -40,6 +40,7 @@ stdenv.mkDerivation {
     "granite-sdr-normalization.patch"
     "granite-scaler-overlay.patch"
     "granite-sdr-reference-white-203.patch"
+    "granite-foundation-transfers.patch"
   ];
 
   nativeBuildInputs = [

@@ -45,6 +45,15 @@ Transports authenticate the caller and map results; they never re-implement a
 rule. Documents are sanitized views: no session keys, PINs, pairing secrets or
 private keys cross either transport.
 
+`GetClients`, `GET /api/v1/clients` and client change events include the
+saved `settings.stream_profile` and optional `authorized_profile`. The profile keeps an optional
+device type and a family (`auto`, `mac_enhanced`, `qt_v_plus`, `moonlight_apple`,
+`void_link` or `nightjar`) and a compatibility mode (`auto`,
+`standard` or `foundation`). A profile save serializes with the native
+launch/resume admission gate. The authorized snapshot belongs to that
+generation and is cleared by teardown. See
+[Game Mode client diagnostics](CLIENT_INTEGRATION.md#game-mode-client-diagnostics).
+
 ## Event hub
 
 The `follow_*` tasks (session, pairing, statistics, problems,
@@ -127,6 +136,23 @@ when something is added. An update replaces the commands at once, but the server
 only when it is restarted, so the two can differ. `pyroshine pair` then
 stops before it asks for anything and says which one is older. `web`, `diag`,
 `open` and the tray do not compare versions: what they use is in both.
+
+PIN approval can carry the operator's device type and family on the pending
+request. A QR invitation carries the selected device type and assigns the
+Nightjar family when redeemed. The state file records these choices in the
+transaction that pairs the certificate.
+
+The `POST /api/v1/clients/settings` document includes optional
+`settings.stream_profile` for compatibility, display luminance and Auto HDR.
+The `settings.profile` field identifies the game profile used last. Omitting
+`stream_profile` preserves it. Send its default values to clear it. Device
+backups include both settings.
+
+Earlier Game Mode development builds stored the stream profile under
+`client_metadata.<fingerprint>.profile` or as a `profile` object in stream
+settings. The server reads these values and writes them as `stream_profile`
+on the next settings change. An old stream profile object alone grants no
+access to the Main profile.
 
 ## Session status
 

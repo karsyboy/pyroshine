@@ -1,6 +1,6 @@
 //! One encoded frame in the encoder's mapped output.
 
-use crate::session::stream::video::format::ChromaFormat;
+use crate::session::stream::video::format::{ChromaFormat, TransferFunction};
 use std::time::Duration;
 
 use super::PYROWAVE_MAX_FRAME_BYTES;
@@ -19,7 +19,7 @@ pub(crate) struct FrameShape {
 	pub(crate) width: u32,
 	pub(crate) height: u32,
 	pub(crate) chroma: ChromaFormat,
-	pub(crate) hdr: bool,
+	pub(crate) transfer: TransferFunction,
 	pub(crate) narrow_range: bool,
 }
 
@@ -43,7 +43,7 @@ pub(crate) fn build_sequence_header(
 		width,
 		height,
 		chroma,
-		hdr,
+		transfer,
 		narrow_range,
 	} = shape;
 	if width == 0 || width > (1 << 14) || height == 0 || height > (1 << 14) {
@@ -53,14 +53,15 @@ pub(crate) fn build_sequence_header(
 		return Err("PyroWave block count exceeds 24-bit sequence header range");
 	}
 	let word0: u32 = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14) | ((sequence & 0x7) << 28) | (1u32 << 31);
-	let hdr_bit = u32::from(hdr);
+	let hdr_bit = u32::from(matches!(transfer, TransferFunction::Pq | TransferFunction::Hlg));
 	let narrow_bit = u32::from(narrow_range);
 	let chroma_bit = u32::from(chroma == ChromaFormat::Yuv444);
-	// code = BITSTREAM_EXTENDED_CODE_START_OF_FRAME (0), chroma_siting = CHROMA_SITING_CENTER (0).
+	// Foundation uses sequence code 1 for HLG. The ordinary SDR/PQ header is code 0.
 	let word1: u32 = (total_blocks as u32 & 0x00ff_ffff)
+		| (u32::from(transfer == TransferFunction::Hlg) << 24)
 		| (chroma_bit << 26)
 		| (hdr_bit << 27)
-		| (hdr_bit << 28)
+		| (u32::from(transfer == TransferFunction::Pq) << 28)
 		| (hdr_bit << 29)
 		| (narrow_bit << 30);
 	let mut bytes = [0u8; 8];
@@ -252,6 +253,20 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn hlg_sequence_uses_the_foundation_extension_without_setting_pq() {
+		let shape = FrameShape {
+			width: 1920,
+			height: 1080,
+			chroma: ChromaFormat::Yuv420,
+			transfer: TransferFunction::Hlg,
+			narrow_range: false,
+		};
+		let header = build_sequence_header(shape, 3, 42).unwrap();
+		let color = u32::from_le_bytes(header[4..8].try_into().unwrap());
+		assert_eq!(color, 42 | (1 << 24) | (1 << 27) | (1 << 29));
+	}
+
+	#[test]
 	fn mapped_frame_builds_exact_sequence_header_and_validates_block_bounds() {
 		// Two non-zero blocks interleaved with an empty block.
 		let mut bitstream = vec![0u8; 64];
@@ -286,7 +301,7 @@ mod tests {
 				width: 3840,
 				height: 2160,
 				chroma: ChromaFormat::Yuv444,
-				hdr: true,
+				transfer: TransferFunction::Pq,
 				narrow_range: true,
 			},
 			&meta,
@@ -326,7 +341,7 @@ mod tests {
 					width: 3840,
 					height: 2160,
 					chroma: ChromaFormat::Yuv420,
-					hdr: false,
+					transfer: TransferFunction::Srgb,
 					narrow_range: false
 				},
 				&bad_meta,

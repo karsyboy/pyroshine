@@ -2,6 +2,15 @@
 //! Nonary-derived clients use. Codec API and transport framing are independent.
 /// Shared block format, verified against Nonary's vendored codec.
 pub const BITSTREAM_ID: &str = "186f0393";
+
+pub(crate) mod foundation;
+
+/// The framing negotiated for a PyroWave stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyroWaveDialect {
+	RecordFramed,
+	Foundation,
+}
 /// Whether the client takes PyroWave as Pyroshine sends it: in records. Shards that
 /// start a record are flagged and the first shard names the critical prefix, so a
 /// client can decode a frame that lost detail packets. A record client announces

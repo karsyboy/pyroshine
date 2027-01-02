@@ -1,11 +1,14 @@
 //! What this host offers a client in DESCRIBE.
 
-use crate::extensions::{SessionOffers, describe_lines};
+use crate::extensions::{SessionOffers, describe_lines, hdr_format_offers};
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK};
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714, SurroundParams};
 use crate::session::stream::encryption::EncryptionMode;
-use crate::session::stream::video::pyrowave_protocol::BITSTREAM_ID;
+use crate::session::stream::video::{
+	packed_chroma,
+	pyrowave_protocol::{BITSTREAM_ID, foundation},
+};
 use std::net::IpAddr;
 
 use super::RtspServer;
@@ -26,8 +29,12 @@ pub(super) enum EncryptionFlags {
 }
 
 impl RtspServer {
-	fn capabilities(&self) -> u8 {
-		ServerCapabilities::PenTouchEvents as u8 | ServerCapabilities::ControllerTouchEvents as u8
+	fn capabilities(&self, offers: SessionOffers) -> u8 {
+		let mut flags = ServerCapabilities::PenTouchEvents as u8 | ServerCapabilities::ControllerTouchEvents as u8;
+		if offers.game_mode && offers.qt_cursor {
+			flags |= crate::session::stream::control::qt_cursor::FEATURE;
+		}
+		flags
 	}
 
 	pub(super) fn encryption_flags_supported(&self, mode: EncryptionMode) -> u8 {
@@ -74,7 +81,10 @@ impl RtspServer {
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		let mut result = String::new();
 
-		result.push_str(&format!("a=x-ss-general.featureFlags:{}\r\n", self.capabilities()));
+		result.push_str(&format!(
+			"a=x-ss-general.featureFlags:{}\r\n",
+			self.capabilities(offers)
+		));
 		result.push_str(&format!(
 			"a=x-ss-general.encryptionSupported:{}\r\n",
 			self.encryption_flags_supported(mode)
@@ -84,6 +94,15 @@ impl RtspServer {
 			Self::encryption_flags_requested(mode)
 		));
 		result.push_str(&describe_lines(offers));
+		let packed_modes = self.packed_chroma.mask(supported_codecs);
+		if offers.game_mode && packed_modes != 0 {
+			result.push_str(&format!(
+				"a={}:{}\r\na={}:{packed_modes}\r\n",
+				packed_chroma::VERSION_ATTRIBUTE,
+				packed_chroma::VERSION,
+				packed_chroma::MODES_ATTRIBUTE,
+			));
+		}
 		result.push_str("sprop-parameter-sets=AAAAAU\r\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
 		result.push_str("a=rtpmap:98 AV1/90000\r\n");
@@ -96,6 +115,13 @@ impl RtspServer {
 				"a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.profiles:{}\r\n",
 				pyrowave_profiles(supported_codecs)
 			));
+		}
+
+		if offers.game_mode {
+			result.push_str(&foundation::describe(supported_codecs));
+			if let Some(formats) = hdr_format_offers(supported_codecs) {
+				result.push_str(&format!("a=x-rl-video.hdrFormats:{formats}\r\n"));
+			}
 		}
 
 		// Emit surround-params for each Opus configuration.

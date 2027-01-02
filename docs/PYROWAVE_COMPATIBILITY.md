@@ -1,11 +1,9 @@
 # PyroWave compatibility and bandwidth probe
 
-Pyroshine sends PyroWave *record-framed*, the transport dialect of Nightjar and
-other Nonary-derived clients: the frame fills the GameStream shards back to
-back, shards that begin a record are flagged, and the first shard names the
-packets of the critical prefix, so a client decodes a frame that lost detail
-packets. This guide also covers the authenticated bandwidth probe clients use to
-estimate throughput.
+Pyroshine offers record framing to Nightjar and other Nonary-derived clients,
+and the Foundation PYRF envelope to Moonlight Qt V+ in Game Mode. Both
+transports carry the native PyroWave sequence header and wavelet blocks.
+This guide also describes the authenticated bandwidth probe.
 
 ## Setup negotiation
 
@@ -86,6 +84,64 @@ in HDR10, SDR frames mapped with their white at the 203-nit BT.2408 reference
 white (the same scale as composition and the conventional converter): they
 normalize zero header color bits to the negotiated format, and zero color bits
 mean BT.709/sRGB in a Pyroshine sequence header.
+
+## Foundation PYRF for Moonlight Qt V+
+
+Enable **PyroWave (Experimental)** and select full-range video in a Qt V+ build
+with the AlkaidLab decoder. Pyroshine offers the Game Mode profiles for which
+the GPU and loaded PyroWave library are available. Qt keeps its normal codec
+selection when DESCRIBE cannot satisfy the requested mode.
+
+| SDP field | Value |
+| --- | --- |
+| `x-nv-vqos[0].bitStreamFormat` (ANNOUNCE) | `65536` |
+| `protocolVersion` / `bitstreamVersion` / `payloadVersion` | `2` / `2` / `3` |
+| `capabilityFlags` | Base mask `523`, range flags `32` (full) and `256` (limited), and signal flags `16` (SDR), `64` (PQ) and `128` (HLG), as available |
+| `maxPacketSize` | Server advertises `65536` bytes of inner packet space. The actual size also obeys ANNOUNCE, the route and the host packet limit. |
+| `chroma444` (DESCRIBE) | Optional Pyroshine attribute. Value `1` offers 4:4:4 for the advertised signals and ranges when the corresponding GPU profiles are available. |
+
+DESCRIBE uses `x-ss-pyrowave.*` for the five capability fields. ANNOUNCE uses
+`x-ml-pyrowave.*` and must match the versions and the selected mode's
+capability. Clients choose the range explicitly with bit 0 of
+`x-nv-video[0].encoderCscMode` and include the matching range flag.
+`x-ss-video[0].chromaSamplingType:1` requests 4:4:4. Omitting that attribute
+or sending `0` selects 4:2:0. Qt V+ consumes full-range 4:2:0 in three modes.
+
+| Mode | Transfer and depth | Sequence header |
+| --- | --- | --- |
+| SDR | BT.709 OETF, 8 bit | Code 0, BT.709 primaries and matrix |
+| HDR10 | BT.2020/PQ, 10 bit | Code 0, PQ transfer and BT.2020 matrix |
+| HLG | BT.2020/HLG, 10 bit | Foundation code 1, BT.2020 matrix |
+
+The GPU converts the capture to the selected transfer before wavelet encoding.
+HDR sessions map SDR content at the 203-nit reference white. HLG uses the
+inverse BT.2100 OOTF at a nominal 1,000-nit peak and system gamma 1.2. Static
+PQ metadata uses the existing control channel. HLG signals its mode without
+PQ mastering metadata. A renderer needs explicit support for 4:4:4 or
+limited range before requesting those formats. The Qt V+ renderer examined
+here uses full-range 4:2:0. PYRF carries static SDR8, PQ10 and HLG10 in the
+formats above. 4:2:2, SDR10, 12-bit video and dynamic HDR metadata are outside
+this offer. The 1.1.0 host library offers PQ, while 1.1.1 enables the BT.709
+and HLG shader variants.
+
+Each RTP payload carries one 64-byte big-endian `PYRF` header and its block
+body. First a frame descriptor, then padded data blocks and one XOR parity
+block per group of up to 16. The repeated descriptors allow reassembly to
+start after losing the first packet. Each frame has its own recovery
+geometry. When host FEC is off or fixed at zero, only the frame descriptor and
+data blocks are sent. The optional host processing latency TLV and codec bytes
+share the same block recovery. Qt's receiver reorders within the frame and uses
+a 100 ms deadline from its first arrival. The host targets a send window
+within 90 ms even at low frame rates. If Qt cannot recover the complete
+frame, it discards it and can decode the next independent frame. Outer RTP
+carries zero Reed–Solomon parity and has no GameStream short frame header.
+The existing per-datagram encryption runs after XOR.
+
+The capability versions describe the envelope and the client's accepted color
+contract. The server still builds its [pinned encoder](PYROWAVE.md#pinned-dependency).
+The Qt decoder at AlkaidLab revision `cc91cbf6363721d19d135d05ca8e3d8665ea6afd`
+reads all three sequence modes and the same native coefficient layout. Reconnect negotiates
+the dialect and packet size again for the new authorization.
 
 ## Authenticated bandwidth probe
 

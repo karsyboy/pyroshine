@@ -10,12 +10,15 @@ use super::encoders::CODEC_CONVENTIONAL_MASK;
 use super::encoders::COLOR_CONVERSION;
 use super::encoders::CONVENTIONAL_PROFILES;
 use super::encoders::check_codecs;
+use super::encoders::profile_variants;
 use super::encoders::record_color_conversion;
 use super::encoders::unavailable_summary;
 use super::gpu::check_dmabuf;
 use super::gpu::check_vulkan;
 use super::report::CheckOutcome;
 use super::report::HealthReport;
+use crate::session::stream::video::BitDepth;
+use crate::session::stream::video::ColorRange;
 use crate::session::stream::video::EncoderBackend;
 use crate::session::stream::video::EncoderPreference;
 use crate::session::stream::video::convert;
@@ -25,7 +28,7 @@ fn unavailable_capture_path_advertises_no_video_capabilities() {
 	let mut report = HealthReport::empty();
 	let context = check_vulkan(&mut report, None);
 	assert!(context.is_none());
-	check_codecs(&mut report, context.as_ref(), EncoderPreference::Auto);
+	check_codecs(&mut report, context.as_ref(), EncoderPreference::Auto, None);
 	assert!(!check_dmabuf(&mut report, context.as_ref()));
 	assert_eq!(report.supported_codecs, 0);
 	assert!(!report.hdr_supported);
@@ -36,6 +39,26 @@ fn unavailable_capture_path_advertises_no_video_capabilities() {
 			.iter()
 			.any(|check| check.message.contains("capture render node/EGL"))
 	);
+}
+
+/// Game Mode probes each color that one advertised bit stands for. Desktop
+/// Mode's capture is SDR, so its probe at each session start has no PQ.
+#[test]
+fn only_an_hdr_capture_probes_pq() {
+	for &(codec, chroma, depth, _, label) in CONVENTIONAL_PROFILES {
+		let game = profile_variants(codec, chroma, depth, true);
+		let desktop = profile_variants(codec, chroma, depth, false);
+		let (pq, sdr): (Vec<_>, Vec<_>) = game.into_iter().partition(|(_, format)| format.hdr);
+		assert_eq!(desktop, sdr, "{label}");
+		assert_eq!(sdr[0].1.range, ColorRange::Limited, "{label}");
+		let pq_ranges: Vec<_> = pq.iter().map(|(_, format)| format.range).collect();
+		let expected: &[_] = if depth == BitDepth::Ten {
+			&[ColorRange::Limited, ColorRange::Full]
+		} else {
+			&[]
+		};
+		assert_eq!(pq_ranges, expected, "{label}");
+	}
 }
 
 fn conversion_report(supported_codecs: u32) -> HealthReport {

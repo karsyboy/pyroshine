@@ -21,4 +21,5 @@ pub(in crate::session::stream::video) mod shard_batch;
 
 pub(in crate::session::stream::video) use self::delivery::PacketSender;
 pub(in crate::session::stream) use self::delivery::VideoPacketMessage;
+pub(crate) use self::packetizer::foundation::limit_packet_size as limit_foundation_packet_size;
 pub(crate) use self::shard_batch::NetworkCredit;

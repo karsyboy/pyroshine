@@ -36,12 +36,13 @@
 
 use std::net::SocketAddr;
 
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	ClientPermissions, ClientSettings, NewProfile, NewProfileCopy, ProfileSettings, UpdateStatus,
+	ClientDevice, ClientFamilyPreference, ClientPermissions, ClientProfile, ClientSettings, NewProfile, NewProfileCopy,
+	ProfileSettings, UpdateStatus,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,6 +78,11 @@ struct PasswordRequest {
 }
 
 #[derive(Deserialize)]
+struct PairingLinkRequest {
+	device: Option<ClientDevice>,
+}
+
+#[derive(Deserialize)]
 struct PairingRequest {
 	client_id: String,
 	request: String,
@@ -84,6 +90,9 @@ struct PairingRequest {
 	pin: String,
 	#[serde(default)]
 	label: String,
+	device: Option<ClientDevice>,
+	#[serde(default)]
+	family: ClientFamilyPreference,
 }
 
 #[derive(Deserialize)]
@@ -414,8 +423,13 @@ impl SignedIn<'_> {
 			(&Method::POST, "pairing/approve") => self.approve_pairing(request).await,
 			(&Method::POST, "pairing/reject") => self.reject_pairing(request).await,
 			(&Method::POST, "pairing/link") => {
+				let device = if request.body().size_hint().exact() == Some(0) {
+					None
+				} else {
+					read_json::<PairingLinkRequest>(request, SMALL_BODY).await?.device
+				};
 				audit!(self, "create_pairing_link");
-				Ok(json(&management.op_create_pairing_link(&self.actor)?))
+				Ok(json(&management.op_create_pairing_link(device, &self.actor)?))
 			},
 			(&Method::DELETE, "pairing/link") => {
 				management.op_withdraw_pairing_link();
@@ -606,6 +620,11 @@ impl SignedIn<'_> {
 			&approval.request,
 			&approval.pin,
 			&approval.label,
+			Some(ClientProfile {
+				device: approval.device,
+				family: approval.family,
+				..Default::default()
+			}),
 			&self.actor,
 		)?;
 		Ok(no_content())
@@ -639,7 +658,8 @@ impl SignedIn<'_> {
 		let change: SettingsRequest = read_json(request, SMALL_BODY).await?;
 		audit!(self, "set_client_settings");
 		self.management
-			.op_set_client_settings(&change.fingerprint, change.settings, &self.actor)?;
+			.op_set_client_settings(&change.fingerprint, change.settings, &self.actor)
+			.await?;
 		Ok(no_content())
 	}
 

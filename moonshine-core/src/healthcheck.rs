@@ -13,14 +13,21 @@ mod ports;
 mod report;
 
 #[cfg(test)]
-pub(crate) use self::codecs::CODEC_AV1_MAIN8;
+pub(crate) use self::codecs::CODEC_AV1_HIGH_10444;
+pub(crate) use self::codecs::CODEC_HEVC_MAIN10_HLG;
+#[cfg(test)]
+pub(crate) use self::codecs::CODEC_HEVC_REXT_10444_HLG;
+pub(crate) use self::codecs::CODEC_PYROWAVE_EXTENDED_COLOR;
+#[cfg(test)]
+pub(crate) use self::codecs::{CODEC_AV1_HIGH_10444_HLG, CODEC_AV1_MAIN10_HLG};
+pub(crate) use self::codecs::{CODEC_AV1_MAIN8, CODEC_HEVC_REXT_10444};
 pub use self::codecs::{
 	CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_PROFILES, CODEC_PYROWAVE, CODEC_PYROWAVE_444,
 	CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, codec_profile_labels, profile_bit, server_codec_mode_support,
 	supports_video_format,
 };
-pub(crate) use self::encoders::probe_vulkan_capabilities;
-use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion};
+use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion, check_true_hdr_environment};
+pub(crate) use self::encoders::{probe_vulkan, probe_vulkan_capabilities};
 use self::gpu::{check_dmabuf, check_egl, check_render_node_open, check_render_nodes, check_vulkan};
 pub(crate) use self::gpu::{find_render_node, find_render_node_without_override};
 use self::host::{
@@ -80,7 +87,7 @@ pub(crate) fn probe_desktop_video(
 	report.gpu_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
 		.to_string_lossy()
 		.to_string();
-	check_codecs(&mut report, Some(context), preference);
+	check_codecs(&mut report, Some(context), preference, None);
 	check_color_conversion(&mut report, Some(context), queue);
 	report.dma_buf_supported = check_dmabuf(&mut report, Some(context));
 	if !report.dma_buf_supported || report.supported_codecs == 0 {
@@ -118,8 +125,10 @@ fn run_gpu_checks(
 	// the EGL probe (HDR detection) runs on the GPU the compositor will use.
 	let egl_result = check_egl(report, render_node_open.as_ref());
 	let vk_context = check_vulkan(report, render_node_open.as_ref().filter(|_| egl_result.is_some()));
-	check_codecs(report, vk_context.as_ref(), preference);
+	check_codecs(report, vk_context.as_ref(), preference, Some(conversion_queue));
+	check_true_hdr_environment(report, vk_context.as_ref());
 	check_color_conversion(report, vk_context.as_ref(), conversion_queue);
+	encoders::check_packed_chroma(report, vk_context.as_ref(), conversion_queue);
 	report.dma_buf_supported = check_dmabuf(report, vk_context.as_ref());
 
 	if let Some(ref ctx) = vk_context {
@@ -148,6 +157,7 @@ pub const GPU_CHECKS: &[&str] = &[
 	"Codecs",
 	COLOR_CONVERSION,
 	"PyroWave",
+	"TrueHDR environment",
 	"DMA-BUF",
 ];
 

@@ -26,9 +26,9 @@ update third_party/volk
 update third_party/khronos/vulkan-headers
 
 # Maintained Granite changes, applied in order (later patches build on
-# earlier ones): HDR-to-SDR normalization, 1:1 scaler overlays, then the
-# BT.2408 reference white. shaders/slangmosh_scaler.hpp is generated from the
-# patched scaler; the last patch changes only host code.
+# earlier ones): HDR-to-SDR normalization, 1:1 scaler overlays, BT.2408
+# reference white, and Foundation output transfers. The embedded scaler
+# shaders are generated from the patched scaler.
 #
 # Every run starts from the pinned files: a later patch edits lines an earlier
 # one added, so an already patched tree can neither take nor reverse them.
@@ -36,6 +36,6 @@ update third_party/khronos/vulkan-headers
 # a/Granite/): run from this directory, git apply would resolve their paths
 # against any work tree this directory is nested in and skip the files.
 git checkout -- .
-for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch; do
+for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-foundation-transfers.patch; do
 	git apply -p2 "../patches/$name" || exit 1
 done

@@ -71,12 +71,22 @@ struct Settings {
 	encrypt: bool,
 	hdr: bool,
 	yuv444: bool,
+	hevc_444: bool,
 	channels: usize,
 	low_quality: bool,
 	ten_ms: bool,
 }
 
 impl Settings {
+	fn from_args(args: &Args) -> Self {
+		let hevc_444 = args.chroma == "444";
+		Self {
+			hevc_444,
+			yuv444: hevc_444,
+			..Self::default()
+		}
+	}
+
 	fn step(mut self, step: usize, codecs: usize) -> Self {
 		match step {
 			0 => {},
@@ -113,10 +123,8 @@ impl Settings {
 
 	fn video(self, codecs: &[VideoCodec], packet_size: usize) -> VideoStreamContext {
 		let codec = codecs[self.codec];
-		// Conventional 4:4:4 and 10-bit H.264 are not encoded by the Vulkan
-		// Video backend; PyroWave carries full-range 4:4:4 and HDR.
 		let pyrowave = codec == VideoCodec::PyroWave;
-		let chroma = if self.yuv444 && pyrowave {
+		let chroma = if self.yuv444 && (pyrowave || codec == VideoCodec::Hevc && self.hevc_444) {
 			ChromaFormat::Yuv444
 		} else {
 			ChromaFormat::Yuv420
@@ -134,7 +142,14 @@ impl Settings {
 		let bitrate = if self.high_bitrate { 50_000_000 } else { 20_000_000 };
 		let (width, height) = self.resolution();
 		VideoStreamContext {
+			packed_chroma: false,
+			hdr10_plus: false,
+			dolby_vision: None,
+			output_luminance: None,
+			auto_hdr_permission: Default::default(),
 			pyrowave_sdr_as_sdr: pyrowave,
+			pyrowave_dialect: pyrowave
+				.then_some(moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed),
 			width,
 			height,
 			fps: self.fps(),
@@ -519,6 +534,7 @@ fn context(args: &Args, settings: Settings, cycle: u32) -> SessionContext {
 		audio_channel_mask,
 		hdr: settings.hdr,
 		hdr_mode: None,
+		output_luminance: None,
 		client_ip: Ipv4Addr::LOCALHOST.into(),
 		client_identity: None,
 		options: moonshine_core::session::ClientOptions::with_vrr(args.vrr),
@@ -557,7 +573,7 @@ pub(super) async fn run_full_cycles(args: &Args) -> Result<(), BoxError> {
 	let mut log = CycleLog::new(args)?;
 	let baseline = Resources::sample();
 	tracing::info!(?baseline, "Baseline before the first session");
-	let mut settings = Settings::default();
+	let mut settings = Settings::from_args(args);
 	for cycle in 0..args.cycles {
 		let step = cycle as usize % STEPS.len();
 		settings = settings.step(step, codecs.len());
@@ -629,7 +645,7 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 	let receiver = Receiver::bind().await?;
 	let mut log = CycleLog::new(args)?;
 	let baseline = Resources::sample();
-	let mut settings = Settings::default();
+	let mut settings = Settings::from_args(args);
 	let video = settings.video(&codecs, args.packet_size);
 	manager
 		.initialize_session(context(args, settings, 0))
@@ -815,5 +831,38 @@ mod tests {
 		// A profile the requested backend cannot encode has no fallback.
 		assert_eq!(encoder_label(&table, &video(VideoCodec::Hevc)), "none");
 		assert_eq!(encoder_label(&table, &video(VideoCodec::PyroWave)), "pyrowave");
+	}
+
+	#[test]
+	fn hevc_reconnect_cycles_can_change_chroma_with_pq_active() {
+		let args = Args::try_parse_from([
+			"moonshine-bench",
+			"--reconnect-cycles",
+			"7",
+			"--cycle-codecs",
+			"hevc",
+			"--chroma",
+			"444",
+			"true",
+		])
+		.unwrap();
+		let mut settings = Settings::from_args(&args);
+		let codecs = [VideoCodec::Hevc];
+		for step in 1..=6 {
+			settings = settings.step(step, codecs.len());
+		}
+		let first = settings.video(&codecs, 1024).format;
+		let resumed = settings.step(7, codecs.len()).video(&codecs, 1024).format;
+		assert_eq!(
+			first,
+			NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv444, ColorRange::Limited)
+		);
+		assert_eq!(
+			resumed,
+			NegotiatedVideoFormat {
+				chroma: ChromaFormat::Yuv420,
+				..first
+			}
+		);
 	}
 }

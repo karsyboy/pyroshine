@@ -33,13 +33,14 @@
 //! * conversion GPU time is measured with timestamps when supported.
 //!
 //! Every converter verifies its own output on the GPU against [`reference`]
-//! when it is created (see [`InputConverter::new`]), so a driver that
+//! when it is created (see [`InputConverter::new_with_packing`]), so a driver that
 //! miscompiles the shader fails the stream setup with a precise error instead
 //! of streaming corrupted colors.
 
 mod gpu;
 mod layer_texture;
 mod layout;
+mod luminance;
 mod output;
 mod pipeline;
 pub(crate) mod reference;
@@ -47,6 +48,7 @@ mod self_check;
 mod stats;
 #[cfg(test)]
 mod tests;
+mod true_hdr;
 
 use ash::vk::{self, TaggedStructure};
 use pixelforge::VideoContext;
@@ -55,15 +57,41 @@ use self::gpu::{allocate, barrier, color_range, creating, transition};
 use self::layer_texture::LayerTexture;
 use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
+pub(super) use self::luminance::LuminanceSample;
+use self::luminance::LuminanceSlot;
+pub(super) use self::luminance::pq_code;
 use self::output::{BufferWriter, external_buffer_handoff};
 use self::pipeline::{ConvertPipeline, PlaneViews, PushConstants, SampledView, dispatchable, workgroups};
 use self::self_check::self_check_external_planes;
 #[cfg(test)]
 pub(super) use self::self_check::self_check_sources_destroyed;
-pub(crate) use self::self_check::{SelfCheckFailure, self_check};
+pub(crate) use self::self_check::{SelfCheckFailure, check_packed_luminance, self_check};
 pub(crate) use self::stats::ConvertWindow;
+use super::super::format::TransferFunction;
 use super::dmabuf::DmaBufImport;
-use crate::session::capture::frame::{MAX_OVERLAYS, OverlayImage, fit_viewport};
+use crate::session::auto_hdr::{AutoHdrParameters, HLG_REFERENCE_PEAK_NITS, SdrToHdr};
+use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayImage, fit_viewport};
+use true_hdr::{ProcessError, TrueHdr};
+
+/// Probe both SDR sample ranges and, at 10 bits, the PQ sample ranges.
+pub(crate) fn check_packed_chroma(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+) -> Result<(), SelfCheckFailure> {
+	use ColorSpace::{Bt709, Bt2020};
+	let colors: &[_] = if format.bit_depth() == 10 {
+		&[(Bt709, false), (Bt709, true), (Bt2020, false), (Bt2020, true)]
+	} else {
+		&[(Bt709, false), (Bt709, true)]
+	};
+	self_check::check(context, mode, format, colors, true)
+}
+
+/// Verify the optional runtime's launch environment without loading vendor code.
+pub(crate) fn true_hdr_environment() -> Option<Result<(), String>> {
+	true_hdr::configured_library().map(|library| library.map(|_| ()))
+}
 
 /// Pixels per shader invocation in the image shaders (one 2x2 block).
 const DIRECT_BLOCK_SIZE: u32 = 2;
@@ -192,6 +220,7 @@ fn dmabuf_producer_family(has_queue_family_foreign: bool) -> u32 {
 pub(crate) struct ConvertOutcome {
 	/// Measured GPU execution time of the conversion and copy, if supported.
 	pub gpu_ns: Option<u64>,
+	pub(super) luminance: Option<LuminanceSample>,
 }
 
 /// Where the latest completed conversion lives, for static-scene recovery.
@@ -251,6 +280,12 @@ enum Output {
 		count: usize,
 		views: [vk::ImageView; 2],
 	},
+	/// A PQ RGB image shared with the PyroWave Vulkan device.
+	ExternalRgb {
+		image: vk::Image,
+		view: vk::ImageView,
+		first_use: bool,
+	},
 	/// The buffer of a [`Target::Buffer`], written by the shader.
 	ExternalBuffer(vk::Buffer),
 	/// The output buffer, copied into the target.
@@ -282,6 +317,7 @@ pub(crate) struct InputConverter {
 	width: u32,
 	height: u32,
 	layout: Layout,
+	packed: bool,
 	color_space: ColorSpace,
 	full_range: bool,
 	sdr_white_nits: f32,
@@ -329,6 +365,19 @@ pub(crate) struct InputConverter {
 	conversions: u64,
 	/// Whether the pending conversion writes timestamps into `query_pool`.
 	pending_timestamp: bool,
+	luminance: Option<LuminanceSlot>,
+	pending_luminance: bool,
+	true_hdr: Option<TrueHdr>,
+	/// The source transfer of a frame that TrueHDR expands.
+	true_hdr_gamma: Option<u32>,
+	/// How that frame is converted if the effect fails on it. `None` drops it:
+	/// the backend was requested explicitly, or this GPU has no usable ITM.
+	true_hdr_fallback: Option<ColorSpace>,
+	/// Why the effect failed on a frame. This converter does not use it again.
+	true_hdr_error: Option<String>,
+	/// Whether inverse tone mapping gives the right colors on this GPU, as far
+	/// as the self-check of this converter tells.
+	itm_usable: bool,
 }
 
 impl InputConverter {
@@ -339,15 +388,46 @@ impl InputConverter {
 	/// and its output is compared with [`reference`]; a mismatch is returned
 	/// as an error that locates the defect, since every frame would be
 	/// corrupted the same way.
+	#[cfg(test)]
 	pub(crate) fn new(context: VideoContext, config: ConverterConfig) -> Result<Self, ConverterError> {
-		let converter = Self::create(context.clone(), config, false).map_err(ConverterError::Create)?;
-		self_check(&context, config.queue, config.format)?;
+		Self::new_with_packing(context, config, false)
+	}
+
+	pub(super) fn new_with_packing(
+		context: VideoContext,
+		config: ConverterConfig,
+		packed: bool,
+	) -> Result<Self, ConverterError> {
+		let mut converter =
+			Self::create_inner(context.clone(), config, false, packed, false).map_err(ConverterError::Create)?;
+		converter.itm_usable = match self_check::check_stream(&context, config, packed)? {
+			Ok(()) => true,
+			Err(error) => {
+				tracing::warn!(
+					target: "moonshine_core::auto_hdr",
+					%error,
+					"Inverse tone mapping gives wrong colors on this GPU; the stream shows SDR games as SDR"
+				);
+				false
+			},
+		};
 		Ok(converter)
 	}
 
 	/// With `readback`, the output is converted into host-visible memory instead
 	/// of an encoder's input.
+	#[cfg(test)]
 	fn create(context: VideoContext, config: ConverterConfig, readback: bool) -> Result<Self, String> {
+		Self::create_inner(context, config, readback, false, false)
+	}
+
+	fn create_inner(
+		context: VideoContext,
+		config: ConverterConfig,
+		readback: bool,
+		packed: bool,
+		rgb: bool,
+	) -> Result<Self, String> {
 		let ((width, height), extent) = (config.frame, config.extent);
 		if width == 0 || height == 0 || extent.0 < width || extent.1 < height {
 			return Err(format!(
@@ -356,6 +436,18 @@ impl InputConverter {
 			));
 		}
 		let layout = Layout::aligned(config.format, extent, config.row_alignment)?;
+		let blocks = if rgb {
+			(width, height)
+		} else if packed {
+			if !config.format.subsampled()
+				|| crate::session::stream::video::packed_chroma::coded_extent(width, height) != Some(extent)
+			{
+				return Err("packed full chroma requires its exact NV12 or P010 coded extent".into());
+			}
+			(extent.0 / 8, extent.1 / 2)
+		} else {
+			layout.blocks
+		};
 		let limits = context.device_properties().limits;
 		if layout.size > u64::from(limits.max_storage_buffer_range) {
 			return Err(format!(
@@ -363,8 +455,8 @@ impl InputConverter {
 				config.format, extent.0, extent.1, layout.size, limits.max_storage_buffer_range
 			));
 		}
-		if !dispatchable(&limits, layout.blocks) {
-			let groups = workgroups(layout.blocks);
+		if !dispatchable(&limits, blocks) {
+			let groups = workgroups(blocks);
 			return Err(format!(
 				"{}x{} needs {}x{} workgroups; this GPU dispatches at most {}x{}",
 				extent.0,
@@ -384,12 +476,19 @@ impl InputConverter {
 			width,
 			height,
 			layout,
+			packed,
 			color_space: config.color_space,
 			full_range: config.full_range,
 			sdr_white_nits: 203.0,
 			chroma_siting: ChromaSiting::Center,
 			sampler: vk::Sampler::null(),
-			pipeline: ConvertPipeline::to_buffer(&context, layout.blocks)?,
+			pipeline: if rgb {
+				ConvertPipeline::to_rgb(&context, blocks)?
+			} else if packed {
+				ConvertPipeline::to_packed_chroma(&context, blocks, false)?
+			} else {
+				ConvertPipeline::to_buffer(&context, blocks, false)?
+			},
 			direct: None,
 			external: None,
 			output_buffer: vk::Buffer::null(),
@@ -408,13 +507,20 @@ impl InputConverter {
 			timestamp_period_ns: f64::from(limits.timestamp_period),
 			conversions: 0,
 			pending_timestamp: false,
+			luminance: None,
+			pending_luminance: false,
+			true_hdr: None,
+			true_hdr_gamma: None,
+			true_hdr_fallback: None,
+			true_hdr_error: None,
+			itm_usable: true,
 			context,
 		};
 		// Partially created objects are released by Drop on error.
 		converter.create_resources(queue.timestamps)?;
 		if readback {
 			converter.ensure_output_buffer(true)?;
-		} else if !layout.info.packed() {
+		} else if !packed && !rgb && layout.plane_count() == 2 {
 			let blocks = (
 				extent.0.div_ceil(DIRECT_BLOCK_SIZE),
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
@@ -425,6 +531,7 @@ impl InputConverter {
 					&layout.info,
 					PlaneViews::Integer,
 					blocks,
+					false,
 				)?);
 			}
 		}
@@ -435,6 +542,95 @@ impl InputConverter {
 				.push(LayerTexture::new(&converter.context, (1, 1))?);
 		}
 		Ok(converter)
+	}
+
+	pub(super) fn new_rgb(context: VideoContext, extent: (u32, u32)) -> Result<Self, String> {
+		Self::create_inner(
+			context,
+			ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame: extent,
+				extent,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: ColorSpace::Bt2020,
+				full_range: true,
+			},
+			false,
+			false,
+			true,
+		)
+	}
+
+	/// Install the diagnostic variants before the first conversion. On failure
+	/// keep the original descriptors and pipelines available for base HDR.
+	pub(super) fn enable_luminance(&mut self) -> Result<(), String> {
+		assert_eq!(self.timeline_value, 0);
+		assert!(self.luminance.is_none());
+		if self.layout.info.luma_bytes != 2 || self.width.checked_mul(self.height).is_none() {
+			return Err("luminance measurement requires addressable 10-bit frames".into());
+		}
+		let mut slot = LuminanceSlot::new(&self.context)?;
+		let device = self.context.device();
+		let blocks = self.pipeline.blocks;
+		let pipeline = if self.packed {
+			ConvertPipeline::to_packed_chroma(&self.context, blocks, true)
+		} else {
+			ConvertPipeline::to_buffer(&self.context, blocks, true)
+		};
+		let mut buffer = match pipeline {
+			Ok(buffer) => buffer,
+			Err(error) => {
+				// SAFETY: the new slot has never been submitted.
+				unsafe { slot.destroy(device) };
+				return Err(error);
+			},
+		};
+		let mut image_pipelines = [None, None];
+		for ((current, views), replacement) in [
+			(&self.direct, PlaneViews::Integer),
+			(&self.external, PlaneViews::Normalized),
+		]
+		.into_iter()
+		.zip(&mut image_pipelines)
+		{
+			let Some(current) = current else { continue };
+			match ConvertPipeline::to_image(&self.context, &self.layout.info, views, current.blocks, true) {
+				Ok(pipeline) => *replacement = Some(pipeline),
+				Err(error) => {
+					// SAFETY: the replacements and slot have never been submitted.
+					unsafe {
+						for pipeline in image_pipelines.iter_mut().flatten() {
+							pipeline.destroy(device);
+						}
+						buffer.destroy(device);
+						slot.destroy(device);
+					}
+					return Err(error);
+				},
+			}
+		}
+		let [direct, external] = image_pipelines;
+		// SAFETY: no conversion has been submitted. The new pipelines and
+		// their descriptor buffers are owned by this converter until teardown.
+		unsafe {
+			buffer.bind_luminance(device, slot.gpu);
+			if self.output_buffer != vk::Buffer::null() {
+				buffer.bind_output_buffer(device, self.output_buffer);
+			}
+			self.pipeline.destroy(device);
+			for old in self.direct.iter_mut().chain(&mut self.external) {
+				old.destroy(device);
+			}
+			for pipeline in direct.iter().chain(&external) {
+				pipeline.bind_luminance(device, slot.gpu);
+			}
+		}
+		self.pipeline = buffer;
+		self.direct = direct;
+		self.external = external;
+		self.luminance = Some(slot);
+		Ok(())
 	}
 
 	fn create_resources(&mut self, timestamps: bool) -> Result<(), String> {
@@ -580,7 +776,7 @@ impl InputConverter {
 				self.layout.format, extent.0, extent.1
 			));
 		}
-		ConvertPipeline::to_image(&self.context, &self.layout.info, PlaneViews::Normalized, blocks)
+		ConvertPipeline::to_image(&self.context, &self.layout.info, PlaneViews::Normalized, blocks, false)
 	}
 
 	/// The conversion buffer's plane layout.
@@ -604,6 +800,143 @@ impl InputConverter {
 	/// `layers` bottom to top, and wait for completion. On success no GPU work
 	/// reads the source or any imported layer any more, and `target` is back
 	/// in its layout.
+	pub(super) fn clear_true_hdr(&mut self) {
+		self.true_hdr_gamma = None;
+		self.true_hdr_fallback = None;
+	}
+
+	pub(super) fn true_hdr_access_unknown(&self) -> bool {
+		self.true_hdr_gamma.is_some() && self.stalled
+	}
+
+	pub(super) fn enable_true_hdr(
+		&mut self,
+		parameters: AutoHdrParameters,
+		source: FrameColorSpace,
+	) -> Result<(), String> {
+		if !parameters.true_hdr_compatible() {
+			return Err("TrueHDR needs a 400–2000 nit peak, default middle gray and 100% intensity".into());
+		}
+		let gamma = match source {
+			FrameColorSpace::Srgb => 0,
+			FrameColorSpace::Gamma22 => 1,
+			FrameColorSpace::Bt1886 => 2,
+			_ => return Err("TrueHDR needs an SDR RGB source".into()),
+		};
+		if self.true_hdr.is_none() {
+			self.true_hdr = Some(TrueHdr::new(
+				&self.context,
+				self.queue_family,
+				(self.width, self.height),
+			)?);
+		}
+		self.true_hdr.as_mut().unwrap().configure(parameters)?;
+		self.true_hdr_gamma = Some(gamma);
+		Ok(())
+	}
+
+	pub(super) fn select_auto_hdr(
+		&mut self,
+		frame: &mut ExportedFrame,
+		transfer: TransferFunction,
+		true_hdr_failed: &mut bool,
+	) -> Result<(), String> {
+		self.clear_true_hdr();
+		let Some(SdrToHdr::TrueHdr { parameters, fallback }) = frame.sdr_to_hdr else {
+			frame.sdr_to_hdr = usable_expansion(frame.sdr_to_hdr, self.itm_usable);
+			return Ok(());
+		};
+		let itm = usable_expansion(Some(SdrToHdr::VulkanItm(parameters)), self.itm_usable);
+		*true_hdr_failed |= self.true_hdr_error.is_some();
+		if *true_hdr_failed && fallback {
+			frame.sdr_to_hdr = itm;
+			return Ok(());
+		}
+		let selected = if let Some(error) = &self.true_hdr_error {
+			Err(error.clone())
+		} else if frame.scale_to_stream {
+			Err("TrueHDR needs an output-sized game layer".into())
+		} else {
+			let mut effect = parameters;
+			if transfer == TransferFunction::Hlg && parameters.true_hdr_compatible() {
+				effect.peak_nits = effect.peak_nits.min(HLG_REFERENCE_PEAK_NITS);
+			}
+			self.enable_true_hdr(effect, frame.color_space)
+		};
+		match selected {
+			Ok(()) => {
+				self.true_hdr_fallback = itm
+					.filter(|_| fallback)
+					.map(|_| itm_color(parameters, transfer, frame.color_space));
+				Ok(())
+			},
+			Err(error) if fallback => {
+				tracing::warn!(target: "moonshine_core::auto_hdr", %error, backend = "vulkan_itm", "TrueHDR unavailable, using Vulkan ITM");
+				*true_hdr_failed = true;
+				frame.sdr_to_hdr = itm;
+				Ok(())
+			},
+			Err(error) => Err(format!("Requested TrueHDR is unavailable: {error}")),
+		}
+	}
+
+	/// After a conversion, make `frame` say what it was converted with: the
+	/// effect can fail on a frame that was selected for it.
+	pub(super) fn settle_auto_hdr(&self, frame: &mut ExportedFrame) {
+		if let Some(SdrToHdr::TrueHdr { parameters, .. }) = frame.sdr_to_hdr
+			&& self.true_hdr_gamma.is_none()
+		{
+			frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+		}
+	}
+
+	/// The effect failed on a frame: give it up for the lifetime of this
+	/// converter, whose current frame has not been converted yet.
+	fn retire_true_hdr(&mut self, error: String) {
+		tracing::warn!(
+			target: "moonshine_core::auto_hdr",
+			%error,
+			falls_back = self.true_hdr_fallback.is_some(),
+			"TrueHDR failed on a frame"
+		);
+		self.true_hdr_gamma = None;
+		self.true_hdr = None;
+		self.true_hdr_error = Some(error);
+	}
+
+	/// Write the expanded BT.2020/PQ RGB base and late layers to the image
+	/// imported by PyroWave. The conversion and encode fences bracket ownership
+	/// of this image on the two devices.
+	pub(super) fn convert_to_external_rgb(
+		&mut self,
+		source: &DmaBufImport,
+		format: vk::Format,
+		layers: &Layers<'_>,
+		image: vk::Image,
+		view: vk::ImageView,
+		first_use: bool,
+	) -> Result<(), vk::Result> {
+		let view_source = self
+			.source_view(source, format)
+			.map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
+		let source = SourceBinding {
+			image: source.image(),
+			view: view_source,
+			extent: source.extent(),
+			scaled: false,
+			first_use: true,
+		};
+		let result = self.record_and_submit(&source, layers, Output::ExternalRgb { image, view, first_use });
+		if result.is_err() && self.true_hdr.as_ref().is_some_and(TrueHdr::pending) {
+			self.stalled = true;
+		}
+		if result.is_ok() {
+			self.wait()?;
+		}
+		self.release_transient_views();
+		result.map(|_| ())
+	}
+
 	pub(crate) fn convert(
 		&mut self,
 		source: &DmaBufImport,
@@ -649,6 +982,15 @@ impl InputConverter {
 				};
 				self.record_and_submit(&source, layers, self.output_for(target))
 			});
+		let submitted = submitted.map_err(|error| {
+			if self.true_hdr.as_ref().is_some_and(TrueHdr::pending) {
+				self.stalled = true;
+				if error != vk::Result::TIMEOUT {
+					return vk::Result::ERROR_DEVICE_LOST;
+				}
+			}
+			error
+		});
 		match submitted {
 			Ok(_) => {
 				self.pending_output = match self.output_for(target) {
@@ -656,6 +998,7 @@ impl InputConverter {
 					Output::ExternalPlanes { images, count, .. } => LastOutput::ExternalPlanes { images, count },
 					Output::ExternalBuffer(buffer) => LastOutput::ExternalBuffer(buffer),
 					Output::Copy(_) | Output::Host => LastOutput::Buffer,
+					Output::ExternalRgb { .. } => unreachable!(),
 				};
 			},
 			Err(_) => self.release_transient_views(),
@@ -688,12 +1031,22 @@ impl InputConverter {
 		self.release_transient_views();
 		let completed = std::mem::replace(&mut self.pending_output, LastOutput::None);
 		let sampled = std::mem::take(&mut self.pending_timestamp);
+		let luminance = std::mem::take(&mut self.pending_luminance);
 		self.last_output = LastOutput::None;
 		waited?;
 		self.last_output = completed;
 		Ok(ConvertOutcome {
 			gpu_ns: sampled.then(|| self.read_timestamps()).flatten(),
+			luminance: self.completed_luminance(luminance),
 		})
+	}
+
+	/// Read only after the existing conversion wait completed successfully.
+	fn completed_luminance(&self, measured: bool) -> Option<LuminanceSample> {
+		let slot = self.luminance.as_ref().filter(|_| measured)?;
+		// SAFETY: callers observed GPU completion, and enable_luminance
+		// checked that width * height fits the counters.
+		unsafe { slot.sample(self.width * self.height) }
 	}
 
 	/// Convert into the host-visible output buffer and wait (self-check).
@@ -827,9 +1180,31 @@ impl InputConverter {
 				layout.luma_pitch,
 				layout.chroma_offset,
 				layout.chroma_pitch,
-				layout.blocks,
+				self.pipeline.blocks,
 			),
 		};
+		let mut viewport: [u32; 4] = fit_viewport(source.extent, (self.width, self.height)).into();
+		let mut itm_saturation = 1.0;
+		let mut sdr_white_nits = self.sdr_white_nits;
+		let mut scaled = source.scaled;
+		if let ColorSpace::AutoHdr(itm) | ColorSpace::AutoHdrHlg(itm, _) = self.color_space {
+			// ITM receives an output-sized composited base. The unused viewport
+			// carries its curve within Vulkan's guaranteed 128-byte push range.
+			scaled = false;
+			sdr_white_nits = f32::from(itm.sdr_white_nits);
+			itm_saturation = f32::from(itm.saturation_percent) * 0.01;
+			viewport = [
+				f32::from(if matches!(self.color_space, ColorSpace::AutoHdrHlg(..)) {
+					itm.peak_nits.min(crate::session::auto_hdr::HLG_REFERENCE_PEAK_NITS)
+				} else {
+					itm.peak_nits
+				}),
+				f32::from(itm.middle_gray_nits),
+				f32::from(itm.intensity_percent) * 0.01,
+				f32::from(itm.contrast_percent) * 0.01,
+			]
+			.map(f32::to_bits);
+		}
 		PushConstants {
 			width: self.width,
 			height: self.height,
@@ -840,19 +1215,19 @@ impl InputConverter {
 			output_format,
 			color_space: color_space_code(self.color_space),
 			full_range: u32::from(self.full_range),
-			sdr_white_nits: self.sdr_white_nits,
+			sdr_white_nits,
 			luma_pitch,
 			chroma_offset,
 			chroma_pitch,
 			blocks_x: blocks.0,
 			blocks_y: blocks.1,
-			scaled: u32::from(source.scaled),
+			scaled: u32::from(scaled),
 			chroma_siting: self.chroma_siting.code(),
-			_padding: 0,
+			itm_saturation,
 			layer_rect: layers.rect,
 			layer_opacity: layers.opacity,
 			layer_opaque: layers.opaque,
-			viewport: fit_viewport(source.extent, (self.width, self.height)).into(),
+			viewport,
 		}
 	}
 
@@ -864,6 +1239,7 @@ impl InputConverter {
 		output: Output,
 	) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+		self.pending_luminance = false;
 		if self.stalled {
 			return Err(vk::Result::TIMEOUT);
 		}
@@ -872,13 +1248,47 @@ impl InputConverter {
 				.map_err(|_| vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
 		}
 		let layers = self.prepare_layers(layers)?;
+		let hdr_source;
+		let source = if let Some(gamma) = self.true_hdr_gamma {
+			if source.scaled {
+				return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+			}
+			hdr_source = match self.expand_true_hdr(source, gamma) {
+				Ok(expanded) => expanded,
+				Err(ProcessError::Vulkan(error)) => return Err(error),
+				Err(ProcessError::Effect(error)) => {
+					self.retire_true_hdr(error);
+					self.color_space = self.true_hdr_fallback.ok_or(vk::Result::ERROR_UNKNOWN)?;
+					// The finished upload acquired the capture and left it in GENERAL.
+					SourceBinding {
+						first_use: false,
+						..*source
+					}
+				},
+			};
+			&hdr_source
+		} else {
+			source
+		};
 		let push = self.push_constants(source, &layers, output);
 		let context = self.context.clone();
 		let device = context.device();
 		let cmd = self.command_buffer;
 		let sampler = self.sampler;
+		let luminance = self.luminance.as_ref().filter(|_| {
+			matches!(
+				self.color_space,
+				ColorSpace::Bt2020
+					| ColorSpace::SrgbToBt2020Pq
+					| ColorSpace::Bt709LinearToBt2020Pq
+					| ColorSpace::AutoHdr(_)
+					| ColorSpace::AutoHdrHlg(..)
+					| ColorSpace::Hlg(_)
+			)
+		});
 
 		let (pipeline, output_views) = match (output, &mut self.direct, &mut self.external) {
+			(Output::ExternalRgb { view, .. }, _, _) => (&mut self.pipeline, Some([view, vk::ImageView::null()])),
 			(Output::Image { views, .. }, Some(direct), _) => (direct, Some(views)),
 			(Output::ExternalPlanes { views, .. }, _, Some(external)) => (external, Some(views)),
 			_ => (&mut self.pipeline, None),
@@ -890,7 +1300,7 @@ impl InputConverter {
 			match output {
 				Output::ExternalBuffer(buffer) => pipeline.bind_output_buffer(device, buffer),
 				Output::Copy(_) | Output::Host => pipeline.bind_output_buffer(device, self.output_buffer),
-				Output::Image { .. } | Output::ExternalPlanes { .. } => {},
+				Output::Image { .. } | Output::ExternalPlanes { .. } | Output::ExternalRgb { .. } => {},
 			}
 		}
 
@@ -906,6 +1316,10 @@ impl InputConverter {
 				device.reset_query_pool(self.query_pool, 0, 2);
 			}
 			self.begin_commands(device)?;
+			let true_hdr = self.true_hdr_gamma.and(self.true_hdr.as_ref());
+			if let Some(true_hdr) = true_hdr {
+				true_hdr.record_output(cmd);
+			}
 			if timestamps {
 				if !context.has_host_query_reset() {
 					device.cmd_reset_query_pool(cmd, self.query_pool, 0, 2);
@@ -941,6 +1355,24 @@ impl InputConverter {
 						));
 					}
 				},
+				Output::ExternalRgb { image, first_use, .. } => {
+					let barrier = if first_use {
+						transition(
+							image,
+							(Layout::UNDEFINED, Layout::GENERAL),
+							(Access::empty(), Access::SHADER_WRITE),
+						)
+					} else {
+						transition(
+							image,
+							(Layout::GENERAL, Layout::GENERAL),
+							(Access::empty(), Access::SHADER_WRITE),
+						)
+						.src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+						.dst_queue_family_index(self.queue_family)
+					};
+					acquire(barrier);
+				},
 				Output::ExternalBuffer(buffer) => {
 					buffer_acquire = Some(external_buffer_handoff(buffer, self.queue_family, Access::SHADER_WRITE)[0]);
 				},
@@ -973,7 +1405,13 @@ impl InputConverter {
 				(Output::ExternalPlanes { .. }, _, Some(external)) => external,
 				_ => &self.pipeline,
 			};
+			if let Some(slot) = luminance {
+				slot.record_clear(device, cmd);
+			}
 			pipeline.record_dispatch(device, cmd, &push);
+			if let Some(slot) = luminance {
+				slot.record_copy(device, cmd);
+			}
 
 			// The source returns to GENERAL for its next use; imported layers
 			// already are in GENERAL.
@@ -999,6 +1437,16 @@ impl InputConverter {
 					let [first, second] = release;
 					barrier(device, cmd, end, &[], &[release_source, first, second][..1 + count]);
 				},
+				Output::ExternalRgb { image, .. } => {
+					let release = transition(
+						image,
+						(Layout::GENERAL, Layout::GENERAL),
+						(Access::SHADER_WRITE, Access::empty()),
+					)
+					.src_queue_family_index(self.queue_family)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL);
+					barrier(device, cmd, end, &[], &[release_source, release]);
+				},
 				Output::ExternalBuffer(buffer) => {
 					let [_, release] = external_buffer_handoff(buffer, self.queue_family, Access::SHADER_WRITE);
 					barrier(device, cmd, end, &[release], &[release_source]);
@@ -1015,8 +1463,36 @@ impl InputConverter {
 			if timestamps {
 				device.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.query_pool, 1);
 			}
-			self.submit_commands(device)
+			let wait = true_hdr.map(TrueHdr::ready);
+			let measured = luminance.is_some();
+			let result = self.submit_commands_after(device, wait);
+			self.pending_luminance = measured && result.is_ok();
+			if wait.is_some() && result.is_ok() {
+				self.true_hdr.as_mut().unwrap().submitted();
+			}
+			result
 		}
+	}
+
+	fn expand_true_hdr(&mut self, source: &SourceBinding, gamma: u32) -> Result<SourceBinding, ProcessError> {
+		let acquire = self.acquire_client_image(
+			source.image,
+			source.first_use,
+			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+		);
+		// SAFETY: the previous frame completed and this command buffer and the
+		// source view live through both the Vulkan upload and CUDA completion.
+		unsafe { self.begin_commands(self.context.device()) }.map_err(ProcessError::Vulkan)?;
+		let placeholders = std::array::from_fn(|slot| {
+			(
+				self.layer_textures[slot].views()[0],
+				vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+			)
+		});
+		let true_hdr = self.true_hdr.as_mut().unwrap();
+		unsafe { true_hdr.record_upload(self.command_buffer, self.sampler, source, acquire, gamma, &placeholders) };
+		true_hdr.process(self.queue, self.command_buffer)?;
+		Ok(true_hdr.source())
 	}
 
 	/// The first use of an imported (EXCLUSIVE) DMA-BUF acquires it from its
@@ -1065,13 +1541,29 @@ impl InputConverter {
 	///
 	/// [`Self::begin_commands`] started the recording.
 	unsafe fn submit_commands(&mut self, device: &ash::Device) -> Result<pixelforge::TimelinePoint, vk::Result> {
+		// SAFETY: the caller began this command buffer.
+		unsafe { self.submit_commands_after(device, None) }
+	}
+
+	unsafe fn submit_commands_after(
+		&mut self,
+		device: &ash::Device,
+		wait: Option<(vk::Semaphore, u64)>,
+	) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		let value = self.timeline_value + 1;
 		let command_buffers = [self.command_buffer];
 		let semaphores = [self.timeline];
 		let values = [value];
-		let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+		let waits = wait.map(|(semaphore, _)| semaphore);
+		let wait_values = wait.map(|(_, value)| value);
+		let wait_stages = wait.map(|_| vk::PipelineStageFlags::ALL_COMMANDS);
+		let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+			.signal_semaphore_values(&values)
+			.wait_semaphore_values(wait_values.as_slice());
 		let submit_info = vk::SubmitInfo::default()
 			.command_buffers(&command_buffers)
+			.wait_semaphores(waits.as_slice())
+			.wait_dst_stage_mask(wait_stages.as_slice())
 			.signal_semaphores(&semaphores)
 			.push(&mut timeline_info);
 		// SAFETY: guaranteed by the caller. Submitting through the context locks
@@ -1157,6 +1649,20 @@ impl InputConverter {
 	}
 }
 
+/// The inverse tone mapping of a `source` frame into a stream of `transfer`.
+fn itm_color(parameters: AutoHdrParameters, transfer: TransferFunction, source: FrameColorSpace) -> ColorSpace {
+	match transfer {
+		TransferFunction::Hlg => ColorSpace::AutoHdrHlg(parameters, source),
+		_ => ColorSpace::AutoHdr(parameters),
+	}
+}
+
+/// `expansion` without inverse tone mapping where that is not `usable`: the
+/// game is then shown as the SDR it is.
+fn usable_expansion(expansion: Option<SdrToHdr>, usable: bool) -> Option<SdrToHdr> {
+	expansion.filter(|expansion| usable || !matches!(expansion, SdrToHdr::VulkanItm(_)))
+}
+
 /// The queue conversions are submitted to.
 struct ConversionQueue {
 	queue: vk::Queue,
@@ -1213,6 +1719,9 @@ impl Drop for InputConverter {
 		if self.stalled {
 			tracing::warn!("Keeping a stalled color converter's GPU objects and device");
 			crate::kept::keep(self.context.clone());
+			if let Some(true_hdr) = self.true_hdr.take() {
+				crate::kept::keep(true_hdr);
+			}
 			return;
 		}
 		let device = self.context.device();
@@ -1240,6 +1749,9 @@ impl Drop for InputConverter {
 				pipeline.destroy(device);
 			}
 			self.pipeline.destroy(device);
+			if let Some(slot) = &mut self.luminance {
+				slot.destroy(device);
+			}
 			device.destroy_query_pool(self.query_pool, None);
 			device.destroy_semaphore(self.timeline, None);
 			device.destroy_command_pool(self.command_pool, None);

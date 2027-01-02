@@ -582,6 +582,7 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 	};
 
 	let mut video = VideoStreamContext {
+		packed_chroma: false,
 		width: request.width,
 		height: request.height,
 		fps: request.fps,

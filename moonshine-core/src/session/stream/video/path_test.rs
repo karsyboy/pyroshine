@@ -153,6 +153,7 @@ impl PathTest {
 		let pacing = FramePacing {
 			bitrate_bps: self.kbps * 1000,
 			frame_interval: Duration::ZERO,
+			receive_window: None,
 			// Never faster, neither at the start nor to make up for a delay.
 			link_bps: pace_bps,
 			burst_bps: pace_bps,

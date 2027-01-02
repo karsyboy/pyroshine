@@ -1376,7 +1376,9 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	const bool can_fuse_rgb =
 		single_plane_rgb &&
 		recognized_cs(scaling_info->input_color_space) &&
-		recognized_cs(scaling_info->output_color_space) &&
+		(recognized_cs(scaling_info->output_color_space) ||
+		 scaling_info->output_color_space == VK_COLOR_SPACE_BT709_NONLINEAR_EXT ||
+		 scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT) &&
 		scaling_info->output_color_space != VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
 		crop_w == uint32_t(encoder->width) &&
 		crop_h == uint32_t(encoder->height) &&
@@ -1448,9 +1450,10 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
 		}
 
-		const uint32_t hdr = scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
+		const bool hlg = scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT;
+		const uint32_t hdr = hlg || scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
 		const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW ? 1u : 0u;
-		encoder->color = { hdr, hdr, hdr, narrow, 0 };
+		encoder->color = { hdr, hlg ? 2u : hdr, hdr, narrow, 0 };
 
 		Encoder::RGBInput rgb = {};
 		rgb.input = wrapped_view.get();
@@ -1488,12 +1491,13 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	VideoScaler::RescaleInfo info = {};
 	info.input_color_space = scaling_info->input_color_space;
 	info.output_color_space = scaling_info->output_color_space;
-	const uint32_t hdr = info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
+	const bool hlg = info.output_color_space == VK_COLOR_SPACE_HDR10_HLG_EXT;
+	const uint32_t hdr = hlg || info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
 	// NV12 and P010 input skip color conversion, so ycbcr_range only applies to RGB input.
 	const bool ycbcr_input = scaling_info->view.view_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
 	                         scaling_info->view.view_format == VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
 	const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW && !ycbcr_input ? 1u : 0u;
-	encoder->color = { hdr, hdr, hdr, narrow, 0 };
+	encoder->color = { hdr, hlg ? 2u : hdr, hdr, narrow, 0 };
 	info.crop_rect = scaling_info->crop_rect;
 	info.skip_dither = scaling_info->skip_dither;
 	info.force_linear_filtering = scaling_info->force_linear_filtering;
@@ -1885,7 +1889,7 @@ pyrowave_encoder_compute_num_critical_packets(
 pyrowave_result
 pyrowave_encoder_set_color_metadata(pyrowave_encoder encoder, const pyrowave_color_metadata *metadata)
 {
-	if (!encoder || !metadata || metadata->color_primaries > 1 || metadata->transfer_function > 1 ||
+	if (!encoder || !metadata || metadata->color_primaries > 1 || metadata->transfer_function > 2 ||
 	    metadata->ycbcr_transform > 1 || metadata->ycbcr_range > 1 || metadata->chroma_siting > 1)
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 	encoder->color = *metadata;
@@ -1932,7 +1936,9 @@ pyrowave_encoder_packetize_with_padding(
 		BitstreamSequenceHeader header;
 		memcpy(&header, bitstream, sizeof(header));
 		header.color_primaries = context.color.color_primaries;
-		header.transfer_function = context.color.transfer_function;
+		if (context.color.transfer_function == 2)
+			header.code = BITSTREAM_EXTENDED_CODE_HLG;
+		header.transfer_function = context.color.transfer_function == 1;
 		header.ycbcr_transform = context.color.ycbcr_transform;
 		header.ycbcr_range = context.color.ycbcr_range;
 		header.chroma_siting = context.color.chroma_siting;

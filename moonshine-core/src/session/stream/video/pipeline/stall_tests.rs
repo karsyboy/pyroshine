@@ -12,7 +12,7 @@ use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
 
-use super::convert::ConvertFormat;
+use super::convert::{ColorSpace, ConvertFormat};
 use super::dmabuf::imports_destroyed;
 use super::*;
 use crate::session::capture::admission::{CaptureCredit, CaptureSender, capture_channel};
@@ -126,6 +126,21 @@ impl Stream {
 		encoder: EncoderPreference,
 		prepare: impl FnOnce() + Send + 'static,
 	) -> Self {
+		let format = NegotiatedVideoFormat::sdr(
+			VideoCodec::Hevc,
+			ChromaFormat::Yuv420,
+			BitDepth::Eight,
+			ColorRange::Limited,
+		);
+		Self::start_format(context, encoder, format, prepare)
+	}
+
+	pub(super) fn start_format(
+		context: &VideoContext,
+		encoder: EncoderPreference,
+		format: NegotiatedVideoFormat,
+		prepare: impl FnOnce() + Send + 'static,
+	) -> Self {
 		let generation = AuthorizationGeneration::new(1);
 		let (frames, receiver) = capture_channel();
 		frames.set_context(context.clone());
@@ -161,6 +176,7 @@ impl Stream {
 		let stop = ShutdownManager::new();
 		let stop_cause = StopCauseSlot::default();
 		let mut io = PipelineIo {
+			generation,
 			runtime,
 			frames: receiver,
 			commands: EncoderCommands {
@@ -196,12 +212,7 @@ impl Stream {
 				bitrate: 10_000_000,
 				packet_size: 1024,
 				max_reference_frames: 4,
-				format: NegotiatedVideoFormat::sdr(
-					VideoCodec::Hevc,
-					ChromaFormat::Yuv420,
-					BitDepth::Eight,
-					ColorRange::Limited,
-				),
+				format,
 				..Default::default()
 			},
 			keys_rx,
@@ -248,7 +259,7 @@ impl Stream {
 		self.send_changed(|_| request())
 	}
 
-	fn send_changed(&self, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
+	pub(super) fn send_changed(&self, change: impl FnOnce(&mut ExportedFrame)) -> Arc<AtomicBool> {
 		let credit = until(Duration::from_secs(20), || self.frames.try_acquire()).expect("a frame is requested");
 		self.send_with(credit, change)
 	}
@@ -257,7 +268,13 @@ impl Stream {
 	pub(super) fn resume(&self) -> tokio::sync::oneshot::Receiver<Result<(), ()>> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		let generation = AuthorizationGeneration::new(1);
-		self.reset.send(EpochActivation { generation, applied }).unwrap();
+		self.reset
+			.send(EpochActivation {
+				gate: None,
+				generation,
+				applied,
+			})
+			.unwrap();
 		self.demand.wake();
 		waiting
 	}
@@ -298,7 +315,7 @@ pub(super) fn until<T>(limit: Duration, mut poll: impl FnMut() -> Option<T>) -> 
 	}
 }
 
-fn read(consumed: &AtomicBool) -> bool {
+pub(super) fn read(consumed: &AtomicBool) -> bool {
 	until(Duration::from_secs(4), || {
 		consumed.load(Ordering::Acquire).then_some(())
 	})
@@ -340,9 +357,15 @@ fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
 		EncoderPreference::Nvenc,
 	] {
 		let context = context();
+		let format = NegotiatedVideoFormat::sdr(
+			VideoCodec::Hevc,
+			ChromaFormat::Yuv420,
+			BitDepth::Eight,
+			ColorRange::Limited,
+		);
 		let probed = match encoder {
-			EncoderPreference::Vaapi => vaapi::probe(&context, VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight),
-			EncoderPreference::Nvenc => nvenc::probe(&context, VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight),
+			EncoderPreference::Vaapi => vaapi::probe(&context, format),
+			EncoderPreference::Nvenc => nvenc::probe(&context, format),
 			_ => crate::healthcheck::probe_vulkan_capabilities(
 				&context,
 				pixelforge::Codec::H265,
@@ -431,7 +454,8 @@ fn a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu() {
 		let (result_tx, result) = std::sync::mpsc::channel();
 		let checked = context.clone();
 		std::thread::spawn(move || {
-			let failure = convert::self_check(&checked, queue, ConvertFormat::Nv12).err();
+			let failure =
+				convert::self_check(&checked, queue, ConvertFormat::Nv12, &[(ColorSpace::Bt709, false)]).err();
 			drop(checked);
 			let _ = result_tx.send((failure, convert::self_check_sources_destroyed()));
 		});
@@ -447,7 +471,13 @@ fn a_stalled_self_check_keeps_what_the_gpu_still_uses_on_gpu() {
 		assert_eq!(freed, 0, "{queue:?}: the GPU may still use the source");
 		// A working GPU frees it.
 		let before = convert::self_check_sources_destroyed();
-		convert::self_check(&self::context(), queue, ConvertFormat::Nv12).unwrap();
+		convert::self_check(
+			&self::context(),
+			queue,
+			ConvertFormat::Nv12,
+			&[(ColorSpace::Bt709, false)],
+		)
+		.unwrap();
 		assert_eq!(convert::self_check_sources_destroyed(), before + 1);
 	}
 }

@@ -98,6 +98,54 @@ impl SessionManager {
 		.map_err(LiveBitrateRefusal::Refused)
 	}
 
+	/// Validate the certificate owner and its current conventional Game Mode
+	/// stream under the same lock as the rate command. An HTTP body may have
+	/// arrived across a resume, so mutations must also match its starting grant.
+	pub(crate) async fn with_foundation_abr<T>(
+		&self,
+		client: &str,
+		expected: Option<crate::session::ids::AuthorizationGeneration>,
+		use_rate: impl FnOnce(
+			crate::session::ids::AuthorizationGeneration,
+			&crate::session::stream::video::rate::RateControl,
+			u32,
+		) -> T,
+	) -> Option<T> {
+		let mut guard = self.core.lock().await;
+		let authorization = guard.authorization_tx.as_ref()?.borrow();
+		let generation = authorization.generation();
+		let standard = authorization
+			.options()
+			.settings
+			.stream_profile
+			.as_ref()
+			.is_some_and(|profile| profile.compatibility == moonshine_management::dto::ClientCompatibility::Standard);
+		drop(authorization);
+		let presence = *self.presence_tx.borrow();
+		if standard
+			|| expected.is_some_and(|expected| {
+				expected != generation || !presence.attached || presence.generation != generation
+			}) {
+			return None;
+		}
+		let live = guard.live()?;
+		if live.transition.is_some()
+			|| live.record.owner.as_deref() != Some(client)
+			|| live.record.context.application.mode != crate::config::SessionMode::Game
+		{
+			return None;
+		}
+		let Some(SessionState::Active(active)) = &live.state else {
+			return None;
+		};
+		let video = &live.record.streams.as_ref()?.0;
+		if video.format.codec == VideoCodec::PyroWave {
+			return None;
+		}
+		let bitrate = u32::try_from(video.bitrate).ok().filter(|rate| *rate > 0)?;
+		Some(use_rate(generation, &active.rate_control(), bitrate))
+	}
+
 	/// Encoder bitrate of the streaming video as (current, negotiated) bits
 	/// per second: a live request may have replaced the negotiated rate.
 	pub(crate) async fn video_bitrate(&self) -> Option<(u32, u32)> {

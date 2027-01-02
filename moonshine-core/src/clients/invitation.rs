@@ -10,6 +10,7 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use moonshine_management::dto::ClientDevice;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
@@ -25,6 +26,7 @@ struct Invitation {
 	passphrase: String,
 	expires: Instant,
 	wrong: u8,
+	device: Option<ClientDevice>,
 }
 
 /// What a link carries.
@@ -40,7 +42,7 @@ pub(crate) struct Invitations(Mutex<Option<Invitation>>);
 
 impl Invitations {
 	/// A new invitation, which replaces the one that waits.
-	pub(super) fn create(&self, now: Instant) -> Result<Secret, PairingError> {
+	pub(super) fn create(&self, now: Instant, device: Option<ClientDevice>) -> Result<Secret, PairingError> {
 		// A tenth of a byte's values would favor some digits: leave them out.
 		let mut pin = String::new();
 		while pin.len() < PIN_DIGITS {
@@ -60,6 +62,7 @@ impl Invitations {
 			passphrase: secret.passphrase.clone(),
 			expires: now + LIFETIME,
 			wrong: 0,
+			device,
 		});
 		Ok(secret)
 	}
@@ -68,15 +71,15 @@ impl Invitations {
 		*self.current() = None;
 	}
 
-	/// The PIN, if `proof` shows that the client with `salt` has the link. The
+	/// The PIN and the device selected by the operator, if `proof` shows that the client with `salt` has the link. The
 	/// invitation is used up then, and after a few wrong proofs.
-	pub(super) fn redeem(&self, salt: &[u8], proof: &str, now: Instant) -> Option<String> {
+	pub(super) fn redeem(&self, salt: &[u8], proof: &str, now: Instant) -> Option<(String, Option<ClientDevice>)> {
 		let mut current = self.current();
 		let invitation = current.as_mut().filter(|invitation| now < invitation.expires)?;
 		let expected = proof_of(&invitation.pin, salt, &invitation.passphrase);
 		let proof = proof.to_ascii_uppercase();
 		if aws_lc_rs::constant_time::verify_slices_are_equal(expected.as_bytes(), proof.as_bytes()).is_ok() {
-			return current.take().map(|invitation| invitation.pin);
+			return current.take().map(|invitation| (invitation.pin, invitation.device));
 		}
 		invitation.wrong += 1;
 		if invitation.wrong >= MAX_WRONG {
@@ -118,9 +121,9 @@ pub(crate) mod tests {
 		let now = Instant::now();
 		let salt = [7; 16];
 		assert_eq!(invitations.redeem(&salt, "", now), None);
-		let first = invitations.create(now).unwrap();
+		let first = invitations.create(now, None).unwrap();
 		assert!(first.pin.len() == 16 && first.pin.bytes().all(|digit| digit.is_ascii_digit()));
-		let second = invitations.create(now).unwrap();
+		let second = invitations.create(now, Some(ClientDevice::Tv)).unwrap();
 		assert_ne!(first, second);
 		assert_eq!(invitations.redeem(&salt, &proof(&first, &salt), now), None, "replaced");
 		assert_eq!(
@@ -129,17 +132,20 @@ pub(crate) mod tests {
 			"another salt"
 		);
 		let lower = proof(&second, &salt).to_ascii_lowercase();
-		assert_eq!(invitations.redeem(&salt, &lower, now), Some(second.pin.clone()));
+		assert_eq!(
+			invitations.redeem(&salt, &lower, now),
+			Some((second.pin.clone(), Some(ClientDevice::Tv)))
+		);
 		assert_eq!(invitations.redeem(&salt, &lower, now), None, "used");
 
-		let guessed = invitations.create(now).unwrap();
+		let guessed = invitations.create(now, None).unwrap();
 		for _ in 0..MAX_WRONG {
 			assert_eq!(invitations.redeem(&salt, "00", now), None);
 		}
 		assert_eq!(invitations.redeem(&salt, &proof(&guessed, &salt), now), None);
-		let late = invitations.create(now).unwrap();
+		let late = invitations.create(now, None).unwrap();
 		assert_eq!(invitations.redeem(&salt, &proof(&late, &salt), now + LIFETIME), None);
-		let stopped = invitations.create(now).unwrap();
+		let stopped = invitations.create(now, None).unwrap();
 		invitations.cancel();
 		assert_eq!(invitations.redeem(&salt, &proof(&stopped, &salt), now), None);
 	}

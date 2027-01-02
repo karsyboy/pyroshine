@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::EpochActivation;
 use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::handle::{ReferenceReport, VideoReconfigureCommand};
 use crate::session::stream::video::rate::RateReceiver;
@@ -38,6 +39,7 @@ pub(crate) struct EncoderCommands {
 }
 
 pub(super) struct PipelineIo {
+	pub(super) generation: AuthorizationGeneration,
 	pub(super) runtime: tokio::runtime::Handle,
 	pub(super) frames: CaptureReceiver,
 	pub(super) commands: EncoderCommands,
@@ -106,10 +108,13 @@ impl ConsumerOutputs {
 	/// Activate the next client epoch behind every batch of the previous one,
 	/// and acknowledge it to the session manager.
 	pub(super) async fn begin_epoch(&self, activation: EpochActivation) -> Result<(), &'static str> {
-		let EpochActivation { generation, applied } = activation;
+		let EpochActivation {
+			generation, applied, ..
+		} = activation;
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		let begin = VideoPacketMessage::BeginEpoch {
 			context: self.context.clone(),
+			preserve_pause: false,
 			generation,
 			ready,
 		};

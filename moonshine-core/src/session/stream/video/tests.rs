@@ -108,6 +108,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 				.unwrap();
 			let (ready, waiting) = tokio::sync::oneshot::channel();
 			tx.send(VideoPacketMessage::BeginEpoch {
+				preserve_pause: false,
 				generation: AuthorizationGeneration::new(1),
 				context: VideoStreamContext {
 					fps: 120,
@@ -232,6 +233,7 @@ async fn lost_frames_slow_down_the_sends_that_follow() {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval,
+			receive_window: None,
 			link_bps: 0,
 			burst_bps: 400_000_000,
 		};
@@ -273,6 +275,7 @@ async fn pyrowave_credits_overlap_paced_sends_within_their_bound() {
 	let pacing = FramePacing {
 		bitrate_bps: 100_000_000,
 		frame_interval: Duration::from_millis(12),
+		receive_window: None,
 		link_bps: 0,
 		burst_bps: 0,
 	};
@@ -381,6 +384,7 @@ async fn pyrowave_credits_bound_a_stalled_link_and_pause_returns_them() {
 	let pacing = FramePacing {
 		bitrate_bps: 100_000_000,
 		frame_interval: Duration::from_millis(12),
+		receive_window: None,
 		link_bps: 0,
 		burst_bps: 0,
 	};
@@ -581,6 +585,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		pause_tx.send_modify(|g| *g += 1);
 		tx.send(VideoPacketMessage::Pause(paused)).await.unwrap();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			generation: AuthorizationGeneration::new(1),
 			context: VideoStreamContext::default(),
 			ready,
@@ -631,6 +636,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		pacing: Some(FramePacing {
 			bitrate_bps: 650_000_000,
 			frame_interval: Duration::from_secs(1) / 120,
+			receive_window: None,
 			link_bps: 0,
 			burst_bps: 0,
 		}),
@@ -664,6 +670,20 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		tx.send(VideoPacketMessage::Batch(old)).await.unwrap();
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: true,
+			generation: AuthorizationGeneration::new(1),
+			context: VideoStreamContext::default(),
+			ready,
+		})
+		.await
+		.unwrap();
+		waiting.await.unwrap();
+		let mut detached = shard_batch::ShardBuf::new(1, 64, 0);
+		detached.shard_mut(0).fill(0xdd);
+		tx.send(VideoPacketMessage::Batch(detached.into_batch())).await.unwrap();
+		let (ready, waiting) = tokio::sync::oneshot::channel();
+		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			generation: AuthorizationGeneration::new(1),
 			context: VideoStreamContext {
 				fps: 120,
@@ -1061,6 +1081,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	let (ready, activated) = tokio::sync::oneshot::channel();
 	tx.send(VideoPacketMessage::BeginEpoch {
+		preserve_pause: false,
 		context: VideoStreamContext::default(),
 		generation: next.generation(),
 		ready,
@@ -1139,6 +1160,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 
 	let (ready, activated) = tokio::sync::oneshot::channel();
 	tx.send(VideoPacketMessage::BeginEpoch {
+		preserve_pause: false,
 		generation: next.generation(),
 		context: VideoStreamContext::default(),
 		ready,
@@ -1211,6 +1233,7 @@ async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 	for (generation, jumbo) in [(1, false), (2, true)] {
 		let (ready, activated) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			generation: AuthorizationGeneration::new(generation),
 			context: VideoStreamContext::default(),
 			ready,
@@ -1340,6 +1363,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 	let activate = || async {
 		let (ready, activated) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
+			preserve_pause: false,
 			context: VideoStreamContext::default(),
 			generation: AuthorizationGeneration::new(1),
 			ready,
@@ -1521,9 +1545,9 @@ fn a_changed_sdr_matrix_requires_a_new_stream_epoch() {
 }
 
 #[test]
-fn only_display_properties_change_the_compositor_output_mode() {
+fn compositor_output_mode_tracks_display_and_auto_hdr_inputs() {
 	let active = valid_context();
-	let media_only = [
+	let diagnostics_formats = [
 		VideoStreamContext {
 			format: NegotiatedVideoFormat::sdr(
 				VideoCodec::PyroWave,
@@ -1537,6 +1561,48 @@ fn only_display_properties_change_the_compositor_output_mode() {
 			format: NegotiatedVideoFormat::sdr(VideoCodec::Av1, ChromaFormat::Yuv420, BitDepth::Ten, ColorRange::Full),
 			..active.clone()
 		},
+	];
+	let base = active.output_mode(CapturePacing::Fixed);
+	for requested in diagnostics_formats {
+		assert!(!active.changed_fields(&requested).is_empty());
+		let mode = requested.output_mode(CapturePacing::Fixed);
+		assert_eq!(
+			mode.auto_hdr_output,
+			Some((requested.format, requested.auto_hdr_permission))
+		);
+		assert_ne!(mode.auto_hdr_output, base.auto_hdr_output);
+		assert_eq!(
+			crate::session::capture::OutputMode {
+				auto_hdr_output: base.auto_hdr_output,
+				..mode
+			},
+			base
+		);
+	}
+	let veto = VideoStreamContext {
+		auto_hdr_permission: crate::session::auto_hdr::ClientPermission::Veto,
+		..active.clone()
+	};
+	assert_eq!(active.changed_fields(&veto), vec!["Auto HDR permission"]);
+	assert_ne!(
+		veto.output_mode(CapturePacing::Fixed).auto_hdr_output,
+		base.auto_hdr_output
+	);
+
+	let mut hlg = VideoStreamContext {
+		format: NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited),
+		auto_hdr_permission: crate::session::auto_hdr::ClientPermission::Allow,
+		..active.clone()
+	};
+	let static_output = hlg.output_mode(CapturePacing::Fixed);
+	assert!(static_output.auto_hdr_output.is_some());
+	assert_eq!(static_output, hlg.clone().output_mode(CapturePacing::Fixed));
+	hlg.dolby_vision = Some(DolbyVisionProfile::Hlg);
+	assert!(hlg.output_mode(CapturePacing::Fixed).auto_hdr_output.is_none());
+	hlg.dolby_vision = None;
+	assert_eq!(hlg.output_mode(CapturePacing::Fixed), static_output);
+
+	let media_only = [
 		VideoStreamContext {
 			bitrate: 150_000_000,
 			..active.clone()
@@ -1647,6 +1713,26 @@ fn valid_context() -> VideoStreamContext {
 		max_reference_frames: 1,
 		..Default::default()
 	}
+}
+
+#[test]
+fn packed_chroma_changes_the_encoder_epoch_without_changing_the_capture_size() {
+	let base = VideoStreamContext {
+		width: 1920,
+		height: 1080,
+		..valid_context()
+	};
+	let mut packed = VideoStreamContext {
+		packed_chroma: true,
+		..base.clone()
+	};
+	assert_eq!(packed.changed_fields(&base), ["packed full chroma"]);
+	assert!(packed.changed_fields(&packed.clone()).is_empty());
+	assert_eq!(packed.encoder_extent(), Some((1920, 2160)));
+	assert_eq!((packed.width, packed.height), (1920, 1080));
+	assert!(packed.validate().is_ok());
+	packed.format.chroma = ChromaFormat::Yuv444;
+	assert!(packed.validate().is_err());
 }
 
 #[test]

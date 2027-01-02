@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 
-pub(super) const API_VERSION: (u32, u32, u32) = (1, 1, 0);
+pub(super) const API_VERSION: (u32, u32, u32) = (1, 1, 1);
+const BASE_API_VERSION: (u32, u32, u32) = (1, 1, 0);
 
 pub(super) type ResultCode = i32;
 
@@ -53,12 +54,18 @@ pub(super) struct SyncObjectCreateInfo {
 	pub(super) import_flags: vk::SemaphoreImportFlags,
 }
 
+#[repr(C)]
+pub(super) struct ExternalImage {
+	pub(super) image: ImageHandle,
+	pub(super) queue_family_index: u32,
+}
+
 /// `pyrowave_gpu_sync_operation` with its `pyrowave_sync_point`: what a
 /// submission waits for (acquire) or signals (release).
 #[repr(C)]
 pub(super) struct GpuSyncOperation {
-	/// Images whose queue family ownership moves; Pyroshine passes none.
-	images: *const c_void,
+	/// Images whose queue family ownership moves.
+	images: *const ExternalImage,
 	num_images: usize,
 	semaphore: vk::Semaphore,
 	/// Zero for a binary semaphore.
@@ -71,6 +78,15 @@ impl GpuSyncOperation {
 			images: ptr::null(),
 			num_images: 0,
 			semaphore,
+			value: 0,
+		}
+	}
+
+	pub(super) fn external(image: &ExternalImage) -> Self {
+		Self {
+			images: image,
+			num_images: 1,
+			semaphore: vk::Semaphore::null(),
 			value: 0,
 		}
 	}
@@ -215,6 +231,7 @@ pub(super) type GetMappedRawBitstream =
 	unsafe extern "C" fn(EncoderHandle, *mut *const c_void, *mut usize, *mut *const c_void, *mut usize) -> ResultCode;
 
 pub(super) struct Api {
+	pub(super) extended_color: bool,
 	// Must outlive every copied symbol pointer below.
 	_library: Library,
 	pub(super) create_device_by_compat: CreateDeviceByCompat,
@@ -313,7 +330,7 @@ impl Api {
 					continue;
 				},
 			};
-			// SAFETY: symbol types mirror pyrowave.h at the pinned 1.1.0 revision.
+			// SAFETY: both supported patch revisions use the same symbol signatures.
 			unsafe {
 				let version = *library
 					.get::<GetApiVersion>(b"pyrowave_get_api_version\0")
@@ -322,9 +339,10 @@ impl Api {
 				let mut minor = 0;
 				let mut patch = 0;
 				version(&mut major, &mut minor, &mut patch);
-				if (major, minor, patch) != API_VERSION {
+				let actual = (major, minor, patch);
+				if actual != API_VERSION && actual != BASE_API_VERSION {
 					return Err(format!(
-						"{} has PyroWave API {major}.{minor}.{patch}; exactly {}.{}.{} is required",
+						"{} has PyroWave API {major}.{minor}.{patch}; expected 1.1.0 or {}.{}.{}",
 						candidate.display(),
 						API_VERSION.0,
 						API_VERSION.1,
@@ -340,6 +358,7 @@ impl Api {
 					};
 				}
 				let api = Self {
+					extended_color: actual == API_VERSION,
 					create_device_by_compat: symbol!("pyrowave_create_device_by_compat", CreateDeviceByCompat),
 					confirm_interop: symbol!("pyrowave_device_confirm_interop_support", ConfirmInterop),
 					get_global_priority: symbol!("pyrowave_device_get_global_priority", GetGlobalPriority),
@@ -430,6 +449,7 @@ impl Api {
 		}
 		Self {
 			_library: libloading::os::unix::Library::this().into(),
+			extended_color: false,
 			create_device_by_compat,
 			confirm_interop,
 			get_global_priority,

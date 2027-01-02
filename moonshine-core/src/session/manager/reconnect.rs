@@ -5,21 +5,21 @@ use crate::session::ResumeRequest;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::authorization::{ClientMover, StreamAuthorization};
-use crate::session::capture::CapturePacing;
+use crate::session::dynamic_hdr::AcceptedAnnounce;
 use crate::session::error::{SessionError, StreamError};
 use crate::session::lifecycle::StartLatch;
-use crate::session::live_mode::NewestRequest;
+use crate::session::live_mode::{ModeRequests, NewestRequest};
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::SessionShutdownReason;
 use super::backend::{ResumePlan, SessionBackend, StartRequest};
 use super::client_view::StreamMove;
-use super::session_core::SessionCore;
+use super::session_core::{InnerGuard, SessionCore};
 use super::state::{PendingStreams, SessionManagerInner, SessionState};
 use super::transition::{TransitionKind, TransitionTicket};
 
@@ -50,6 +50,9 @@ pub(super) fn reconnect_decision(
 	}
 }
 
+/// How long an ANNOUNCE waits for a live mode change that its `/resume` overtook.
+const MODE_CHANGE_PATIENCE: Duration = Duration::from_secs(2);
+
 /// A PLAY whose prerequisites hold: the state it took out of the session, and
 /// the negotiated streams it commits.
 struct PreparedStart<B: SessionBackend> {
@@ -57,7 +60,10 @@ struct PreparedStart<B: SessionBackend> {
 	work: StartWork<B>,
 	streams: (VideoStreamContext, AudioStreamContext),
 	/// The other end of [`StartRequest::mode_requests`].
-	mode_requests: watch::Receiver<NewestRequest>,
+	mode_requests: (
+		std::sync::Weak<watch::Sender<NewestRequest>>,
+		watch::Receiver<NewestRequest>,
+	),
 }
 
 enum StartWork<B: SessionBackend> {
@@ -122,12 +128,16 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 
 		let PendingStreams { video, audio, .. } = self.pending.take().expect("checked above");
 		let resume_request = self.resume_request.take();
-		let capture_pacing = if grant.options().vrr_requested {
-			CapturePacing::Vrr
-		} else {
-			CapturePacing::Fixed
-		};
-		let (mode_requests_tx, mode_requests) = watch::channel(None);
+		let capture_pacing = grant.capture_pacing();
+		tracing::debug!(
+			%generation,
+			vrr_requested = grant.options().vrr_requested,
+			capture_pacing = capture_pacing.as_str(),
+			"Selected capture pacing for PLAY"
+		);
+		let (mode_requests_tx, mode_requests_rx) = watch::channel(None);
+		let mode_requests_tx: ModeRequests = std::sync::Arc::new(mode_requests_tx);
+		let mode_requests = (std::sync::Arc::downgrade(&mode_requests_tx), mode_requests_rx);
 		let live = self.live().expect("checked above");
 		let work = match live.state.take().expect("checked above") {
 			SessionState::Launched(launched) => StartWork::Start(
@@ -259,6 +269,18 @@ fn log_renegotiation(
 	}
 }
 
+impl<B: SessionBackend> SessionManagerInner<B> {
+	fn cached_announce(&self, grant: &StreamAuthorization, body: [u8; 32]) -> Option<AcceptedAnnounce> {
+		let current = self.authorization_tx.as_ref()?.borrow();
+		if current.generation() != grant.generation() || !current.admits_peer(grant.client_ip()) {
+			return None;
+		}
+		current
+			.accepted_announce
+			.filter(|accepted| accepted.body == body && accepted.peer == grant.client_ip())
+	}
+}
+
 impl<B: SessionBackend> SessionCore<B> {
 	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.
 	///
@@ -271,6 +293,50 @@ impl<B: SessionBackend> SessionCore<B> {
 		audio_stream_context: AudioStreamContext,
 		session_id_v1: bool,
 	) -> Result<(), SessionError> {
+		self.commit_stream_context(grant, video_stream_context, audio_stream_context, session_id_v1, None)
+			.await
+			.map(|_| ())
+	}
+
+	pub(super) async fn cached_announce(
+		&self,
+		grant: &StreamAuthorization,
+		body: [u8; 32],
+	) -> Option<AcceptedAnnounce> {
+		self.lock().await.cached_announce(grant, body)
+	}
+
+	/// The manager's lock, once no live mode change holds the session. `/resume` is accepted
+	/// during one, which belongs to the client it replaced and ends on its own. The wait owns
+	/// nothing and leaves the lock free, so the change can commit and a stop can take over.
+	/// After [`MODE_CHANGE_PATIENCE`] the caller finds the session still busy.
+	async fn lock_after_mode_change(&self, grant: &StreamAuthorization) -> InnerGuard<'_, B> {
+		let deadline = tokio::time::Instant::now() + MODE_CHANGE_PATIENCE;
+		let mut status = self.subscribe_status();
+		loop {
+			let mut guard = self.lock().await;
+			let changing = guard.is_current(grant)
+				&& guard
+					.live()
+					.and_then(|live| live.transition)
+					.is_some_and(|transition| transition.kind == TransitionKind::ChangeMode);
+			if !changing || tokio::time::Instant::now() >= deadline {
+				return guard;
+			}
+			drop(guard);
+			// Releasing the lock publishes the end of a transition.
+			let _ = tokio::time::timeout_at(deadline, status.changed()).await;
+		}
+	}
+
+	pub(super) async fn commit_stream_context(
+		&self,
+		grant: &StreamAuthorization,
+		video_stream_context: VideoStreamContext,
+		audio_stream_context: AudioStreamContext,
+		session_id_v1: bool,
+		accepted: Option<AcceptedAnnounce>,
+	) -> Result<Option<AcceptedAnnounce>, SessionError> {
 		// RTSP validates first to return a precise error; this guard keeps any
 		// other caller from pausing or replacing a working epoch with values
 		// the encoders, timers or transport cannot use.
@@ -289,13 +355,16 @@ impl<B: SessionBackend> SessionCore<B> {
 			generation: grant.generation(),
 		};
 		let (ticket, pause) = {
-			let mut guard = self.lock().await;
+			let mut guard = self.lock_after_mode_change(grant).await;
 			if !guard.is_current(grant) {
 				tracing::warn!(
 					generation = %grant.generation(),
 					"Rejecting RTSP ANNOUNCE from a replaced launch/resume generation"
 				);
 				return Err(SessionError::Replaced);
+			}
+			if let Some(cached) = accepted.and_then(|candidate| guard.cached_announce(grant, candidate.body)) {
+				return Ok(Some(cached));
 			}
 			let resume_request = guard.resume_request.clone();
 			let Some(live) = guard.live() else {
@@ -336,8 +405,8 @@ impl<B: SessionBackend> SessionCore<B> {
 			};
 			match pause {
 				None => {
-					publish_pending(&mut guard, pending, session_id_v1);
-					return Ok(());
+					publish_pending(&mut guard, pending, session_id_v1, accepted);
+					return Ok(accepted);
 				},
 				Some(pause) => (guard.begin_transition(TransitionKind::Announce)?, pause),
 			}
@@ -357,8 +426,8 @@ impl<B: SessionBackend> SessionCore<B> {
 					Err(SessionError::Replaced)
 				},
 				Ok(Ok(())) => {
-					publish_pending(&mut guard, pending, session_id_v1);
-					Ok(())
+					publish_pending(&mut guard, pending, session_id_v1, accepted);
+					Ok(accepted)
 				},
 				// A failed pause may have paused one medium and not the other, and
 				// means a media worker no longer answers. Neither the old epoch nor
@@ -442,7 +511,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				live.record.streams = Some(streams);
 				if let Some(latches) = latches {
 					// Ends with the session's control stream.
-					tokio::spawn(self.clone().follow_mode_requests(mode_requests));
+					tokio::spawn(self.clone().follow_mode_requests(mode_requests.0, mode_requests.1));
 					live.record.start_latches = latches;
 				}
 				live.state = Some(state);
@@ -581,8 +650,20 @@ impl<B: SessionBackend> SessionCore<B> {
 			live.record.curtain_lifted &= previous == owner;
 			live.record.moved = StreamMove::after(live.record.moved.take(), previous, owner);
 		}
+		let observation = request.observation.filter(|_| {
+			request.browser.is_none()
+				&& guard
+					.live()
+					.is_some_and(|live| live.record.context.application.mode.is_game())
+		});
 		guard
-			.rotate_authorization(client_ip, request.options.clone(), request.browser.clone())
+			.rotate_authorization(
+				client_ip,
+				request.options.clone(),
+				request.browser.clone(),
+				observation,
+				request.client_identity.as_deref(),
+			)
 			.map_err(|_| SessionError::Authorization)?;
 		// The admitted keys and authorization are published under the same lock.
 		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
@@ -606,6 +687,7 @@ pub(super) fn record_negotiated_mode(
 	context.resolution = (video.width, video.height);
 	context.refresh_rate = video.fps;
 	context.hdr = video.format.hdr;
+	context.output_luminance = video.output_luminance;
 	context.audio_channels = audio.audio_config.channels;
 	context.audio_channel_mask = audio.audio_config.channel_mask;
 }
@@ -614,12 +696,16 @@ fn publish_pending<B: SessionBackend>(
 	guard: &mut SessionManagerInner<B>,
 	pending: PendingStreams,
 	session_id_v1: bool,
+	accepted: Option<AcceptedAnnounce>,
 ) {
 	let encrypted = pending.video.encrypt_video && pending.audio.encrypt_audio;
+	let hdr = pending.video.format.hdr;
 	guard.pending = Some(pending);
 	guard.progress_at = Instant::now();
 	if let Some(tx) = &guard.authorization_tx {
 		tx.send_modify(|authorization| {
+			authorization.accepted_announce = accepted;
+			authorization.record_qt_cursor_output(hdr);
 			authorization.record_media_encryption(encrypted);
 			if session_id_v1 {
 				authorization.require_session_id();

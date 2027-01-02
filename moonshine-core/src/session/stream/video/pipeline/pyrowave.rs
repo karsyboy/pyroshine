@@ -24,19 +24,22 @@ use super::overlay::OverlaySupport;
 use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner};
 use crate::session::AuthorizationReceiver;
+use crate::session::auto_hdr::SdrToHdr;
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
 use crate::session::capture::frame::{CaptureOrigin, ExportedFrame, FrameColorSpace, HdrMetadata, HdrModeState};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::video::format::TransferFunction;
 use crate::session::stream::video::pyrowave::{
 	MappedPyroWaveFrame, PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL, quality_reference_frame_bytes,
 };
+use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::link_budget::fec_ceiling;
 use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::transport::packetizer::{
-	FecWarnings, FrameInfo, FrameType, Packetizer, prepare_pyrowave_mapped,
+	FecWarnings, FrameInfo, FrameType, Packetizer, prepare_foundation_mapped, prepare_pyrowave_mapped,
 };
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{
@@ -44,7 +47,10 @@ use crate::session::stream::video::transport::shard_batch::{
 };
 use crate::session::stream::video::{ClientTelemetry, VideoStreamConfig, VideoStreamContext};
 
+mod auto_hdr;
 mod consumer;
+
+use self::auto_hdr::AutoHdrInput;
 
 use self::consumer::{
 	PyroWaveConsumerMessage, PyroWaveFrame, PyroWavePayload, PyroWaveSource, run_pyrowave_packet_consumer,
@@ -97,7 +103,11 @@ impl FramePreparer<'_> {
 		waits: CreditWaits,
 	) -> Result<PyroWaveFrame, LoopError> {
 		let started = Instant::now();
+		let foundation = self.ctx.pyrowave_dialect == Some(PyroWaveDialect::Foundation);
 		self.frame_number = self.frame_number.wrapping_add(1);
+		if self.frame_number == 0 && foundation {
+			self.frame_number = 1;
+		}
 		let frame_number = self.frame_number;
 		let rtp_timestamp = self.rtp_clock.timestamp(times.source_time);
 		let source_interval = if times.new_content {
@@ -118,7 +128,7 @@ impl FramePreparer<'_> {
 				frame_type: FrameType::Key,
 				frame_number,
 				rtp_timestamp,
-				processing_latency: latency,
+				processing_latency: if foundation && !times.new_content { 0 } else { latency },
 				capture_time: ctx
 					.capture_timing
 					.then(|| self.rtp_clock.capture_time(times.source_time)),
@@ -127,16 +137,27 @@ impl FramePreparer<'_> {
 				minimum_fec_packets: fec.minimum_packets(ctx.minimum_fec_packets),
 				asks_acknowledgement: false,
 			};
-			let prepared = prepare_pyrowave_mapped(
-				mapped,
-				ctx.encrypt_video,
-				frame,
-				&self.shard_pool,
-				&mut self.sequence_number,
-				&mut self.fec_warnings,
-			)
-			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?;
-			PyroWavePayload::Packets(prepared)
+			if foundation {
+				prepare_foundation_mapped(
+					mapped,
+					ctx.encrypt_video,
+					frame,
+					&self.shard_pool,
+					&mut self.sequence_number,
+				)
+				.map(PyroWavePayload::Foundation)
+			} else {
+				prepare_pyrowave_mapped(
+					mapped,
+					ctx.encrypt_video,
+					frame,
+					&self.shard_pool,
+					&mut self.sequence_number,
+					&mut self.fec_warnings,
+				)
+				.map(PyroWavePayload::Packets)
+			}
+			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?
 		};
 		let encoded_at = Instant::now();
 		Ok(PyroWaveFrame {
@@ -210,7 +231,7 @@ struct GpuWindow {
 /// Fields drop in order on an early error: the consumer is cancelled and
 /// joined before the encoder is destroyed.
 struct PyroWaveEpoch<'a> {
-	/// PyroWave composites layers inside its 1:1 scaler input fetch.
+	/// PyroWave composites layers in the scaler or the Auto HDR prepass.
 	_overlays: OverlaySupport<'a>,
 	consumer: ConsumerThread,
 	consumer_tx: mpsc::Sender<PyroWaveConsumerMessage>,
@@ -255,6 +276,9 @@ struct PyroWaveEpoch<'a> {
 	last_slow_send_warning: Option<Instant>,
 	gpu_window: GpuWindow,
 
+	capture_context: Option<&'a pixelforge::VideoContext>,
+	auto_hdr: Option<AutoHdrInput>,
+	auto_hdr_unavailable: bool,
 	encoder: PyroWaveEncoder,
 }
 
@@ -281,9 +305,12 @@ impl VideoPipelineInner {
 		// Until a frame says otherwise, assume the SDR desktop or launcher a
 		// session starts on: announcing HDR first would switch a client that
 		// presents by HDR mode into HDR and straight back at every start.
-		let _ = io
-			.hdr_metadata
-			.send(HdrModeState::new(encoder.encodes_as_hdr(FrameColorSpace::Srgb)));
+		let state = if ctx.format.transfer == super::super::TransferFunction::Hlg {
+			HdrModeState::hlg()
+		} else {
+			HdrModeState::new(encoder.encodes_as_hdr(FrameColorSpace::Srgb))
+		};
+		let _ = io.hdr_metadata.send(state);
 		self.activate_reconfigured_epoch(io, applied)?;
 		// Start the 60s attach window once the encoder is ready and the epoch
 		// is active, so slow encoder setup cannot consume the client's grace.
@@ -357,7 +384,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			);
 		}
 
-		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::PIXELS.union(OverlayCaps::DMABUF));
+		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::PYROWAVE);
 		let packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
 		let shard_pool = packetizer.shard_pool();
@@ -430,6 +457,9 @@ impl<'a> PyroWaveEpoch<'a> {
 				frames: 0,
 				encodes: 0,
 			},
+			capture_context: Some(&pipeline.capture_context),
+			auto_hdr: None,
+			auto_hdr_unavailable: false,
 			encoder,
 		})
 	}
@@ -628,6 +658,37 @@ impl<'a> PyroWaveEpoch<'a> {
 		}
 	}
 
+	/// Lay out the GPU handoff only when the scene first needs expansion.
+	fn prepare_auto_hdr(&mut self, frame: &mut ExportedFrame) -> Result<bool, super::failure::EncodeFailure> {
+		let transfer = self.ctx.format.transfer;
+		if frame.sdr_to_hdr.is_none()
+			|| (transfer == TransferFunction::Hlg && matches!(frame.sdr_to_hdr, Some(SdrToHdr::ReferenceWhite(_))))
+		{
+			return Ok(false);
+		}
+		if let Some(context) = self.capture_context
+			&& self.auto_hdr.is_none()
+			&& !self.auto_hdr_unavailable
+		{
+			match AutoHdrInput::new(context, &self.encoder, (self.ctx.width, self.ctx.height)) {
+				Ok(input) => self.auto_hdr = Some(input),
+				Err(error) => {
+					tracing::warn!(target: "moonshine_core::auto_hdr", %error, "PyroWave Auto HDR unavailable, using the negotiated base");
+					self.auto_hdr_unavailable = true;
+				},
+			}
+		}
+		let Some(input) = &mut self.auto_hdr else {
+			frame.sdr_to_hdr = None;
+			return Ok(false);
+		};
+		input.prepare(frame, transfer, RENDER_READY_BOUND)?;
+		// The encode reads the shared image only; the captured buffers and
+		// layers can be recycled as soon as the conversion completes.
+		frame.consumed.store(true, Ordering::Release);
+		Ok(true)
+	}
+
 	/// Encode one capture; `None` when it was dropped.
 	fn encode_capture(&mut self, mut frame: ExportedFrame) -> Result<Option<PyroWaveConsumerMessage>, LoopError> {
 		// Demand is raised only below the bound, but a capture claimed before a
@@ -649,11 +710,29 @@ impl<'a> PyroWaveEpoch<'a> {
 		self.resend_last = false;
 		let received_at = Instant::now();
 		let pacing_origin = frame.pacing_origin();
-		let mapped = match self.encoder.encode_mapped(&mut frame, RENDER_READY_BOUND) {
+		let prepared = match self.prepare_auto_hdr(&mut frame) {
+			Ok(prepared) => prepared,
+			Err(failure) => {
+				let result = apply_failure(&mut self.failures, &failure, Some(&frame.consumed));
+				if !failure.releases_source() {
+					crate::kept::keep((frame, self.auto_hdr.take()));
+				}
+				result?;
+				return Ok(None);
+			},
+		};
+		let encoded = if prepared {
+			self.encoder
+				.encode_prepared(&mut frame, &self.auto_hdr.as_ref().unwrap().input)
+		} else {
+			self.encoder.encode_mapped(&mut frame, RENDER_READY_BOUND)
+		};
+		let mapped = match encoded {
 			Ok(mapped) => mapped,
 			Err(failure) => {
-				// A dropped frame needs no IDR, only the source release the failure
-				// allows.
+				if prepared && !failure.releases_source() {
+					crate::kept::keep(self.auto_hdr.take());
+				}
 				apply_failure(&mut self.failures, &failure, Some(&frame.consumed))?;
 				return Ok(None);
 			},
@@ -674,7 +753,20 @@ impl<'a> PyroWaveEpoch<'a> {
 			},
 			std::mem::take(&mut self.waits),
 		)?;
+		let (color, metadata) = if prepared {
+			(
+				FrameColorSpace::Bt2020Pq,
+				match frame.sdr_to_hdr {
+					Some(SdrToHdr::VulkanItm(itm)) => Some(itm.mastering()),
+					Some(SdrToHdr::TrueHdr { parameters, .. }) => Some(parameters.mastering()),
+					_ => None,
+				},
+			)
+		} else {
+			(frame.color_space, frame.hdr_metadata)
+		};
 		let source = PyroWaveSource {
+			auto_hdr: crate::session::auto_hdr::frame_status(self.encoder.encodes_as_hdr(color), frame.sdr_to_hdr),
 			created_at: frame.created_at,
 			source_time: frame.source_time,
 			new_content: true,
@@ -689,7 +781,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			rate_generation,
 			retained_imports: self.encoder.retained_imports(),
 		};
-		self.follow_hdr(frame.color_space, frame.hdr_metadata);
+		self.follow_hdr(color, metadata);
 		self.last_frame_time = Instant::now();
 		Ok(Some(PyroWaveConsumerMessage::Frame(encoded, source)))
 	}
@@ -735,6 +827,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		)?;
 		self.telemetry.rates.repeated();
 		let source = PyroWaveSource {
+			auto_hdr: None,
 			created_at: now,
 			source_time: now,
 			new_content: false,
@@ -761,9 +854,14 @@ impl<'a> PyroWaveEpoch<'a> {
 			return;
 		}
 		let enabled = self.encoder.encodes_as_hdr(color_space);
-		let state = HdrModeState {
-			enabled,
-			metadata: metadata.filter(|_| enabled),
+		let state = if self.ctx.format.transfer == super::super::TransferFunction::Hlg {
+			HdrModeState::hlg()
+		} else {
+			HdrModeState {
+				hlg: false,
+				enabled,
+				metadata: metadata.filter(|_| enabled),
+			}
 		};
 		let _ = self.hdr_metadata.send_if_modified(|current| {
 			if *current == state {
@@ -897,6 +995,9 @@ mod tests {
 					frames: 0,
 					encodes: 0,
 				},
+				capture_context: None,
+				auto_hdr: None,
+				auto_hdr_unavailable: false,
 				encoder: stand_in_encoder(),
 			};
 		};
@@ -944,6 +1045,7 @@ mod tests {
 
 		let (applied, _applied) = tokio::sync::oneshot::channel();
 		let activation = EpochActivation {
+			gate: None,
 			generation: next,
 			applied,
 		};

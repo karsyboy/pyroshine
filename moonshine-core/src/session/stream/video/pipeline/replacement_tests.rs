@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::backend::{EncodeError, PacketFuture};
 use super::stall_tests::{Stream, context, until};
 use super::*;
-use crate::session::stream::video::{BitDepth, ChromaFormat};
+use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat};
 
 /// Breaks the encoders of one encoding thread like a reset of the video engine:
 /// the driver refuses every frame until there is a new encoder.
@@ -99,9 +99,10 @@ fn a_broken_encoder_is_replaced_for_the_same_client_on_gpu() {
 	] {
 		let context = context();
 		let (hevc, chroma, depth) = (VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Eight);
+		let format = NegotiatedVideoFormat::sdr(hevc, chroma, depth, ColorRange::Limited);
 		let probed = match encoder {
-			EncoderPreference::Vaapi => vaapi::probe(&context, hevc, chroma, depth),
-			EncoderPreference::Nvenc => nvenc::probe(&context, hevc, chroma, depth),
+			EncoderPreference::Vaapi => vaapi::probe(&context, format),
+			EncoderPreference::Nvenc => nvenc::probe(&context, format),
 			_ => crate::healthcheck::probe_vulkan_capabilities(&context, pixelforge::Codec::H265, chroma, depth),
 		};
 		if let Err(reason) = probed {

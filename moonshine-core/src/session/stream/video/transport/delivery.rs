@@ -36,6 +36,7 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 	/// for `generation`, and only while it is the current authorization.
 	BeginEpoch {
 		context: VideoStreamContext,
+		preserve_pause: bool,
 		generation: AuthorizationGeneration,
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
@@ -288,6 +289,7 @@ impl Delivery {
 			},
 			VideoPacketMessage::BeginEpoch {
 				context,
+				preserve_pause,
 				generation,
 				ready,
 			} => {
@@ -299,7 +301,11 @@ impl Delivery {
 					self.loss = LossWatch::default();
 				}
 				self.sender.generation = generation;
-				self.paused = false;
+				// An in-place change must not undo a detach while preparing
+				// the encoder or changing the output.
+				if !preserve_pause {
+					self.paused = false;
+				}
 				self.sender.socket.expect_encryption(context.encrypt_video);
 				qos::apply(&self.sender.socket, qos::MediaClass::Video, context.qos);
 				let _ = ready.send(());
@@ -682,6 +688,7 @@ mod tests {
 		FramePacing {
 			bitrate_bps: 200_000_000,
 			frame_interval: Duration::from_secs(1) / 60,
+			receive_window: None,
 			link_bps,
 			burst_bps: PACE,
 		}

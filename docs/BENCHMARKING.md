@@ -58,6 +58,8 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--duration <N>` | `0` | Seconds to run before stopping (`0` = run until Ctrl+C) |
 | `--warmup <N>` | `4` | Seconds to discard before recording stats |
 | `--hdr` | off | Enable HDR mode |
+| `--hdr10-plus` | off | Measure HDR10+ on a single `--encoder nvenc --codec hevc --hdr` run with 4:2:0 or `--chroma 444`, or an AV1 Main10 run with `--codec av1 --hdr` and a probed encoder |
+| `--dolby-vision81` | off | Measure Dolby Vision profile 8.1 on a single `--encoder nvenc --codec hevc --hdr` run with 4:2:0 and limited range. This flag applies to the benchmark. |
 | `--verbose` | off | Print per-frame stats instead of periodic summary |
 | `--detach-seconds <N>` | `0` | After the run, measure N s attached, then N s with both media epochs paused by a reconnecting client's ANNOUNCE (no PLAY), then PLAY and time the first frame; reports frames, process CPU and per-engine GPU time of the benchmark process |
 | `--runtime-probe` | off | Run a 1 ms timer task on the session runtime and report its lateness percentiles (scheduling delay caused by packetization and transport) |
@@ -367,9 +369,12 @@ after PLAY; each must complete within 10 s.
 Each cycle changes one property, in order: none (unchanged resume), resolution
 (1920x1080/1280x720), FPS (60/120), bitrate, codec (`--cycle-codecs`, default
 `h264,hevc,av1,pyrowave`), encryption, SDR/HDR10, 4:2:0/4:4:4, audio
-stereo/5.1/7.1, audio quality and 5/10 ms packets. Combinations the Vulkan Video
-backend does not encode (conventional 4:4:4, 10-bit H.264) are normalized to the
-nearest supported format; the `settings` field records what was negotiated.
+stereo/5.1/7.1, audio quality and 5/10 ms packets. The matrix skips 10-bit
+H.264 and normally varies chroma only for PyroWave.
+On a backend that offers both HEVC chroma modes, use
+`--reconnect-cycles 7 --cycle-codecs hevc --chroma 444` to exercise PQ
+4:4:4 → 4:2:0 on one retained application. The `settings` field records
+the codec, depth and chroma of each epoch.
 The capture GPU is probed as at server startup and `--encoder` applies as in
 any other run: `settings` names the encoder each cycle used (`encoder=vaapi`),
 and with an explicit encoder a profile it cannot encode fails that cycle's

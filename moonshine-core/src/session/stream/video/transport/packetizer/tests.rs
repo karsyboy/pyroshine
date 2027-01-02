@@ -1,3 +1,4 @@
+use crate::session::stream::video::TransferFunction;
 use crate::session::stream::video::pyrowave::EncodeTimes;
 use crate::session::stream::video::pyrowave::FrameShape;
 use aes_gcm::{
@@ -415,6 +416,31 @@ fn decrypt_shards(batch: &ShardBatch, key: &[u8; 16]) -> Result<Vec<DecryptedSha
 			Ok((iv, data))
 		})
 		.collect()
+}
+
+#[test]
+fn foundation_encrypts_complete_pyrf_datagrams_after_inner_parity() {
+	let (_keys, keys_rx) = tokio::sync::watch::channel(ActiveKeys::for_test([0x42; 16], 0));
+	let data = [0x55; 1443];
+	let info = info(FrameType::Key, 192, 0, foundation::XOR_PERCENT, 9, 900, 2);
+	let mut sequence = 23;
+	let pool = ShardBufferPool::default();
+	let write = |encrypt, sequence: &mut u32| {
+		PreparedFoundation::write(info, encrypt, data.len(), data.chunks(19), &pool, sequence).unwrap()
+	};
+	let clear = Packetizer::new(false, keys_rx.clone())
+		.finish_foundation(write(false, &mut sequence))
+		.unwrap();
+	sequence = 23;
+	let encrypted = Packetizer::new(true, keys_rx)
+		.finish_foundation(write(true, &mut sequence))
+		.unwrap();
+	let decrypted = decrypt_shards(&encrypted, &[0x42; 16]).unwrap();
+	assert_eq!(clear.shard_count(), decrypted.len());
+	for ((_, datagram), clear) in decrypted.iter().zip(clear.as_bytes().chunks_exact(clear.shard_size())) {
+		assert_eq!(datagram, clear);
+		assert_eq!(&datagram[PAYLOAD_OFFSET..PAYLOAD_OFFSET + 4], b"PYRF");
+	}
 }
 
 fn frame(byte: u8, len: usize) -> Vec<u8> {
@@ -1151,7 +1177,7 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 			width: 3840,
 			height: 2160,
 			chroma: ChromaFormat::Yuv420,
-			hdr: true,
+			transfer: TransferFunction::Pq,
 			narrow_range: false,
 		},
 		&meta,
@@ -1210,7 +1236,7 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 			width: 1920,
 			height: 1080,
 			chroma: ChromaFormat::Yuv420,
-			hdr: false,
+			transfer: TransferFunction::Srgb,
 			narrow_range: false,
 		},
 		&blank_meta,
@@ -1281,7 +1307,7 @@ fn mapped_record_frames_find_the_critical_prefix_from_metadata() {
 			width: 128,
 			height: 128,
 			chroma: ChromaFormat::Yuv420,
-			hdr: false,
+			transfer: TransferFunction::Srgb,
 			narrow_range: false,
 		},
 		&meta,
@@ -1384,40 +1410,46 @@ fn capture_times_move_pyrowave_records() {
 		width: 3840,
 		height: 2160,
 		chroma: ChromaFormat::Yuv420,
-		hdr: false,
+		transfer: TransferFunction::Srgb,
 		narrow_range: false,
 	};
-	let mapped = MappedPyroWaveFrame::from_raw(shape, &meta, &bitstream, EncodeTimes::default()).unwrap();
-	let payload_size = 64;
-	for (capture_time, header) in [(None, 8), (Some(77), 16)] {
-		let mut packetizer = packetizer();
-		packetizer.set_records();
-		let (pool, mut sequence, mut warnings) = (packetizer.shard_pool(), 0, FecWarnings::default());
-		let prepared = prepare_pyrowave_mapped(
-			&mapped,
-			false,
-			FrameInfo {
-				capture_time,
-				..info(FrameType::Key, payload_size + NV_VIDEO_PACKET_SIZE, 0, 0, 1, 9000, 0)
-			},
-			&pool,
-			&mut sequence,
-			&mut warnings,
-		)
-		.unwrap();
-		let batch = packetizer.finish_prepared(prepared).unwrap();
-		let shards: Vec<_> = batch.as_bytes().chunks_exact(batch.shard_size()).collect();
-		let first = &shards[0][PAYLOAD_OFFSET..];
-		assert_eq!(first[header..header + 8], mapped.header()[..8]);
-		if let Some(time) = capture_time {
-			assert_eq!(first[8..16], u64::to_le_bytes(time));
-		}
-		// After the header and the 8-byte sequence header, a record every 48 bytes.
-		let critical = (header + 8 + coarse_blocks * 48).div_ceil(payload_size);
-		assert_eq!(usize::from(u16::from_le_bytes([first[6], first[7]])), critical);
-		for (index, shard) in shards.iter().enumerate().skip(1) {
-			let starts_record = (index * payload_size - header - 8).is_multiple_of(48);
-			assert_eq!(shard[NV_PACKET_OFFSET + 9] & 0x80 != 0, starts_record, "shard {index}");
+	for transfer in [TransferFunction::Srgb, TransferFunction::Pq, TransferFunction::Hlg] {
+		let shape = FrameShape { transfer, ..shape };
+		let mapped = MappedPyroWaveFrame::from_raw(shape, &meta, &bitstream, EncodeTimes::default()).unwrap();
+		let payload_size = 64;
+		for (capture_time, header) in [(None, 8), (Some(77), 16)] {
+			let mut packetizer = packetizer();
+
+			let (pool, mut sequence, mut warnings) = (packetizer.shard_pool(), 0, FecWarnings::default());
+			let prepared = prepare_pyrowave_mapped(
+				&mapped,
+				false,
+				FrameInfo {
+					capture_time,
+					..info(FrameType::Key, payload_size + NV_VIDEO_PACKET_SIZE, 0, 0, 1, 9000, 0)
+				},
+				&pool,
+				&mut sequence,
+				&mut warnings,
+			)
+			.unwrap();
+			let batch = packetizer.finish_prepared(prepared).unwrap();
+			let shards: Vec<_> = batch.as_bytes().chunks_exact(batch.shard_size()).collect();
+			let first = &shards[0][PAYLOAD_OFFSET..];
+			let mut expected = *mapped.header();
+			expected[7] &= !0x03;
+			assert_eq!(first[header..header + 8], expected);
+			assert_eq!(mapped.header()[7] & 0x03, u8::from(transfer == TransferFunction::Hlg));
+			if let Some(time) = capture_time {
+				assert_eq!(first[8..16], u64::to_le_bytes(time));
+			}
+			// After the header and the 8-byte sequence header, a record every 48 bytes.
+			let critical = (header + 8 + coarse_blocks * 48).div_ceil(payload_size);
+			assert_eq!(usize::from(u16::from_le_bytes([first[6], first[7]])), critical);
+			for (index, shard) in shards.iter().enumerate().skip(1) {
+				let starts_record = (index * payload_size - header - 8).is_multiple_of(48);
+				assert_eq!(shard[NV_PACKET_OFFSET + 9] & 0x80 != 0, starts_record, "shard {index}");
+			}
 		}
 	}
 }

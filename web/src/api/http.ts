@@ -183,10 +183,10 @@ export const http: Backend = {
   authorizeDesktop: () => request("POST", "desktop/authorize", {}),
   restoreDesktop: () => request("POST", "desktop/restore", {}),
   restart: () => request("POST", "server/restart", {}),
-  approvePairing: (clientId, requestToken, pin, label) =>
-    request("POST", "pairing/approve", { client_id: clientId, request: requestToken, pin, label }),
+  approvePairing: (clientId, requestToken, pin, label, device, family) =>
+    request("POST", "pairing/approve", { client_id: clientId, request: requestToken, pin, label, device, family }),
   rejectPairing: (clientId, requestToken) => request("POST", "pairing/reject", { client_id: clientId, request: requestToken }),
-  createPairingLink: () => request("POST", "pairing/link", {}),
+  createPairingLink: (device) => request("POST", "pairing/link", { device }),
   withdrawPairingLink: () => request("DELETE", "pairing/link"),
   renameClient: (fingerprint, label) => request("POST", "clients/rename", { fingerprint, label }),
   setClientPermissions: (fingerprint, permissions) => request("POST", "clients/permissions", { fingerprint, permissions }),

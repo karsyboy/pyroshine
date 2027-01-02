@@ -314,6 +314,17 @@ describe("audio stream", () => {
     expect(html).not.toContain("Opus");
   });
 
+  it.each([
+    ["ac3", "AC-3"],
+    ["eac3", "E-AC-3"],
+  ] as const)("names %s and shows its wire duration", (codec, label) => {
+    const html = withAudio({ ...stereo, codec, opus_bitrate_bps: 384_000, packet_duration_ms: 32 });
+    expect(html).toContain(`>${label}<`);
+    expect(html).toContain("384 kb/s");
+    expect(html).toContain("32 ms");
+    expect(html).not.toContain("Opus");
+  });
+
   it("names the requested layout while negotiating", () => {
     expect(withAudio(null)).toContain("Negotiating stereo…");
   });
@@ -446,36 +457,53 @@ describe("diagnosis and capture path", () => {
     expect(direct).toContain("The game&#x27;s own buffer goes straight to the encoder.");
   });
 
+  const video: NonNullable<SessionSnapshot["session"]>["video"] = {
+    codec: "hevc",
+    codec_label: "HEVC",
+    chroma: "4:2:0",
+    bit_depth: 10,
+    dynamic_range: "HDR10",
+    transfer: "PQ",
+    primaries: "BT.2020",
+    matrix: "BT.2020 NCL",
+    range: "limited",
+    width: 2880,
+    height: 1920,
+    fps: 120,
+    bitrate_bps: 80_000_000,
+    packet_size: 1392,
+    encrypted: true,
+    minimum_fec_packets: 2,
+    max_reference_frames: 1,
+    encoder: { backend: "vulkan_video", backend_label: "Vulkan Video", gpu: "Intel Arc B390" },
+    transport: null,
+  };
+
   it("shows the encoder backend and GPU", () => {
-    const session = snapshot.session!;
-    const html = render({
-      ...snapshot,
-      session: {
-        ...session,
-        video: {
-          codec: "hevc",
-          codec_label: "HEVC",
-          chroma: "4:2:0",
-          bit_depth: 8,
-          dynamic_range: "SDR",
-          transfer: "sRGB",
-          primaries: "BT.709",
-          matrix: "BT.709",
-          range: "limited",
-          width: 2880,
-          height: 1920,
-          fps: 120,
-          bitrate_bps: 80_000_000,
-          packet_size: 1392,
-          encrypted: true,
-          minimum_fec_packets: 2,
-          max_reference_frames: 1,
-          encoder: { backend: "vulkan_video", backend_label: "Vulkan Video", gpu: "Intel Arc B390" },
-          transport: null,
-        },
-      },
-    });
+    const html = render({ ...snapshot, session: { ...snapshot.session!, video } });
     expect(html).toContain("Vulkan Video on Intel Arc B390");
+  });
+
+  it("shows the effective Auto HDR processing beside dynamic range only for live HDR", () => {
+    const hdr = { ...snapshot, session: { ...snapshot.session!, video } };
+    try {
+      daemon.stats = stats({ auto_hdr: "vulkan_itm" }) as never;
+      const active = render(hdr);
+      expect(active).toMatch(/Dynamic range<\/dt>.*Auto HDR<\/dt>.*Active · Vulkan ITM<\/dd>/);
+      expect(render({ ...hdr, session: { ...hdr.session, video: { ...video, dynamic_range: "SDR" } } })).not.toContain("Auto HDR");
+      expect(render({ ...hdr, phase: "reconnecting" })).not.toContain("Auto HDR");
+
+      daemon.stats = stats({ auto_hdr: "true_hdr" }) as never;
+      expect(render(hdr)).toContain("Active · NVIDIA TrueHDR");
+      daemon.stats = stats({ auto_hdr: "inactive" }) as never;
+      expect(render(hdr)).toMatch(/Auto HDR<\/dt>.*Inactive<\/dd>/);
+      daemon.stats = stats({ auto_hdr: "true_hdr", epoch: hdr.session.epoch + 1 }) as never;
+      expect(render(hdr)).not.toContain("Auto HDR");
+      daemon.stats = stats({}) as never;
+      expect(render(hdr)).not.toContain("Auto HDR");
+    } finally {
+      daemon.stats = null;
+    }
   });
 });
 

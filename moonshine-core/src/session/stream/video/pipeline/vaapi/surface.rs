@@ -70,7 +70,7 @@ pub(super) fn layer_formats(format: ConvertFormat, (width, height): (u32, u32)) 
 		// Raw 32-bit words: the copy moves bytes, never interprets channels.
 		ConvertFormat::Xyuv => vec![(vk::Format::R8G8B8A8_UNORM, width, height)],
 		ConvertFormat::Y410 => vec![(vk::Format::A2B10G10R10_UNORM_PACK32, width, height)],
-		ConvertFormat::Yuv444 | ConvertFormat::Yuv444P10 => Vec::new(),
+		ConvertFormat::Yuv444 | ConvertFormat::Yuv444P10 | ConvertFormat::Yuv444Planar10 => Vec::new(),
 	}
 }
 
