@@ -614,6 +614,7 @@ Input routing on the host is separate from virtual-device delivery. See
 | Server UUID and paired-client trust | `state.toml` in the data directory (default `~/.local/share/moonshine/`) | `state.rs`, `clients.rs`; atomic replacement through `durable.rs` |
 | [Profiles](PROFILES.md) | Records in `state.toml`, with a copy in `profiles.toml`; files in `profiles/`, `profile-layers/` and `profile-icons/` beside it | `profiles.rs` |
 | Application IDs and visibility choices | `library.toml` beside `state.toml` | `app_scanner/identity.rs`; atomic replacement through `durable.rs` |
+| NVIDIA's TrueHDR runtime, if the administrator downloaded it | `truehdr/<version>/` beside `state.toml` (can be downloaded again) | `true_hdr_runtime.rs` |
 | Last successful scan results, rendered box art | `library-cache.json` and `boxart/` in `$XDG_CACHE_HOME/moonshine/` (regenerable) | `app_scanner/service.rs`, `app_scanner/artwork.rs` |
 | Negotiated stream properties | RTSP ANNOUNCE, per stream epoch | `rtsp/announce.rs`, session manager |
 | Diagnostic switches | `MOONSHINE_*` environment variables | Individual subsystems |

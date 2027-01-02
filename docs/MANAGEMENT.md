@@ -752,6 +752,34 @@ From a terminal, run `sudo systemctl restart "pyroshine@$USER"` instead.
 NixOS generates a read-only configuration: change `services.moonshine.settings`
 and rebuild instead ([NixOS](NIXOS.md#settings-and-upgrades)).
 
+### Download NVIDIA TrueHDR
+
+[Auto HDR](CONFIGURATION.md#auto-hdr-for-a-game-mode-application) expands SDR games to HDR
+with Pyroshine's own conversion. On a PC with an NVIDIA RTX graphics card it can use NVIDIA's
+TrueHDR instead. The files for that are NVIDIA's proprietary software, so Pyroshine does not
+contain them. You can have it download them from NVIDIA:
+
+1. Open **Settings → Video** and find **NVIDIA TrueHDR runtime** below the picture settings.
+   If it says **Not available on this PC**, the reason is next to it: for example, the graphics
+   card that Pyroshine streams with is not from NVIDIA.
+2. Select **Download**. Read NVIDIA's license terms, which are linked there, and tick the box if you accept them.
+3. Select **Download** again. The PC downloads 444 MB from `pypi.nvidia.com`, checks the file and
+   unpacks it. That takes about 330 MB on the disk, and about 1 GB for a moment. You can close the
+   page; **Cancel** stops the download.
+4. When the card says **Installed**, connect again. An HDR stream of an SDR game now uses TrueHDR:
+   **Home** shows **Active · NVIDIA TrueHDR** under the **Video** details.
+
+Leave **Auto HDR backend** on **Automatic** for this (an advanced setting). Automatic falls back to
+Pyroshine's own conversion when TrueHDR cannot be used.
+
+If the download fails, the card says why. Select **Try again** to start over.
+
+To delete the files, select **Remove**. If a stream has used TrueHDR since Pyroshine started, restart
+Pyroshine first.
+
+If `MOONSHINE_TRUEHDR_LIBRARY` is set for the service, Pyroshine uses
+[that library](NATIVE_PRESENTATION.md#a-runtime-of-your-own) and offers no download.
+
 ### Desktop Mode controls
 
 **Settings → Desktop Mode** shows, below its settings, why
@@ -876,7 +904,7 @@ now**. Choose stable releases only, or include prereleases. When a newer
 release exists, **Settings** and the bell show it on every page, and the
 **Updates** tab links to its release notes and shows the update steps for how
 this host was installed, or general ones if Pyroshine cannot tell. Pyroshine
-never downloads or installs anything itself. Dismiss a release to stop reminders
+never downloads or installs an update itself. Dismiss a release to stop reminders
 about it.
 
 ## Maintenance

@@ -148,6 +148,13 @@ nix flake update pyroshine
 sudo nixos-rebuild switch
 ```
 
+## NVIDIA TrueHDR
+
+The web interface offers the [download of NVIDIA's TrueHDR runtime](MANAGEMENT.md#download-nvidia-truehdr)
+on NixOS too, and the service may write to and load from its folder. The libraries are built for
+ordinary distributions and have not been tested on NixOS. If they cannot be loaded, the
+`moonshine_core::auto_hdr` lines in the log say why, and Auto HDR goes on with Pyroshine's own conversion.
+
 ## Package-only builds and development
 
 ```sh
