@@ -11,6 +11,7 @@ pub(crate) mod gpu;
 pub(crate) mod gpu_sensors;
 pub(crate) mod hardware_metrics;
 pub mod healthcheck;
+pub(crate) mod https;
 pub(crate) mod ingress;
 pub mod kept;
 pub mod management;
