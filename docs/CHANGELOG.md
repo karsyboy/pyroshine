@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
+## [v0.26.1-prerelease.85] - 2027-01-02
+
 ### Added
 
 - **Auto HDR: SDR games in HDR** (Game Mode, devices that stream in HDR). Pyroshine can expand the picture of an SDR game to HDR while it streams with 10-bit HEVC, 10-bit AV1 or PyroWave, in 4:2:0 or 4:4:4. It recognizes Steam games, and Lutris games that run with Wine's Wayland driver if Lutris starts a program named like the game. Games with their own HDR stay as they are, and the cursor and Steam's notifications keep their normal brightness. Brightness and strength can be set for the PC, for one application and for one device. It is on by default: see **SDR games now stream in HDR** below. Not yet tested on a graphics card that encodes AV1. See [Auto HDR for an application](CONFIGURATION.md#auto-hdr-for-a-game-mode-application) and [which pictures are expanded](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
