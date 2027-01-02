@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
+## [v0.27.0] - 2026-12-31
+
 ### Added
 
 - **Auto HDR: SDR games in HDR** (Game Mode, devices that stream in HDR). Pyroshine can expand the picture of an SDR game to HDR while it streams with 10-bit HEVC, 10-bit AV1 or PyroWave, in 4:2:0 or 4:4:4. It recognizes Steam games, and Lutris games that run with Wine's Wayland driver if Lutris starts a program named like the game. Games with their own HDR stay as they are, and the cursor and Steam's notifications keep their normal brightness. Brightness and strength can be set for the PC, for one application and for one device. It is on by default: see **SDR games now stream in HDR** below. Not yet tested on a graphics card that encodes AV1. See [Auto HDR for an application](CONFIGURATION.md#auto-hdr-for-a-game-mode-application) and [which pictures are expanded](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
@@ -117,7 +119,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Pictures leave the PC a little earlier.** Pyroshine sends a picture in small groups of packets, and Linux ended each short wait between two groups about 0.05 ms late. These waits now end on time more often.
 - **Steadier streams beside a game that uses the whole processor** (Linux 6.12 or later). The parts of Pyroshine that capture, encode and send the picture now wait less for a busy game, and so does your input. The game keeps its share of the processor, and there is nothing to set.
 - **The deb and rpm packages suggest MangoHud**, which the optional [`mangohud` frame limiter](CONFIGURATION.md#frame_limit) needs. Nothing is installed by itself.
-- **Smaller downloads.** The packages are compressed harder: about 15.5 MiB instead of 19.5 MiB for the tarball and the Arch package, and about 17.4 MiB instead of 20.5 to 21 MiB for the deb and rpm packages. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
+- **Smaller downloads.** The packages are compressed harder and contain less: about 14.6 MiB for the tarball and the Arch package (0.26.0: 15.8 and 16.0 MiB) and about 16.6 MiB for the deb and rpm packages (0.26.0: 16.6 and 17.1 MiB), with everything that this release adds. Without these changes they would have been 19.5 to 21 MiB. They install as before; the deb and rpm packages now use zstd, which `dpkg` and `rpm` of every supported system read. The PyroWave library no longer carries its symbol table (0.2 MiB less on disk).
 - **The web interface loads faster.** Its files are now sent compressed, about a third of the size, and the browser no longer loads again what it already has. They also take about 0.9 MiB less room on disk. A directory of your own in `MOONSHINE_WEB_ROOT` works as before.
 - **The tarball no longer contains the documents** (0.3 MiB less to download). The install script never used them. The links in the tarball's `README.md` and `CONTRIBUTING.md` open the documents of that release on GitHub.
 - **The Nix package contains only the server**, like the other packages. `moonshine-bench` and four more developer tools are no longer in it; see [how to run them from a checkout](NIXOS.md#package-only-builds-and-development).

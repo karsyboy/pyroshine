@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "async-shutdown",
  "clap",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine-core"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine-management"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine-tools"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "async-shutdown",
  "clap",
