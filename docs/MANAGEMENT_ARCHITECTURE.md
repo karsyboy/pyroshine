@@ -39,6 +39,7 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
 | Restart | Triggers the global shutdown with `ShutdownReason::Restart` after answering; once shutdown completes, `src/restart.rs` marks every descriptor close-on-exec and executes the executable path recorded at startup (an upgrade takes effect) with the original arguments, keeping the PID, so it works without a supervisor |
 | Show tray | Wakes the server's tray launcher (`src/tray/launcher.rs`), which starts a tray hidden from its menu again; `pyroshine open` asks when no tray answers |
 | History, updates | `management/history.rs`, `management/updates.rs` (below; web only) |
+| TrueHDR runtime: download, cancel, remove | `management/true_hdr.rs` over `true_hdr_runtime.rs` (below; web only). A download needs `accept_terms` |
 | Web setup code | `management/auth.rs` (D-Bus only: proves control of the streaming account) |
 
 Transports authenticate the caller and map results; they never re-implement a
@@ -401,12 +402,27 @@ validated version, never taken from the response. Update steps follow the
 detected installation (`Installation::detect`: package databases, executable
 location, distribution) and whether the release is a prerelease; an installation
 that cannot be told gets general steps without a package manager's command.
-Nothing is downloaded or installed.
+No update is downloaded or installed.
 
 The status is part of the overview that every connection of the web interface
 starts with, so a result from while no page was open still shows. The `update`
 event follows each check, change of the settings and dismissal. The tray does not
 show updates.
+
+## TrueHDR runtime
+
+`true_hdr.rs` runs the optional download of NVIDIA's TrueHDR runtime, one at a time, with the
+same HTTPS client as the release check (`https.rs`). What is downloaded and how it is checked
+belongs to `true_hdr_runtime.rs`: see
+[NVIDIA TrueHDR](NATIVE_PRESENTATION.md#the-downloaded-runtime). `POST true-hdr/download`
+answers 422 without `accept_terms: true`, and 409 on a PC that cannot use it, while
+`MOONSHINE_TRUEHDR_LIBRARY` is set, or when it is installed, loaded or being downloaded.
+`POST true-hdr/remove` answers 409 while the server has the libraries loaded.
+
+Writing, hashing and unpacking run on blocking threads, not on the workers that carry the
+control stream. The status (`TrueHdrStatus`) is in the overview and the diagnostic report. The
+`true-hdr` event follows each change, and twice a second the progress of a download. Starting
+to use the runtime publishes nothing, so the card reads the status again when it opens.
 
 ## Notifications
 

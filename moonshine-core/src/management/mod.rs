@@ -22,7 +22,8 @@
 //! only while someone watches, and the last two minutes are kept for support
 //! bundles (`crate::support`). Sessions are recorded in the persistent
 //! history (`history`) by its own writer thread, and release notifications
-//! (`updates`) are checked only when the operator asks. A slow or crashed
+//! (`updates`) are checked only when the operator asks. So is the download of
+//! NVIDIA's TrueHDR runtime (`true_hdr`). A slow or crashed
 //! consumer cannot block any of this, and the daemon runs unchanged when the
 //! management bus name or the web listener is unavailable.
 
@@ -42,6 +43,7 @@ mod profiles;
 pub(crate) mod schema;
 pub(crate) mod telemetry;
 mod timeline;
+pub(crate) mod true_hdr;
 mod updates;
 pub mod web;
 
@@ -103,6 +105,8 @@ pub(crate) struct Management {
 	history: history::History,
 	/// Release notifications.
 	updates: Arc<updates::Updates>,
+	/// The optional download of NVIDIA's TrueHDR runtime.
+	true_hdr: Arc<true_hdr::TrueHdr>,
 	sessions: SessionManager,
 	library: Library,
 	clients: ClientManager,
@@ -169,12 +173,14 @@ impl Management {
 			let hub = hub.clone();
 			move |entry| hub.publish(EventKind::History, json(entry))
 		});
+		let true_hdr = Arc::new(true_hdr::TrueHdr::new(config.compositor.gpu.clone(), hub.clone()));
 		Self {
 			hub,
 			auth,
 			web_url,
 			history,
 			updates: Arc::new(updates::Updates::open(updates::updates_path(&state_path))),
+			true_hdr,
 			server: Mutex::new(server_info(&facts, config)),
 			running_config: config.clone(),
 			health: Mutex::new(facts.health),

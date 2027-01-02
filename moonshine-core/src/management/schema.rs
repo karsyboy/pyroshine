@@ -982,7 +982,7 @@ fn auto_hdr_fields(section: &str, prefix: &str) -> Vec<FieldSpec> {
 			&format!("{prefix}auto_hdr_backend"),
 			section,
 			"Auto HDR backend",
-			"Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+			"Automatic uses NVIDIA TrueHDR when its runtime is installed and works, and Vulkan ITM otherwise.",
 			optional(
 				choices(
 					&[AutoHdrBackend::Auto, AutoHdrBackend::VulkanItm, AutoHdrBackend::TrueHdr],
@@ -991,7 +991,7 @@ fn auto_hdr_fields(section: &str, prefix: &str) -> Vec<FieldSpec> {
 						AutoHdrBackend::VulkanItm => ("Vulkan ITM", "Request Vulkan inverse tone mapping."),
 						AutoHdrBackend::TrueHdr => (
 							"TrueHDR",
-							"Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+							"Require NVIDIA TrueHDR. Its runtime is a separate download, under Settings → Video.",
 						),
 					},
 				),

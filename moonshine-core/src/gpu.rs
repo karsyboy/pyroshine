@@ -8,6 +8,19 @@ use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+/// NVIDIA's PCI vendor ID.
+pub(crate) const NVIDIA: u32 = 0x10de;
+
+/// The PCI vendor of the GPU with this render node, or with a link to it.
+pub(crate) fn vendor_of(render_node: &std::path::Path) -> Option<u32> {
+	let node = std::fs::canonicalize(render_node).ok()?;
+	let path = std::path::Path::new("/sys/class/drm")
+		.join(node.file_name()?)
+		.join("device/vendor");
+	let vendor = std::fs::read_to_string(path).ok()?;
+	u32::from_str_radix(vendor.trim().strip_prefix("0x")?, 16).ok()
+}
+
 /// Stable identity of the verified Vulkan device, independent of render-node numbering.
 pub(crate) fn device_uuid(context: &VideoContext) -> [u8; 16] {
 	let mut ids = vk::PhysicalDeviceIDProperties::default();

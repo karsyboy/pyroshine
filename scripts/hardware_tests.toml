@@ -32,7 +32,9 @@
 #   pad-access           a user in the pyroshine group, which may open the virtual pads' nodes
 #   nvidia-gpu           an NVIDIA GPU (sets MOONSHINE_TEST_NVML to its PCI address)
 #   pyrowave-library     the pinned PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)
-#   truehdr-library      an absolute MOONSHINE_TRUEHDR_LIBRARY path for NVIDIA Maxine VFX
+#   truehdr-library      NVIDIA's TrueHDR runtime: downloaded below $XDG_DATA_HOME (default: ~/.local/share),
+#                        or an absolute MOONSHINE_TRUEHDR_LIBRARY path
+#   truehdr-download     MOONSHINE_TEST_TRUEHDR_DOWNLOAD naming a folder that gets the runtime (444 MB from NVIDIA)
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
 
 [[test]]
@@ -752,6 +754,10 @@ env = { MOONSHINE_TEST_GPU = "1" }
 name = "session::stream::video::pipeline::convert::tests::true_hdr_converter_and_hevc_across_epochs_on_gpu"
 requires = ["nvidia-gpu", "vulkan-video-encode", "ffmpeg", "truehdr-library"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "true_hdr_runtime::tests::the_real_runtime_is_downloaded_and_unpacked"
+requires = ["truehdr-download"]
 
 [[test]]
 name = "session::stream::video::pipeline::convert::tests::true_hdr_failure_continues_with_itm_on_gpu"

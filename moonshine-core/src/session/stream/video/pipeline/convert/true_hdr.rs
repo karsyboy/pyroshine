@@ -2,7 +2,6 @@
 
 mod vfx;
 
-pub(super) use vfx::configured_library;
 #[cfg(test)]
 pub(super) use vfx::fake;
 

@@ -61,6 +61,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `clients/`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, permissions and stream settings (`settings.rs`), pairing links (`invitation.rs`), approval by other clients (`approval.rs`) and pairing over SPAKE2 (`pake.rs`), durable `state.toml`, atomic private writes, TLS identity, AES helpers |
 | `profiles.rs`, `profiles/` | Profiles, a home folder of its own per person: records, files, `[profiles]` settings (`config.rs`), copies of them (`copy.rs`), their icons (`icons.rs`), their PINs (`pin.rs`), and the PC's Steam games in them (`libraries.rs`, `sync.rs`, `layer.rs`, `steam_files.rs`, and `compat_tools.rs` for the Proton version of each), kept in step by `upkeep.rs` |
+| `https.rs`, `true_hdr_runtime.rs`, `true_hdr_runtime/` | The HTTPS client for the server's own requests; NVIDIA's TrueHDR runtime: which one is used, and the pinned copy (`pin.rs`) that the server downloads (`download.rs`), unpacks (`archive.rs`) and checks. Nothing of NVIDIA's goes into the repository or the packages |
 | `untrusted.rs` | Reading and changing files that a program in the sandbox may have written, for code outside of it |
 | `service_capabilities.rs` | Keeping a capability that the service manager gave the server (NixOS: `CAP_SYS_NICE`) from every program it starts, and giving it to an in-place restart |
 | `parent_thread.rs` | The one thread that starts the programs which ask for a signal at their parent's death (bwrap, the private management bus): a runtime thread may end while they run |
@@ -84,7 +85,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/stream/video/transport/` | Packetization, FEC, GSO, pacing, packet sizes, link budget and the packet sender |
 | `session/stream/video/pipeline/` | Encoder epochs (`conventional.rs`, `pyrowave.rs`) and their packet consumers, frame credits, loss recovery, DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
 | `session/status.rs`, `session/pause.rs`, `session/live_mode.rs`, `session/display_luminance.rs`, `session/doctor.rs`, `session/network_test.rs` | Public session phase; the application's pause; a client's request for another size or rate; how bright its HDR display is; which stage made frames late; when a client may test its network |
-| `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks |
+| `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks, the TrueHDR download (`true_hdr.rs`) |
 | `gpu_sensors/`, `hardware_metrics.rs`, `support/` | GPU readings for telemetry; CPU and GPU load for a client's overlay; redacted support bundles |
 
 Other areas:

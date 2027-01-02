@@ -11,6 +11,7 @@ pub(crate) mod gpu;
 pub(crate) mod gpu_sensors;
 pub(crate) mod hardware_metrics;
 pub mod healthcheck;
+pub(crate) mod https;
 pub(crate) mod ingress;
 pub mod kept;
 pub mod management;
@@ -27,6 +28,7 @@ pub mod support;
 #[cfg(test)]
 pub(crate) mod test_fuzz;
 pub mod tls;
+pub(crate) mod true_hdr_runtime;
 pub(crate) mod untrusted;
 pub mod webserver;
 

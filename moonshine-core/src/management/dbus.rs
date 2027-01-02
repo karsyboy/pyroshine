@@ -302,7 +302,8 @@ async fn forward(mut events: broadcast::Receiver<super::hub::Event>, emitter: &S
 			| EventKind::Health
 			| EventKind::Library
 			| EventKind::History
-			| EventKind::Update => Ok(()),
+			| EventKind::Update
+			| EventKind::TrueHdr => Ok(()),
 		};
 		if result.is_err() {
 			return;

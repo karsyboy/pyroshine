@@ -47,7 +47,7 @@ interface DaemonState extends Overview {
   refresh: () => Promise<void>;
 }
 
-const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update: null, web: null };
+const empty: Overview = { connected: false, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update: null, true_hdr: null, web: null };
 
 const Context = createContext<DaemonState | null>(null);
 
@@ -148,6 +148,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         setOverview((current) => (current.server ? { ...current, server: { ...current.server, health } } : current)),
       history: setLastHistoryEntry,
       update: (update) => setOverview((current) => ({ ...current, update })),
+      "true-hdr": (true_hdr) => setOverview((current) => ({ ...current, true_hdr })),
       library: setLibrarySnapshot,
     };
     return api.stream({

@@ -20,6 +20,7 @@ runtime. The desktop tray (`../src/tray`) only opens these pages.
 | Sign-in and live state | `src/state/auth.tsx`, `src/state/daemon.tsx` |
 | Profiles | `src/pages/Profiles.tsx`, `src/components/ProfileDialog.tsx`, `src/components/ProfileDevices.tsx` (their devices), `src/components/IconPicker.tsx` (their icons, which come from the server), `src/components/DesktopDevices.tsx` (who sees Desktop Mode, also in Settings), `src/state/profiles.ts` (names, sizes, what a change of devices means and sends); what a profile is: [Profiles](../docs/PROFILES.md) |
 | Settings page | `src/pages/Settings.tsx`, `src/config/sections.ts` (menu, search and which settings apply), from the server's schema |
+| Download of NVIDIA's TrueHDR runtime | `src/components/TrueHdr.tsx` (a card in Settings → Video), `src/state/trueHdr.ts` (what it shows and offers in each state) |
 | Routes | `src/state/route.ts` (hash routes the tray and notifications open) |
 
 ## Build

@@ -339,6 +339,7 @@ impl MoonshineCompositor {
 		}
 		let (width, height) = (context.width, context.height);
 		let output = virtual_output(width, height, context.refresh_rate, context.output_scale);
+		let is_nvidia = graphics.capture_context.device_properties().vendor_id == crate::gpu::NVIDIA;
 		let feedback = client_buffer_feedback(&graphics)?;
 		// One capture slot proves at startup that the encoders import what GLES
 		// renders; composition allocates the rest on demand.
@@ -423,6 +424,7 @@ impl MoonshineCompositor {
 				crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults()
 					.with_overrides(config.auto_hdr)
 					.with_overrides(context.auto_hdr),
+				Box::new(move || is_nvidia && crate::true_hdr_runtime::find().is_some()),
 			),
 			auto_hdr_game_executable: context.auto_hdr_game_executable.clone(),
 			upscale_scaler: UpscaleScaler::default(),
