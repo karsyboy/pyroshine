@@ -210,15 +210,57 @@ different output settings.
 
 ### Optional NVIDIA TrueHDR
 
-TrueHDR uses the NVIDIA Maxine VFX 1.3.1.0 Linux x86-64 runtime and the TrueHDR
-feature on the same GPU as Vulkan capture. Pyroshine loads the library only
-after it receives an eligible SDR frame. Configure the absolute path to the
-runtime's `libVideoFX.so` in `MOONSHINE_TRUEHDR_LIBRARY`. Make the matching VFX
-feature, model, and CUDA 12 dependencies available to the loader for the server
-process. Install these components separately from Pyroshine, using the
-runtime provider's installation instructions. A Core SDK without the TrueHDR
-feature cannot create the effect. The NVIDIA runtime requires the server's
-`HOME`, which the packaged systemd unit supplies through its login environment.
+TrueHDR uses NVIDIA's Maxine VFX 1.3.1.0 runtime for Linux x86-64 with its TrueHDR
+feature, on the same GPU as Vulkan capture. It needs an RTX graphics card (Turing or
+newer) and, according to NVIDIA, driver 570.190, 580.82, 590.44 or a later one of the
+same series. Pyroshine does not contain the runtime. There are two ways to get it:
+
+- **Download it in the web interface**, the normal way: see [the steps](MANAGEMENT.md#download-nvidia-truehdr).
+- **Install it yourself** and name its library: see [below](#a-runtime-of-your-own).
+
+Pyroshine loads the runtime when the first eligible SDR frame arrives, and keeps it
+until the server ends. The library in `MOONSHINE_TRUEHDR_LIBRARY` comes first. If that
+is set but cannot be used, TrueHDR fails with the reason, and the downloaded runtime is
+not tried. Which one there is gets looked up for every client connection, so a download
+serves the next stream without a restart. The **TrueHDR environment** line of the
+[health check](MANAGEMENT.md#diagnostics) names what was found; run the checks again after a
+download. NVIDIA's runtime needs the server's `HOME`, which the packaged systemd unit
+supplies.
+
+#### The downloaded runtime
+
+`true_hdr_runtime.rs` owns it. `true_hdr_runtime/pin.rs` holds the one release that is
+downloaded: the HTTPS address at `pypi.nvidia.com`, the size and the SHA-256 of NVIDIA's
+Python package, and path, size and SHA-256 of each of the 17 libraries and five license
+files that are taken out of it. Nothing of this can be configured or chosen in a request.
+
+| Step | What is checked |
+| --- | --- |
+| Download | Free space for the download, the unpacked files and 256 MiB more. HTTPS only, at most three redirects, 30 seconds without data. The size (announced and received) and the SHA-256 must be the pinned ones. Goes straight to the disk. |
+| Unpack | Only the pinned files, each looked up by its exact name. Nothing else in the archive is written. Each must have its pinned size and SHA-256. |
+| Put in place | Everything happens in a `.partial-…` folder and is synced. One rename gives it its name, `truehdr/<version>/` beside `state.toml`. Leftovers go at the next start or download. |
+| Look up | The manifest `pyroshine-runtime.json` must list exactly the pinned files, and each must be a regular file of its size. |
+| Load | In addition, a file whose change time (ctime) is not the one that was recorded at the installation is read, and must still have its pinned SHA-256. |
+
+A folder that fails a check is not used. The log and the web interface say so, `"auto"`
+uses ITM, and downloading it again replaces the folder. These checks find damage. They do not
+protect against other programs of the same user, which can change the server's
+configuration too.
+
+The libraries are loaded by their paths in the pinned order with global symbols, so
+`LD_LIBRARY_PATH` is not involved. Once they are loaded they stay mapped, and the runtime
+opens its files again for another GPU. So the folder cannot be removed or replaced
+until the server restarts. A folder of another release, from another version of Pyroshine,
+is deleted when the server starts.
+
+To move to another release, change `pin.rs`, and the VFX version in `true_hdr/vfx.rs` if it
+differs. Then run the [download test](TESTING.md#nvidia-truehdr).
+
+#### A runtime of your own
+
+Put the absolute path of the runtime's `libVideoFX.so` in `MOONSHINE_TRUEHDR_LIBRARY`.
+Make the matching VFX feature, model and CUDA 12 dependencies available to the loader for
+the server process. A Core SDK without the TrueHDR feature cannot create the effect.
 
 For a packaged server, an administrator can use an instance drop-in. Adjust
 these example paths to the installed runtime and its dependencies. Use folders
@@ -230,6 +272,8 @@ service. Apply the unit after ongoing streams have ended.
 Environment=MOONSHINE_TRUEHDR_LIBRARY=/usr/local/VideoFX/lib/libVideoFX.so
 Environment=LD_LIBRARY_PATH=/usr/local/VideoFX/lib:/usr/local/VideoFX/features/nvvfxtruehdr:/usr/local/VideoFX/external/cuda/lib
 ```
+
+#### Use it
 
 Set the [application backend](CONFIGURATION.md#auto-hdr-for-a-game-mode-application)
 to `"true_hdr"` to require it, or use `"auto"` to try it with ITM fallback when

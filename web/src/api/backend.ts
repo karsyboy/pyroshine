@@ -36,6 +36,7 @@ import type {
   ServerEvent,
   SessionSnapshot,
   StreamStats,
+  TrueHdrStatus,
   UiError,
   UpdateStatus,
   ValidationReport,
@@ -58,6 +59,7 @@ export interface StreamEvents {
   library: LibrarySnapshot;
   history: HistoryEntry;
   update: UpdateStatus;
+  "true-hdr": TrueHdrStatus;
 }
 
 export type StreamEventName = keyof StreamEvents;
@@ -157,6 +159,14 @@ export interface Backend {
   checkUpdates(): Promise<UpdateStatus>;
   updateSettings(automatic: boolean, channel: UpdateStatus["channel"]): Promise<UpdateStatus>;
   dismissUpdate(version: string): Promise<UpdateStatus>;
+
+  trueHdr(): Promise<TrueHdrStatus>;
+  /** Begin to download NVIDIA's TrueHDR runtime. Refused unless NVIDIA's terms were accepted. The `true-hdr` events tell how it goes. */
+  downloadTrueHdr(acceptTerms: boolean): Promise<TrueHdrStatus>;
+  /** Stop the download that runs. */
+  cancelTrueHdr(): Promise<TrueHdrStatus>;
+  /** Delete the runtime. Fails while the server has it loaded. */
+  removeTrueHdr(): Promise<TrueHdrStatus>;
 
   /** A token to stream to this browser (see the Play page). */
   streamToken(): Promise<StreamToken>;

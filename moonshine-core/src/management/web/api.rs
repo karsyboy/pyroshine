@@ -32,6 +32,7 @@
 //! | `GET events/recent`, `POST health/run`, `GET diagnostics/report`, `POST diagnostics/bundle` | |
 //! | `GET history?limit&before`, `GET history/{id}`, `DELETE history` | Session history, newest first |
 //! | `GET updates`, `POST updates/check`, `PUT updates/settings`, `POST updates/dismiss` | Release notifications |
+//! | `GET true-hdr`, `POST true-hdr/download`, `POST true-hdr/cancel`, `POST true-hdr/remove` | NVIDIA's optional TrueHDR runtime; a download needs `accept_terms` |
 //! | `GET stream` | Server-Sent Events (see `events`) |
 
 use std::net::SocketAddr;
@@ -202,6 +203,13 @@ struct UpdateSettings {
 #[derive(Deserialize)]
 struct DismissRequest {
 	version: String,
+}
+
+#[derive(Deserialize)]
+struct TrueHdrRequest {
+	/// The administrator accepted NVIDIA's license terms.
+	#[serde(default)]
+	accept_terms: bool,
 }
 
 /// `limit` and `before` of a history page.
@@ -541,6 +549,21 @@ impl SignedIn<'_> {
 				Ok(self.updated(&management.updates.dismiss(&dismiss.version)?))
 			},
 
+			(&Method::GET, "true-hdr") => Ok(json(&management.true_hdr.status())),
+			(&Method::POST, "true-hdr/download") => {
+				let download: TrueHdrRequest = read_json(request, SMALL_BODY).await?;
+				audit!(self, "download_true_hdr", terms_accepted = download.accept_terms);
+				Ok(json(&management.true_hdr.start(download.accept_terms, &self.actor)?))
+			},
+			(&Method::POST, "true-hdr/cancel") => {
+				audit!(self, "cancel_true_hdr");
+				Ok(json(&management.true_hdr.cancel(&self.actor)))
+			},
+			(&Method::POST, "true-hdr/remove") => {
+				audit!(self, "remove_true_hdr");
+				Ok(json(&management.true_hdr.remove(&self.actor).await?))
+			},
+
 			(&Method::GET, "stream") => Ok(super::events::stream(self.context, self.session).await),
 
 			(_, route) if is_known(route) => Err(error(
@@ -582,6 +605,7 @@ impl SignedIn<'_> {
 			"profiles": management.profiles_snapshot().ok(),
 			"stats": management.op_stats(),
 			"update": management.updates.status(),
+			"true_hdr": management.true_hdr.status(),
 			"web": {
 				"url": management.web_url(),
 				"assets_version": self.context.assets.version(),
@@ -888,6 +912,10 @@ fn is_known(route: &str) -> bool {
 		"updates/check",
 		"updates/settings",
 		"updates/dismiss",
+		"true-hdr",
+		"true-hdr/download",
+		"true-hdr/cancel",
+		"true-hdr/remove",
 		"stream",
 		"stream/token",
 	];

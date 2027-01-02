@@ -665,6 +665,8 @@ export interface Overview {
   stats: StreamStats | null;
   /** The result of the last update check, and its settings. */
   update: UpdateStatus | null;
+  /** NVIDIA's optional TrueHDR runtime. */
+  true_hdr: TrueHdrStatus | null;
   /** The web interface itself: its address and the version its files were built for, which the event stream leaves out. */
   web: { url: string | null; assets_version?: string } | null;
 }
@@ -959,6 +961,29 @@ export interface UpdateStatus {
   update_available: boolean;
   dismissed: boolean;
   install: { kind: string; label: string; steps: string[] };
+}
+
+// NVIDIA's TrueHDR runtime, which the server downloads when asked to (`/api/v1/true-hdr`).
+
+/** `unpacking`: the download is complete; its files are checked and unpacked. */
+export type TrueHdrState = "unavailable" | "not_installed" | "downloading" | "unpacking" | "installed" | "failed";
+
+export interface TrueHdrStatus {
+  state: TrueHdrState;
+  /** Why it is unavailable or failed; for an installed one, why this PC does not use it. */
+  reason: string | null;
+  version: string;
+  download_bytes: number;
+  installed_bytes: number;
+  received_bytes: number;
+  /** A stream loaded it, so it cannot be removed before the server restarts. */
+  in_use: boolean;
+  /** The administrator configured a library of their own, which is used instead. */
+  custom_library: boolean;
+  /** The server that the download comes from. */
+  source: string;
+  /** NVIDIA's terms, to accept before the download. */
+  terms: { title: string; url: string }[];
 }
 
 /** A single-use token for a browser stream (`POST /api/v1/stream/token`). */

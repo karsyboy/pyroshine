@@ -94,6 +94,8 @@ x509-parser = "0.18.1"
 yaml_serde = "0.10"
 xcursor = "0.3.11"
 zeroize = "1.8"
+# Reads the wheel with NVIDIA's TrueHDR runtime (`true_hdr_runtime`). Deflate only, through flate2.
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 # Desktop Mode: the desktop compositor's DMA-BUF main device.
 wayland-client = { version = "0.31", features = ["log"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

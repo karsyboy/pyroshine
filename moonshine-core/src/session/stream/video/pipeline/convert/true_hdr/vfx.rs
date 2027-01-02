@@ -3,14 +3,13 @@
 use std::{
 	collections::HashMap,
 	ffi::{c_char, c_int, c_void},
-	os::unix::fs::OpenOptionsExt,
-	path::PathBuf,
+	path::Path,
 	ptr,
 	sync::{LazyLock, Mutex, OnceLock},
 	time::{Duration, Instant},
 };
 
-use libloading::Library;
+use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
 use pixelforge::VideoContext;
 
 use crate::session::{
@@ -20,6 +19,7 @@ use crate::session::{
 		sys::{CUdeviceptr, CUstream},
 	},
 };
+use crate::true_hdr_runtime::{self, CORE_LIBRARY, PinnedFile};
 
 type Handle = *mut c_void;
 type Status = c_int;
@@ -38,7 +38,7 @@ pub(super) struct Images {
 type InitImage = unsafe extern "C" fn(*mut Image, u32, u32, i32, *mut c_void, c_int, c_int, u32, u32) -> Status;
 
 struct Api {
-	_library: Library,
+	_libraries: Vec<Library>,
 	create: unsafe extern "C" fn(*const c_char, *mut Handle) -> Status,
 	destroy: unsafe extern "C" fn(Handle),
 	load: unsafe extern "C" fn(Handle) -> Status,
@@ -51,14 +51,45 @@ struct Api {
 
 impl Api {
 	fn load() -> Result<Self, String> {
-		let path = configured_library().ok_or("MOONSHINE_TRUEHDR_LIBRARY is unset")??;
-		if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+		if !true_hdr_runtime::is_supported_here() {
 			return Err("TrueHDR requires the Linux x86-64 VFX ABI".into());
 		}
-		// SAFETY: this is an explicitly configured NVIDIA runtime. The version
-		// query precedes use of any SDK structure. Symbols remain mapped in Api.
+		match true_hdr_runtime::find().ok_or("NVIDIA's TrueHDR runtime is not installed")?? {
+			true_hdr_runtime::Library::Administrator(path) => {
+				// SAFETY: this is an explicitly configured NVIDIA runtime.
+				let library = unsafe { Library::new(path) }.map_err(|error| error.to_string())?;
+				Self::of(vec![library], 0)
+			},
+			true_hdr_runtime::Library::Downloaded(runtime) => {
+				runtime.load(|folder| Self::open_all(folder, &runtime.pin.libraries))
+			},
+		}
+	}
+
+	/// Load NVIDIA's libraries from the downloaded runtime. VFX and its plugins find what they
+	/// need by SONAME, so each library is loaded after those that it names, for the whole
+	/// process. No search path is involved.
+	fn open_all(folder: &Path, files: &[PinnedFile]) -> Result<Self, String> {
+		let core = files
+			.iter()
+			.position(|file| file.path == CORE_LIBRARY)
+			.ok_or("The TrueHDR runtime has no VFX library")?;
+		let libraries = files
+			.iter()
+			.map(|file| {
+				// SAFETY: the files are those of the pinned NVIDIA release, which `Runtime::load` checked.
+				unsafe { Library::open(Some(folder.join(&file.path)), RTLD_NOW | RTLD_GLOBAL) }
+					.map_err(|error| format!("Cannot load {}: {error}", file.path))
+			})
+			.collect::<Result<_, _>>()?;
+		Self::of(libraries, core)
+	}
+
+	/// The API of `libraries[core]`.
+	fn of(libraries: Vec<Library>, core: usize) -> Result<Self, String> {
+		let library = &libraries[core];
+		// SAFETY: the version query precedes use of any SDK structure. Symbols remain mapped in Api.
 		unsafe {
-			let library = Library::new(&path).map_err(|error| error.to_string())?;
 			let version = *library
 				.get::<unsafe extern "C" fn(*mut u32) -> Status>(b"NvVFX_GetVersion\0")
 				.map_err(|error| error.to_string())?;
@@ -83,38 +114,10 @@ impl Api {
 				set_u32: symbol!("NvVFX_SetU32"),
 				init_image: symbol!("NvCVImage_Init"),
 				set_image: symbol!("NvVFX_SetImage"),
-				_library: library,
+				_libraries: libraries,
 			})
 		}
 	}
-}
-
-pub(in crate::session::stream::video::pipeline::convert) fn configured_library() -> Option<Result<PathBuf, String>> {
-	let path = std::env::var_os("MOONSHINE_TRUEHDR_LIBRARY").filter(|path| !path.is_empty())?;
-	let path = PathBuf::from(path);
-	Some(validate_library_path(
-		path,
-		std::env::var_os("HOME").is_some_and(|home| !home.is_empty()),
-	))
-}
-
-fn validate_library_path(path: PathBuf, has_home: bool) -> Result<PathBuf, String> {
-	if !path.is_absolute() {
-		return Err("MOONSHINE_TRUEHDR_LIBRARY must be an absolute path".into());
-	}
-	if !has_home {
-		// This SDK aborts instead of returning an error when HOME is absent.
-		return Err("TrueHDR requires HOME for the server account".into());
-	}
-	let file = std::fs::OpenOptions::new()
-		.read(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&path)
-		.map_err(|error| format!("TrueHDR runtime is unreadable: {error}"))?;
-	if !file.metadata().map_err(|error| error.to_string())?.is_file() {
-		return Err("MOONSHINE_TRUEHDR_LIBRARY must name a library file".into());
-	}
-	Ok(path)
 }
 
 fn check(status: Status, operation: &str) -> Result<(), String> {
@@ -142,6 +145,8 @@ impl Effect {
 	fn new(context: &VideoContext) -> Result<Self, String> {
 		// Only a loaded library is remembered: a missing one may be installed.
 		static API: OnceLock<Api> = OnceLock::new();
+		// First, because the runtime needs the driver's CUDA library, which this finds.
+		let cuda = CudaContext::for_vulkan(context)?;
 		let api = match API.get() {
 			Some(api) => api,
 			None => {
@@ -149,7 +154,6 @@ impl Effect {
 				API.get_or_init(|| api)
 			},
 		};
-		let cuda = CudaContext::for_vulkan(context)?;
 		let interop = cuda.cuda.interop()?;
 		let mut effect = Self {
 			api,
@@ -321,6 +325,11 @@ impl<E> Pool<E> {
 	fn failed(&mut self, uuid: [u8; 16], now: Instant, error: String) {
 		self.0.insert(uuid, Slot::Failed { at: now, error });
 	}
+
+	/// Nothing was set up, so the next stream may try at once.
+	fn forget(&mut self, uuid: [u8; 16]) {
+		self.0.remove(&uuid);
+	}
 }
 
 static EFFECTS: LazyLock<Mutex<Pool<Box<Effect>>>> = LazyLock::new(|| Mutex::new(Pool(HashMap::new())));
@@ -337,7 +346,13 @@ impl Lease {
 		let effect = match cached {
 			Some(effect) => effect,
 			None => Box::new(Effect::new(context).inspect_err(|error| {
-				EFFECTS.lock().unwrap().failed(uuid, Instant::now(), error.clone());
+				let mut effects = EFFECTS.lock().unwrap();
+				if matches!(true_hdr_runtime::find(), Some(Ok(_))) {
+					effects.failed(uuid, Instant::now(), error.clone());
+				} else {
+					// The runtime is missing or damaged, and can be downloaded at any time.
+					effects.forget(uuid);
+				}
 			})?),
 		};
 		Ok(Self {
@@ -444,7 +459,7 @@ pub(in crate::session::stream::video::pipeline) mod fake {
 		}
 		let effect = Effect {
 			api: Box::leak(Box::new(Api {
-				_library: libloading::os::unix::Library::this().into(),
+				_libraries: vec![Library::this()],
 				create,
 				destroy: on_handle,
 				load,
@@ -500,26 +515,9 @@ mod tests {
 		assert_eq!(pool.take(gpu, later), Ok(Some("effect")));
 		// One that is never returned stays out of use.
 		assert!(pool.take(gpu, later + 100 * RETRY_AFTER).is_err());
-	}
 
-	#[test]
-	fn true_hdr_requires_absolute_readable_library_and_login_environment() {
-		let readable = std::env::current_exe().unwrap();
-		assert_eq!(validate_library_path(readable.clone(), true), Ok(readable.clone()));
-		assert!(
-			validate_library_path(readable.clone(), false)
-				.unwrap_err()
-				.contains("HOME")
-		);
-		assert!(
-			validate_library_path(PathBuf::from("libVideoFX.so"), true)
-				.unwrap_err()
-				.contains("absolute")
-		);
-		assert!(
-			validate_library_path(readable.join("libVideoFX.so"), true)
-				.unwrap_err()
-				.contains("unreadable")
-		);
+		assert_eq!(pool.take(other, soon), Err("TrueHDR GPU is busy or retired".into()));
+		pool.forget(other);
+		assert_eq!(pool.take(other, soon), Ok(None), "nothing was there to fail");
 	}
 }

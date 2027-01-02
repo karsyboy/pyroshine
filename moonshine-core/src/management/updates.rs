@@ -20,17 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Limited};
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{InstallGuidance, ReleaseInfo, UpdateStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use super::telemetry::unix_millis;
+use crate::https;
 
 const REPOSITORY: &str = "karsyboy/pyroshine";
-const API_HOST: &str = "api.github.com";
 const INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// After startup, wait before the first automatic check.
 const FIRST_CHECK: Duration = Duration::from_secs(120);
@@ -532,42 +531,12 @@ impl Updates {
 /// One GET of the releases list over HTTPS, verified against the system's
 /// trust store.
 async fn fetch_releases() -> Result<Vec<u8>, String> {
-	let mut roots = rustls::RootCertStore::empty();
-	let native = rustls_native_certs::load_native_certs();
-	for certificate in native.certs {
-		let _ = roots.add(certificate);
-	}
-	if roots.is_empty() {
-		return Err("No trusted certificates were found on this system (install ca-certificates).".into());
-	}
-	let config = rustls::ClientConfig::builder()
-		.with_root_certificates(roots)
-		.with_no_client_auth();
-	let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-	let tcp = tokio::net::TcpStream::connect((API_HOST, 443))
-		.await
-		.map_err(|error| format!("Cannot reach {API_HOST}: {error}"))?;
-	let name = rustls::pki_types::ServerName::try_from(API_HOST).expect("valid host name");
-	let tls = connector
-		.connect(name, tcp)
-		.await
-		.map_err(|error| format!("Secure connection to {API_HOST} failed: {error}"))?;
-	let (mut sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
-		.await
-		.map_err(|error| error.to_string())?;
-	tokio::spawn(async move {
-		let _ = connection.await;
-	});
-	let request = hyper::Request::get(format!("/repos/{REPOSITORY}/releases?per_page=30"))
-		.header(hyper::header::HOST, API_HOST)
-		.header(
-			hyper::header::USER_AGENT,
-			concat!("Pyroshine/", env!("CARGO_PKG_VERSION")),
-		)
-		.header(hyper::header::ACCEPT, "application/vnd.github+json")
-		.body(Empty::<Bytes>::new())
-		.expect("valid request");
-	let response = sender.send_request(request).await.map_err(|error| error.to_string())?;
+	let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30")
+		.parse()
+		.expect("valid address");
+	let response = https::Client::system()?
+		.get(&url, "application/vnd.github+json")
+		.await?;
 	let status = response.status();
 	if !status.is_success() {
 		return Err(match status.as_u16() {

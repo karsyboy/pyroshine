@@ -66,6 +66,7 @@ impl Management {
 			stats: self.stats.borrow().clone(),
 			events: self.events(),
 			host,
+			true_hdr: Some(self.true_hdr.status()),
 		}
 	}
 

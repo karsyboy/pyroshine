@@ -64,6 +64,7 @@ impl ManagementService {
 			web_url,
 			shutdown.clone(),
 		));
+		management.true_hdr.clean();
 		let tray_requests = management.tray_requests.clone();
 		let mut tasks = vec![tokio::spawn({
 			let management = management.clone();

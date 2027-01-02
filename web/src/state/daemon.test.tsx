@@ -30,7 +30,7 @@ const update: UpdateStatus = {
   dismissed: false,
   install: { kind: "portable", label: "Portable installation", steps: [] },
 };
-const overview: Overview = { connected: true, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update, web: null };
+const overview: Overview = { connected: true, server: null, session: null, pairing: null, clients: null, profiles: null, stats: null, update, true_hdr: null, web: null };
 
 function Reminder() {
   return <>{waitingUpdate(useDaemon())?.latest?.version ?? "nothing"}</>;

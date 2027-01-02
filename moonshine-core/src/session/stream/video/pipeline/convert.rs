@@ -88,11 +88,6 @@ pub(crate) fn check_packed_chroma(
 	self_check::check(context, mode, format, colors, true)
 }
 
-/// Verify the optional runtime's launch environment without loading vendor code.
-pub(crate) fn true_hdr_environment() -> Option<Result<(), String>> {
-	true_hdr::configured_library().map(|library| library.map(|_| ()))
-}
-
 /// Pixels per shader invocation in the image shaders (one 2x2 block).
 const DIRECT_BLOCK_SIZE: u32 = 2;
 /// Invocations per workgroup in each dimension (`local_size_x/y`).

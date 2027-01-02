@@ -16,9 +16,12 @@ use crate::clients::{ClientManager, PendingClient, new_approval_token};
 use crate::config::Config;
 use crate::management::auth::Auth;
 use crate::management::hub::EventKind;
+use crate::management::true_hdr::TrueHdr;
 use crate::management::updates::{Installation, Updates};
 use crate::management::{Management, ServerFacts};
 use crate::session::manager::SessionManager;
+use crate::true_hdr_runtime::Runtime;
+use crate::true_hdr_runtime::tests as fake_runtime;
 
 const CONFIG: &str = "name = \"Test host\"\n# kept\naddress = \"0.0.0.0\"\n";
 
@@ -31,6 +34,11 @@ struct Server {
 }
 
 async fn start() -> Server {
+	start_with(|_, _| ()).await
+}
+
+/// `change` gets the server's folder before the server runs.
+async fn start_with(change: impl FnOnce(&mut Management, &std::path::Path)) -> Server {
 	let directory = tempfile::tempdir().unwrap();
 	let config_path = directory.path().join("config.toml");
 	std::fs::write(&config_path, CONFIG).unwrap();
@@ -83,6 +91,17 @@ async fn start() -> Server {
 		Installation::Portable,
 		Arc::new(|| Box::pin(async { Ok(br#"[{"tag_name":"v999.0.0"}]"#.to_vec()) })),
 	));
+	// Nor NVIDIA's, and it leaves the download of the user who runs the test alone.
+	management.true_hdr = Arc::new(TrueHdr::for_test(
+		Arc::new(Runtime::new(
+			directory.path().join("truehdr"),
+			fake_runtime::pin("https://localhost/", b""),
+		)),
+		Err("There is no graphics card in this test.".into()),
+		|| Err("There is no server in this test.".into()),
+		management.hub.clone(),
+	));
+	change(&mut management, directory.path());
 	let management = Arc::new(management);
 	let server = WebServer {
 		listener,
@@ -277,6 +296,7 @@ async fn the_api_requires_a_session_even_from_loopback() {
 		"/api/v1/stream",
 		"/api/v1/auth/sessions",
 		"/api/v1/library/artwork?key=manual:0",
+		"/api/v1/true-hdr",
 	] {
 		let reply = browser.get(path).await;
 		assert_eq!(
@@ -298,6 +318,9 @@ async fn the_api_requires_a_session_even_from_loopback() {
 			json!({ "client_id": "a", "request": "b", "pin": "1234" }),
 		),
 		("/api/v1/diagnostics/bundle", json!({})),
+		("/api/v1/true-hdr/download", json!({ "accept_terms": true })),
+		("/api/v1/true-hdr/cancel", json!({})),
+		("/api/v1/true-hdr/remove", json!({})),
 	] {
 		let reply = browser.post(path, body).await;
 		assert_eq!(reply.status, 401, "{path}");
@@ -2287,6 +2310,211 @@ async fn every_page_learns_of_an_update_whenever_it_opens() {
 	assert_eq!(browser.post("/api/v1/updates/check", json!({})).await.status, 200);
 	let checked = next_event(&mut reader, &mut seen, "update").await;
 	assert_eq!(checked["update_available"], true);
+}
+
+/// A server that can download a small runtime from `nvidia`.
+async fn start_with_runtime(nvidia: &fake_runtime::Server, gpu: Result<(), String>) -> (Server, Arc<Runtime>) {
+	let (url, client) = (nvidia.url("/wheel"), nvidia.client());
+	let client = std::sync::Mutex::new(Some(client));
+	let mut runtime = None;
+	let server = start_with(|management, folder| {
+		let pin = fake_runtime::pin(&url, &fake_runtime::wheel());
+		let installs = Arc::new(Runtime::new(folder.join("truehdr"), pin));
+		runtime = Some(installs.clone());
+		management.true_hdr = Arc::new(TrueHdr::for_test(
+			installs,
+			gpu,
+			move || client.lock().unwrap().take().ok_or("one download per test".into()),
+			management.hub.clone(),
+		));
+	})
+	.await;
+	(server, runtime.unwrap())
+}
+
+#[tokio::test]
+async fn true_hdr_is_downloaded_only_when_the_administrator_accepts_the_terms() {
+	let wheel = fake_runtime::wheel();
+	let nvidia = fake_runtime::Server::start({
+		let wheel = wheel.clone();
+		move |_| fake_runtime::Answer::All(fake_runtime::ok(&wheel))
+	})
+	.await;
+	let requests = nvidia.requests.clone();
+	let requests = move || requests.load(std::sync::atomic::Ordering::SeqCst);
+	let (server, runtime) = start_with_runtime(&nvidia, Ok(())).await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let accepted = json!({ "accept_terms": true });
+
+	// Without the session's token, or from another page.
+	for action in ["download", "cancel", "remove"] {
+		let path = format!("/api/v1/true-hdr/{action}");
+		let body = accepted.to_string();
+		assert_eq!(
+			browser.send("POST", &path, &[], Some(&body)).await.status,
+			403,
+			"{action}"
+		);
+		let mut headers = browser.same_origin();
+		headers[0].1 = "http://attacker.example".into();
+		assert_eq!(
+			browser.send("POST", &path, &headers, Some(&body)).await.status,
+			403,
+			"{action}"
+		);
+		assert_eq!(browser.get(&path).await.status, 405, "{action}");
+	}
+	let status = browser.get("/api/v1/true-hdr").await.json();
+	assert_eq!(status["state"], "not_installed");
+	assert_eq!(status["version"], "1.2.3");
+	assert_eq!(status["download_bytes"], wheel.len());
+	assert_eq!(status["source"], "localhost");
+	assert!(
+		status["terms"][0]["url"]
+			.as_str()
+			.unwrap()
+			.starts_with("https://www.nvidia.com/")
+	);
+
+	let path = "/api/v1/true-hdr/download";
+	for body in [json!({}), json!({ "accept_terms": false })] {
+		let reply = browser.post(path, body).await;
+		assert_eq!((reply.status, reply.kind().as_str()), (422, "invalid"));
+	}
+	assert_eq!(browser.post(path, json!({ "accept_terms": "yes" })).await.status, 400);
+	assert_eq!(browser.post("/api/v1/true-hdr/remove", json!({})).await.status, 404);
+	assert_eq!(requests(), 0, "nothing was asked of NVIDIA's server so far");
+
+	let (mut reader, mut seen) = open_stream(&server, &browser).await;
+	let overview = next_event(&mut reader, &mut seen, "overview").await;
+	assert_eq!(overview["true_hdr"]["state"], "not_installed");
+	// A request cannot choose what is downloaded.
+	let reply = browser
+		.post(
+			path,
+			json!({ "accept_terms": true, "url": "https://attacker.example/", "sha256": "00" }),
+		)
+		.await;
+	assert_eq!(
+		(reply.status, reply.json()["state"].as_str()),
+		(200, Some("downloading"))
+	);
+	let mut states = Vec::new();
+	while states.last().is_none_or(|state| state != "installed") {
+		let status = next_event(&mut reader, &mut seen, "true-hdr").await;
+		assert!(status["reason"].is_null(), "{status}");
+		states.push(status["state"].as_str().unwrap().to_string());
+	}
+	states.dedup();
+	assert_eq!(states, ["downloading", "unpacking", "installed"]);
+	assert_eq!(requests(), 1);
+	let installed = browser.get("/api/v1/overview").await.json()["true_hdr"].clone();
+	assert_eq!(installed["state"], "installed");
+	assert_eq!(browser.post(path, accepted.clone()).await.status, 409, "it is there");
+
+	// A stream loads it: it stays until the server restarts.
+	let remove = "/api/v1/true-hdr/remove";
+	runtime.load(|_| Ok(())).unwrap();
+	assert_eq!(browser.get("/api/v1/true-hdr").await.json()["in_use"], true);
+	let reply = browser.post(remove, json!({})).await;
+	assert_eq!((reply.status, reply.kind().as_str()), (409, "conflict"));
+	assert!(reply.body.contains("Restart Pyroshine first"), "{}", reply.body);
+	assert_eq!(runtime.state(), crate::true_hdr_runtime::State::Complete);
+	server
+		.shutdown
+		.trigger_shutdown(crate::ShutdownReason::AppQuit)
+		.unwrap();
+}
+
+#[tokio::test]
+async fn a_download_of_true_hdr_is_cancelled_and_removed() {
+	let nvidia = fake_runtime::Server::start(|_| {
+		let mut half = fake_runtime::ok(&fake_runtime::wheel());
+		half.truncate(half.len() / 2);
+		fake_runtime::Answer::Hang(half)
+	})
+	.await;
+	let (server, runtime) = start_with_runtime(&nvidia, Ok(())).await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let accepted = json!({ "accept_terms": true });
+	let started = browser.post("/api/v1/true-hdr/download", accepted.clone()).await;
+	assert_eq!(started.status, 200);
+	when_true_hdr(&mut browser, |status| status["received_bytes"] != 0).await;
+	assert_eq!(
+		browser.post("/api/v1/true-hdr/download", accepted).await.status,
+		409,
+		"one at a time"
+	);
+	assert_eq!(browser.post("/api/v1/true-hdr/remove", json!({})).await.status, 409);
+	assert_eq!(browser.post("/api/v1/true-hdr/cancel", json!({})).await.status, 200);
+	let status = when_true_hdr(&mut browser, |status| status["state"] != "downloading").await;
+	assert_eq!(
+		(&status["state"], &status["received_bytes"]),
+		(&json!("not_installed"), &json!(0))
+	);
+	let root = runtime.folder().parent().unwrap().to_path_buf();
+	assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+	// An installed one goes at once.
+	let (attempt, mut file) = runtime.begin().unwrap();
+	std::io::Write::write_all(&mut file, &fake_runtime::wheel()).unwrap();
+	runtime.install(attempt, file, &|| false).unwrap();
+	let removed = browser.post("/api/v1/true-hdr/remove", json!({})).await;
+	assert_eq!(
+		(removed.status, removed.json()["state"].as_str()),
+		(200, Some("not_installed"))
+	);
+	assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_download_of_true_hdr_says_why_and_an_unsuitable_pc_gets_none() {
+	let missing = |_: &str| fake_runtime::Answer::All(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec());
+	let nvidia = fake_runtime::Server::start(missing).await;
+	let (server, _) = start_with_runtime(&nvidia, Ok(())).await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let accepted = json!({ "accept_terms": true });
+	assert_eq!(
+		browser.post("/api/v1/true-hdr/download", accepted.clone()).await.status,
+		200
+	);
+	let failed = when_true_hdr(&mut browser, |status| status["state"] == "failed").await;
+	assert!(failed["reason"].as_str().unwrap().contains("404"), "{failed}");
+	// Dismissed.
+	let status = browser.post("/api/v1/true-hdr/cancel", json!({})).await.json();
+	assert_eq!(
+		(&status["state"], &status["reason"]),
+		(&json!("not_installed"), &Value::Null)
+	);
+
+	let nvidia = fake_runtime::Server::start(missing).await;
+	let (server, _) = start_with_runtime(&nvidia, Err("Another maker's graphics card.".into())).await;
+	let mut browser = Browser::new(&server);
+	browser.sign_in(&server).await;
+	let status = browser.get("/api/v1/true-hdr").await.json();
+	assert_eq!(
+		(&status["state"], &status["reason"]),
+		(&json!("unavailable"), &json!("Another maker's graphics card."))
+	);
+	let refused = browser.post("/api/v1/true-hdr/download", accepted).await;
+	assert_eq!((refused.status, refused.kind().as_str()), (409, "conflict"));
+	assert_eq!(nvidia.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The status of TrueHDR once it `is` as the test wants.
+async fn when_true_hdr(browser: &mut Browser, is: impl Fn(&Value) -> bool) -> Value {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+	loop {
+		let status = browser.get("/api/v1/true-hdr").await.json();
+		if is(&status) {
+			return status;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{status}");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
 }
 
 /// The service may start before a VPN or DHCP has assigned the configured

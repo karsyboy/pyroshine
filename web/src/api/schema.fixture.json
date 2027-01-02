@@ -252,7 +252,7 @@
         "applies_when_all": true,
         "caution": null,
         "heading": "Picture",
-        "help": "Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+        "help": "Automatic uses NVIDIA TrueHDR when its runtime is installed and works, and Vulkan ITM otherwise.",
         "kind": {
           "options": [
             {
@@ -266,7 +266,7 @@
               "value": "vulkan_itm"
             },
             {
-              "description": "Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+              "description": "Require NVIDIA TrueHDR. Its runtime is a separate download, under Settings → Video.",
               "label": "TrueHDR",
               "value": "true_hdr"
             }
@@ -3165,7 +3165,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+              "help": "Automatic uses NVIDIA TrueHDR when its runtime is installed and works, and Vulkan ITM otherwise.",
               "kind": {
                 "options": [
                   {
@@ -3179,7 +3179,7 @@
                     "value": "vulkan_itm"
                   },
                   {
-                    "description": "Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+                    "description": "Require NVIDIA TrueHDR. Its runtime is a separate download, under Settings → Video.",
                     "label": "TrueHDR",
                     "value": "true_hdr"
                   }
@@ -4234,7 +4234,7 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
-              "help": "Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+              "help": "Automatic uses NVIDIA TrueHDR when its runtime is installed and works, and Vulkan ITM otherwise.",
               "kind": {
                 "options": [
                   {
@@ -4248,7 +4248,7 @@
                     "value": "vulkan_itm"
                   },
                   {
-                    "description": "Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+                    "description": "Require NVIDIA TrueHDR. Its runtime is a separate download, under Settings → Video.",
                     "label": "TrueHDR",
                     "value": "true_hdr"
                   }

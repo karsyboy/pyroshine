@@ -142,6 +142,27 @@ hardware tests are listed as skipped there.
 `--extra`, `--folder` and `--layer` set what it sees, and `--check-layers` tells
 whether this computer can layer folders.
 
+### NVIDIA TrueHDR
+
+The TrueHDR tests need NVIDIA's runtime, which the repository does not contain. This test downloads it
+from NVIDIA (444 MB) as the server does, and checks every file against the pin. It needs no GPU:
+
+```sh
+mkdir -p ~/truehdr-test
+MOONSHINE_TEST_TRUEHDR_DOWNLOAD=~/truehdr-test python3 scripts/hardware_tests.py run --only \
+  true_hdr_runtime::tests::the_real_runtime_is_downloaded_and_unpacked
+```
+
+With that folder as the data folder, the converter test loads and uses the runtime on an NVIDIA GPU:
+
+```sh
+XDG_DATA_HOME=~/truehdr-test python3 scripts/hardware_tests.py run --only \
+  session::stream::video::pipeline::convert::tests::true_hdr_converter_and_hevc_across_epochs_on_gpu
+```
+
+Leave `MOONSHINE_TRUEHDR_LIBRARY` unset, because it comes first. Without `XDG_DATA_HOME` the test uses what
+the web interface downloaded for the same user.
+
 ## Lifecycle cycles on real hardware
 
 `moonshine-bench --cycles N` and `--reconnect-cycles N` drive the production

@@ -120,6 +120,24 @@ If `management.json` is damaged, sign-in is refused (the file is left as it
 is) until `pyroshine web setup --reset` replaces it. Deleting the file has the
 same effect as a reset: the next browser needs a setup code.
 
+### What the server fetches from the internet
+
+Pyroshine makes these requests itself, over HTTPS and checked against the system's trusted
+certificates. They tell the other side this PC's internet address and the version of Pyroshine.
+
+| What | When | From |
+| --- | --- | --- |
+| List of Pyroshine's releases | When you select **Check now**, and once a day if you turn on automatic checks (off by default) | `api.github.com` |
+| [NVIDIA's TrueHDR runtime](MANAGEMENT.md#download-nvidia-truehdr), 444 MB | Only when a signed-in administrator accepts NVIDIA's terms and selects **Download**. Never by itself, also not after an update | `pypi.nvidia.com` |
+
+The TrueHDR runtime is native code that the server loads with its own rights. Its address, size
+and SHA-256 are fixed in Pyroshine's source; neither the configuration nor a request can change
+them, and a file that differs is deleted. NVIDIA's server could therefore refuse the download,
+but not replace it. The files are in `~/.local/share/moonshine/truehdr/`, readable only by the
+streaming user. Like `config.toml`, they are not protected from other programs of that user,
+streamed applications outside of a [profile](PROFILES.md) among them. See
+[what is checked and when](NATIVE_PRESENTATION.md#the-downloaded-runtime).
+
 Support bundles are downloads of the same redacted archive `pyroshine diag`
 writes; they cannot include other files.
 
