@@ -271,6 +271,10 @@ pub(super) fn hidden_behind_focus(
 /// Diagnostics belong to this compositor and the applied output mode. Only
 /// opt-in applications inspect their scene, and only transitions are logged.
 pub(in crate::session::compositor) struct AutoHdrDiagnostics {
+	/// Whether TrueHDR can be tried now. Asked for each client epoch, because the runtime can
+	/// be downloaded and removed while the server runs.
+	find_true_hdr: Box<dyn Fn() -> bool>,
+	has_true_hdr: bool,
 	base_config: AutoHdrConfig,
 	config: AutoHdrConfig,
 	output: Option<(NegotiatedVideoFormat, ClientPermission)>,
@@ -278,8 +282,10 @@ pub(in crate::session::compositor) struct AutoHdrDiagnostics {
 }
 
 impl AutoHdrDiagnostics {
-	pub(super) fn new(config: AutoHdrConfig) -> Self {
+	pub(super) fn new(config: AutoHdrConfig, find_true_hdr: Box<dyn Fn() -> bool>) -> Self {
 		Self {
+			find_true_hdr,
+			has_true_hdr: false,
 			base_config: config,
 			config,
 			output: None,
@@ -292,6 +298,7 @@ impl AutoHdrDiagnostics {
 		output: Option<(NegotiatedVideoFormat, ClientPermission)>,
 	) -> bool {
 		let previously_observed = self.observes_scene();
+		let had_true_hdr = std::mem::replace(&mut self.has_true_hdr, output.is_some() && (self.find_true_hdr)());
 		if self.output != output {
 			self.config = self.base_config;
 			if let Some((_, ClientPermission::AllowWithTuning(tuning))) = output {
@@ -313,7 +320,7 @@ impl AutoHdrDiagnostics {
 			}
 			return previously_observed || self.observes_scene();
 		}
-		false
+		self.has_true_hdr != had_true_hdr && self.observes_scene()
 	}
 
 	pub(super) fn observes_scene(&self) -> bool {
@@ -336,12 +343,18 @@ impl AutoHdrDiagnostics {
 
 	pub(super) fn decision(&self, scene: Scene) -> Option<Expansion> {
 		let (negotiated, permission) = self.output?;
-		Some(auto_hdr::decide(self.config, permission, negotiated, scene))
+		Some(auto_hdr::decide(
+			self.config,
+			permission,
+			negotiated,
+			scene,
+			self.has_true_hdr,
+		))
 	}
 
 	pub(super) fn observe(&mut self, scene: Scene, capture: FrameColorSpace, overlay: bool) -> Option<Expansion> {
 		let (negotiated, permission) = self.output?;
-		let decision = auto_hdr::decide(self.config, permission, negotiated, scene);
+		let decision = auto_hdr::decide(self.config, permission, negotiated, scene, self.has_true_hdr);
 		let current = Some((scene, capture, overlay, decision));
 		if self.last != current {
 			self.last = current;
@@ -386,7 +399,7 @@ mod auto_hdr_tests {
 			auto_hdr_sdr_white_nits: Some(100),
 			..Default::default()
 		};
-		let mut diagnostics = AutoHdrDiagnostics::new(global.with_overrides(application));
+		let mut diagnostics = AutoHdrDiagnostics::new(global.with_overrides(application), Box::new(|| false));
 		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
 		let scene = Scene {
 			primary: Primary::Unidentified,
@@ -429,11 +442,46 @@ mod auto_hdr_tests {
 	}
 
 	#[test]
+	fn a_runtime_that_comes_or_goes_counts_from_the_next_client_epoch() {
+		use std::{cell::Cell, rc::Rc};
+		let installed = Rc::new(Cell::new(false));
+		let find = installed.clone();
+		let mut diagnostics =
+			AutoHdrDiagnostics::new(AutoHdrConfig::game_mode_defaults(), Box::new(move || find.get()));
+		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+		let output = Some((format, ClientPermission::Allow));
+		let scene = Scene {
+			primary: Primary::Game,
+			source: FrameColorSpace::Srgb,
+			mixed: false,
+			inseparable_overlay: false,
+		};
+		let uses_true_hdr = |diagnostics: &AutoHdrDiagnostics| {
+			matches!(
+				diagnostics.decision(scene),
+				Some(Expansion::Convert(SdrToHdr::TrueHdr { fallback: true, .. }))
+			)
+		};
+		diagnostics.configure(output);
+		installed.set(true);
+		assert!(!uses_true_hdr(&diagnostics), "the running stream goes on as it was");
+		assert!(diagnostics.configure(output), "the same client again");
+		assert!(uses_true_hdr(&diagnostics));
+		assert!(!diagnostics.configure(output), "nothing changed");
+		installed.set(false);
+		assert!(diagnostics.configure(output));
+		assert!(!uses_true_hdr(&diagnostics));
+	}
+
+	#[test]
 	fn auto_hdr_scene_transitions_follow_the_current_output() {
-		let mut diagnostics = AutoHdrDiagnostics::new(AutoHdrConfig {
-			auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
-			..Default::default()
-		});
+		let mut diagnostics = AutoHdrDiagnostics::new(
+			AutoHdrConfig {
+				auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+				..Default::default()
+			},
+			Box::new(|| false),
+		);
 		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
 		let sdr = Scene {
 			primary: Primary::Game,

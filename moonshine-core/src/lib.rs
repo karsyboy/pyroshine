@@ -28,6 +28,7 @@ pub mod support;
 #[cfg(test)]
 pub(crate) mod test_fuzz;
 pub mod tls;
+pub(crate) mod true_hdr_runtime;
 pub(crate) mod untrusted;
 pub mod webserver;
 

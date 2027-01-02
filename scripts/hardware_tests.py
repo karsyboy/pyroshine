@@ -53,6 +53,7 @@ REQUIREMENTS = (
     "nvenc",
     "pyrowave-library",
     "truehdr-library",
+    "truehdr-download",
     "unsupported-render-node",
 )
 
@@ -247,9 +248,17 @@ def probe(args):
         library or "no PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)",
     )
     truehdr = os.environ.get("MOONSHINE_TRUEHDR_LIBRARY")
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    downloaded = next(iter(sorted(data.glob("moonshine/truehdr/*/pyroshine-runtime.json"))), None)
     found["truehdr-library"] = (
-        bool(truehdr and Path(truehdr).is_absolute() and Path(truehdr).is_file()),
-        truehdr or "no TrueHDR library (MOONSHINE_TRUEHDR_LIBRARY)",
+        bool(Path(truehdr).is_absolute() and Path(truehdr).is_file() if truehdr else downloaded),
+        truehdr or (str(downloaded.parent) if downloaded else
+                    f"no TrueHDR runtime in {data}/moonshine/truehdr and no MOONSHINE_TRUEHDR_LIBRARY"),
+    )
+    download = os.environ.get("MOONSHINE_TEST_TRUEHDR_DOWNLOAD")
+    found["truehdr-download"] = (
+        bool(download and os.path.isdir(download)),
+        download or "no folder for the download (MOONSHINE_TEST_TRUEHDR_DOWNLOAD)",
     )
     unsupported = os.environ.get("MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE")
     found["unsupported-render-node"] = (

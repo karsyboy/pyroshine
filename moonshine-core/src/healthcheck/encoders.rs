@@ -6,6 +6,7 @@ use crate::session::stream::video::{
 	BitDepth, ChromaFormat, ColorRange, ConversionQueueMode, EncoderBackend, EncoderPreference, NegotiatedVideoFormat,
 	VideoCodec, color_description_for, convert,
 };
+use crate::true_hdr_runtime;
 use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, Source, StreamColor, VideoContext};
 use std::time::Instant;
 
@@ -45,22 +46,27 @@ pub(super) fn check_codecs(
 }
 
 pub(super) fn check_true_hdr_environment(report: &mut HealthReport, context: Option<&VideoContext>) {
-	let Some(environment) = convert::true_hdr_environment() else {
+	let Some(runtime) = true_hdr_runtime::find() else {
 		return;
 	};
-	let result = environment.and_then(|()| {
+	let result = runtime.and_then(|runtime| {
 		let Some(context) = context else {
 			return Err("The Vulkan capture GPU is unavailable".into());
 		};
-		if context.device_properties().vendor_id != 0x10de {
+		if context.device_properties().vendor_id != crate::gpu::NVIDIA {
 			return Err("The capture GPU is not NVIDIA".into());
 		}
-		Ok(())
+		Ok(match runtime {
+			true_hdr_runtime::Library::Administrator(_) => "The configured library is readable".to_string(),
+			true_hdr_runtime::Library::Downloaded(runtime) => {
+				format!("The downloaded runtime {} is complete", runtime.pin.version)
+			},
+		})
 	});
 	match result {
-		Ok(()) => report.add_passed(
+		Ok(found) => report.add_passed(
 			"TrueHDR environment",
-			"Library is readable on an NVIDIA host. Runtime loads on eligible SDR capture.".into(),
+			format!("{found}, on an NVIDIA host. It loads on eligible SDR capture."),
 			0,
 		),
 		Err(error) => report.add_warn("TrueHDR environment", error, 0),

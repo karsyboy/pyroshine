@@ -51,6 +51,8 @@ pub(crate) enum EventKind {
 	/// [`moonshine_management::dto::UpdateStatus`] after a check, a change of
 	/// its settings and a dismissal.
 	Update,
+	/// [`moonshine_management::dto::TrueHdrStatus`] when it changes.
+	TrueHdr,
 }
 
 impl EventKind {
@@ -70,6 +72,7 @@ impl EventKind {
 			Self::Library => "library",
 			Self::History => "history",
 			Self::Update => "update",
+			Self::TrueHdr => "true-hdr",
 		}
 	}
 }

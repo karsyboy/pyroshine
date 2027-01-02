@@ -1461,6 +1461,9 @@ pub struct DiagnosticReport {
 	pub events: Vec<ServerEvent>,
 	/// Operating system, kernel, CPU and GPUs. Absent when reading them failed.
 	pub host: Option<HostInfo>,
+	/// The optional TrueHDR runtime. Absent from a server that cannot download it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub true_hdr: Option<TrueHdrStatus>,
 }
 
 /// The host's hardware and software, for support reports.
@@ -1981,6 +1984,49 @@ pub struct ReleaseInfo {
 	pub prerelease: bool,
 	pub published_at: Option<String>,
 	/// The release page on the project's repository.
+	pub url: String,
+}
+
+/// NVIDIA's TrueHDR runtime, which the server downloads from NVIDIA when the
+/// administrator asks for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdrStatus {
+	pub state: TrueHdrState,
+	/// Why it is unavailable or failed; for an installed one, why this PC does not use it.
+	pub reason: Option<String>,
+	/// The release that is, or would be, installed.
+	pub version: String,
+	pub download_bytes: u64,
+	pub installed_bytes: u64,
+	/// Of the download that runs.
+	pub received_bytes: u64,
+	/// A stream loaded it, so it cannot be removed before the server restarts.
+	pub in_use: bool,
+	/// The administrator configured a library of their own (`MOONSHINE_TRUEHDR_LIBRARY`),
+	/// which is used instead.
+	pub custom_library: bool,
+	/// The server that the download comes from.
+	pub source: String,
+	/// NVIDIA's terms, to accept before the download.
+	pub terms: Vec<LicenseTerms>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrueHdrState {
+	/// This PC cannot use it.
+	Unavailable,
+	NotInstalled,
+	Downloading,
+	/// The download is complete; its files are checked and unpacked.
+	Unpacking,
+	Installed,
+	Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LicenseTerms {
+	pub title: String,
 	pub url: String,
 }
 

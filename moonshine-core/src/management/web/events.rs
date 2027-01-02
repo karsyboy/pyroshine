@@ -73,6 +73,7 @@ fn overview(management: &Management) -> String {
 		"profiles": management.profiles_snapshot().ok(),
 		"stats": management.op_stats(),
 		"update": management.updates.status(),
+		"true_hdr": management.true_hdr.status(),
 		"web": { "url": management.web_url() },
 	})
 	.to_string()
